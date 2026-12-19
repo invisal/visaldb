@@ -1,8 +1,9 @@
 use super::{
-    load, lookup,
+    find, into_bytes, load,
     node::{
-        CAPACITY, Child, InternalBuilder, LeafBuilder, MAX_RECORD_SIZE, Node, Summary,
-        internal_record_size, leaf_record_size,
+        CAPACITY, Child, InternalBuilder, LeafBuilder, MAX_KEY_SIZE, Node, OVERFLOW_CAPACITY,
+        Overflow, Summary, Value, ValueRef, internal_record_size, leaf_record_size, needs_overflow,
+        overflow_pages,
     },
 };
 use crate::store::{Commit, Error, Page, PageId, PageStore, Result, Root};
@@ -26,7 +27,7 @@ pub struct WriteTxn<'a, S> {
 /// during `insert`, which splits it before returning. It may be nearly or
 /// completely empty until `commit` merges it.
 enum MemNode {
-    Leaf(Vec<(Vec<u8>, Vec<u8>)>),
+    Leaf(Vec<(Vec<u8>, Value)>),
     Internal {
         level: u8,
         children: Vec<(Vec<u8>, Link)>,
@@ -60,9 +61,17 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
 
     /// Returns the value of `key`, including changes made by this transaction.
     pub async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        match self.find(key).await? {
+            Some(value) => Ok(Some(into_bytes(self.store, value).await?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Like `get`, but does not read overflow pages.
+    async fn find(&self, key: &[u8]) -> Result<Option<Value>> {
         let Some(mut node) = self.changed.as_ref() else {
             return match self.base.page {
-                Some(id) => lookup(self.store, id, None, key).await,
+                Some(id) => find(self.store, id, None, key).await,
                 None => Ok(None),
             };
         };
@@ -76,7 +85,7 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
                     match &children[child_index(children, key)].1 {
                         Link::Changed(child) => node = child,
                         Link::Stored(child) => {
-                            return lookup(self.store, child.page, Some(*level - 1), key).await;
+                            return find(self.store, child.page, Some(*level - 1), key).await;
                         }
                     }
                 }
@@ -86,9 +95,8 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
 
     /// Inserts `key`, or replaces its value if it already exists.
     pub async fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        let size = key.len() + value.len();
-        if size > MAX_RECORD_SIZE {
-            return Err(Error::RecordTooLarge(size));
+        if key.len() > MAX_KEY_SIZE {
+            return Err(Error::KeyTooLarge(key.len()));
         }
 
         // First load every node on the path, which can fail. Then insert,
@@ -111,7 +119,7 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
     /// Removes `key`. Returns false, changing nothing, if it does not exist.
     pub async fn delete(&mut self, key: &[u8]) -> Result<bool> {
         // Look first, because `load_path` marks the whole path as changed.
-        if self.get(key).await?.is_none() {
+        if self.find(key).await?.is_none() {
             return Ok(false);
         }
         self.load_path(key).await?.remove(key);
@@ -185,7 +193,7 @@ impl From<Node> for MemNode {
             Node::Leaf(leaf) => MemNode::Leaf(
                 (0..leaf.len())
                     .map(|i| leaf.get(i))
-                    .map(|(key, value)| (key.to_vec(), value.to_vec()))
+                    .map(|(key, value)| (key.to_vec(), value.into()))
                     .collect(),
             ),
             Node::Internal(node) => MemNode::Internal {
@@ -224,10 +232,10 @@ impl MemNode {
             MemNode::Leaf(records) => {
                 let mut appended = false;
                 match search(records, key) {
-                    Ok(index) => records[index].1 = value.to_vec(),
+                    Ok(index) => records[index].1 = Value::Bytes(value.to_vec()),
                     Err(index) => {
                         appended = last && index == records.len();
-                        records.insert(index, (key.to_vec(), value.to_vec()));
+                        records.insert(index, (key.to_vec(), Value::Bytes(value.to_vec())));
                     }
                 }
                 let at = split_index(records, appended, |(k, v)| leaf_record_size(k, v))?;
@@ -312,9 +320,18 @@ impl MemNode {
         }
     }
 
+    /// Number of pages that writing this subtree takes.
     fn count_changed(&self) -> u64 {
         match self {
-            MemNode::Leaf(_) => 1,
+            MemNode::Leaf(records) => {
+                let overflow = records.iter().map(|(key, value)| match value {
+                    Value::Bytes(bytes) if needs_overflow(key, bytes) => {
+                        bytes.len().div_ceil(OVERFLOW_CAPACITY) as u64
+                    }
+                    _ => 0,
+                });
+                1 + overflow.sum::<u64>()
+            }
             MemNode::Internal { children, .. } => {
                 let below = children.iter().map(|(_, link)| match link {
                     Link::Stored(_) => 0,
@@ -428,12 +445,21 @@ impl PageWriter {
         let (page, summary) = match node {
             MemNode::Leaf(records) => {
                 let mut builder = LeafBuilder::new();
+                let mut no_overflow = true;
                 for (key, value) in records {
+                    let value = match value {
+                        Value::Bytes(bytes) if needs_overflow(key, bytes) => {
+                            ValueRef::Overflow(self.write_overflow(bytes))
+                        }
+                        Value::Bytes(bytes) => ValueRef::Inline(bytes),
+                        Value::Overflow(overflow) => ValueRef::Overflow(*overflow),
+                    };
+                    no_overflow &= matches!(value, ValueRef::Inline(_));
                     assert!(builder.push(key, value), "leaf must fit in a page");
                 }
                 let summary = Summary {
                     count: records.len() as u64,
-                    no_overflow: true,
+                    no_overflow,
                 };
                 (builder.finish(), summary)
             }
@@ -455,16 +481,35 @@ impl PageWriter {
                 (builder.finish(), summary)
             }
         };
+        Child {
+            page: self.add(page),
+            summary,
+        }
+    }
+
+    fn write_overflow(&mut self, value: &[u8]) -> Overflow {
+        let first = PageId(self.next_id);
+        for page in overflow_pages(value) {
+            self.add(page);
+        }
+        Overflow {
+            first,
+            length: value.len() as u64,
+        }
+    }
+
+    /// Gives the page the next ID, so pages added in a row have consecutive IDs.
+    fn add(&mut self, page: Page) -> PageId {
         let id = PageId(self.next_id);
         self.next_id += 1;
         self.pages.push((id, page));
-        Child { page: id, summary }
+        id
     }
 }
 
 /// Returns `Ok` with the index of `key`, or `Err` with the index where it would
 /// be inserted.
-fn search(records: &[(Vec<u8>, Vec<u8>)], key: &[u8]) -> std::result::Result<usize, usize> {
+fn search(records: &[(Vec<u8>, Value)], key: &[u8]) -> std::result::Result<usize, usize> {
     records.binary_search_by(|(k, _)| k.as_slice().cmp(key))
 }
 
@@ -510,7 +555,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        btree::Snapshot,
+        btree::{Snapshot, load_value, node::MAX_INLINE_SIZE},
         store::{MAIN_BRANCH, MemoryStore, Version},
         test_util::{Random, run},
     };
@@ -566,7 +611,9 @@ mod tests {
                     if let Some((previous, _)) = tree.records.last_key_value() {
                         assert!(previous.as_slice() < key, "keys out of order");
                     }
-                    tree.records.insert(key.to_vec(), value.to_vec());
+                    summary.no_overflow &= matches!(value, ValueRef::Inline(_));
+                    let value = run(load_value(store, value)).unwrap();
+                    tree.records.insert(key.to_vec(), value);
                 }
                 tree.leaves += 1;
                 summary.count = leaf.len() as u64;
@@ -586,6 +633,7 @@ mod tests {
                     let actual = check_node(store, child.page, level, low, high, tree);
                     assert_eq!(child.summary, actual);
                     summary.count += actual.count;
+                    summary.no_overflow &= actual.no_overflow;
                 }
             }
         }
@@ -594,8 +642,16 @@ mod tests {
 
     #[test]
     fn random_writes_match_btreemap() {
-        // Small records give wide nodes, and large ones give deep trees.
-        for (seed, max_key, max_value) in [(1, 8, 8), (2, 12, 200), (3, 500, 524), (4, 1024, 0)] {
+        // Small records give wide nodes, and large ones give deep trees. Values
+        // in the last two cases are a mix of inline and overflow.
+        for (seed, max_key, max_value) in [
+            (1, 8, 8),
+            (2, 12, 200),
+            (3, 500, 524),
+            (4, MAX_KEY_SIZE, 0),
+            (5, MAX_KEY_SIZE, 1_000),
+            (6, 12, 9_000),
+        ] {
             let store = MemoryStore::new();
             let mut random = Random(seed);
             let mut model = Model::new();
@@ -758,14 +814,53 @@ mod tests {
     }
 
     #[test]
-    fn too_large_record_is_rejected() {
+    fn too_large_key_is_rejected() {
         let store = MemoryStore::new();
         let mut txn = begin(&store);
-        run(txn.put(b"k", &[0; MAX_RECORD_SIZE - 1])).unwrap();
+        run(txn.put(&[0; MAX_KEY_SIZE], &[1; 5_000])).unwrap();
         assert!(matches!(
-            run(txn.put(b"k", &[0; MAX_RECORD_SIZE])),
-            Err(Error::RecordTooLarge(_))
+            run(txn.put(&[0; MAX_KEY_SIZE + 1], b"")),
+            Err(Error::KeyTooLarge(_))
         ));
+    }
+
+    #[test]
+    fn values_of_every_size_round_trip() {
+        // Sizes around each limit, and one that needs more than one batch. Each
+        // comes with the number of overflow pages it should take.
+        for (size, pages) in [
+            (0, 0),
+            (MAX_INLINE_SIZE - 1, 0),
+            (MAX_INLINE_SIZE, 1),
+            (OVERFLOW_CAPACITY, 1),
+            (OVERFLOW_CAPACITY + 1, 2),
+            (5_000_000, 1_225),
+        ] {
+            let store = MemoryStore::new();
+            let value: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let mut txn = begin(&store);
+            run(txn.put(b"k", &value)).unwrap();
+            assert!(run(txn.get(b"k")).unwrap().as_ref() == Some(&value));
+            run(txn.commit()).unwrap();
+
+            assert!(get(&store, b"k") == Some(value), "size {size}");
+            assert_eq!(run(store.allocate(0)).unwrap().0, 1 + pages);
+        }
+    }
+
+    #[test]
+    fn changing_a_neighbor_does_not_rewrite_a_large_value() {
+        let store = MemoryStore::new();
+        let mut txn = begin(&store);
+        run(txn.put(b"large", &[7; 1_000_000])).unwrap();
+        run(txn.commit()).unwrap();
+
+        let before = run(store.allocate(0)).unwrap().0;
+        let mut txn = begin(&store);
+        run(txn.put(b"small", b"1")).unwrap();
+        run(txn.commit()).unwrap();
+        assert_eq!(run(store.allocate(0)).unwrap().0 - before, 1);
+        assert!(get(&store, b"large") == Some(vec![7; 1_000_000]));
     }
 
     #[test]

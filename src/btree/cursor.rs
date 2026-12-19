@@ -1,8 +1,8 @@
 use std::ops::Bound;
 
 use super::{
-    load,
-    node::{Internal, Leaf, Node},
+    load, load_value,
+    node::{Internal, Leaf, Node, ValueRef},
 };
 use crate::store::{PageId, PageStore, Result};
 
@@ -21,20 +21,21 @@ pub struct Cursor<'a, S> {
 }
 
 /// A record the cursor has reached.
-pub struct Entry<'c> {
+pub struct Entry<'c, S> {
+    store: &'c S,
     key: &'c [u8],
-    value: &'c [u8],
+    value: ValueRef<'c>,
 }
 
-impl Entry<'_> {
+impl<S: PageStore> Entry<'_, S> {
     pub fn key(&self) -> &[u8] {
         self.key
     }
 
-    /// Returns the value. This is separate from `key`, and async, because large
-    /// values will be stored in other pages that are read only when needed.
+    /// Returns the value. A large value is in overflow pages, which are read only
+    /// when this is called.
     pub async fn value(&self) -> Result<Vec<u8>> {
-        Ok(self.value.to_vec())
+        load_value(self.store, self.value).await
     }
 }
 
@@ -82,7 +83,7 @@ impl<'a, S: PageStore> Cursor<'a, S> {
     }
 
     /// Returns the next record, or `None` at the end of the range.
-    pub async fn next(&mut self) -> Result<Option<Entry<'_>>> {
+    pub async fn next(&mut self) -> Result<Option<Entry<'_, S>>> {
         self.find_leaf().await?;
         let Some((leaf, index)) = &mut self.leaf else {
             return Ok(None);
@@ -93,7 +94,11 @@ impl<'a, S: PageStore> Cursor<'a, S> {
             return Ok(None);
         }
         *index += 1;
-        Ok(Some(Entry { key, value }))
+        Ok(Some(Entry {
+            store: self.store,
+            key,
+            value,
+        }))
     }
 
     /// Moves to the next leaf if the current one has no records left. After the
@@ -282,6 +287,23 @@ mod tests {
             assert_eq!(run(cursor.next()).unwrap().unwrap().key(), key(i));
         }
         assert_eq!(store.reads.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn large_values_are_read_only_on_request() {
+        let store = CountingStore::default();
+        let mut txn = run(WriteTxn::begin(&store, MAIN_BRANCH)).unwrap();
+        run(txn.put(b"a", &[1; 10_000])).unwrap();
+        run(txn.put(b"b", &[2; 10_000])).unwrap();
+        run(txn.commit()).unwrap();
+
+        let snapshot = run(Snapshot::open(&store, MAIN_BRANCH)).unwrap();
+        let mut cursor = run(snapshot.scan(..)).unwrap();
+        assert_eq!(run(cursor.next()).unwrap().unwrap().key(), b"a");
+        let entry = run(cursor.next()).unwrap().unwrap();
+        assert_eq!(store.reads.load(Ordering::Relaxed), 1);
+        assert_eq!(run(entry.value()).unwrap(), [2; 10_000]);
+        assert_eq!(store.reads.load(Ordering::Relaxed), 1 + 3);
     }
 
     /// Multi-threaded async runtimes can only run futures that are `Send`.

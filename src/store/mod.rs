@@ -73,8 +73,8 @@ pub enum Error {
     },
     InvalidCommit(&'static str),
     CorruptPage(&'static str),
-    /// The key plus value is larger than the B-tree allows.
-    RecordTooLarge(usize),
+    /// The key has this many bytes, more than the B-tree allows.
+    KeyTooLarge(usize),
 }
 
 impl fmt::Display for Error {
@@ -90,7 +90,7 @@ impl fmt::Display for Error {
             ),
             Error::InvalidCommit(reason) => write!(f, "invalid commit: {reason}"),
             Error::CorruptPage(reason) => write!(f, "corrupt page: {reason}"),
-            Error::RecordTooLarge(size) => write!(f, "record of {size} bytes is too large"),
+            Error::KeyTooLarge(size) => write!(f, "key of {size} bytes is too large"),
         }
     }
 }

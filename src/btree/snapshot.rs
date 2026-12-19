@@ -1,6 +1,6 @@
 use std::ops::RangeBounds;
 
-use super::{Cursor, lookup};
+use super::{Cursor, find, into_bytes};
 use crate::store::{PageStore, Result, Root};
 
 /// A read-only view of a branch at one version. Later commits do not affect it.
@@ -17,8 +17,11 @@ impl<'a, S: PageStore> Snapshot<'a, S> {
     }
 
     pub async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        match self.root.page {
-            Some(id) => lookup(self.store, id, None, key).await,
+        let Some(id) = self.root.page else {
+            return Ok(None);
+        };
+        match find(self.store, id, None, key).await? {
+            Some(value) => Ok(Some(into_bytes(self.store, value).await?)),
             None => Ok(None),
         }
     }
@@ -35,7 +38,7 @@ impl<'a, S: PageStore> Snapshot<'a, S> {
 mod tests {
     use super::*;
     use crate::{
-        btree::node::{Child, InternalBuilder, LeafBuilder, Summary},
+        btree::node::{Child, InternalBuilder, LeafBuilder, Summary, ValueRef},
         store::{Commit, Error, MAIN_BRANCH, MemoryStore, Page, PageId},
         test_util::run,
     };
@@ -43,7 +46,7 @@ mod tests {
     fn leaf(records: &[(&str, &str)]) -> Page {
         let mut builder = LeafBuilder::new();
         for (key, value) in records {
-            assert!(builder.push(key.as_bytes(), value.as_bytes()));
+            assert!(builder.push(key.as_bytes(), ValueRef::Inline(value.as_bytes())));
         }
         builder.finish()
     }

@@ -8,9 +8,14 @@
 //! Leaf:      flags(1) | key length(2) | value length(2) | key | value
 //! Internal:  child page ID(8) | flags(1 byte) + record count(7 bytes)
 //!            | key length(2) | key
+//! Overflow:  value bytes, directly after the header
 //! ```
 //!
-//! Level 0 is a leaf. An internal record's key is a lower bound for the keys
+//! A value that is too large for a leaf goes into overflow pages with
+//! consecutive IDs. The leaf record then has the `OVERFLOW` flag, and instead of
+//! the value it holds a pointer: first page ID(8) | length of the value(8).
+//!
+//! Level 0 is a leaf, and level 255 is an overflow page. An internal record's key is a lower bound for the keys
 //! under its child. The first one is empty, which sorts before everything.
 //!
 //! Prefix length is reserved for prefix compression and is always 0 for now.
@@ -19,9 +24,25 @@ use std::ops::Range;
 
 use crate::store::{Error, PAGE_SIZE, Page, PageId, Result};
 
-/// Largest key plus value in a leaf. A page always fits at least three records
-/// of this size, which splitting relies on.
-pub const MAX_RECORD_SIZE: usize = 1024;
+/// Largest key plus value stored in a leaf. The values of larger records go into
+/// overflow pages. A page always fits at least three records of this size, which
+/// splitting relies on.
+pub const MAX_INLINE_SIZE: usize = 1024;
+
+/// Largest key, which leaves space for an overflow pointer next to it.
+pub const MAX_KEY_SIZE: usize = MAX_INLINE_SIZE - POINTER_SIZE;
+
+/// Value bytes in one overflow page.
+pub const OVERFLOW_CAPACITY: usize = PAGE_SIZE - HEADER_SIZE;
+
+/// Size of an overflow pointer in a leaf.
+const POINTER_SIZE: usize = 16;
+
+/// The level that marks an overflow page.
+const OVERFLOW_LEVEL: u8 = u8::MAX;
+
+/// Flag of a leaf record whose value is in overflow pages.
+const OVERFLOW: u8 = 1;
 
 const FORMAT_VERSION: u8 = 1;
 const HEADER_SIZE: usize = 12;
@@ -33,14 +54,63 @@ const CHECKSUM: Range<usize> = 8..12;
 /// Space for records in a page, counted by the `*_record_size` functions.
 pub const CAPACITY: usize = PAGE_SIZE - HEADER_SIZE;
 
+/// Returns whether a value has to go into overflow pages.
+pub fn needs_overflow(key: &[u8], value: &[u8]) -> bool {
+    key.len() + value.len() > MAX_INLINE_SIZE
+}
+
 /// Space a leaf record takes, including its offset.
-pub fn leaf_record_size(key: &[u8], value: &[u8]) -> usize {
-    OFFSET_SIZE + LEAF_HEAD + key.len() + value.len()
+pub fn leaf_record_size(key: &[u8], value: &Value) -> usize {
+    let value_size = match value {
+        Value::Bytes(bytes) if !needs_overflow(key, bytes) => bytes.len(),
+        _ => POINTER_SIZE,
+    };
+    OFFSET_SIZE + LEAF_HEAD + key.len() + value_size
 }
 
 /// Space an internal record takes, including its offset.
 pub fn internal_record_size(key: &[u8]) -> usize {
     OFFSET_SIZE + INTERNAL_HEAD + key.len()
+}
+
+/// Points to a value in overflow pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Overflow {
+    /// The other pages have the IDs directly after this one.
+    pub first: PageId,
+    /// Length of the value in bytes.
+    pub length: u64,
+}
+
+impl Overflow {
+    pub fn page_count(self) -> u64 {
+        self.length.div_ceil(OVERFLOW_CAPACITY as u64)
+    }
+}
+
+/// A value as a leaf in a page holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueRef<'p> {
+    Inline(&'p [u8]),
+    Overflow(Overflow),
+}
+
+/// Like `ValueRef`, but not tied to a page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Value {
+    /// The whole value. It may be too large for a leaf if it is not stored yet.
+    Bytes(Vec<u8>),
+    /// A value that is already stored in overflow pages.
+    Overflow(Overflow),
+}
+
+impl From<ValueRef<'_>> for Value {
+    fn from(value: ValueRef<'_>) -> Self {
+        match value {
+            ValueRef::Inline(bytes) => Value::Bytes(bytes.to_vec()),
+            ValueRef::Overflow(overflow) => Value::Overflow(overflow),
+        }
+    }
 }
 
 /// What a parent knows about everything under one child.
@@ -90,20 +160,11 @@ pub enum Node {
 
 impl Node {
     pub fn open(page: Page) -> Result<Self> {
-        let bytes = page.bytes();
-        if read_array(bytes, CHECKSUM.start) != checksum(bytes).to_le_bytes() {
-            return Err(Error::CorruptPage("checksum does not match"));
+        match verify(&page)? {
+            0 => Ok(Node::Leaf(Leaf(page))),
+            OVERFLOW_LEVEL => Err(Error::CorruptPage("expected a tree node")),
+            _ => Ok(Node::Internal(Internal(page))),
         }
-        if bytes[1] != FORMAT_VERSION {
-            return Err(Error::CorruptPage("unknown format version"));
-        }
-        if read_u16(bytes, 6) != 0 {
-            return Err(Error::CorruptPage("prefix compression is not supported"));
-        }
-        Ok(match bytes[0] {
-            0 => Node::Leaf(Leaf(page)),
-            _ => Node::Internal(Internal(page)),
-        })
     }
 
     pub fn level(&self) -> u8 {
@@ -123,11 +184,19 @@ impl Leaf {
     }
 
     /// Returns the key and value at `index`.
-    pub fn get(&self, index: usize) -> (&[u8], &[u8]) {
+    pub fn get(&self, index: usize) -> (&[u8], ValueRef<'_>) {
         let record = record(&self.0, index);
         let key_end = LEAF_HEAD + read_u16(record, 1);
         let value_end = key_end + read_u16(record, 3);
-        (&record[LEAF_HEAD..key_end], &record[key_end..value_end])
+        let value = if record[0] & OVERFLOW == 0 {
+            ValueRef::Inline(&record[key_end..value_end])
+        } else {
+            ValueRef::Overflow(Overflow {
+                first: PageId(u64::from_le_bytes(read_array(record, key_end))),
+                length: u64::from_le_bytes(read_array(record, key_end + 8)),
+            })
+        };
+        (&record[LEAF_HEAD..key_end], value)
     }
 
     /// Returns `Ok` with the index of `key`, or `Err` with the index where it
@@ -183,9 +252,19 @@ impl LeafBuilder {
 
     /// Returns false, adding nothing, if the record does not fit.
     #[must_use]
-    pub fn push(&mut self, key: &[u8], value: &[u8]) -> bool {
-        debug_assert!(key.len() + value.len() <= MAX_RECORD_SIZE);
-        let mut head = [0; LEAF_HEAD]; // The flags byte stays 0: no overflow.
+    pub fn push(&mut self, key: &[u8], value: ValueRef<'_>) -> bool {
+        let mut pointer = [0; POINTER_SIZE];
+        let (flags, value) = match value {
+            ValueRef::Inline(bytes) => (0, bytes),
+            ValueRef::Overflow(overflow) => {
+                pointer[..8].copy_from_slice(&overflow.first.0.to_le_bytes());
+                pointer[8..].copy_from_slice(&overflow.length.to_le_bytes());
+                (OVERFLOW, &pointer[..])
+            }
+        };
+        debug_assert!(key.len() + value.len() <= MAX_INLINE_SIZE);
+        let mut head = [0; LEAF_HEAD];
+        head[0] = flags;
         head[1..3].copy_from_slice(&(key.len() as u16).to_le_bytes());
         head[3..5].copy_from_slice(&(value.len() as u16).to_le_bytes());
         self.0.push(&head, key, value)
@@ -204,7 +283,7 @@ pub struct InternalBuilder {
 
 impl InternalBuilder {
     pub fn new(level: u8) -> Self {
-        assert!(level > 0, "level 0 is a leaf");
+        assert!(level > 0 && level < OVERFLOW_LEVEL, "not an internal level");
         Self {
             builder: Builder::new(),
             level,
@@ -215,7 +294,7 @@ impl InternalBuilder {
     /// key must be empty.
     #[must_use]
     pub fn push(&mut self, key: &[u8], child: Child) -> bool {
-        debug_assert!(key.len() <= MAX_RECORD_SIZE);
+        debug_assert!(key.len() <= MAX_KEY_SIZE);
         debug_assert!(self.builder.count > 0 || key.is_empty());
         let mut head = [0; INTERNAL_HEAD];
         head[0..8].copy_from_slice(&child.page.0.to_le_bytes());
@@ -228,6 +307,24 @@ impl InternalBuilder {
         debug_assert!(self.builder.count > 0);
         self.builder.finish(self.level)
     }
+}
+
+/// Splits a large value into overflow pages.
+pub fn overflow_pages(value: &[u8]) -> impl Iterator<Item = Page> {
+    value.chunks(OVERFLOW_CAPACITY).map(|chunk| {
+        let mut builder = Builder::new();
+        builder.bytes[HEADER_SIZE..HEADER_SIZE + chunk.len()].copy_from_slice(chunk);
+        builder.finish(OVERFLOW_LEVEL)
+    })
+}
+
+/// Returns the value bytes in an overflow page. In the last page of a value,
+/// only the first part belongs to the value.
+pub fn open_overflow(page: &Page) -> Result<&[u8]> {
+    if verify(page)? != OVERFLOW_LEVEL {
+        return Err(Error::CorruptPage("expected an overflow page"));
+    }
+    Ok(&page.bytes()[HEADER_SIZE..])
 }
 
 struct Builder {
@@ -287,6 +384,21 @@ impl Builder {
     }
 }
 
+/// Checks the header, which all pages share, and returns the level.
+fn verify(page: &Page) -> Result<u8> {
+    let bytes = page.bytes();
+    if read_array(bytes, CHECKSUM.start) != checksum(bytes).to_le_bytes() {
+        return Err(Error::CorruptPage("checksum does not match"));
+    }
+    if bytes[1] != FORMAT_VERSION {
+        return Err(Error::CorruptPage("unknown format version"));
+    }
+    if read_u16(bytes, 6) != 0 {
+        return Err(Error::CorruptPage("prefix compression is not supported"));
+    }
+    Ok(bytes[0])
+}
+
 /// CRC-32 of the whole page except the checksum itself.
 fn checksum(bytes: &[u8; PAGE_SIZE]) -> u32 {
     let mut hasher = crc32fast::Hasher::new();
@@ -336,7 +448,7 @@ mod tests {
     fn leaf(records: &[(&[u8], &[u8])]) -> Leaf {
         let mut builder = LeafBuilder::new();
         for (key, value) in records {
-            assert!(builder.push(key, value));
+            assert!(builder.push(key, ValueRef::Inline(value)));
         }
         match Node::open(builder.finish()).unwrap() {
             Node::Leaf(leaf) => leaf,
@@ -372,8 +484,8 @@ mod tests {
         ];
         let leaf = leaf(&records);
         assert_eq!(leaf.len(), 4);
-        for (i, expected) in records.iter().enumerate() {
-            assert_eq!(leaf.get(i), *expected);
+        for (i, (key, value)) in records.iter().enumerate() {
+            assert_eq!(leaf.get(i), (*key, ValueRef::Inline(value)));
         }
     }
 
@@ -427,7 +539,7 @@ mod tests {
     fn full_leaf_keeps_every_record() {
         let mut builder = LeafBuilder::new();
         let mut pushed = 0u32;
-        while builder.push(&pushed.to_be_bytes(), &[pushed as u8; 7]) {
+        while builder.push(&pushed.to_be_bytes(), ValueRef::Inline(&[pushed as u8; 7])) {
             pushed += 1;
         }
         // Each record takes 2 + 5 + 4 + 7 = 18 bytes of the 4084 available.
@@ -440,24 +552,50 @@ mod tests {
         for i in 0..pushed {
             let (key, value) = leaf.get(i as usize);
             assert_eq!(key, i.to_be_bytes());
-            assert_eq!(value, [i as u8; 7]);
+            assert_eq!(value, ValueRef::Inline(&[i as u8; 7]));
         }
     }
 
     #[test]
     fn page_fits_three_largest_records() {
-        let value = [0; MAX_RECORD_SIZE - 1];
+        let value = [0; MAX_INLINE_SIZE - 1];
         leaf(&[(b"a", &value), (b"b", &value), (b"c", &value)]);
 
         let c = child(1, 1, true);
-        let (x, y) = ([1; MAX_RECORD_SIZE], [2; MAX_RECORD_SIZE]);
+        let (x, y) = ([1; MAX_KEY_SIZE], [2; MAX_KEY_SIZE]);
         internal(1, &[(b"", c), (&x, c), (&y, c)]);
+    }
+
+    #[test]
+    fn overflow_round_trip() {
+        let overflow = Overflow {
+            first: PageId(u64::MAX - 5),
+            length: 1 << 40,
+        };
+        let mut builder = LeafBuilder::new();
+        assert!(builder.push(b"a", ValueRef::Inline(b"small")));
+        assert!(builder.push(&[b'b'; MAX_KEY_SIZE], ValueRef::Overflow(overflow)));
+        let Node::Leaf(leaf) = Node::open(builder.finish()).unwrap() else {
+            panic!("expected a leaf");
+        };
+        assert_eq!(leaf.get(0).1, ValueRef::Inline(b"small"));
+        assert_eq!(leaf.get(1).1, ValueRef::Overflow(overflow));
+    }
+
+    #[test]
+    fn overflow_pages_and_nodes_are_not_mixed_up() {
+        let page = overflow_pages(b"value").next().unwrap();
+        assert!(open_overflow(&page).unwrap().starts_with(b"value"));
+        assert!(matches!(Node::open(page), Err(Error::CorruptPage(_))));
+
+        let leaf = LeafBuilder::new().finish();
+        assert!(matches!(open_overflow(&leaf), Err(Error::CorruptPage(_))));
     }
 
     #[test]
     fn any_changed_byte_is_detected() {
         let mut builder = LeafBuilder::new();
-        assert!(builder.push(b"key", b"value"));
+        assert!(builder.push(b"key", ValueRef::Inline(b"value")));
         let page = builder.finish();
         for i in 0..PAGE_SIZE {
             let mut bytes = Box::new(*page.bytes());
