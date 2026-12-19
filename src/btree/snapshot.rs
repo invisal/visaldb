@@ -73,7 +73,7 @@ mod tests {
         let first = run(store.allocate(&[pages.len() as u64])).unwrap()[0].0;
         let pages: Vec<_> = (first..).map(PageId).zip(pages).collect();
         let commit = Commit {
-            base: run(store.root(MAIN_BRANCH)).unwrap().version,
+            base: *run(store.root(MAIN_BRANCH)).unwrap(),
             root: pages.last().map(|(id, _)| *id),
             pages,
         };

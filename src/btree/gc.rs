@@ -155,6 +155,26 @@ mod tests {
     }
 
     #[test]
+    fn deleted_branch_is_freed_once_nothing_uses_it() {
+        let store = MemoryStore::new();
+        let mut random = Random(1);
+        run(store.create_branch("dev", MAIN_BRANCH)).unwrap();
+        let mut records = Records::new();
+        let txn = change(&store, "dev", &mut records, &mut random);
+        run(txn.commit()).unwrap();
+        let snapshot = open(&store, "dev");
+
+        run(store.delete_branch("dev")).unwrap();
+        assert!(run(Snapshot::open(&store, "dev")).is_err());
+        assert_eq!(run(collect_garbage(&store)).unwrap(), 0);
+        assert!(read(&snapshot) == records);
+
+        drop(snapshot);
+        assert!(run(collect_garbage(&store)).unwrap() > 0);
+        assert_eq!(store.page_count(), 0);
+    }
+
+    #[test]
     fn cursor_keeps_its_pages_without_its_snapshot() {
         let store = MemoryStore::new();
         let mut txn = run(WriteTxn::begin(&store, MAIN_BRANCH)).unwrap();

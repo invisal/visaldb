@@ -131,7 +131,8 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
     /// Writes the changes and moves the branch to them in one atomic step.
     ///
     /// Fails with [`Error::Conflict`] if someone else committed to the branch
-    /// since `begin`. The whole transaction must then be run again.
+    /// since `begin`. The whole transaction must then be run again. If the branch
+    /// was deleted, this fails with [`Error::BranchNotFound`].
     pub async fn commit(self) -> Result<Root> {
         let Some(mut root) = self.changed else {
             return Ok(*self.base);
@@ -157,7 +158,7 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
             }
         };
         let commit = Commit {
-            base: self.base.version,
+            base: *self.base,
             root,
             pages,
         };
@@ -804,6 +805,29 @@ mod tests {
         run(first.commit()).unwrap();
         assert!(matches!(run(second.commit()), Err(Error::Conflict { .. })));
         assert_eq!(get(&store, b"a").as_deref(), Some(&b"1"[..]));
+    }
+
+    #[test]
+    fn transaction_cannot_commit_to_a_recreated_branch() {
+        let store = MemoryStore::new();
+        let put = |branch: &str, value: &[u8]| {
+            let mut txn = run(WriteTxn::begin(&store, branch)).unwrap();
+            run(txn.put(b"a", value)).unwrap();
+            run(txn.commit()).unwrap()
+        };
+        run(store.create_branch("dev", MAIN_BRANCH)).unwrap();
+        let old = put("dev", b"old");
+        let mut txn = run(WriteTxn::begin(&store, "dev")).unwrap();
+        run(txn.put(b"b", b"1")).unwrap();
+
+        // The new branch has the same name and version as the old one.
+        run(store.delete_branch("dev")).unwrap();
+        run(store.create_branch("dev", MAIN_BRANCH)).unwrap();
+        let new = put("dev", b"new");
+        assert_eq!(old.version, new.version);
+
+        assert!(matches!(run(txn.commit()), Err(Error::Conflict { .. })));
+        assert_eq!(*run(store.root("dev")).unwrap(), new);
     }
 
     #[test]

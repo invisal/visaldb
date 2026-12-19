@@ -69,6 +69,9 @@ impl PageStore for CountingStore {
     async fn create_branch(&self, name: &str, from: &str) -> Result<Root> {
         self.inner.create_branch(name, from).await
     }
+    async fn delete_branch(&self, name: &str) -> Result<()> {
+        self.inner.delete_branch(name).await
+    }
     async fn allocate(&self, runs: &[u64]) -> Result<Vec<PageId>> {
         self.inner.allocate(runs).await
     }

@@ -31,8 +31,9 @@ pub struct Root {
 /// Everything one write transaction changes, applied all or nothing.
 #[derive(Debug)]
 pub struct Commit {
-    /// The branch version this transaction started from.
-    pub base: Version,
+    /// The branch root this transaction started from. The version alone is not
+    /// enough, as a deleted branch can be created again with the same name.
+    pub base: Root,
     /// Top page of the new tree, or `None` when the tree is now empty.
     pub root: Option<PageId>,
     /// New pages. Their IDs must come from [`PageStore::allocate`].
@@ -47,6 +48,10 @@ pub trait PageStore: Send + Sync {
     /// Creates branch `name` at the latest root of `from`. Copies no pages.
     fn create_branch(&self, name: &str, from: &str) -> impl Future<Output = Result<Root>> + Send;
 
+    /// Deletes a branch other than main. Its pages stay until GC frees them, so
+    /// open snapshots still work. Open transactions can no longer commit.
+    fn delete_branch(&self, name: &str) -> impl Future<Output = Result<()>> + Send;
+
     /// Reserves page IDs. Each number in `runs` asks for that many consecutive
     /// IDs, and the result has the first ID of each run.
     ///
@@ -58,9 +63,9 @@ pub trait PageStore: Send + Sync {
     fn read(&self, ids: &[PageId]) -> impl Future<Output = Result<Vec<Page>>> + Send;
 
     /// Stores the pages and moves `branch` to the new root in one atomic step.
-    /// Returns the new root, whose version is `commit.base + 1`.
+    /// Returns the new root, whose version is one higher than `commit.base`.
     ///
-    /// Fails with [`Error::Conflict`], changing nothing, if the latest version
+    /// Fails with [`Error::Conflict`], changing nothing, if the latest root
     /// of `branch` is no longer `commit.base`.
     fn commit(&self, branch: &str, commit: Commit) -> impl Future<Output = Result<Root>> + Send;
 
@@ -83,6 +88,8 @@ pub enum Error {
     PageNotFound(PageId),
     BranchNotFound(String),
     BranchExists(String),
+    /// The main branch cannot be deleted.
+    DeleteMainBranch,
     /// There is no space to store another branch.
     BranchTableFull,
     Conflict {
@@ -112,6 +119,7 @@ impl fmt::Display for Error {
             Error::InvalidCommit(reason) => write!(f, "invalid commit: {reason}"),
             Error::CorruptPage(reason) => write!(f, "corrupt page: {reason}"),
             Error::KeyTooLarge(size) => write!(f, "key of {size} bytes is too large"),
+            Error::DeleteMainBranch => f.write_str("the main branch cannot be deleted"),
             Error::GcRunning => f.write_str("GC is already running"),
             Error::BranchTableFull => f.write_str("no space for another branch"),
             Error::Io(error) => write!(f, "I/O error: {error}"),

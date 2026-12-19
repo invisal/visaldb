@@ -79,6 +79,16 @@ impl PageStore for MemoryStore {
         Ok(root)
     }
 
+    async fn delete_branch(&self, name: &str) -> Result<()> {
+        if name == MAIN_BRANCH {
+            return Err(Error::DeleteMainBranch);
+        }
+        let mut state = self.state_mut();
+        state.root(name)?;
+        state.branches.remove(name);
+        Ok(())
+    }
+
     async fn allocate(&self, runs: &[u64]) -> Result<Vec<PageId>> {
         Ok(self.space.allocate(runs))
     }
@@ -94,19 +104,19 @@ impl PageStore for MemoryStore {
         let mut state = self.state_mut();
 
         // Check everything first, so a failed commit changes nothing.
-        let current = state.root(branch)?;
         let ids: Vec<_> = commit.pages.iter().map(|(id, _)| *id).collect();
-        if current.version != commit.base {
+        let current = state.root(branch);
+        if !matches!(&current, Ok(root) if *root == commit.base) {
             self.space.release(ids.into_iter());
             return Err(Error::Conflict {
-                expected: commit.base,
-                actual: current.version,
+                expected: commit.base.version,
+                actual: current?.version,
             });
         }
         self.space.validate(&commit)?;
 
         let root = Root {
-            version: Version(commit.base.0 + 1),
+            version: Version(commit.base.version.0 + 1),
             page: commit.root,
         };
         state.pages.extend(commit.pages);
@@ -147,7 +157,7 @@ mod tests {
     /// Commits a single new page as the root of `branch`.
     fn put(store: &MemoryStore, branch: &str, fill: u8) -> Root {
         let id = run(store.allocate(&[1])).unwrap()[0];
-        let base = run(store.root(branch)).unwrap().version;
+        let base = *run(store.root(branch)).unwrap();
         let commit = Commit {
             base,
             root: Some(id),
@@ -226,6 +236,14 @@ mod tests {
             run(store.create_branch(MAIN_BRANCH, MAIN_BRANCH)),
             Err(Error::BranchExists(_))
         ));
+        assert!(matches!(
+            run(store.delete_branch("nope")),
+            Err(Error::BranchNotFound(_))
+        ));
+        assert!(matches!(
+            run(store.delete_branch(MAIN_BRANCH)),
+            Err(Error::DeleteMainBranch)
+        ));
     }
 
     /// Runs a commit that must fail, and checks that it changed nothing.
@@ -241,12 +259,13 @@ mod tests {
     #[test]
     fn stale_commit_conflicts_and_changes_nothing() {
         let store = MemoryStore::new();
+        let empty = *run(store.root(MAIN_BRANCH)).unwrap();
         put(&store, MAIN_BRANCH, 1);
         let id = run(store.allocate(&[1])).unwrap()[0];
         let error = assert_rejected(
             &store,
             Commit {
-                base: Version(0),
+                base: empty,
                 root: Some(id),
                 pages: vec![(id, page(2))],
             },
@@ -278,7 +297,7 @@ mod tests {
             let error = assert_rejected(
                 &store,
                 Commit {
-                    base: Version(1),
+                    base: *run(store.root(MAIN_BRANCH)).unwrap(),
                     root: Some(root),
                     pages,
                 },

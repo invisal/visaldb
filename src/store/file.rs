@@ -167,12 +167,11 @@ impl<D: Disk> FileStore<D> {
         self.writing.lock().expect("store lock poisoned")
     }
 
-    /// Saves `branch` with a new root, then makes it visible. The caller must
-    /// hold the `writing` lock, and `meta` must be the latest state.
-    fn save(&self, mut meta: Meta, branch: &str, root: Root) -> Result<()> {
+    /// Saves `meta`, then makes it visible. The caller must hold the `writing`
+    /// lock, and `meta` must be the latest state with changed branches.
+    fn save(&self, mut meta: Meta) -> Result<()> {
         meta.sequence += 1;
         meta.next_page_id = self.space.next();
-        meta.branches.insert(branch.to_owned(), root);
 
         let slot = meta.sequence % SLOTS;
         self.disk
@@ -192,13 +191,25 @@ impl<D: Disk> PageStore for FileStore<D> {
 
     async fn create_branch(&self, name: &str, from: &str) -> Result<Root> {
         let _writing = self.start_writing();
-        let meta = self.meta();
+        let mut meta = self.meta();
         let root = meta.root(from)?;
         if meta.branches.contains_key(name) {
             return Err(Error::BranchExists(name.to_owned()));
         }
-        self.save(meta, name, root)?;
+        meta.branches.insert(name.to_owned(), root);
+        self.save(meta)?;
         Ok(root)
+    }
+
+    async fn delete_branch(&self, name: &str) -> Result<()> {
+        if name == MAIN_BRANCH {
+            return Err(Error::DeleteMainBranch);
+        }
+        let _writing = self.start_writing();
+        let mut meta = self.meta();
+        meta.root(name)?;
+        meta.branches.remove(name);
+        self.save(meta)
     }
 
     async fn allocate(&self, runs: &[u64]) -> Result<Vec<PageId>> {
@@ -226,15 +237,15 @@ impl<D: Disk> PageStore for FileStore<D> {
 
     async fn commit(&self, branch: &str, commit: Commit) -> Result<Root> {
         let _writing = self.start_writing();
-        let meta = self.meta();
+        let mut meta = self.meta();
 
-        let current = meta.root(branch)?;
         let ids = commit.pages.iter().map(|(id, _)| *id);
-        if current.version != commit.base {
+        let current = meta.root(branch);
+        if !matches!(&current, Ok(root) if *root == commit.base) {
             self.space.release(ids);
             return Err(Error::Conflict {
-                expected: commit.base,
-                actual: current.version,
+                expected: commit.base.version,
+                actual: current?.version,
             });
         }
         self.space.validate(&commit)?;
@@ -248,10 +259,11 @@ impl<D: Disk> PageStore for FileStore<D> {
         self.disk.sync()?;
 
         let root = Root {
-            version: Version(commit.base.0 + 1),
+            version: Version(commit.base.version.0 + 1),
             page: commit.root,
         };
-        self.save(meta, branch, root)?;
+        meta.branches.insert(branch.to_owned(), root);
+        self.save(meta)?;
         self.space.committed(ids);
         Ok(root)
     }
@@ -452,9 +464,13 @@ mod tests {
         let page = run(store.read(&[PageId(first.0 - 1)])).unwrap().remove(0);
         let operations = disk.0.lock().unwrap().operations.len();
 
+        let current = *run(store.root(MAIN_BRANCH)).unwrap();
         let commit = |base, root, ids: &[u64]| {
             let commit = Commit {
-                base: Version(base),
+                base: Root {
+                    version: Version(base),
+                    page: current.page,
+                },
                 root: Some(PageId(root)),
                 pages: ids.iter().map(|id| (PageId(*id), page.clone())).collect(),
             };
@@ -612,8 +628,11 @@ mod tests {
             if i == 10 {
                 run(store.create_branch("dev", MAIN_BRANCH)).unwrap();
                 branches.insert("dev", branches[MAIN_BRANCH].clone());
+            } else if i == 30 {
+                run(store.delete_branch("dev")).unwrap();
+                branches.remove("dev");
             } else {
-                let branch = if i > 10 && random.below(2) == 0 {
+                let branch = if branches.contains_key("dev") && random.below(2) == 0 {
                     "dev"
                 } else {
                     MAIN_BRANCH
