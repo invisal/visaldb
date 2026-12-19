@@ -10,7 +10,9 @@ pub use memory::MemoryStore;
 pub use page::{PAGE_SIZE, Page, PageId};
 pub use space::{Gc, PinnedRoot};
 
-use std::{collections::HashSet, fmt, future::Future, io};
+use std::{collections::HashSet, future::Future};
+
+pub use crate::error::{Error, Result};
 
 /// The branch that exists in every new store.
 pub const MAIN_BRANCH: &str = "main";
@@ -78,70 +80,4 @@ pub trait PageStore: Send + Sync {
     /// GC began. Returns the number of pages freed.
     fn finish_gc(&self, gc: Gc, live: &HashSet<PageId>)
     -> impl Future<Output = Result<u64>> + Send;
-}
-
-pub type Result<T> = std::result::Result<T, Error>;
-
-#[derive(Debug)]
-#[non_exhaustive]
-pub enum Error {
-    PageNotFound(PageId),
-    BranchNotFound(String),
-    BranchExists(String),
-    /// The main branch cannot be deleted.
-    DeleteMainBranch,
-    /// There is no space to store another branch.
-    BranchTableFull,
-    Conflict {
-        expected: Version,
-        actual: Version,
-    },
-    InvalidCommit(&'static str),
-    CorruptPage(&'static str),
-    CorruptRow(&'static str),
-    CorruptKey(&'static str),
-    /// The key has this many bytes, more than the B-tree allows.
-    KeyTooLarge(usize),
-    /// Only one GC can run at a time.
-    GcRunning,
-    Io(io::Error),
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::PageNotFound(id) => write!(f, "page {} not found", id.0),
-            Error::BranchNotFound(name) => write!(f, "branch {name:?} not found"),
-            Error::BranchExists(name) => write!(f, "branch {name:?} already exists"),
-            Error::Conflict { expected, actual } => write!(
-                f,
-                "commit conflict: expected version {}, found {}",
-                expected.0, actual.0
-            ),
-            Error::InvalidCommit(reason) => write!(f, "invalid commit: {reason}"),
-            Error::CorruptPage(reason) => write!(f, "corrupt page: {reason}"),
-            Error::CorruptRow(reason) => write!(f, "corrupt row: {reason}"),
-            Error::CorruptKey(reason) => write!(f, "corrupt key: {reason}"),
-            Error::KeyTooLarge(size) => write!(f, "key of {size} bytes is too large"),
-            Error::DeleteMainBranch => f.write_str("the main branch cannot be deleted"),
-            Error::GcRunning => f.write_str("GC is already running"),
-            Error::BranchTableFull => f.write_str("no space for another branch"),
-            Error::Io(error) => write!(f, "I/O error: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Error::Io(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-impl From<io::Error> for Error {
-    fn from(error: io::Error) -> Self {
-        Error::Io(error)
-    }
 }

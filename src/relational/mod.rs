@@ -1,9 +1,13 @@
 //! Tables, rows and indexes, stored as keys and values in the B-tree.
 
+mod catalog;
 mod key;
 mod row;
+mod table;
 mod value;
 
+pub use catalog::{create_table, drop_table, find_table, list_tables};
 pub use key::{decode_key, encode_key, prefix_range};
 pub use row::{Row, encode_row};
+pub use table::{Column, Table, Type};
 pub use value::Value;

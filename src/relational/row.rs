@@ -20,7 +20,7 @@
 use std::ops::Range;
 
 use super::Value;
-use crate::store::{Error, Result};
+use crate::{Error, Result};
 
 const NULL: u64 = 0;
 const FALSE: u64 = 1;
@@ -92,6 +92,12 @@ impl<'a> Row<'a> {
             data: bytes,
             columns,
         })
+    }
+
+    /// Returns the number of columns in the row.
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.columns.len()
     }
 
     /// Returns a column, or `None` if the row does not have that many, because
@@ -184,7 +190,7 @@ mod tests {
 
     fn decode(bytes: &[u8]) -> Result<Vec<Value>> {
         let row = Row::open(bytes)?;
-        (0..row.columns.len())
+        (0..row.len())
             .map(|i| Ok(row.get(i)?.expect("column exists")))
             .collect()
     }

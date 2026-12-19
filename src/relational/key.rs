@@ -18,7 +18,7 @@
 use std::ops::Bound;
 
 use super::Value;
-use crate::store::{Error, Result};
+use crate::{Error, Result};
 
 const NULL: u8 = 0;
 const BOOLEAN: u8 = 1;
