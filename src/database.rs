@@ -13,6 +13,9 @@ use crate::{
 /// How long a write transaction can be open, unless set otherwise.
 const WRITE_TIME_LIMIT: Duration = Duration::from_secs(60);
 
+/// How often `transaction` tries before it makes everyone else wait.
+const SHARED_ATTEMPTS: usize = 3;
+
 /// Gives out transactions, and makes those that run at the same time work
 /// together.
 ///
@@ -87,9 +90,56 @@ impl<S: PageStore> Database<S> {
     /// Committing another transaction on this branch before this one ends would
     /// wait forever if the same task does both.
     pub async fn write_exclusive(&self, branch: &str) -> Result<Writer<'_, S>> {
+        self.begin_exclusive(branch, None).await
+    }
+
+    /// Runs `work` in a transaction and commits it. If that is a conflict, this
+    /// runs `work` again in a new transaction. After a few conflicts it makes
+    /// others wait with their commits, so that it always finishes.
+    ///
+    /// `work` can run several times, so it should do nothing that cannot be
+    /// repeated, such as sending an email. If it returns an error, the changes are
+    /// discarded and the error is returned. The time limit of `write` applies to
+    /// each attempt.
+    ///
+    /// `work` must not start another transaction that writes to this branch.
+    pub async fn transaction<T>(
+        &self,
+        branch: &str,
+        mut work: impl AsyncFnMut(&mut Writer<'_, S>) -> Result<T>,
+    ) -> Result<T> {
+        for _ in 0..SHARED_ATTEMPTS {
+            let mut txn = self.write(branch).await?;
+            let result = work(&mut txn).await?;
+            match txn.commit().await {
+                Ok(_) => return Ok(result),
+                Err(Error::Conflict { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let limit = Some(self.write_time_limit);
+        let mut txn = self.begin_exclusive(branch, limit).await?;
+        let result = work(&mut txn).await?;
+        txn.commit().await?;
+        Ok(result)
+    }
+
+    /// With a time limit, the transaction is also tracked, so that others only get
+    /// a conflict if they read what it changed.
+    async fn begin_exclusive(
+        &self,
+        branch: &str,
+        time_limit: Option<Duration>,
+    ) -> Result<Writer<'_, S>> {
         let turn = self.branches.join(branch);
         turn.wait().await;
-        let txn = WriteTxn::begin(&self.store, branch).await?;
+        let txn = match time_limit {
+            Some(limit) => {
+                let deadline = Instant::now() + limit;
+                WriteTxn::begin_tracked(&self.store, branch, deadline).await?
+            }
+            None => WriteTxn::begin(&self.store, branch).await?,
+        };
         Ok(Writer {
             store: &self.store,
             branches: &self.branches,
@@ -221,12 +271,10 @@ mod tests {
         Database::new(MemoryStore::new())
     }
 
-    async fn increment(database: &Database<MemoryStore>) -> Result<Root> {
-        let mut txn = database.write(MAIN_BRANCH).await?;
+    async fn increment(txn: &mut Writer<'_, MemoryStore>) -> Result<()> {
         let old = txn.get(b"n").await?;
         let old = old.map_or(0, |n| u16::from_be_bytes([n[0], n[1]]));
-        txn.put(b"n", &(old + 1).to_be_bytes()).await?;
-        txn.commit().await
+        txn.put(b"n", &(old + 1).to_be_bytes()).await
     }
 
     #[test]
@@ -236,9 +284,7 @@ mod tests {
             for _ in 0..8 {
                 scope.spawn(|| {
                     for _ in 0..200 {
-                        while let Err(error) = block_on(increment(&database)) {
-                            assert!(matches!(error, Error::Conflict { .. }));
-                        }
+                        block_on(database.transaction(MAIN_BRANCH, increment)).unwrap();
                     }
                 });
             }
@@ -700,6 +746,55 @@ mod tests {
             commits > 1_000 && conflicts > 1_000,
             "{commits} {conflicts}"
         );
+    }
+
+    #[test]
+    fn transaction_always_finishes() {
+        let database = database();
+        let put = async |key: &[u8]| {
+            let mut txn = database.write(MAIN_BRANCH).await?;
+            txn.put(key, b"").await?;
+            txn.commit().await
+        };
+        let mut bystander = run(database.write(MAIN_BRANCH)).unwrap();
+        run(bystander.put(b"bystander", b"")).unwrap();
+
+        // Someone else always changes what this one reads, for as long as they can.
+        let mut attempts = 0;
+        let result = run(database.transaction(MAIN_BRANCH, async |txn| {
+            attempts += 1;
+            txn.get(b"a").await?;
+            let mut other = Box::pin(put(b"a"));
+            let must_wait = poll(&mut other).is_pending();
+            assert_eq!(must_wait, attempts > SHARED_ATTEMPTS);
+            txn.put(b"b", &[attempts as u8]).await?;
+            Ok(attempts)
+        }));
+        assert_eq!(result.unwrap(), SHARED_ATTEMPTS + 1);
+        // Unrelated transactions are not a conflict, even after the last attempt.
+        run(bystander.commit()).unwrap();
+
+        let snapshot = run(database.read(MAIN_BRANCH)).unwrap();
+        let value = run(snapshot.get(b"b")).unwrap().unwrap();
+        assert_eq!(value, [SHARED_ATTEMPTS as u8 + 1]);
+        assert!(run(snapshot.get(b"bystander")).unwrap().is_some());
+        assert!(database.branches.is_empty());
+    }
+
+    #[test]
+    fn transaction_with_an_error_changes_nothing() {
+        let database = database();
+        let mut attempts = 0;
+        let result = run(database.transaction(MAIN_BRANCH, async |txn| {
+            attempts += 1;
+            txn.put(b"a", b"").await?;
+            Err::<(), _>(Error::DuplicateKey("users".to_owned()))
+        }));
+        assert!(matches!(result, Err(Error::DuplicateKey(_))));
+        assert_eq!(attempts, 1);
+        let snapshot = run(database.read(MAIN_BRANCH)).unwrap();
+        assert_eq!(run(snapshot.get(b"a")).unwrap(), None);
+        assert!(database.branches.is_empty());
     }
 
     #[test]
