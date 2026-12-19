@@ -1,7 +1,8 @@
 use super::{
     QueryResult,
     bind::Scope,
-    plan::{SelectPlan, Source, plan_select},
+    expression::Expression,
+    plan::{Part, SelectPlan, Source, plan_select},
     syntax::{CreateIndex, CreateTable, Insert, Select},
 };
 use crate::{
@@ -27,32 +28,49 @@ pub async fn explain(
     parameters: &[Value],
 ) -> Result<QueryResult> {
     let plan = plan_select(reader, select, parameters).await?;
+    let lines = plan.describe().into_iter();
     Ok(QueryResult {
         columns: vec!["plan".to_owned()],
-        rows: vec![vec![Value::Text(plan.to_string())]],
+        rows: lines.map(|line| vec![Value::Text(line)]).collect(),
         changes: 0,
     })
 }
 
 pub async fn run_select(reader: &impl Reader, plan: &SelectPlan) -> Result<QueryResult> {
-    let mut rows = Vec::new();
+    let mut output = Output::new(plan);
     match &plan.source {
-        None => plan.add_row(&[], &mut rows)?,
-        Some(Source { table, access }) => {
-            for range in &access.ranges {
-                let (start, end) = (range.start(), range.end());
-                match access.index {
-                    None => {
-                        let mut cursor = rows::scan(reader, table, start, end).await?;
-                        while let Some(row) = cursor.next().await? {
-                            plan.add_row(&row, &mut rows)?;
+        None => {
+            if plan.matches(&[])? {
+                output.add(&mut [])?;
+            }
+        }
+        Some(Source { table, parts }) => {
+            let mut row = vec![Value::Null; table.columns.len()];
+            for (position, part) in parts.iter().enumerate() {
+                // Each row is returned by the first part that it belongs to. The ranges
+                // of a part can have rows that belong only to other parts.
+                let matches = |row: &[Value]| {
+                    Ok(plan.matches(row)?
+                        && !is_in_any(&parts[..position], row)?
+                        && is_in_any(std::slice::from_ref(part), row)?)
+                };
+                let columns = &part.access.columns;
+                for range in &part.access.ranges {
+                    let (start, end) = (range.start(), range.end());
+                    match part.access.index {
+                        None => {
+                            let mut cursor = rows::scan(reader, table, start, end).await?;
+                            while cursor.next_match(columns, &mut row, matches).await? {
+                                output.add(&mut row)?;
+                            }
                         }
-                    }
-                    Some(index) => {
-                        let index = &table.indexes[index];
-                        let mut cursor = rows::scan_index(reader, table, index, start, end).await?;
-                        while let Some(row) = cursor.next().await? {
-                            plan.add_row(&row, &mut rows)?;
+                        Some(index) => {
+                            let index = &table.indexes[index];
+                            let cursor = rows::scan_index(reader, table, index, start, end);
+                            let mut cursor = cursor.await?;
+                            while cursor.next_match(columns, &mut row, matches).await? {
+                                output.add(&mut row)?;
+                            }
                         }
                     }
                 }
@@ -62,22 +80,72 @@ pub async fn run_select(reader: &impl Reader, plan: &SelectPlan) -> Result<Query
     let names = plan.outputs.iter().map(|output| output.name.clone());
     Ok(QueryResult {
         columns: names.collect(),
-        rows,
+        rows: output.rows,
         changes: 0,
     })
 }
 
-impl SelectPlan {
-    /// Adds the result for a row of the table, if there is one.
-    fn add_row(&self, row: &[Value], rows: &mut Vec<Vec<Value>>) -> Result<()> {
-        if let Some(filter) = &self.filter
-            && filter.is_true(row)? != Some(true)
-        {
-            return Ok(());
+fn is_in_any(parts: &[Part], row: &[Value]) -> Result<bool> {
+    for part in parts {
+        let is_in = match &part.condition {
+            Some(condition) => condition.is_true(row)? == Some(true),
+            None => true,
+        };
+        if is_in {
+            return Ok(true);
         }
-        let outputs = self.outputs.iter();
-        let values = outputs.map(|output| Ok(output.expression.evaluate(row)?.into_owned()));
-        rows.push(values.collect::<Result<_>>()?);
+    }
+    Ok(false)
+}
+
+impl SelectPlan {
+    fn matches(&self, row: &[Value]) -> Result<bool> {
+        match &self.filter {
+            Some(filter) => Ok(filter.is_true(row)? == Some(true)),
+            None => Ok(true),
+        }
+    }
+}
+
+/// Collects the rows of the result.
+struct Output<'p> {
+    plan: &'p SelectPlan,
+    /// For each column of the result, the column of the table if its value can be
+    /// moved instead of copied, because nothing after it needs it.
+    moved: Vec<Option<usize>>,
+    rows: Vec<Vec<Value>>,
+}
+
+impl<'p> Output<'p> {
+    fn new(plan: &'p SelectPlan) -> Self {
+        let width = plan.source.as_ref().map_or(0, |s| s.table.columns.len());
+        let mut used = vec![false; width];
+        let from_last = plan.outputs.iter().rev().map(|output| {
+            let moved = match output.expression {
+                Expression::Column(column) if !used[column] => Some(column),
+                _ => None,
+            };
+            output.expression.find_columns(&mut used);
+            moved
+        });
+        let mut moved: Vec<_> = from_last.collect();
+        moved.reverse();
+        Self {
+            plan,
+            moved,
+            rows: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, row: &mut [Value]) -> Result<()> {
+        let mut values = Vec::with_capacity(self.moved.len());
+        for (output, moved) in self.plan.outputs.iter().zip(&self.moved) {
+            values.push(match moved {
+                Some(column) => std::mem::replace(&mut row[*column], Value::Null),
+                None => output.expression.evaluate(row)?.into_owned(),
+            });
+        }
+        self.rows.push(values);
         Ok(())
     }
 }

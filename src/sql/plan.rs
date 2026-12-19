@@ -7,7 +7,7 @@
 //! Ranges may have rows that do not match, so the whole condition is still checked
 //! for each row. A wrong choice is slow, but the result is always correct.
 
-use std::{cmp::Ordering, fmt, ops::Bound};
+use std::{cmp::Ordering, collections::HashMap, ops::Bound};
 
 use super::{
     bind::{Output, Scope},
@@ -17,7 +17,10 @@ use super::{
 use crate::{
     Result,
     btree::Reader,
-    relational::{Index, Table, Type, Value, find_table, rows},
+    relational::{
+        Index, Table, Type, Value, find_table,
+        rows::{self, Columns},
+    },
 };
 
 /// Cost of reading one row through an index, where 1 is the cost of the next row
@@ -31,6 +34,9 @@ const RANGE_COST: u64 = 5;
 
 /// Most ranges to read, as with `a IN (...) AND b IN (...)` each combination is one.
 const MAX_RANGES: usize = 1_000;
+
+/// Most parts to split an OR into. Each one has to be planned.
+const MAX_PARTS: usize = 50;
 
 /// Number of ranges in which to count rows. With more, the others are assumed to
 /// have as many.
@@ -49,9 +55,18 @@ pub struct SelectPlan {
     pub outputs: Vec<Output>,
 }
 
+/// The rows of all parts together.
 pub struct Source {
     pub table: Table,
+    /// Usually one. For `a = 1 OR b = 2` there can be one for each side.
+    pub parts: Vec<Part>,
+}
+
+pub struct Part {
     pub access: Access,
+    /// The side of the OR that this part is for. Only rows that match it belong to
+    /// this part, and a row can belong to several.
+    pub condition: Option<Expression>,
 }
 
 /// Which rows to read from a table.
@@ -62,6 +77,7 @@ pub struct Access {
     /// Sorted, and without overlaps, so that no row is read twice. Empty if the
     /// condition can never be true.
     pub ranges: Vec<Range>,
+    pub columns: Columns,
     /// Number of the first columns with known values.
     equal: usize,
     /// The column after them is limited too.
@@ -107,8 +123,9 @@ pub async fn plan_select(
     let filter = filter.map(|filter| scope.condition(filter)).transpose()?;
     let source = match table {
         Some(table) => {
-            let access = choose(reader, &table, filter.as_ref()).await?;
-            Some(Source { table, access })
+            let needed = Needed::new(&table, filter.as_ref(), &outputs);
+            let parts = choose(reader, &table, filter.as_ref(), &needed).await?;
+            Some(Source { table, parts })
         }
         None => None,
     };
@@ -119,41 +136,171 @@ pub async fn plan_select(
     })
 }
 
+/// The columns that are needed, with one element for each column of the table.
+struct Needed {
+    condition: Vec<bool>,
+    output: Vec<bool>,
+}
+
+impl Needed {
+    fn new(table: &Table, filter: Option<&Expression>, outputs: &[Output]) -> Self {
+        let mut condition = vec![false; table.columns.len()];
+        let mut output = condition.clone();
+        if let Some(filter) = filter {
+            filter.find_columns(&mut condition);
+        }
+        for each in outputs {
+            each.expression.find_columns(&mut output);
+        }
+        Self { condition, output }
+    }
+}
+
 async fn choose(
     reader: &impl Reader,
     table: &Table,
     filter: Option<&Expression>,
-) -> Result<Access> {
-    let mut ways = ways(table, filter);
+    needed: &Needed,
+) -> Result<Vec<Part>> {
+    let mut limits = Limits::none(table);
+    if let Some(filter) = filter {
+        limits.add(filter);
+    }
+    let (mut lowest, access) = cheapest(reader, &limits, needed).await?;
+    let mut best = vec![Part {
+        access,
+        condition: None,
+    }];
+    for sides in filter.map(splits).unwrap_or_default() {
+        if let Some((cost, parts)) = split(reader, &limits, sides, needed, lowest).await? {
+            (lowest, best) = (cost, parts);
+        }
+    }
+    Ok(best)
+}
+
+/// Returns the cheapest single way to read the rows, and its cost.
+async fn cheapest(
+    reader: &impl Reader,
+    limits: &Limits<'_>,
+    needed: &Needed,
+) -> Result<(u64, Access)> {
+    let mut ways = ways(limits, needed);
     // At most one row, so nothing can be better.
-    let is_point = |way: &Access| way.ranges.len() <= 1 && way.is_unique(table);
+    let is_point = |way: &Access| way.ranges.len() <= 1 && way.is_unique(limits.table);
     if let Some(found) = ways.iter().position(is_point) {
         let mut way = ways.swap_remove(found);
         way.rows = way.ranges.len() as u64;
-        return Ok(way);
+        return Ok((way.cost(), way));
     }
 
     let mut best: Option<(u64, Access)> = None;
     for mut way in ways {
-        way.rows = way.count_rows(reader, table).await?;
+        way.rows = way.count_rows(reader, limits.table).await?;
         let cost = way.cost();
         if best.as_ref().is_none_or(|(lowest, _)| cost < *lowest) {
             best = Some((cost, way));
         }
     }
-    Ok(best.expect("the table can always be read").1)
+    Ok(best.expect("the table can always be read"))
 }
 
-/// Returns every useful way to read the rows that can match, each without its
-/// number of rows. The first one reads the table itself.
-fn ways(table: &Table, filter: Option<&Expression>) -> Vec<Access> {
-    let mut limits = Limits::none(table);
-    if let Some(filter) = filter {
-        limits.add(filter);
+/// Returns the sides of each OR that has to be true, and that could be split.
+fn splits(filter: &Expression) -> Vec<Vec<Expression>> {
+    match filter {
+        Expression::And(all) => all.iter().flat_map(splits).collect(),
+        Expression::Or(all) => {
+            let sides = merge_sides(all);
+            match (2..=MAX_PARTS).contains(&sides.len()) {
+                true => vec![sides],
+                false => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
     }
-    let mut ways = vec![limits.access(None, &table.primary_key)];
+}
+
+/// Replaces `a = 1 OR a = 2` with `a IN (1, 2)`, wherever they are in the list.
+fn merge_sides(sides: &[Expression]) -> Vec<Expression> {
+    let mut merged: Vec<Expression> = Vec::new();
+    // Where the list of values for each column is.
+    let mut lists: HashMap<usize, usize> = HashMap::new();
+    for side in sides {
+        let Some((column, values)) = known_values(side) else {
+            merged.push(side.clone());
+            continue;
+        };
+        let position = *lists.entry(column).or_insert(merged.len());
+        if position == merged.len() {
+            let column = Box::new(Expression::Column(column));
+            merged.push(Expression::In(column, Vec::new()));
+        }
+        if let Expression::In(_, list) = &mut merged[position] {
+            list.extend_from_slice(values);
+        }
+    }
+    merged
+}
+
+/// Returns the column and the constants of `a = 1` and `a IN (1, 2)`.
+fn known_values(condition: &Expression) -> Option<(usize, &[Expression])> {
+    use Expression as E;
+
+    let (column, values) = match condition {
+        E::Compare(Comparison::Equal, left, right) => match (&**left, &**right) {
+            (E::Column(column), value) | (value, E::Column(column)) => {
+                (*column, std::slice::from_ref(value))
+            }
+            _ => return None,
+        },
+        E::In(value, list) => match **value {
+            E::Column(column) => (column, list.as_slice()),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let is_constant = |value| matches!(value, &E::Constant(_));
+    values.iter().all(is_constant).then_some((column, values))
+}
+
+/// Reads the rows for each side of an OR on its own. Returns `None` if this does not
+/// cost less than `limit`.
+async fn split(
+    reader: &impl Reader,
+    limits: &Limits<'_>,
+    sides: Vec<Expression>,
+    needed: &Needed,
+    limit: u64,
+) -> Result<Option<(u64, Vec<Part>)>> {
+    let mut parts = Vec::new();
+    let mut total = 0;
+    for side in sides {
+        let mut limits = limits.clone();
+        limits.add(&side);
+        let (cost, access) = cheapest(reader, &limits, needed).await?;
+        total += cost;
+        if total >= limit {
+            return Ok(None);
+        }
+        parts.push(Part {
+            access,
+            condition: Some(side),
+        });
+    }
+    Ok(Some((total, parts)))
+}
+
+/// Returns every useful way to read the rows within the limits, each without its
+/// number of rows. The first one reads the table itself.
+fn ways(limits: &Limits<'_>, needed: &Needed) -> Vec<Access> {
+    let table = limits.table;
+    let (condition, output) = (&needed.condition, &needed.output);
+    let of_rows = Columns::new(table, condition, output);
+    let mut ways = vec![limits.access(None, &table.primary_key, of_rows.clone())];
     for (position, index) in table.indexes.iter().enumerate() {
-        let way = limits.access(Some(position), &index.columns);
+        let of_index = Columns::of_index(table, index, condition, output);
+        let columns = of_index.unwrap_or_else(|| of_rows.clone());
+        let way = limits.access(Some(position), &index.columns, columns);
         if way.equal > 0 || way.has_limits {
             ways.push(way);
         }
@@ -201,6 +348,7 @@ impl Access {
     fn cost(&self) -> u64 {
         let row_cost = match self.index {
             None => 1,
+            Some(_) if self.columns.only_index() => 1,
             Some(_) => INDEX_ROW_COST,
         };
         self.ranges.len() as u64 * RANGE_COST + self.rows * row_cost
@@ -208,6 +356,7 @@ impl Access {
 }
 
 /// What the condition says about each column of the table.
+#[derive(Clone)]
 struct Limits<'t> {
     table: &'t Table,
     columns: Vec<Limit>,
@@ -273,6 +422,11 @@ impl<'t> Limits<'t> {
                     self.one_of(*column, values);
                 }
             }
+            E::Or(all) => {
+                if let [only] = &merge_sides(all)[..] {
+                    self.add(only);
+                }
+            }
             E::IsNull(value) => {
                 if let E::Column(column) = **value {
                     self.set_values(column, vec![Value::Null]);
@@ -334,18 +488,19 @@ impl<'t> Limits<'t> {
         }
     }
 
-    /// Returns the ranges to read from something that is sorted by `columns`.
-    fn access(&self, index: Option<usize>, columns: &[usize]) -> Access {
+    /// Returns the ranges to read from something that is sorted by some columns.
+    fn access(&self, index: Option<usize>, sorted_by: &[usize], columns: Columns) -> Access {
         let mut access = Access {
             index,
             ranges: Vec::new(),
+            columns,
             equal: 0,
             has_limits: false,
             rows: 0,
         };
         // Every combination of the known values of the first columns.
         let mut prefixes = vec![Vec::new()];
-        for column in columns {
+        for column in sorted_by {
             let Some(values) = &self.columns[*column].values else {
                 break;
             };
@@ -360,7 +515,7 @@ impl<'t> Limits<'t> {
             prefixes = longer.collect();
             access.equal += 1;
         }
-        let next = columns.get(access.equal).map(|next| &self.columns[*next]);
+        let next = sorted_by.get(access.equal).map(|next| &self.columns[*next]);
         let (start, end) = next.map_or((&Bound::Unbounded, &Bound::Unbounded), |next| {
             (&next.start, &next.end)
         });
@@ -436,42 +591,50 @@ fn is_tighter(new: &Bound<Value>, old: &Bound<Value>, tighter: Ordering) -> bool
     }
 }
 
-/// Describes the plan, such as `search users by index by_age (age > ?), about 12
-/// rows`. Shows no values, as they can be long.
-impl fmt::Display for SelectPlan {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Some(Source { table, access }) = &self.source else {
-            return f.write_str("no table");
-        };
-        let name = &table.name;
-        if access.ranges.is_empty() {
-            return write!(f, "nothing to read, the condition is never true");
+impl SelectPlan {
+    /// Returns a line for each part of the plan, such as `search users by index by_age
+    /// (age =), about 12 rows`. Shows no values, as they can be long.
+    pub fn describe(&self) -> Vec<String> {
+        match &self.source {
+            Some(Source { table, parts }) => {
+                let parts = parts.iter();
+                parts.map(|part| part.access.describe(table)).collect()
+            }
+            None => vec!["no table".to_owned()],
         }
-        let columns = match access.index(table) {
-            Some(index) => {
-                write!(f, "search {name} by index {}", index.name)?;
-                &index.columns
+    }
+}
+
+impl Access {
+    fn describe(&self, table: &Table) -> String {
+        let name = &table.name;
+        let rows = self.rows;
+        if self.ranges.is_empty() {
+            return "nothing to read, the condition is never true".to_owned();
+        }
+        let (by, columns) = match self.index(table) {
+            Some(index) => (format!("index {}", index.name), &index.columns),
+            None if self.equal == 0 && !self.has_limits => {
+                return format!("read all of {name}, about {rows} rows");
             }
-            None if access.equal == 0 && !access.has_limits => {
-                return write!(f, "read all of {name}, about {} rows", access.rows);
-            }
-            None => {
-                write!(f, "search {name} by primary key")?;
-                &table.primary_key
-            }
+            None => ("primary key".to_owned(), &table.primary_key),
         };
-        let used = access.equal + usize::from(access.has_limits);
+        let used = self.equal + usize::from(self.has_limits);
         let columns = columns[..used].iter().enumerate().map(|(i, column)| {
             let column = &table.columns[*column].name;
-            let limit = if i < access.equal { "=" } else { "in a range" };
+            let limit = if i < self.equal { "=" } else { "in a range" };
             format!("{column} {limit}")
         });
         let columns = columns.collect::<Vec<_>>().join(", ");
-        write!(f, " ({columns})")?;
-        if access.ranges.len() > 1 {
-            write!(f, " in {} places", access.ranges.len())?;
-        }
-        write!(f, ", about {} rows", access.rows)
+        let places = match self.ranges.len() {
+            1 => String::new(),
+            places => format!(" in {places} places"),
+        };
+        let only = match self.columns.only_index() {
+            true => ", without reading the table",
+            false => "",
+        };
+        format!("search {name} by {by} ({columns}){places}{only}, about {rows} rows")
     }
 }
 
@@ -518,6 +681,17 @@ mod tests {
     }
 
     fn condition(random: &mut Random) -> String {
+        if random.below(4) == 0 {
+            let sides = (0..2 + random.below(3)).map(|_| match random.below(3) {
+                0 => format!("{} AND {}", simple(random), simple(random)),
+                _ => simple(random),
+            });
+            return format!("({})", sides.collect::<Vec<_>>().join(" OR "));
+        }
+        simple(random)
+    }
+
+    fn simple(random: &mut Random) -> String {
         let (column, value): (_, fn(&mut Random) -> String) = [
             ("a", number as _),
             ("b", number as _),
@@ -572,47 +746,88 @@ mod tests {
         let snapshot = run(db.read(MAIN_BRANCH)).unwrap();
 
         let (mut with_rows, mut used) = (0, [0; 5]);
+        let (mut only_index, mut split_count) = (0, 0);
+        let read = |plan: &SelectPlan| {
+            let mut rows = run(execute::run_select(&snapshot, plan)).unwrap().rows;
+            let id = |row: &Vec<Value>| row.last().unwrap().clone();
+            rows.sort_by(|left, right| id(left).compare(&id(right)).unwrap());
+            rows
+        };
         for _ in 0..20_000 {
             let conditions: Vec<_> = (0..1 + random.below(4))
                 .map(|_| condition(&mut random))
                 .collect();
-            let sql = format!("SELECT * FROM r WHERE {}", conditions.join(" AND "));
+            let outputs = ["*", "id", "b, b + 1, b, id", "t, a, id", "x, id"][random.below(5)];
+            let sql = format!("SELECT {outputs} FROM r WHERE {}", conditions.join(" AND "));
             let mut plan = run(plan_select(&snapshot, parsed(&sql), &[])).unwrap();
-            let source = plan.source.as_mut().unwrap();
-            let chosen = source.access.clone();
-            let table = source.table.clone();
-            let mut read_all = ways(&table, None);
-            let mut ways = ways(&table, plan.filter.as_ref());
-            assert!(ways.iter().any(|way| way.ranges == chosen.ranges));
-            ways.append(&mut read_all);
+            let mut results = vec![(String::new(), read(&plan))];
+            let table = plan.source.as_ref().unwrap().table.clone();
+            let needed = Needed::new(&table, plan.filter.as_ref(), &plan.outputs);
+            let mut limits = Limits::none(&table);
+            let read_all = ways(&limits, &needed);
+            limits.add(plan.filter.as_ref().unwrap());
 
-            let mut results = Vec::new();
-            for way in ways.iter().rev() {
-                used[way.index.map_or(0, |index| index + 1)] += 1;
-                plan.source.as_mut().unwrap().access = way.clone();
-                let mut rows = run(execute::run_select(&snapshot, &plan)).unwrap().rows;
-                rows.sort_by(|left, right| left[4].compare(&right[4]).unwrap());
-                results.push(rows);
+            let mut choices = Vec::new();
+            for access in read_all.into_iter().chain(ways(&limits, &needed)) {
+                used[access.index.map_or(0, |index| index + 1)] += 1;
+                only_index += usize::from(access.columns.only_index());
+                choices.push(vec![Part {
+                    access,
+                    condition: None,
+                }]);
             }
-            for (way, rows) in ways.iter().rev().zip(&results) {
-                assert_eq!(rows, &results[0], "{sql}\n{way:?}");
+            for sides in splits(plan.filter.as_ref().unwrap()) {
+                let parts = run(split(&snapshot, &limits, sides, &needed, u64::MAX)).unwrap();
+                choices.push(parts.unwrap().1);
+                split_count += 1;
             }
+            for parts in choices {
+                let parts = std::mem::replace(&mut plan.source.as_mut().unwrap().parts, parts);
+                results.push((plan.describe().join("\n"), read(&plan)));
+                drop(parts);
+            }
+            for (way, rows) in &results {
+                assert_eq!(rows, &results[0].1, "{sql}\n{way}");
+            }
+            let results: Vec<_> = results.into_iter().map(|(_, rows)| rows).collect();
             with_rows += usize::from(!results[0].is_empty());
         }
         assert!(with_rows > 2_000, "only {with_rows} queries found rows");
+        assert!(
+            only_index > 2_000 && split_count > 2_000,
+            "{only_index} {split_count}"
+        );
         assert!(used.iter().all(|count| *count > 2_000), "{used:?}");
     }
 
     fn explain(db: &Database<MemoryStore>, condition: &str) -> String {
-        let sql = format!("EXPLAIN SELECT * FROM p WHERE {condition}");
+        explain_select(db, &format!("* FROM p WHERE {condition}"))
+    }
+
+    fn explain_select(db: &Database<MemoryStore>, select: &str) -> String {
+        let sql = format!("EXPLAIN SELECT {select}");
         let result = run(db.execute(MAIN_BRANCH, &sql, &[])).unwrap();
-        match &result.rows[..] {
-            [row] => match &row[..] {
-                [Value::Text(text)] => text.clone(),
-                other => panic!("{other:?}"),
-            },
+        let lines = result.rows.iter().map(|row| match &row[..] {
+            [Value::Text(line)] => line.clone(),
             other => panic!("{other:?}"),
-        }
+        });
+        lines.collect::<Vec<_>>().join("; ")
+    }
+
+    #[test]
+    fn an_index_does_not_change_the_sign_of_zero() {
+        let db = Database::new(MemoryStore::new());
+        execute_all(
+            &db,
+            &[
+                "CREATE TABLE z (id INT PRIMARY KEY, x REAL)",
+                "CREATE INDEX by_x ON z (x)",
+                "INSERT INTO z VALUES (1, -0.0), (2, 1), (3, 2), (4, 3), (5, 4), (6, 5)",
+            ],
+        );
+        let result = run(db.execute(MAIN_BRANCH, "SELECT x FROM z WHERE x = 0", &[])).unwrap();
+        // -0.0 equals 0.0, so compare the text.
+        assert_eq!(format!("{:?}", result.rows), "[[Real(-0.0)]]");
     }
 
     #[test]
@@ -701,7 +916,16 @@ mod tests {
                 "age IS NULL",
                 "search p by index by_age (age =), about 0 rows",
             ),
-            ("age = 5 OR id = 3", "read all of p, about 10000 rows"),
+            (
+                "age = 5 OR id = 3",
+                "search p by index by_age (age =), about 100 rows; search p by primary key (id =), about 1 rows",
+            ),
+            (
+                "id = 5 OR 7 = id OR id IN (9, 5)",
+                "search p by primary key (id =) in 3 places, about 3 rows",
+            ),
+            ("age = 5 OR city + 1 = 3", "read all of p, about 10000 rows"),
+            ("age < 50 OR id = 3", "read all of p, about 10000 rows"),
             ("id = NULL", "nothing to read, the condition is never true"),
             ("id = 1.5", "nothing to read, the condition is never true"),
             (
@@ -710,6 +934,23 @@ mod tests {
             ),
         ] {
             assert_eq!(explain(&db, condition), expected, "{condition}");
+        }
+
+        for (select, expected) in [
+            (
+                "id, age FROM p WHERE age < 90",
+                "search p by index by_age (age in a range), without reading the table, about 9000 rows",
+            ),
+            (
+                "id FROM p WHERE age < 3 AND city = 1",
+                "search p by index by_city_age (city =, age in a range), without reading the table, about 43 rows",
+            ),
+            (
+                "id FROM p WHERE age < 3 AND email > 'x'",
+                "search p by index p_email_key (email in a range), about 0 rows",
+            ),
+        ] {
+            assert_eq!(explain_select(&db, select), expected, "{select}");
         }
     }
 }

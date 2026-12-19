@@ -89,6 +89,38 @@ pub fn decode_row(mut bytes: &[u8], mut add: impl FnMut(Value)) -> Result<()> {
     Ok(())
 }
 
+/// Decodes some columns of a row. `targets` has the position in `values` for each
+/// column, or `None` to skip it. It can be shorter than the row.
+///
+/// Returns the number of columns that the row has, which can be less than asked for.
+#[inline]
+pub(super) fn decode_some(
+    mut bytes: &[u8],
+    targets: &[Option<usize>],
+    values: &mut [Value],
+) -> Result<usize> {
+    let count = read_varint(&mut bytes)?;
+    let mut tags = bytes;
+    for _ in 0..count {
+        read_varint(&mut bytes)?;
+    }
+    let mut data = bytes;
+    let count = count as usize;
+    for target in targets.iter().take(count) {
+        let tag = read_varint(&mut tags)?;
+        let size = data_size(tag)?;
+        if size > data.len() as u64 {
+            return Err(Error::CorruptRow("row ends too early"));
+        }
+        let (column, rest) = data.split_at(size as usize);
+        data = rest;
+        if let Some(target) = target {
+            values[*target] = decode_value(tag, column)?;
+        }
+    }
+    Ok(count)
+}
+
 /// An encoded row. Only the columns that are asked for are decoded.
 pub struct Row<'a> {
     data: &'a [u8],

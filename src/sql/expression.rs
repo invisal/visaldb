@@ -74,6 +74,33 @@ impl Expression {
         })
     }
 
+    /// Sets `used` to true for each column that is in the expression.
+    pub fn find_columns(&self, used: &mut [bool]) {
+        match self {
+            Expression::Constant(_) => {}
+            Expression::Column(column) => used[*column] = true,
+            Expression::Not(value) | Expression::Negate(value) | Expression::IsNull(value) => {
+                value.find_columns(used);
+            }
+            Expression::And(all) | Expression::Or(all) => {
+                all.iter().for_each(|part| part.find_columns(used));
+            }
+            Expression::Compare(_, left, right) | Expression::Arithmetic(_, left, right) => {
+                left.find_columns(used);
+                right.find_columns(used);
+            }
+            Expression::Between(value, low, high) => {
+                value.find_columns(used);
+                low.find_columns(used);
+                high.find_columns(used);
+            }
+            Expression::In(value, list) => {
+                value.find_columns(used);
+                list.iter().for_each(|item| item.find_columns(used));
+            }
+        }
+    }
+
     /// Replaces an expression that only has constants with its value. If it has none,
     /// as in `1 / 0`, the error should only happen when a row needs it.
     pub fn fold(self) -> Self {

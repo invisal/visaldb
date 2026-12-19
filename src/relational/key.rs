@@ -100,6 +100,29 @@ pub(super) fn decode_value(values: &mut &[u8]) -> Result<Value> {
     })
 }
 
+/// Removes the first of some encoded values without decoding it.
+pub(super) fn skip_value(values: &mut &[u8]) -> Result<()> {
+    let [kind] = take(values)?;
+    match kind {
+        NULL => {}
+        BOOLEAN => {
+            take::<1>(values)?;
+        }
+        INTEGER | REAL => {
+            take::<8>(values)?;
+        }
+        TEXT | BLOB => loop {
+            let zero = values.iter().position(|byte| *byte == 0);
+            *values = &values[zero.unwrap_or(values.len())..];
+            if take(values)? == [0, 0] {
+                break;
+            }
+        },
+        _ => return Err(Error::CorruptKey("unknown value type")),
+    }
+    Ok(())
+}
+
 /// Returns the range of all keys that start with `prefix`. With a key from
 /// `encode_key`, these are all the keys whose first values are the same.
 pub fn prefix_range(prefix: Vec<u8>) -> KeyRange {

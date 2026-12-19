@@ -12,9 +12,12 @@
 use std::{borrow::Cow, ops::Bound};
 
 use super::{
-    Index, Table, Value, decode_row, encode_key, encode_row,
-    key::{decode_value as decode_key_value, encode_value as encode_key_value, split_key},
+    Index, Table, Type, Value, decode_row, encode_key, encode_row,
+    key::{
+        decode_value as decode_key_value, encode_value as encode_key_value, skip_value, split_key,
+    },
     prefix_range,
+    row::decode_some,
 };
 use crate::{
     Error, Result,
@@ -253,6 +256,125 @@ fn key_range(
     Ok((start, end))
 }
 
+/// Which columns a scan has to decode. The others are NULL in its rows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Columns {
+    /// What the condition needs. Most rows may not match it, so the rest is only
+    /// decoded for those that do.
+    condition: Projection,
+    rest: Projection,
+    /// They all come from the entries of an index, not from the rows.
+    only_index: bool,
+}
+
+/// Where to put each column of a record. Ends after the last one that is needed.
+#[derive(Clone, Debug, PartialEq)]
+struct Projection {
+    key: Vec<Option<usize>>,
+    value: Vec<Option<usize>>,
+}
+
+impl Columns {
+    /// Both lists have one element for each column of the table.
+    pub fn new(table: &Table, condition: &[bool], output: &[bool]) -> Self {
+        let is_stored = |column: &usize| !table.primary_key.contains(column);
+        let stored: Vec<_> = (0..table.columns.len()).filter(is_stored).collect();
+        let project = |needed: &dyn Fn(usize) -> bool| Projection {
+            key: targets(&table.primary_key, needed),
+            value: targets(&stored, needed),
+        };
+        Self {
+            condition: project(&|column| condition[column]),
+            rest: project(&|column| output[column] && !condition[column]),
+            only_index: false,
+        }
+    }
+
+    /// Like `new`, but for reading only the index and not the rows. Returns `None`
+    /// if it does not have all columns.
+    pub fn of_index(
+        table: &Table,
+        index: &Index,
+        condition: &[bool],
+        output: &[bool],
+    ) -> Option<Self> {
+        let columns = [index.columns.as_slice(), &table.primary_key].concat();
+        let has = |column: usize| {
+            // A key does not keep the difference between 0.0 and -0.0.
+            let is_exact = table.columns[column].column_type != Type::Real;
+            table.primary_key.contains(&column) || is_exact && columns.contains(&column)
+        };
+        let mut needed = (0..table.columns.len()).filter(|i| condition[*i] || output[*i]);
+        let project = |needed: &dyn Fn(usize) -> bool| Projection {
+            key: targets(&columns, needed),
+            value: Vec::new(),
+        };
+        needed.all(has).then(|| Self {
+            condition: project(&|column| condition[column]),
+            rest: project(&|column| output[column] && !condition[column]),
+            only_index: true,
+        })
+    }
+
+    pub fn only_index(&self) -> bool {
+        self.only_index
+    }
+
+    /// Decodes a record into `row`. Returns false if it does not match, and then
+    /// `row` is not complete.
+    fn decode(
+        &self,
+        table: &Table,
+        key: &[u8],
+        value: &[u8],
+        row: &mut [Value],
+        matches: &mut impl FnMut(&[Value]) -> Result<bool>,
+    ) -> Result<bool> {
+        self.condition.decode(table, key, value, row)?;
+        if !matches(row)? {
+            return Ok(false);
+        }
+        self.rest.decode(table, key, value, row)?;
+        Ok(true)
+    }
+
+    fn needs_value(&self) -> bool {
+        !(self.condition.value.is_empty() && self.rest.value.is_empty())
+    }
+}
+
+fn targets(columns: &[usize], needed: &dyn Fn(usize) -> bool) -> Vec<Option<usize>> {
+    let targets = columns
+        .iter()
+        .map(|column| needed(*column).then_some(*column));
+    let mut targets: Vec<_> = targets.collect();
+    while targets.pop_if(|target| target.is_none()).is_some() {}
+    targets
+}
+
+impl Projection {
+    #[inline]
+    fn decode(&self, table: &Table, key: &[u8], value: &[u8], row: &mut [Value]) -> Result<()> {
+        if !self.key.is_empty() {
+            let (_, mut key_values) = split_key(key)?;
+            for target in &self.key {
+                match target {
+                    Some(target) => row[*target] = decode_key_value(&mut key_values)?,
+                    None => skip_value(&mut key_values)?,
+                }
+            }
+        }
+        if !self.value.is_empty() {
+            let count = decode_some(value, &self.value, row)?;
+            // Rows written before a column was added do not have it.
+            for target in self.value.iter().skip(count).flatten() {
+                row[*target] = table.columns[*target].default.clone();
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Reads rows one at a time.
 pub struct RowCursor<'r, S> {
     cursor: Cursor<'r, S>,
@@ -270,6 +392,28 @@ impl<S: PageStore> RowCursor<'_, S> {
             None => Ok(None),
         }
     }
+
+    /// Goes to the next row for which `matches` returns true, and puts its `columns`
+    /// into `row`, which has one value for each column of the table. Returns false
+    /// at the end of the range.
+    pub async fn next_match(
+        &mut self,
+        columns: &Columns,
+        row: &mut [Value],
+        mut matches: impl FnMut(&[Value]) -> Result<bool>,
+    ) -> Result<bool> {
+        let needs_value = columns.needs_value();
+        while let Some(entry) = self.cursor.next().await? {
+            let value = match needs_value {
+                true => entry.value().await?,
+                false => Cow::Borrowed(&[][..]),
+            };
+            if columns.decode(self.table, entry.key(), &value, row, &mut matches)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// Reads rows one at a time, in the order of an index.
@@ -286,17 +430,46 @@ impl<R: Reader> IndexCursor<'_, R> {
         let Some(entry) = self.cursor.next().await? else {
             return Ok(None);
         };
-        // The rest of the entry is the primary key as it is in the key of the row.
-        let (_, mut primary_key) = split_key(entry.key())?;
-        for _ in &self.index.columns {
-            decode_key_value(&mut primary_key)?;
-        }
-        let key = [&self.table.id.to_be_bytes(), primary_key].concat();
+        let key = row_key(self.table, self.index, entry.key())?;
         let decode = |value: &[u8]| decode(self.table, &key, value);
         let row = self.reader.read(&key, decode).await?;
-        row.map(Some)
-            .ok_or(Error::CorruptKey("index entry without a row"))
+        row.map(Some).ok_or(NO_ROW)
     }
+
+    /// Does the same as `RowCursor::next_match`.
+    pub async fn next_match(
+        &mut self,
+        columns: &Columns,
+        row: &mut [Value],
+        mut matches: impl FnMut(&[Value]) -> Result<bool> + Send,
+    ) -> Result<bool> {
+        while let Some(entry) = self.cursor.next().await? {
+            let is_match = if columns.only_index {
+                columns.decode(self.table, entry.key(), &[], row, &mut matches)?
+            } else {
+                let key = row_key(self.table, self.index, entry.key())?;
+                let decode =
+                    |value: &[u8]| columns.decode(self.table, &key, value, row, &mut matches);
+                self.reader.read(&key, decode).await?.ok_or(NO_ROW)?
+            };
+            if is_match {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+const NO_ROW: Error = Error::CorruptKey("index entry without a row");
+
+/// Returns the key of the row that an index entry is for.
+fn row_key(table: &Table, index: &Index, entry: &[u8]) -> Result<Vec<u8>> {
+    // The entry ends with the primary key as it is in the key of the row.
+    let (_, mut primary_key) = split_key(entry)?;
+    for _ in &index.columns {
+        skip_value(&mut primary_key)?;
+    }
+    Ok([&table.id.to_be_bytes(), primary_key].concat())
 }
 
 impl Table {
@@ -903,5 +1076,34 @@ mod tests {
         assert_send(cursor.next());
         assert_send(drop_index(&mut begin(&store), "x"));
         assert_send(create_index(&mut begin(&store), "x", "t", &[], false));
+    }
+
+    #[test]
+    fn columns_missing_from_old_rows_have_their_default() {
+        let store = MemoryStore::new();
+        let mut txn = begin(&store);
+        let mut table = create_users(&mut txn);
+        run(insert(&mut txn, &table, user("eu", 1, "ann"))).unwrap();
+        table.columns.push(Column {
+            name: "level".to_owned(),
+            column_type: Type::Integer,
+            not_null: false,
+            default: integer(7),
+        });
+        let none = [false; 5];
+        let columns = Columns::new(&table, &none, &[false, true, false, false, true]);
+        let all = Bound::Unbounded;
+        let mut cursor = run(scan(&txn, &table, all, all)).unwrap();
+        let mut row = vec![Value::Null; 5];
+        assert!(run(cursor.next_match(&columns, &mut row, |_| Ok(true))).unwrap());
+        let expected = [
+            Value::Null,
+            integer(1),
+            Value::Null,
+            Value::Null,
+            integer(7),
+        ];
+        assert_eq!(row, expected);
+        assert!(!run(cursor.next_match(&columns, &mut row, |_| Ok(true))).unwrap());
     }
 }
