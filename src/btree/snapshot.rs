@@ -1,5 +1,5 @@
-use super::node::Node;
-use crate::store::{Error, PageStore, Result, Root};
+use super::{load, node::Node};
+use crate::store::{PageStore, Result, Root};
 
 /// A read-only view of a branch at one version. Later commits do not affect it.
 pub struct Snapshot<'a, S> {
@@ -18,27 +18,15 @@ impl<'a, S: PageStore> Snapshot<'a, S> {
         let Some(mut id) = self.root.page else {
             return Ok(None);
         };
-        // Each step must go down exactly one level. This also guarantees that
-        // a damaged tree cannot send us around in circles.
-        let mut expected_level = None;
+        let mut level = None;
         loop {
-            let page = self
-                .store
-                .read(&[id])
-                .await?
-                .pop()
-                .ok_or(Error::PageNotFound(id))?;
-            let node = Node::open(page)?;
-            if expected_level.is_some_and(|level| level != node.level()) {
-                return Err(Error::CorruptPage("child is at the wrong level"));
-            }
-            match node {
+            match load(self.store, id, level).await? {
                 Node::Leaf(leaf) => {
                     let found = leaf.search(key).ok();
                     return Ok(found.map(|index| leaf.get(index).1.to_vec()));
                 }
                 Node::Internal(node) => {
-                    expected_level = Some(node.level() - 1);
+                    level = Some(node.level() - 1);
                     id = node.get(node.search(key)).1.page;
                 }
             }
@@ -51,7 +39,7 @@ mod tests {
     use super::*;
     use crate::{
         btree::node::{Child, InternalBuilder, LeafBuilder, Summary},
-        store::{Commit, MAIN_BRANCH, MemoryStore, Page, PageId},
+        store::{Commit, Error, MAIN_BRANCH, MemoryStore, Page, PageId},
         test_util::run,
     };
 

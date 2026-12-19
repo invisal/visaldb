@@ -26,7 +26,22 @@ pub const MAX_RECORD_SIZE: usize = 1024;
 const FORMAT_VERSION: u8 = 1;
 const HEADER_SIZE: usize = 12;
 const OFFSET_SIZE: usize = 2;
+const LEAF_HEAD: usize = 5;
+const INTERNAL_HEAD: usize = 18;
 const CHECKSUM: Range<usize> = 8..12;
+
+/// Space for records in a page, counted by the `*_record_size` functions.
+pub const CAPACITY: usize = PAGE_SIZE - HEADER_SIZE;
+
+/// Space a leaf record takes, including its offset.
+pub fn leaf_record_size(key: &[u8], value: &[u8]) -> usize {
+    OFFSET_SIZE + LEAF_HEAD + key.len() + value.len()
+}
+
+/// Space an internal record takes, including its offset.
+pub fn internal_record_size(key: &[u8]) -> usize {
+    OFFSET_SIZE + INTERNAL_HEAD + key.len()
+}
 
 /// What a parent knows about everything under one child.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,9 +125,9 @@ impl Leaf {
     /// Returns the key and value at `index`.
     pub fn get(&self, index: usize) -> (&[u8], &[u8]) {
         let record = record(&self.0, index);
-        let key_end = 5 + read_u16(record, 1);
+        let key_end = LEAF_HEAD + read_u16(record, 1);
         let value_end = key_end + read_u16(record, 3);
-        (&record[5..key_end], &record[key_end..value_end])
+        (&record[LEAF_HEAD..key_end], &record[key_end..value_end])
     }
 
     /// Returns `Ok` with the index of `key`, or `Err` with the index where it
@@ -143,12 +158,12 @@ impl Internal {
     /// Returns the lower bound key and the child at `index`.
     pub fn get(&self, index: usize) -> (&[u8], Child) {
         let record = record(&self.0, index);
-        let key_end = 18 + read_u16(record, 16);
+        let key_end = INTERNAL_HEAD + read_u16(record, 16);
         let child = Child {
             page: PageId(u64::from_le_bytes(read_array(record, 0))),
             summary: Summary::decode(u64::from_le_bytes(read_array(record, 8))),
         };
-        (&record[18..key_end], child)
+        (&record[INTERNAL_HEAD..key_end], child)
     }
 
     /// Returns the index of the only child that can contain `key`.
@@ -170,7 +185,7 @@ impl LeafBuilder {
     #[must_use]
     pub fn push(&mut self, key: &[u8], value: &[u8]) -> bool {
         debug_assert!(key.len() + value.len() <= MAX_RECORD_SIZE);
-        let mut head = [0; 5]; // The flags byte stays 0: no overflow.
+        let mut head = [0; LEAF_HEAD]; // The flags byte stays 0: no overflow.
         head[1..3].copy_from_slice(&(key.len() as u16).to_le_bytes());
         head[3..5].copy_from_slice(&(value.len() as u16).to_le_bytes());
         self.0.push(&head, key, value)
@@ -202,7 +217,7 @@ impl InternalBuilder {
     pub fn push(&mut self, key: &[u8], child: Child) -> bool {
         debug_assert!(key.len() <= MAX_RECORD_SIZE);
         debug_assert!(self.builder.count > 0 || key.is_empty());
-        let mut head = [0; 18];
+        let mut head = [0; INTERNAL_HEAD];
         head[0..8].copy_from_slice(&child.page.0.to_le_bytes());
         head[8..16].copy_from_slice(&child.summary.encode().to_le_bytes());
         head[16..18].copy_from_slice(&(key.len() as u16).to_le_bytes());

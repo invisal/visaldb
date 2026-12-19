@@ -1,0 +1,510 @@
+use super::{
+    load,
+    node::{
+        CAPACITY, Child, InternalBuilder, LeafBuilder, MAX_RECORD_SIZE, Node, Summary,
+        internal_record_size, leaf_record_size,
+    },
+};
+use crate::store::{Commit, Error, Page, PageId, PageStore, Result, Root};
+
+/// Collects changes to a branch in memory. Nothing is visible to anyone else
+/// until `commit`, and dropping the transaction discards the changes.
+pub struct WriteTxn<'a, S> {
+    store: &'a S,
+    branch: String,
+    base: Root,
+    /// Root of the changed tree, or `None` while nothing has changed.
+    changed: Option<MemNode>,
+}
+
+/// A node changed by this transaction. It may be larger than a page only
+/// during `insert`, which splits it before returning.
+enum MemNode {
+    Leaf(Vec<(Vec<u8>, Vec<u8>)>),
+    Internal {
+        level: u8,
+        children: Vec<(Vec<u8>, Link)>,
+    },
+}
+
+enum Link {
+    Stored(Child),
+    Changed(MemNode),
+}
+
+/// The new right half of a node that was split.
+struct Split {
+    separator: Vec<u8>,
+    right: MemNode,
+    /// The split was caused by adding a key at the very end of the tree.
+    appended: bool,
+}
+
+impl<'a, S: PageStore> WriteTxn<'a, S> {
+    /// Starts from the latest version of `branch`.
+    pub async fn begin(store: &'a S, branch: &str) -> Result<Self> {
+        Ok(Self {
+            store,
+            branch: branch.to_owned(),
+            base: store.root(branch).await?,
+            changed: None,
+        })
+    }
+
+    /// Inserts `key`, or replaces its value if it already exists.
+    pub async fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        let size = key.len() + value.len();
+        if size > MAX_RECORD_SIZE {
+            return Err(Error::RecordTooLarge(size));
+        }
+
+        // First load every node on the path, which can fail. Then insert,
+        // which cannot, so an error never leaves a half-finished change.
+        let root = self.load_path(key).await?;
+        if let Some(split) = root.insert(key, value, true) {
+            let level = root.level() + 1;
+            let left = std::mem::replace(root, MemNode::Leaf(Vec::new()));
+            *root = MemNode::Internal {
+                level,
+                children: vec![
+                    (Vec::new(), Link::Changed(left)),
+                    (split.separator, Link::Changed(split.right)),
+                ],
+            };
+        }
+        Ok(())
+    }
+
+    /// Writes the changes and moves the branch to them in one atomic step.
+    ///
+    /// Fails with [`Error::Conflict`] if someone else committed to the branch
+    /// since `begin`. The whole transaction must then be run again.
+    pub async fn commit(self) -> Result<Root> {
+        let Some(root) = self.changed else {
+            return Ok(self.base);
+        };
+        let first = self.store.allocate(root.count_changed()).await?;
+        let mut writer = PageWriter {
+            next_id: first.0,
+            pages: Vec::new(),
+        };
+        let root = writer.write(&root).page;
+        let commit = Commit {
+            base: self.base.version,
+            root: Some(root),
+            pages: writer.pages,
+        };
+        self.store.commit(&self.branch, commit).await
+    }
+
+    /// Brings every node from the root to the leaf for `key` into memory, and
+    /// returns the root.
+    async fn load_path(&mut self, key: &[u8]) -> Result<&mut MemNode> {
+        if self.changed.is_none() {
+            self.changed = Some(match self.base.page {
+                Some(id) => load(self.store, id, None).await?.into(),
+                None => MemNode::Leaf(Vec::new()),
+            });
+        }
+        let root = self.changed.as_mut().expect("root was just loaded");
+
+        let mut node = &mut *root;
+        while let MemNode::Internal { level, children } = node {
+            let index = child_index(children, key);
+            let link = &mut children[index].1;
+            if let Link::Stored(child) = link {
+                let loaded = load(self.store, child.page, Some(*level - 1)).await?;
+                *link = Link::Changed(loaded.into());
+            }
+            node = link.changed_mut();
+        }
+        Ok(root)
+    }
+}
+
+impl From<Node> for MemNode {
+    fn from(node: Node) -> Self {
+        match node {
+            Node::Leaf(leaf) => MemNode::Leaf(
+                (0..leaf.len())
+                    .map(|i| leaf.get(i))
+                    .map(|(key, value)| (key.to_vec(), value.to_vec()))
+                    .collect(),
+            ),
+            Node::Internal(node) => MemNode::Internal {
+                level: node.level(),
+                children: (0..node.len())
+                    .map(|i| node.get(i))
+                    .map(|(key, child)| (key.to_vec(), Link::Stored(child)))
+                    .collect(),
+            },
+        }
+    }
+}
+
+impl Link {
+    fn changed_mut(&mut self) -> &mut MemNode {
+        match self {
+            Link::Changed(node) => node,
+            Link::Stored(_) => unreachable!("load_path loads the whole path"),
+        }
+    }
+}
+
+impl MemNode {
+    fn level(&self) -> u8 {
+        match self {
+            MemNode::Leaf(_) => 0,
+            MemNode::Internal { level, .. } => *level,
+        }
+    }
+
+    /// Inserts into the subtree, whose path for `key` must be loaded. Returns
+    /// the right half if this node had to split. `last` says whether this is
+    /// the last node on its level.
+    fn insert(&mut self, key: &[u8], value: &[u8], last: bool) -> Option<Split> {
+        match self {
+            MemNode::Leaf(records) => {
+                let mut appended = false;
+                match records.binary_search_by(|(k, _)| k.as_slice().cmp(key)) {
+                    Ok(index) => records[index].1 = value.to_vec(),
+                    Err(index) => {
+                        appended = last && index == records.len();
+                        records.insert(index, (key.to_vec(), value.to_vec()));
+                    }
+                }
+                let at = split_index(records, appended, |(k, v)| leaf_record_size(k, v))?;
+                let right = records.split_off(at);
+                Some(Split {
+                    separator: separator(&records[at - 1].0, &right[0].0),
+                    right: MemNode::Leaf(right),
+                    appended,
+                })
+            }
+            MemNode::Internal { level, children } => {
+                let index = child_index(children, key);
+                let last = last && index == children.len() - 1;
+                let split = children[index].1.changed_mut().insert(key, value, last)?;
+                let appended = split.appended;
+                children.insert(index + 1, (split.separator, Link::Changed(split.right)));
+
+                let at = split_index(children, appended, |(k, _)| internal_record_size(k))?;
+                let mut right = children.split_off(at);
+                // The first key moves up to the parent, leaving an empty one.
+                let separator = std::mem::take(&mut right[0].0);
+                Some(Split {
+                    separator,
+                    right: MemNode::Internal {
+                        level: *level,
+                        children: right,
+                    },
+                    appended,
+                })
+            }
+        }
+    }
+
+    fn count_changed(&self) -> u64 {
+        match self {
+            MemNode::Leaf(_) => 1,
+            MemNode::Internal { children, .. } => {
+                let below = children.iter().map(|(_, link)| match link {
+                    Link::Stored(_) => 0,
+                    Link::Changed(node) => node.count_changed(),
+                });
+                1 + below.sum::<u64>()
+            }
+        }
+    }
+}
+
+/// Turns changed nodes into pages, children before parents.
+struct PageWriter {
+    next_id: u64,
+    pages: Vec<(PageId, Page)>,
+}
+
+impl PageWriter {
+    fn write(&mut self, node: &MemNode) -> Child {
+        let (page, summary) = match node {
+            MemNode::Leaf(records) => {
+                let mut builder = LeafBuilder::new();
+                for (key, value) in records {
+                    assert!(builder.push(key, value), "leaf must fit in a page");
+                }
+                let summary = Summary {
+                    count: records.len() as u64,
+                    no_overflow: true,
+                };
+                (builder.finish(), summary)
+            }
+            MemNode::Internal { level, children } => {
+                let mut builder = InternalBuilder::new(*level);
+                let mut summary = Summary {
+                    count: 0,
+                    no_overflow: true,
+                };
+                for (key, link) in children {
+                    let child = match link {
+                        Link::Stored(child) => *child,
+                        Link::Changed(node) => self.write(node),
+                    };
+                    summary.count += child.summary.count;
+                    summary.no_overflow &= child.summary.no_overflow;
+                    assert!(builder.push(key, child), "node must fit in a page");
+                }
+                (builder.finish(), summary)
+            }
+        };
+        let id = PageId(self.next_id);
+        self.next_id += 1;
+        self.pages.push((id, page));
+        Child { page: id, summary }
+    }
+}
+
+/// Returns the index of the only child that can contain `key`.
+fn child_index(children: &[(Vec<u8>, Link)], key: &[u8]) -> usize {
+    // The first key is empty, so at least one key is always <= `key`.
+    children.partition_point(|(k, _)| k.as_slice() <= key) - 1
+}
+
+/// Returns where to split `records`, or `None` if they fit in a page.
+///
+/// After an append, only the new record moves, which leaves a full page behind.
+/// Otherwise the split is at the middle, measured in bytes.
+fn split_index<T>(records: &[T], appended: bool, size: impl Fn(&T) -> usize) -> Option<usize> {
+    let total: usize = records.iter().map(&size).sum();
+    if total <= CAPACITY {
+        return None;
+    }
+    if appended {
+        return Some(records.len() - 1);
+    }
+    // The records fitted before one was added or replaced, and one takes at
+    // most about a quarter of a page. So both sides fit and neither is empty.
+    let mut left = 0;
+    records
+        .iter()
+        .position(|record| {
+            left += size(record);
+            left >= total / 2
+        })
+        .map(|index| index + 1)
+}
+
+/// Returns the shortest key that is greater than `left` and at most `right`.
+fn separator(left: &[u8], right: &[u8]) -> Vec<u8> {
+    let common = left.iter().zip(right).take_while(|(l, r)| l == r).count();
+    right[..common + 1].to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::{
+        btree::Snapshot,
+        store::{MAIN_BRANCH, MemoryStore, Version},
+        test_util::run,
+    };
+
+    type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+
+    /// A small random number generator (xorshift), so failures can be repeated.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, limit: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % limit as u64) as usize
+        }
+
+        /// Few distinct bytes, so that keys often share prefixes.
+        fn bytes(&mut self, max_len: usize) -> Vec<u8> {
+            let len = self.below(max_len + 1);
+            (0..len).map(|_| b"\x00ab\xff"[self.below(4)]).collect()
+        }
+    }
+
+    fn begin(store: &MemoryStore) -> WriteTxn<'_, MemoryStore> {
+        run(WriteTxn::begin(store, MAIN_BRANCH)).unwrap()
+    }
+
+    fn get(store: &MemoryStore, key: &[u8]) -> Option<Vec<u8>> {
+        let snapshot = run(Snapshot::open(store, MAIN_BRANCH)).unwrap();
+        run(snapshot.get(key)).unwrap()
+    }
+
+    /// What `check` found in a tree.
+    #[derive(Default)]
+    struct Tree {
+        records: Model,
+        leaves: usize,
+        height: u8,
+    }
+
+    /// Reads the whole tree, checking every rule it must follow.
+    fn check(store: &MemoryStore, root: Root) -> Tree {
+        let mut tree = Tree::default();
+        if let Some(id) = root.page {
+            tree.height = run(load(store, id, None)).unwrap().level() + 1;
+            check_node(store, id, None, &[], None, &mut tree);
+        }
+        tree
+    }
+
+    /// Checks that every key is in `low..high`, and returns the real summary.
+    fn check_node(
+        store: &MemoryStore,
+        id: PageId,
+        level: Option<u8>,
+        low: &[u8],
+        high: Option<&[u8]>,
+        tree: &mut Tree,
+    ) -> Summary {
+        let mut summary = Summary {
+            count: 0,
+            no_overflow: true,
+        };
+        match run(load(store, id, level)).unwrap() {
+            Node::Leaf(leaf) => {
+                for i in 0..leaf.len() {
+                    let (key, value) = leaf.get(i);
+                    assert!(key >= low && high.is_none_or(|high| key < high));
+                    if let Some((previous, _)) = tree.records.last_key_value() {
+                        assert!(previous.as_slice() < key, "keys out of order");
+                    }
+                    tree.records.insert(key.to_vec(), value.to_vec());
+                }
+                tree.leaves += 1;
+                summary.count = leaf.len() as u64;
+            }
+            Node::Internal(node) => {
+                assert!(node.get(0).0.is_empty());
+                for i in 0..node.len() {
+                    let (key, child) = node.get(i);
+                    let low = if i == 0 { low } else { key };
+                    let high = if i + 1 < node.len() {
+                        Some(node.get(i + 1).0)
+                    } else {
+                        high
+                    };
+                    assert!(high.is_none_or(|high| low < high));
+                    let level = Some(node.level() - 1);
+                    let actual = check_node(store, child.page, level, low, high, tree);
+                    assert_eq!(child.summary, actual);
+                    summary.count += actual.count;
+                }
+            }
+        }
+        summary
+    }
+
+    #[test]
+    fn random_puts_match_btreemap() {
+        // Small records give wide nodes, and large ones give deep trees.
+        for (seed, max_key, max_value) in [(1, 8, 8), (2, 12, 200), (3, 500, 524), (4, 1024, 0)] {
+            let store = MemoryStore::new();
+            let mut random = Random(seed);
+            let mut model = Model::new();
+            let mut versions = vec![];
+            for _ in 0..30 {
+                let mut txn = begin(&store);
+                for _ in 0..random.below(200) {
+                    let (key, value) = (random.bytes(max_key), random.bytes(max_value));
+                    run(txn.put(&key, &value)).unwrap();
+                    model.insert(key, value);
+                }
+                versions.push((run(txn.commit()).unwrap(), model.clone()));
+            }
+            // Check at the end, so this also proves old versions never change.
+            for (root, model) in &versions {
+                assert_eq!(check(&store, *root).records, *model);
+            }
+            for (key, value) in &model {
+                assert_eq!(get(&store, key).as_ref(), Some(value));
+            }
+            assert!(check(&store, versions.last().unwrap().0).height >= 2);
+        }
+    }
+
+    #[test]
+    fn sequential_puts_fill_leaves() {
+        let store = MemoryStore::new();
+        let mut txn = begin(&store);
+        for i in 0..50_000u64 {
+            run(txn.put(&i.to_be_bytes(), &[7; 100])).unwrap();
+        }
+        let tree = check(&store, run(txn.commit()).unwrap());
+        assert_eq!(tree.records.len(), 50_000);
+        // A record takes 2 + 5 + 8 + 100 = 115 bytes, so 35 fit in a leaf.
+        assert_eq!(tree.leaves, 50_000usize.div_ceil(35));
+        assert_eq!(tree.height, 3);
+    }
+
+    #[test]
+    fn small_commit_writes_only_one_path() {
+        let store = MemoryStore::new();
+        let mut txn = begin(&store);
+        for i in 0..50_000u64 {
+            run(txn.put(&i.to_be_bytes(), &[7; 100])).unwrap();
+        }
+        run(txn.commit()).unwrap();
+
+        let before = run(store.allocate(0)).unwrap().0;
+        let mut txn = begin(&store);
+        run(txn.put(&123u64.to_be_bytes(), &[8; 100])).unwrap();
+        run(txn.commit()).unwrap();
+        assert_eq!(run(store.allocate(0)).unwrap().0 - before, 3);
+    }
+
+    #[test]
+    fn changes_are_invisible_until_commit() {
+        let store = MemoryStore::new();
+        let mut txn = begin(&store);
+        run(txn.put(b"a", b"1")).unwrap();
+        assert_eq!(get(&store, b"a"), None);
+        drop(txn);
+        assert_eq!(get(&store, b"a"), None);
+    }
+
+    #[test]
+    fn second_writer_gets_a_conflict() {
+        let store = MemoryStore::new();
+        let (mut first, mut second) = (begin(&store), begin(&store));
+        run(first.put(b"a", b"1")).unwrap();
+        run(second.put(b"a", b"2")).unwrap();
+        run(first.commit()).unwrap();
+        assert!(matches!(run(second.commit()), Err(Error::Conflict { .. })));
+        assert_eq!(get(&store, b"a").as_deref(), Some(&b"1"[..]));
+    }
+
+    #[test]
+    fn empty_transaction_does_not_create_a_version() {
+        let store = MemoryStore::new();
+        assert_eq!(run(begin(&store).commit()).unwrap().version, Version(0));
+    }
+
+    #[test]
+    fn too_large_record_is_rejected() {
+        let store = MemoryStore::new();
+        let mut txn = begin(&store);
+        run(txn.put(b"k", &[0; MAX_RECORD_SIZE - 1])).unwrap();
+        assert!(matches!(
+            run(txn.put(b"k", &[0; MAX_RECORD_SIZE])),
+            Err(Error::RecordTooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn separator_is_as_short_as_possible() {
+        assert_eq!(separator(b"apple", b"banana"), b"b");
+        assert_eq!(separator(b"user:1999", b"user:2000"), b"user:2");
+        assert_eq!(separator(b"a", b"ab"), b"ab");
+        assert_eq!(separator(b"", b"xyz"), b"x");
+    }
+}
