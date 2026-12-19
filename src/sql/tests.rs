@@ -311,3 +311,186 @@ fn deep_expressions_are_rejected_without_a_crash() {
     let sql = format!("SELECT 1{}", " + 1".repeat(1_900));
     assert!(error(&db, &sql).contains("too deeply"));
 }
+
+/// Runs a statement, and returns how many rows it changed.
+fn change(db: &Db, sql: &str) -> u64 {
+    run(db, sql)
+        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+        .changes
+}
+
+#[test]
+fn update_changes_the_matching_rows() {
+    let db = users();
+    assert_eq!(
+        change(
+            &db,
+            "UPDATE users SET age = age + 1, score = id WHERE id < 3"
+        ),
+        2
+    );
+    let expected = "1|ann|31|1.0, 2|bob|26|2.0, 3|cat|NULL|10.0, 4|dan|NULL|1.5";
+    assert_eq!(rows(&db, "SELECT * FROM users"), expected);
+
+    // Every value comes from the row as it was before.
+    run(&db, "CREATE TABLE pair (id INT PRIMARY KEY, a INT, b INT)").unwrap();
+    run(&db, "INSERT INTO pair VALUES (1, 10, 20)").unwrap();
+    assert_eq!(
+        change(&db, "UPDATE pair AS p SET a = b, b = a WHERE p.id = 1"),
+        1
+    );
+    assert_eq!(rows(&db, "SELECT * FROM pair"), "1|20|10");
+
+    assert_eq!(change(&db, "UPDATE users SET age = 1 WHERE id = 99"), 0);
+    assert_eq!(change(&db, "UPDATE users SET age = NULL"), 4);
+    assert_eq!(
+        rows(&db, "SELECT id FROM users WHERE age IS NULL"),
+        "1, 2, 3, 4"
+    );
+    let sql = "UPDATE users SET name = ? WHERE id = ?";
+    run_with(&db, sql, &[Value::Text("zoe".into()), Value::Integer(2)]).unwrap();
+    assert_eq!(rows(&db, "SELECT name FROM users WHERE id = 2"), "zoe");
+}
+
+#[test]
+fn update_can_move_keys_onto_each_other() {
+    let db = users();
+    run(&db, "CREATE UNIQUE INDEX by_name ON users (name)").unwrap();
+    assert_eq!(change(&db, "UPDATE users SET id = id + 1"), 4);
+    assert_eq!(
+        rows(&db, "SELECT id, name FROM users"),
+        "2|ann, 3|bob, 4|cat, 5|dan"
+    );
+    assert_eq!(change(&db, "UPDATE users SET id = 7 - id"), 4);
+    assert_eq!(
+        rows(&db, "SELECT id, name FROM users"),
+        "2|dan, 3|cat, 4|bob, 5|ann"
+    );
+    assert_eq!(rows(&db, "SELECT id FROM users WHERE name = 'cat'"), "3");
+
+    run(
+        &db,
+        "CREATE TABLE places (id INT PRIMARY KEY, place INT UNIQUE)",
+    )
+    .unwrap();
+    run(&db, "INSERT INTO places VALUES (1, 1), (2, 2), (3, 3)").unwrap();
+    assert_eq!(change(&db, "UPDATE places SET place = place + 1"), 3);
+    assert_eq!(rows(&db, "SELECT * FROM places"), "1|2, 2|3, 3|4");
+    assert_eq!(rows(&db, "SELECT id FROM places WHERE place = 3"), "2");
+
+    // Two rows would get the same value, or one that another row keeps.
+    for sql in [
+        "UPDATE users SET id = 1",
+        "UPDATE users SET name = 'x'",
+        "UPDATE users SET id = id + 2 WHERE id < 4",
+        "UPDATE users SET name = 'ann' WHERE id = 2",
+    ] {
+        let error = run(&db, sql).unwrap_err();
+        assert!(
+            matches!(error, Error::DuplicateKey(_) | Error::DuplicateValue(_)),
+            "{sql}: {error}"
+        );
+    }
+    assert_eq!(
+        rows(&db, "SELECT id, name FROM users"),
+        "2|dan, 3|cat, 4|bob, 5|ann"
+    );
+}
+
+#[test]
+fn update_changes_a_row_only_once() {
+    let db = users();
+    run(&db, "CREATE INDEX by_age ON users (age)").unwrap();
+    let values: Vec<_> = (10..2_000).map(|id| format!("({id}, 'x', {id})")).collect();
+    let sql = format!(
+        "INSERT INTO users (id, name, age) VALUES {}",
+        values.join(", ")
+    );
+    run(&db, &sql).unwrap();
+    // This moves each row ahead in the index that it is found with.
+    let plan = rows(
+        &db,
+        "EXPLAIN UPDATE users SET age = age + 100 WHERE age >= 1900",
+    );
+    assert!(plan.contains("by_age"), "{plan}");
+    assert_eq!(
+        change(&db, "UPDATE users SET age = age + 100 WHERE age >= 1900"),
+        100
+    );
+    assert_eq!(
+        rows(&db, "SELECT id FROM users WHERE age = 1999 OR age = 2099"),
+        "1999"
+    );
+}
+
+#[test]
+fn delete_removes_the_matching_rows() {
+    let db = users();
+    run(&db, "CREATE INDEX by_age ON users (age)").unwrap();
+    assert_eq!(change(&db, "DELETE FROM users WHERE age = 30 OR id = 4"), 2);
+    assert_eq!(rows(&db, "SELECT id FROM users"), "2, 3");
+    assert_eq!(rows(&db, "SELECT id FROM users WHERE age = 30"), "");
+    assert_eq!(change(&db, "DELETE FROM users WHERE NULL"), 0);
+    assert_eq!(change(&db, "DELETE FROM users u WHERE u.id = 2"), 1);
+    assert_eq!(change(&db, "DELETE FROM users"), 1);
+    assert_eq!(rows(&db, "SELECT * FROM users"), "");
+}
+
+#[test]
+fn wrong_updates_change_nothing() {
+    let db = users();
+    let before = rows(&db, "SELECT * FROM users");
+    for (sql, expected) in [
+        (
+            "UPDATE users SET missing = 1",
+            "column \"missing\" not found",
+        ),
+        (
+            "UPDATE users SET age = missing",
+            "column \"missing\" not found",
+        ),
+        ("UPDATE missing SET age = 1", "table \"missing\" not found"),
+        ("DELETE FROM missing", "table \"missing\" not found"),
+        ("UPDATE users SET age = 1, AGE = 2", "twice"),
+        // Known from the types, even if no row matches.
+        ("UPDATE users SET age = 'x' WHERE id = 99", "wrong type"),
+        ("UPDATE users SET age = 1.5 WHERE id = 99", "wrong type"),
+        (
+            "UPDATE users SET name = NULL WHERE id > 1",
+            "cannot be NULL",
+        ),
+        // Only fails at the third row.
+        ("UPDATE users SET age = 10 / (id - 3)", "division by zero"),
+        (
+            "DELETE FROM users WHERE 10 / (id - 3) < 0",
+            "division by zero",
+        ),
+        ("UPDATE users SET age = 1 WHERE id", "must be BOOLEAN"),
+    ] {
+        let error = error(&db, sql);
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
+    assert_eq!(rows(&db, "SELECT * FROM users"), before);
+}
+
+#[test]
+fn updates_at_the_same_time_are_not_lost() {
+    let db = Database::new(MemoryStore::new());
+    run(&db, "CREATE TABLE counters (id INT PRIMARY KEY, n INT)").unwrap();
+    run(&db, "INSERT INTO counters VALUES (1, 0), (2, 0)").unwrap();
+    std::thread::scope(|scope| {
+        for thread in 0..4 {
+            let db = &db;
+            scope.spawn(move || {
+                for i in 0..100 {
+                    let id = 1 + (thread + i) % 2;
+                    let sql = format!("UPDATE counters SET n = n + 1 WHERE id = {id}");
+                    // Waiting for a turn can return `Pending`.
+                    let update = db.execute(MAIN_BRANCH, &sql, &[]);
+                    assert_eq!(crate::test_util::block_on(update).unwrap().changes, 1);
+                }
+            });
+        }
+    });
+    assert_eq!(rows(&db, "SELECT n FROM counters"), "200, 200");
+}

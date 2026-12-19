@@ -2,8 +2,8 @@ use super::{
     QueryResult,
     bind::Scope,
     expression::Expression,
-    plan::{Part, SelectPlan, Source, plan_select},
-    syntax::{CreateIndex, CreateTable, Insert, Select},
+    plan::{Part, SelectPlan, Source, plan_delete, plan_select, plan_update},
+    syntax::{CreateIndex, CreateTable, Delete, Insert, Select, Statement, Update},
 };
 use crate::{
     Error, Result,
@@ -21,13 +21,18 @@ pub async fn select(
     run_select(reader, &plan).await
 }
 
-/// Describes how a query would be run, without running it.
+/// Describes how the rows for a statement would be found, without running it.
 pub async fn explain(
     reader: &impl Reader,
-    select: Select,
+    statement: Statement,
     parameters: &[Value],
 ) -> Result<QueryResult> {
-    let plan = plan_select(reader, select, parameters).await?;
+    let plan = match statement {
+        Statement::Select(select) => plan_select(reader, select, parameters).await?,
+        Statement::Update(update) => plan_update(reader, &update, parameters).await?,
+        Statement::Delete(delete) => plan_delete(reader, &delete, parameters).await?,
+        _ => return Err(Error::Unsupported("EXPLAIN for this statement".into())),
+    };
     let lines = plan.describe().into_iter();
     Ok(QueryResult {
         columns: vec!["plan".to_owned()],
@@ -182,6 +187,70 @@ pub async fn insert<S: PageStore>(
     }
     Ok(QueryResult {
         changes: insert.rows.len() as u64,
+        ..QueryResult::default()
+    })
+}
+
+/// If this fails, some rows may be changed already, so the transaction must not be
+/// committed.
+pub async fn update<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    update: &Update,
+    parameters: &[Value],
+) -> Result<QueryResult> {
+    let plan = plan_update(txn, update, parameters).await?;
+    // All rows are found before the first one changes. Otherwise a row that moves in
+    // an index could be found again.
+    let found = run_select(txn, &plan).await?.rows;
+    let Some(Source { table, .. }) = &plan.source else {
+        return Ok(QueryResult::default());
+    };
+    let changes = found.len() as u64;
+    let key_length = table.primary_key.len();
+
+    let names = update.assignments.iter().map(|(name, _)| name);
+    let assigned = table.positions(&names.collect::<Vec<_>>())?;
+    let unique = table.indexes.iter().filter(|index| index.unique);
+    let mut unique = unique.flat_map(|index| &index.columns);
+    let changes_key = assigned
+        .iter()
+        .any(|column| table.primary_key.contains(column))
+        || unique.any(|column| assigned.contains(column));
+    if changes_key && changes > 1 {
+        // With `SET id = id + 1`, a row can get the key that another one still has. So
+        // take them all out first.
+        for row in &found {
+            rows::delete(txn, table, &row[..key_length]).await?;
+        }
+        for mut row in found {
+            rows::insert(txn, table, row.split_off(key_length)).await?;
+        }
+    } else {
+        for mut row in found {
+            let new = row.split_off(key_length);
+            rows::update(txn, table, &row, new).await?;
+        }
+    }
+    Ok(QueryResult {
+        changes,
+        ..QueryResult::default()
+    })
+}
+
+pub async fn delete<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    delete: &Delete,
+    parameters: &[Value],
+) -> Result<QueryResult> {
+    let plan = plan_delete(txn, delete, parameters).await?;
+    let found = run_select(txn, &plan).await?.rows;
+    if let Some(Source { table, .. }) = &plan.source {
+        for key in &found {
+            rows::delete(txn, table, key).await?;
+        }
+    }
+    Ok(QueryResult {
+        changes: found.len() as u64,
         ..QueryResult::default()
     })
 }

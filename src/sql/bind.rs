@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    relational::{Table, Type, Value},
+    relational::{Column, Table, Type, Value},
 };
 
 /// What an expression can refer to.
@@ -35,6 +35,16 @@ impl Scope<'_> {
 
     pub fn expression(&self, expression: &syntax::Expression) -> Result<Expression> {
         Ok(self.bind(expression, 0)?.0)
+    }
+
+    /// Binds the new value for a column of the table.
+    pub fn assigned(&self, expression: &syntax::Expression, column: &Column) -> Result<Expression> {
+        let (bound, found) = self.bind(expression, 0)?;
+        match (column.column_type, found) {
+            (_, None) | (Type::Real, Some(Type::Integer)) => Ok(bound),
+            (expected, Some(found)) if expected == found => Ok(bound),
+            _ => Err(Error::WrongType(column.name.clone())),
+        }
     }
 
     pub fn outputs(&self, items: Vec<SelectItem>) -> Result<Vec<Output>> {

@@ -12,7 +12,7 @@ use std::{cmp::Ordering, collections::HashMap, ops::Bound};
 use super::{
     bind::{Output, Scope},
     expression::Expression,
-    syntax::{Comparison, Select},
+    syntax::{self, Comparison, Delete, Select, TableReference, Update},
 };
 use crate::{
     Result,
@@ -108,18 +108,80 @@ pub async fn plan_select(
     select: Select,
     parameters: &[Value],
 ) -> Result<SelectPlan> {
-    let table = match &select.from {
+    let Select {
+        items,
+        from,
+        filter,
+    } = select;
+    let outputs = |scope: &Scope<'_>| scope.outputs(items);
+    plan(reader, from.as_ref(), filter.as_ref(), parameters, outputs).await
+}
+
+/// Plans how to find the rows to delete. The result has their primary keys.
+pub async fn plan_delete(
+    reader: &impl Reader,
+    delete: &Delete,
+    parameters: &[Value],
+) -> Result<SelectPlan> {
+    let outputs = |scope: &Scope<'_>| Ok(scope.table.map_or(Vec::new(), |t| key_outputs(t.0)));
+    let filter = delete.filter.as_ref();
+    plan(reader, Some(&delete.table), filter, parameters, outputs).await
+}
+
+/// Plans how to find the rows to update. The result has their primary keys, followed
+/// by all columns of the new rows.
+pub async fn plan_update(
+    reader: &impl Reader,
+    update: &Update,
+    parameters: &[Value],
+) -> Result<SelectPlan> {
+    let outputs = |scope: &Scope<'_>| {
+        let Some((table, _)) = scope.table else {
+            return Ok(Vec::new());
+        };
+        let names = update.assignments.iter().map(|(name, _)| name);
+        let assigned = table.positions(&names.collect::<Vec<_>>())?;
+        let mut outputs = key_outputs(table);
+        outputs.extend((0..table.columns.len()).map(|column| column_output(table, column)));
+        let new_row = table.primary_key.len();
+        for (column, (_, value)) in assigned.into_iter().zip(&update.assignments) {
+            outputs[new_row + column].expression = scope.assigned(value, &table.columns[column])?;
+        }
+        Ok(outputs)
+    };
+    let filter = update.filter.as_ref();
+    plan(reader, Some(&update.table), filter, parameters, outputs).await
+}
+
+fn key_outputs(table: &Table) -> Vec<Output> {
+    let key = table.primary_key.iter();
+    key.map(|column| column_output(table, *column)).collect()
+}
+
+fn column_output(table: &Table, column: usize) -> Output {
+    Output {
+        name: table.columns[column].name.clone(),
+        expression: Expression::Column(column),
+    }
+}
+
+async fn plan(
+    reader: &impl Reader,
+    from: Option<&TableReference>,
+    filter: Option<&syntax::Expression>,
+    parameters: &[Value],
+    outputs: impl FnOnce(&Scope<'_>) -> Result<Vec<Output>>,
+) -> Result<SelectPlan> {
+    let table = match from {
         Some(from) => Some(find_table(reader, &from.name).await?),
         None => None,
     };
-    let name = select.from.as_ref();
-    let name = name.map_or("", |from| from.alias.as_ref().unwrap_or(&from.name));
+    let name = from.map_or("", |from| from.alias.as_ref().unwrap_or(&from.name));
     let scope = Scope {
         table: table.as_ref().map(|table| (table, name)),
         parameters,
     };
-    let outputs = scope.outputs(select.items)?;
-    let filter = select.filter.as_ref();
+    let outputs = outputs(&scope)?;
     let filter = filter.map(|filter| scope.condition(filter)).transpose()?;
     let source = match table {
         Some(table) => {

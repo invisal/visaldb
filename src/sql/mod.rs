@@ -20,7 +20,7 @@ pub struct QueryResult {
     /// Names of the columns. Empty for statements that return no rows.
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Value>>,
-    /// Number of rows that were inserted.
+    /// Number of rows that were inserted, updated or deleted.
     pub changes: u64,
 }
 
@@ -48,13 +48,25 @@ impl<S: PageStore> Database<S> {
                 let snapshot = self.read(branch).await?;
                 execute::select(&snapshot, select, parameters).await
             }
-            Statement::Explain(select) => {
+            Statement::Explain(statement) => {
                 let snapshot = self.read(branch).await?;
-                execute::explain(&snapshot, select, parameters).await
+                execute::explain(&snapshot, *statement, parameters).await
             }
             Statement::Insert(insert) => {
                 self.transaction(branch, async |txn| {
                     execute::insert(txn, &insert, parameters).await
+                })
+                .await
+            }
+            Statement::Update(update) => {
+                self.transaction(branch, async |txn| {
+                    execute::update(txn, &update, parameters).await
+                })
+                .await
+            }
+            Statement::Delete(delete) => {
+                self.transaction(branch, async |txn| {
+                    execute::delete(txn, &delete, parameters).await
                 })
                 .await
             }

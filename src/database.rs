@@ -278,37 +278,17 @@ impl<S> DerefMut for Writer<'_, S> {
 mod tests {
     use std::{
         collections::BTreeMap,
-        pin::{Pin, pin},
-        sync::Arc,
-        task::{Context, Poll, Wake, Waker},
-        thread::{self, Thread},
+        pin::Pin,
+        task::{Context, Poll, Waker},
+        thread,
     };
 
     use super::*;
     use crate::{
         btree::collect_garbage,
         store::{FileStore, MAIN_BRANCH, MemoryStore},
-        test_util::{Random, read_all, run},
+        test_util::{Random, block_on, read_all, run},
     };
-
-    struct Unpark(Thread);
-
-    impl Wake for Unpark {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-
-    fn block_on<T>(future: impl Future<Output = T>) -> T {
-        let waker = Waker::from(Arc::new(Unpark(thread::current())));
-        let mut future = pin!(future);
-        loop {
-            match future.as_mut().poll(&mut Context::from_waker(&waker)) {
-                Poll::Ready(value) => return value,
-                Poll::Pending => thread::park(),
-            }
-        }
-    }
 
     fn poll<F: Future>(future: &mut Pin<Box<F>>) -> Poll<F::Output> {
         future

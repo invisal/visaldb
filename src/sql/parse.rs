@@ -16,8 +16,8 @@ use sqlparser::{
 };
 
 use super::syntax::{
-    Arithmetic, ColumnDefinition, Comparison, CreateIndex, CreateTable, Expression, Insert,
-    MAX_DEPTH, Select, SelectItem, Statement, TableReference, Unique,
+    Arithmetic, ColumnDefinition, Comparison, CreateIndex, CreateTable, Delete, Expression, Insert,
+    MAX_DEPTH, Select, SelectItem, Statement, TableReference, Unique, Update,
 };
 use crate::{
     Error, Result,
@@ -151,6 +151,8 @@ struct Empty {
     create_table: ast::CreateTable,
     create_index: ast::CreateIndex,
     insert: ast::Insert,
+    update: ast::Update,
+    delete: ast::Delete,
     query: ast::Query,
     select: ast::Select,
     from: ast::TableFactor,
@@ -166,11 +168,15 @@ static EMPTY: LazyLock<Empty> = LazyLock::new(|| {
         ast::Statement::CreateTable(mut create_table),
         ast::Statement::CreateIndex(mut create_index),
         ast::Statement::Insert(mut insert),
+        ast::Statement::Update(mut update),
+        ast::Statement::Delete(mut delete),
         ast::Statement::Query(mut query),
     ) = (
         parse("CREATE TABLE t (a INT)"),
         parse("CREATE INDEX t ON t (a)"),
         parse("INSERT INTO t VALUES (1)"),
+        parse("UPDATE t SET a = 1"),
+        parse("DELETE FROM t"),
         parse("SELECT 1 FROM t"),
     )
     else {
@@ -180,6 +186,8 @@ static EMPTY: LazyLock<Empty> = LazyLock::new(|| {
     create_index.name = None;
     create_index.columns.clear();
     insert.source = None;
+    update.assignments.clear();
+    delete.from = ast::FromTable::WithFromKeyword(Vec::new());
     let body = std::mem::replace(&mut *query.body, no_body());
     let ast::SetExpr::Select(mut select) = body else {
         unreachable!("template is a SELECT");
@@ -190,6 +198,8 @@ static EMPTY: LazyLock<Empty> = LazyLock::new(|| {
         create_table,
         create_index,
         insert,
+        update,
+        delete,
         query: *query,
         select: *select,
         from,
@@ -231,6 +241,8 @@ impl Converter {
             }
             ast::Statement::CreateIndex(create) => Statement::CreateIndex(create_index(create)?),
             ast::Statement::Insert(insert) => Statement::Insert(self.insert(insert)?),
+            ast::Statement::Update(update) => Statement::Update(self.update(update)?),
+            ast::Statement::Delete(delete) => Statement::Delete(self.delete(delete)?),
             ast::Statement::Query(query) => Statement::Select(self.query(*query)?),
             ast::Statement::Explain {
                 describe_alias: ast::DescribeAlias::Explain,
@@ -241,9 +253,12 @@ impl Converter {
                 statement,
                 format: None,
                 options: None,
-            } => match *statement {
-                ast::Statement::Query(query) => Statement::Explain(self.query(*query)?),
-                _ => return unsupported("EXPLAIN for something else than SELECT"),
+            } => match self.statement(*statement)? {
+                statement
+                @ (Statement::Select(_) | Statement::Update(_) | Statement::Delete(_)) => {
+                    Statement::Explain(Box::new(statement))
+                }
+                _ => return unsupported("EXPLAIN for this statement"),
             },
             _ => return unsupported(&self.start),
         })
@@ -369,6 +384,38 @@ impl Converter {
         })
     }
 
+    fn update(&mut self, mut update: ast::Update) -> Result<Update> {
+        let table = std::mem::replace(&mut update.table, EMPTY.update.table.clone());
+        let assignments = std::mem::take(&mut update.assignments);
+        let filter = update.selection.take();
+        check_rest(&update, &EMPTY.update, "UPDATE")?;
+
+        let assignments = assignments.into_iter().map(|assignment| {
+            let ast::AssignmentTarget::ColumnName(column) = assignment.target else {
+                return unsupported("setting several columns at once");
+            };
+            Ok((single_name(column)?, self.expression(assignment.value)?))
+        });
+        Ok(Update {
+            assignments: assignments.collect::<Result<_>>()?,
+            table: table_reference(table)?,
+            filter: filter.map(|filter| self.expression(filter)).transpose()?,
+        })
+    }
+
+    fn delete(&mut self, mut delete: ast::Delete) -> Result<Delete> {
+        let ast::FromTable::WithFromKeyword(from) = &mut delete.from else {
+            return unsupported("DELETE without FROM");
+        };
+        let from = std::mem::take(from);
+        let filter = delete.selection.take();
+        check_rest(&delete, &EMPTY.delete, "DELETE")?;
+        Ok(Delete {
+            table: single_table(from)?.ok_or_else(|| Error::Syntax("no table".into()))?,
+            filter: filter.map(|filter| self.expression(filter)).transpose()?,
+        })
+    }
+
     fn query(&mut self, query: ast::Query) -> Result<Select> {
         let select = match query_body(query)? {
             ast::SetExpr::Select(select) => *select,
@@ -397,7 +444,7 @@ impl Converter {
         let items = items.into_iter().map(|item| self.select_item(item));
         Ok(Select {
             items: items.collect::<Result<_>>()?,
-            from: table_reference(from)?,
+            from: single_table(from)?,
             filter: filter.map(|filter| self.expression(filter)).transpose()?,
         })
     }
@@ -608,11 +655,16 @@ fn query_body(mut query: ast::Query) -> Result<ast::SetExpr> {
     Ok(body)
 }
 
-fn table_reference(mut from: Vec<ast::TableWithJoins>) -> Result<Option<TableReference>> {
-    let Some(table) = from.pop() else {
-        return Ok(None);
-    };
-    if !from.is_empty() || !table.joins.is_empty() {
+fn single_table(mut from: Vec<ast::TableWithJoins>) -> Result<Option<TableReference>> {
+    let table = from.pop();
+    if !from.is_empty() {
+        return unsupported("JOIN");
+    }
+    table.map(table_reference).transpose()
+}
+
+fn table_reference(table: ast::TableWithJoins) -> Result<TableReference> {
+    if !table.joins.is_empty() {
         return unsupported("JOIN");
     }
     let mut relation = table.relation;
@@ -627,10 +679,10 @@ fn table_reference(mut from: Vec<ast::TableWithJoins>) -> Result<Option<TableRef
     {
         return unsupported(alias);
     }
-    Ok(Some(TableReference {
+    Ok(TableReference {
         name: single_name(name)?,
         alias: alias.map(|alias| alias.name.value),
-    }))
+    })
 }
 
 fn create_index(mut create: ast::CreateIndex) -> Result<CreateIndex> {
@@ -792,7 +844,21 @@ mod tests {
             "DROP TABLE t",
             "EXPLAIN ANALYZE SELECT 1",
             "EXPLAIN INSERT INTO t VALUES (1)",
-            "UPDATE t SET a = 1",
+            "UPDATE t SET (a, b) = (1, 2)",
+            "UPDATE t SET t.a = 1",
+            "UPDATE t SET a = 1 FROM u",
+            "UPDATE t JOIN u ON t.a = u.a SET a = 1",
+            "UPDATE OR IGNORE t SET a = 1",
+            "UPDATE t SET a = 1 RETURNING a",
+            "UPDATE t SET a = 1 ORDER BY a",
+            "UPDATE t SET a = 1 LIMIT 1",
+            "DELETE FROM t RETURNING a",
+            "DELETE FROM t ORDER BY a",
+            "DELETE FROM t LIMIT 1",
+            "DELETE FROM t USING u",
+            "DELETE FROM t, u",
+            "DELETE FROM t JOIN u ON t.a = u.a",
+            "DELETE t FROM t",
             "BEGIN",
         ] {
             let error = error(sql);

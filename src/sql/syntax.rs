@@ -11,9 +11,11 @@ pub enum Statement {
     CreateTable(CreateTable),
     CreateIndex(CreateIndex),
     Insert(Insert),
+    Update(Update),
+    Delete(Delete),
     Select(Select),
-    /// Describe how the query would be run.
-    Explain(Select),
+    /// Describe how the rows for a statement would be found.
+    Explain(Box<Statement>),
 }
 
 #[derive(Debug, PartialEq)]
@@ -54,6 +56,20 @@ pub struct Insert {
     /// `None` means all columns, in the order of the table.
     pub columns: Option<Vec<String>>,
     pub rows: Vec<Vec<Expression>>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Update {
+    pub table: TableReference,
+    /// The new value for each column that changes.
+    pub assignments: Vec<(String, Expression)>,
+    pub filter: Option<Expression>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Delete {
+    pub table: TableReference,
+    pub filter: Option<Expression>,
 }
 
 #[derive(Debug, PartialEq)]
