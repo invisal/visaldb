@@ -1,4 +1,4 @@
-use super::{load, node::Node};
+use super::lookup;
 use crate::store::{PageStore, Result, Root};
 
 /// A read-only view of a branch at one version. Later commits do not affect it.
@@ -15,21 +15,9 @@ impl<'a, S: PageStore> Snapshot<'a, S> {
     }
 
     pub async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let Some(mut id) = self.root.page else {
-            return Ok(None);
-        };
-        let mut level = None;
-        loop {
-            match load(self.store, id, level).await? {
-                Node::Leaf(leaf) => {
-                    let found = leaf.search(key).ok();
-                    return Ok(found.map(|index| leaf.get(index).1.to_vec()));
-                }
-                Node::Internal(node) => {
-                    level = Some(node.level() - 1);
-                    id = node.get(node.search(key)).1.page;
-                }
-            }
+        match self.root.page {
+            Some(id) => lookup(self.store, id, None, key).await,
+            None => Ok(None),
         }
     }
 }

@@ -1,11 +1,14 @@
 use super::{
-    load,
+    load, lookup,
     node::{
         CAPACITY, Child, InternalBuilder, LeafBuilder, MAX_RECORD_SIZE, Node, Summary,
         internal_record_size, leaf_record_size,
     },
 };
 use crate::store::{Commit, Error, Page, PageId, PageStore, Result, Root};
+
+/// A node smaller than this is merged with a neighbor if both fit in one page.
+const MERGE_BELOW: usize = CAPACITY / 4;
 
 /// Collects changes to a branch in memory. Nothing is visible to anyone else
 /// until `commit`, and dropping the transaction discards the changes.
@@ -15,10 +18,13 @@ pub struct WriteTxn<'a, S> {
     base: Root,
     /// Root of the changed tree, or `None` while nothing has changed.
     changed: Option<MemNode>,
+    /// Something was deleted, so `commit` has to look for nodes to merge.
+    deleted: bool,
 }
 
 /// A node changed by this transaction. It may be larger than a page only
-/// during `insert`, which splits it before returning.
+/// during `insert`, which splits it before returning. It may be nearly or
+/// completely empty until `commit` merges it.
 enum MemNode {
     Leaf(Vec<(Vec<u8>, Vec<u8>)>),
     Internal {
@@ -48,7 +54,34 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
             branch: branch.to_owned(),
             base: store.root(branch).await?,
             changed: None,
+            deleted: false,
         })
+    }
+
+    /// Returns the value of `key`, including changes made by this transaction.
+    pub async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let Some(mut node) = self.changed.as_ref() else {
+            return match self.base.page {
+                Some(id) => lookup(self.store, id, None, key).await,
+                None => Ok(None),
+            };
+        };
+        loop {
+            match node {
+                MemNode::Leaf(records) => {
+                    let found = search(records, key).ok();
+                    return Ok(found.map(|index| records[index].1.clone()));
+                }
+                MemNode::Internal { level, children } => {
+                    match &children[child_index(children, key)].1 {
+                        Link::Changed(child) => node = child,
+                        Link::Stored(child) => {
+                            return lookup(self.store, child.page, Some(*level - 1), key).await;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Inserts `key`, or replaces its value if it already exists.
@@ -75,24 +108,48 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
         Ok(())
     }
 
+    /// Removes `key`. Returns false, changing nothing, if it does not exist.
+    pub async fn delete(&mut self, key: &[u8]) -> Result<bool> {
+        // Look first, because `load_path` marks the whole path as changed.
+        if self.get(key).await?.is_none() {
+            return Ok(false);
+        }
+        self.load_path(key).await?.remove(key);
+        self.deleted = true;
+        Ok(true)
+    }
+
     /// Writes the changes and moves the branch to them in one atomic step.
     ///
     /// Fails with [`Error::Conflict`] if someone else committed to the branch
     /// since `begin`. The whole transaction must then be run again.
     pub async fn commit(self) -> Result<Root> {
-        let Some(root) = self.changed else {
+        let Some(mut root) = self.changed else {
             return Ok(self.base);
         };
-        let first = self.store.allocate(root.count_changed()).await?;
-        let mut writer = PageWriter {
-            next_id: first.0,
-            pages: Vec::new(),
+        if self.deleted {
+            merge_small_nodes(self.store, &mut root).await?;
+        }
+
+        let mut pages = Vec::new();
+        let root = match shrink(root) {
+            None => None,
+            Some(Link::Stored(child)) => Some(child.page),
+            Some(Link::Changed(node)) => {
+                let first = self.store.allocate(node.count_changed()).await?;
+                let mut writer = PageWriter {
+                    next_id: first.0,
+                    pages,
+                };
+                let child = writer.write(&node);
+                pages = writer.pages;
+                Some(child.page)
+            }
         };
-        let root = writer.write(&root).page;
         let commit = Commit {
             base: self.base.version,
-            root: Some(root),
-            pages: writer.pages,
+            root,
+            pages,
         };
         self.store.commit(&self.branch, commit).await
     }
@@ -166,7 +223,7 @@ impl MemNode {
         match self {
             MemNode::Leaf(records) => {
                 let mut appended = false;
-                match records.binary_search_by(|(k, _)| k.as_slice().cmp(key)) {
+                match search(records, key) {
                     Ok(index) => records[index].1 = value.to_vec(),
                     Err(index) => {
                         appended = last && index == records.len();
@@ -204,6 +261,57 @@ impl MemNode {
         }
     }
 
+    /// Removes an existing key, whose path must be loaded.
+    fn remove(&mut self, key: &[u8]) {
+        match self {
+            MemNode::Leaf(records) => {
+                let index = search(records, key).expect("key exists");
+                records.remove(index);
+            }
+            MemNode::Internal { children, .. } => {
+                let index = child_index(children, key);
+                children[index].1.changed_mut().remove(key);
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            MemNode::Leaf(records) => records.is_empty(),
+            MemNode::Internal { children, .. } => children.is_empty(),
+        }
+    }
+
+    /// Space the records take in a page.
+    fn size(&self) -> usize {
+        match self {
+            MemNode::Leaf(records) => records.iter().map(|(k, v)| leaf_record_size(k, v)).sum(),
+            MemNode::Internal { children, .. } => {
+                children.iter().map(|(k, _)| internal_record_size(k)).sum()
+            }
+        }
+    }
+
+    /// Moves everything from `right`, the next node on the same level, to the
+    /// end of this one. `separator` is the key of `right` in their parent.
+    fn append(&mut self, separator: Vec<u8>, right: MemNode) {
+        match (self, right) {
+            (MemNode::Leaf(left), MemNode::Leaf(right)) => left.extend(right),
+            (
+                MemNode::Internal { children: left, .. },
+                MemNode::Internal {
+                    children: mut right,
+                    ..
+                },
+            ) => {
+                // This key is empty only in the first child of a node.
+                right[0].0 = separator;
+                left.extend(right);
+            }
+            _ => unreachable!("neighbors are on the same level"),
+        }
+    }
+
     fn count_changed(&self) -> u64 {
         match self {
             MemNode::Leaf(_) => 1,
@@ -216,6 +324,97 @@ impl MemNode {
             }
         }
     }
+}
+
+/// Removes empty nodes below `node`, and merges small changed ones with a
+/// neighbor where both fit in one page. `node` itself may end up small or empty.
+async fn merge_small_nodes<S: PageStore>(store: &S, node: &mut MemNode) -> Result<()> {
+    let MemNode::Internal { level, children } = node else {
+        return Ok(());
+    };
+    for (_, link) in children.iter_mut() {
+        if let Link::Changed(child) = link {
+            Box::pin(merge_small_nodes(store, child)).await?;
+        }
+    }
+
+    children.retain(|(_, link)| !matches!(link, Link::Changed(child) if child.is_empty()));
+    if let Some((key, _)) = children.first_mut() {
+        key.clear(); // The first child now also covers any removed before it.
+    }
+
+    let child_level = *level - 1;
+    let mut index = 0;
+    while index < children.len() {
+        let small =
+            matches!(&children[index].1, Link::Changed(child) if child.size() < MERGE_BELOW);
+        if small && index > 0 && try_merge(store, child_level, children, index - 1).await? {
+            index -= 1; // The merged node may still be small, so look again.
+        } else if !small
+            || index + 1 == children.len()
+            || !try_merge(store, child_level, children, index).await?
+        {
+            index += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Merges the children at `left` and `left + 1`, at least one of which is
+/// changed. Returns false, changing nothing, if they do not fit in one page.
+async fn try_merge<S: PageStore>(
+    store: &S,
+    level: u8,
+    children: &mut Vec<(Vec<u8>, Link)>,
+    left: usize,
+) -> Result<bool> {
+    let mut size = 0;
+    let mut loaded = None;
+    for (index, (_, link)) in children.iter().enumerate().skip(left).take(2) {
+        size += match link {
+            Link::Changed(node) => node.size(),
+            Link::Stored(child) => {
+                let node = MemNode::from(load(store, child.page, Some(level)).await?);
+                let size = node.size();
+                loaded = Some((index, node));
+                size
+            }
+        };
+    }
+    if level > 0 {
+        // The separator moves down into the merged node.
+        size += children[left + 1].0.len();
+    }
+    if size > CAPACITY {
+        return Ok(false);
+    }
+
+    if let Some((index, node)) = loaded {
+        children[index].1 = Link::Changed(node);
+    }
+    let (separator, right) = children.remove(left + 1);
+    let Link::Changed(right) = right else {
+        unreachable!("both nodes are loaded");
+    };
+    children[left].1.changed_mut().append(separator, right);
+    Ok(true)
+}
+
+/// Removes levels at the top that have only one child. Returns `None` if the
+/// tree is empty.
+fn shrink(mut root: MemNode) -> Option<Link> {
+    if root.is_empty() {
+        return None;
+    }
+    while let MemNode::Internal { children, .. } = &mut root
+        && children.len() == 1
+    {
+        match children.remove(0).1 {
+            Link::Changed(child) => root = child,
+            stored => return Some(stored),
+        }
+    }
+    Some(Link::Changed(root))
 }
 
 /// Turns changed nodes into pages, children before parents.
@@ -261,6 +460,12 @@ impl PageWriter {
         self.pages.push((id, page));
         Child { page: id, summary }
     }
+}
+
+/// Returns `Ok` with the index of `key`, or `Err` with the index where it would
+/// be inserted.
+fn search(records: &[(Vec<u8>, Vec<u8>)], key: &[u8]) -> std::result::Result<usize, usize> {
+    records.binary_search_by(|(k, _)| k.as_slice().cmp(key))
 }
 
 /// Returns the index of the only child that can contain `key`.
@@ -372,6 +577,7 @@ mod tests {
         };
         match run(load(store, id, level)).unwrap() {
             Node::Leaf(leaf) => {
+                assert!(leaf.len() > 0, "empty leaves must not be stored");
                 for i in 0..leaf.len() {
                     let (key, value) = leaf.get(i);
                     assert!(key >= low && high.is_none_or(|high| key < high));
@@ -405,31 +611,106 @@ mod tests {
     }
 
     #[test]
-    fn random_puts_match_btreemap() {
+    fn random_writes_match_btreemap() {
         // Small records give wide nodes, and large ones give deep trees.
         for (seed, max_key, max_value) in [(1, 8, 8), (2, 12, 200), (3, 500, 524), (4, 1024, 0)] {
             let store = MemoryStore::new();
             let mut random = Random(seed);
             let mut model = Model::new();
             let mut versions = vec![];
-            for _ in 0..30 {
+            for round in 0..40 {
+                // Mostly puts at first, then mostly deletes.
+                let delete_percent = if round < 20 { 20 } else { 80 };
                 let mut txn = begin(&store);
                 for _ in 0..random.below(200) {
-                    let (key, value) = (random.bytes(max_key), random.bytes(max_value));
-                    run(txn.put(&key, &value)).unwrap();
-                    model.insert(key, value);
+                    if random.below(100) < delete_percent && !model.is_empty() {
+                        let index = random.below(model.len());
+                        let key = model.keys().nth(index).unwrap().clone();
+                        assert!(run(txn.delete(&key)).unwrap());
+                        assert_eq!(run(txn.get(&key)).unwrap(), None);
+                        model.remove(&key);
+                    } else {
+                        let (key, value) = (random.bytes(max_key), random.bytes(max_value));
+                        run(txn.put(&key, &value)).unwrap();
+                        assert_eq!(run(txn.get(&key)).unwrap().as_ref(), Some(&value));
+                        model.insert(key, value);
+                    }
+                    let key = random.bytes(max_key);
+                    assert_eq!(run(txn.get(&key)).unwrap().as_ref(), model.get(&key));
                 }
                 versions.push((run(txn.commit()).unwrap(), model.clone()));
             }
             // Check at the end, so this also proves old versions never change.
+            let mut height = 0;
             for (root, model) in &versions {
-                assert_eq!(check(&store, *root).records, *model);
+                let tree = check(&store, *root);
+                assert_eq!(tree.records, *model);
+                height = height.max(tree.height);
             }
+            assert!(height >= 2);
             for (key, value) in &model {
                 assert_eq!(get(&store, key).as_ref(), Some(value));
             }
-            assert!(check(&store, versions.last().unwrap().0).height >= 2);
+
+            let mut txn = begin(&store);
+            for key in model.keys() {
+                assert!(run(txn.delete(key)).unwrap());
+            }
+            assert_eq!(run(txn.commit()).unwrap().page, None);
         }
+    }
+
+    #[test]
+    fn scattered_deletes_free_space() {
+        let store = MemoryStore::new();
+        let mut txn = begin(&store);
+        for i in 0..50_000u64 {
+            run(txn.put(&i.to_be_bytes(), &[7; 100])).unwrap();
+        }
+        run(txn.commit()).unwrap();
+
+        // Keep every tenth record, spread over all leaves.
+        let mut txn = begin(&store);
+        for i in (0..50_000u64).filter(|i| i % 10 != 0) {
+            assert!(run(txn.delete(&i.to_be_bytes())).unwrap());
+        }
+        let tree = check(&store, run(txn.commit()).unwrap());
+        assert_eq!(tree.records.len(), 5_000);
+        // Full leaves would need 143. Without merging there would be 1429.
+        assert!(tree.leaves < 200, "{} leaves", tree.leaves);
+        assert_eq!(tree.height, 3);
+
+        // Keep only the first ten, which fit in one leaf.
+        let mut txn = begin(&store);
+        for i in (100..50_000u64).step_by(10) {
+            assert!(run(txn.delete(&i.to_be_bytes())).unwrap());
+        }
+        let tree = check(&store, run(txn.commit()).unwrap());
+        assert_eq!((tree.records.len(), tree.height), (10, 1));
+    }
+
+    #[test]
+    fn deleting_a_missing_key_changes_nothing() {
+        let store = MemoryStore::new();
+        let mut txn = begin(&store);
+        run(txn.put(b"a", b"1")).unwrap();
+        let root = run(txn.commit()).unwrap();
+
+        let mut txn = begin(&store);
+        assert!(!run(txn.delete(b"b")).unwrap());
+        assert_eq!(run(txn.commit()).unwrap(), root);
+    }
+
+    /// Multi-threaded async runtimes can only run futures that are `Send`.
+    #[test]
+    fn futures_are_send() {
+        fn assert_send(_: impl Send) {}
+        let store = MemoryStore::new();
+        let mut txn = begin(&store);
+        assert_send(txn.get(b"a"));
+        assert_send(txn.put(b"a", b"1"));
+        assert_send(txn.delete(b"a"));
+        assert_send(txn.commit());
     }
 
     #[test]
@@ -460,6 +741,11 @@ mod tests {
         run(txn.put(&123u64.to_be_bytes(), &[8; 100])).unwrap();
         run(txn.commit()).unwrap();
         assert_eq!(run(store.allocate(0)).unwrap().0 - before, 3);
+
+        let mut txn = begin(&store);
+        run(txn.delete(&123u64.to_be_bytes())).unwrap();
+        run(txn.commit()).unwrap();
+        assert_eq!(run(store.allocate(0)).unwrap().0 - before, 6);
     }
 
     #[test]

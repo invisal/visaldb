@@ -23,3 +23,24 @@ async fn load<S: PageStore>(store: &S, id: PageId, level: Option<u8>) -> Result<
     }
     Ok(node)
 }
+
+/// Finds `key` in the stored subtree under `id`. `level` is as for `load`.
+async fn lookup<S: PageStore>(
+    store: &S,
+    mut id: PageId,
+    mut level: Option<u8>,
+    key: &[u8],
+) -> Result<Option<Vec<u8>>> {
+    loop {
+        match load(store, id, level).await? {
+            Node::Leaf(leaf) => {
+                let found = leaf.search(key).ok();
+                return Ok(found.map(|index| leaf.get(index).1.to_vec()));
+            }
+            Node::Internal(node) => {
+                level = Some(node.level() - 1);
+                id = node.get(node.search(key)).1.page;
+            }
+        }
+    }
+}
