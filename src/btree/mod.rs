@@ -1,9 +1,11 @@
 //! A copy-on-write B-tree of byte keys and values, stored in a `PageStore`.
 
+mod cursor;
 mod node;
 mod snapshot;
 mod write;
 
+pub use cursor::{Cursor, Entry};
 pub use node::MAX_RECORD_SIZE;
 pub use snapshot::Snapshot;
 pub use write::WriteTxn;

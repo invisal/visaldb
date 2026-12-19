@@ -11,3 +11,21 @@ pub fn run<F: Future>(future: F) -> F::Output {
         Poll::Pending => panic!("MemoryStore should never wait"),
     }
 }
+
+/// A small random number generator (xorshift), so failures can be repeated.
+pub struct Random(pub u64);
+
+impl Random {
+    pub fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % limit as u64) as usize
+    }
+
+    /// Few distinct bytes, so that keys often share prefixes.
+    pub fn bytes(&mut self, max_len: usize) -> Vec<u8> {
+        let len = self.below(max_len + 1);
+        (0..len).map(|_| b"\x00ab\xff"[self.below(4)]).collect()
+    }
+}

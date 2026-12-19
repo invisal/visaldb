@@ -1,4 +1,6 @@
-use super::lookup;
+use std::ops::RangeBounds;
+
+use super::{Cursor, lookup};
 use crate::store::{PageStore, Result, Root};
 
 /// A read-only view of a branch at one version. Later commits do not affect it.
@@ -19,6 +21,13 @@ impl<'a, S: PageStore> Snapshot<'a, S> {
             Some(id) => lookup(self.store, id, None, key).await,
             None => Ok(None),
         }
+    }
+
+    /// Starts reading the records whose keys are in `range`, in key order. Use
+    /// `..` for all of them.
+    pub async fn scan(&self, range: impl RangeBounds<Vec<u8>>) -> Result<Cursor<'a, S>> {
+        let (start, end) = (range.start_bound().cloned(), range.end_bound().cloned());
+        Cursor::open(self.store, self.root.page, start, end).await
     }
 }
 

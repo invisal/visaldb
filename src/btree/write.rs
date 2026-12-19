@@ -512,28 +512,10 @@ mod tests {
     use crate::{
         btree::Snapshot,
         store::{MAIN_BRANCH, MemoryStore, Version},
-        test_util::run,
+        test_util::{Random, run},
     };
 
     type Model = BTreeMap<Vec<u8>, Vec<u8>>;
-
-    /// A small random number generator (xorshift), so failures can be repeated.
-    struct Random(u64);
-
-    impl Random {
-        fn below(&mut self, limit: usize) -> usize {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            (self.0 % limit as u64) as usize
-        }
-
-        /// Few distinct bytes, so that keys often share prefixes.
-        fn bytes(&mut self, max_len: usize) -> Vec<u8> {
-            let len = self.below(max_len + 1);
-            (0..len).map(|_| b"\x00ab\xff"[self.below(4)]).collect()
-        }
-    }
 
     fn begin(store: &MemoryStore) -> WriteTxn<'_, MemoryStore> {
         run(WriteTxn::begin(store, MAIN_BRANCH)).unwrap()
