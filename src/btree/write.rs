@@ -6,7 +6,7 @@ use super::{
         CAPACITY, Child, InternalRef, MAX_KEY_SIZE, NodeBuf, OFFSET_SIZE, Overflow, Summary,
         ValueRef, internal_record, leaf_record, needs_overflow, overflow_pages,
     },
-    track::Tracker,
+    track::{Keys, Tracked, Tracker},
 };
 use crate::store::{Commit, Error, Page, PageId, PageStore, PinnedRoot, Result, Root};
 
@@ -87,16 +87,20 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
     /// Starts from the latest version of `branch`.
     pub async fn begin(store: &'a S, branch: &str) -> Result<Self> {
         let base = store.root(branch).await?;
-        Ok(Self {
+        Ok(Self::begin_at(store, branch.to_owned(), base))
+    }
+
+    fn begin_at(store: &'a S, branch: String, base: PinnedRoot) -> Self {
+        Self {
             store,
-            branch: branch.to_owned(),
+            branch,
             root: base.page,
             base,
             changes: Changes::default(),
             path: Vec::new(),
             deleted: false,
             tracker: None,
-        })
+        }
     }
 
     /// Like `begin`, but the transaction remembers what it reads and writes, and
@@ -108,6 +112,43 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
     ) -> Result<Self> {
         let mut txn = Self::begin(store, branch).await?;
         txn.tracker = Some(Tracker::new(deadline));
+        Ok(txn)
+    }
+
+    /// The version this transaction started from.
+    pub(crate) fn base(&self) -> Root {
+        *self.base
+    }
+
+    pub(crate) fn is_changed(&self) -> bool {
+        self.root != self.base.page
+    }
+
+    /// Ends the tracking, and returns what was read and written, or `None` for a
+    /// transaction that is not tracked.
+    pub(crate) fn finish_tracking(&mut self) -> Result<Option<Tracked>> {
+        self.check_time()?;
+        Ok(self.tracker.take().map(Tracker::finish))
+    }
+
+    /// Makes the same changes again in a later version of the branch. `writes` are
+    /// the keys that this transaction changed.
+    pub(crate) async fn rebase(self, latest: PinnedRoot, writes: &Keys) -> Result<Self> {
+        let mut txn = Self::begin_at(self.store, self.branch.clone(), latest);
+        let mut keys: Vec<_> = writes.iter().collect();
+        keys.sort_unstable();
+        keys.dedup();
+        for key in keys {
+            match self.find(key).await? {
+                Some(found) => {
+                    let value = load_value(self.store, found.value()).await?;
+                    txn.put(key, &value).await?;
+                }
+                None => {
+                    txn.delete(key).await?;
+                }
+            }
+        }
         Ok(txn)
     }
 
@@ -215,7 +256,7 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
     /// was deleted, this fails with [`Error::BranchNotFound`].
     pub async fn commit(mut self) -> Result<Root> {
         self.check_time()?;
-        if self.root == self.base.page {
+        if !self.is_changed() {
             return Ok(*self.base);
         }
         if self.deleted {

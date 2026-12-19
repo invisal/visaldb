@@ -1,5 +1,6 @@
 //! Measures small commits from several threads at once, where each commit
-//! inserts one row. Run it with `cargo run --release --bin threads`.
+//! inserts one row. In the second part, each transaction also stays open for a
+//! moment, as if the application did something else in between. Run it with `cargo run --release --bin threads`.
 
 use std::{
     path::{Path, PathBuf},
@@ -16,15 +17,13 @@ use std::{
 use rusqlite::{Connection, TransactionBehavior, params};
 use visaldb::{
     Database, Error,
-    btree::{WriteTxn, collect_garbage},
+    btree::collect_garbage,
     relational::{Column, Table, Type, Value, create_index, create_table, rows},
     store::{Cache, FileStore, MAIN_BRANCH},
 };
 
 /// Rows in the table before anything is measured.
 const ROWS: i64 = 100_000;
-/// Measured commits, divided among the threads.
-const COMMITS: i64 = 4_000;
 const CACHE_BYTES: usize = 64 << 20;
 
 fn main() {
@@ -32,20 +31,46 @@ fn main() {
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).unwrap();
 
-    println!("{COMMITS} commits of one row, commits per second\n");
-    println!(
-        "{:<9}{:>12}{:>16}{:>12}{:>12}{:>12}",
-        "threads", "ours", "ours, no queue", "(retries)", "SQLite", "SQLite WAL"
-    );
-    for threads in [1, 2, 4, 8] {
-        let file = |name: &str| directory.join(format!("{name}-{threads}.db"));
-        let (queue, _) = ours(file("queue"), threads, true);
-        let (no_queue, retries) = ours(file("no-queue"), threads, false);
-        let delete = sqlite(&file("sqlite"), threads, "DELETE");
-        let wal = sqlite(&file("wal"), threads, "WAL");
-        println!("{threads:<9}{queue:>12.0}{no_queue:>16.0}{retries:>12}{delete:>12.0}{wal:>12.0}");
+    for (commits, pause) in [(4_000, 0), (1_000, 1)] {
+        println!("\n{commits} commits of one row, open for {pause} ms, commits per second\n");
+        println!(
+            "{:<9}{:>12}{:>12}{:>12}{:>12}{:>12}",
+            "threads", "write", "(retries)", "exclusive", "SQLite", "SQLite WAL"
+        );
+        let pause = Duration::from_millis(pause);
+        for threads in [1, 2, 4, 8] {
+            let file = |name: &str| directory.join(format!("{name}-{threads}-{commits}.db"));
+            let work = Work {
+                threads,
+                commits,
+                pause,
+            };
+            let (shared, retries) = ours(file("shared"), &work, false);
+            let (exclusive, _) = ours(file("exclusive"), &work, true);
+            let delete = sqlite(&file("sqlite"), &work, "DELETE");
+            let wal = sqlite(&file("wal"), &work, "WAL");
+            println!(
+                "{threads:<9}{shared:>12.0}{retries:>12}{exclusive:>12.0}{delete:>12.0}{wal:>12.0}"
+            );
+        }
     }
     std::fs::remove_dir_all(&directory).unwrap();
+}
+
+struct Work {
+    threads: usize,
+    /// Divided among the threads.
+    commits: i64,
+    /// Time between the insert and the commit.
+    pause: Duration,
+}
+
+impl Work {
+    fn pause(&self) {
+        if !self.pause.is_zero() {
+            thread::sleep(self.pause);
+        }
+    }
 }
 
 fn name(id: i64) -> String {
@@ -58,18 +83,18 @@ fn email(id: i64) -> String {
 
 /// Runs `work` in every thread with the IDs to insert, and returns the commits
 /// per second.
-fn measure(threads: usize, work: impl Fn(&mut dyn Iterator<Item = i64>) + Sync) -> f64 {
+fn measure(work: &Work, run: impl Fn(&mut dyn Iterator<Item = i64>) + Sync) -> f64 {
     let start = Instant::now();
     thread::scope(|scope| {
-        for first in 0..threads {
-            let work = &work;
+        for first in 0..work.threads {
+            let run = &run;
             scope.spawn(move || {
-                let ids = ROWS..ROWS + COMMITS;
-                work(&mut ids.skip(first).step_by(threads));
+                let ids = ROWS..ROWS + work.commits;
+                run(&mut ids.skip(first).step_by(work.threads));
             });
         }
     });
-    COMMITS as f64 / start.elapsed().as_secs_f64()
+    work.commits as f64 / start.elapsed().as_secs_f64()
 }
 
 struct Unpark(Thread);
@@ -91,15 +116,15 @@ fn block_on<T>(future: impl Future<Output = T>) -> T {
     }
 }
 
-fn ours(path: PathBuf, threads: usize, queue: bool) -> (f64, usize) {
+fn ours(path: PathBuf, work: &Work, exclusive: bool) -> (f64, usize) {
     let store = Cache::new(FileStore::open(&path).unwrap(), CACHE_BYTES);
     let database = Database::new(store);
     let table = block_on(create(&database)).unwrap();
     let gc_above = Mutex::new(0);
     let retries = AtomicUsize::new(0);
-    let rate = measure(threads, |ids| {
+    let rate = measure(work, |ids| {
         for id in ids {
-            while let Err(error) = block_on(insert(&database, &table, id, queue)) {
+            while let Err(error) = block_on(insert(&database, &table, id, work, exclusive)) {
                 assert!(matches!(error, Error::Conflict { .. }), "{error:?}");
                 retries.fetch_add(1, Ordering::Relaxed);
             }
@@ -123,7 +148,7 @@ fn ours(path: PathBuf, threads: usize, queue: bool) -> (f64, usize) {
         }
         Ok::<_, Error>(count)
     });
-    assert_eq!(count.unwrap(), ROWS + COMMITS);
+    assert_eq!(count.unwrap(), ROWS + work.commits);
     (rate, retries.into_inner())
 }
 
@@ -156,17 +181,17 @@ async fn insert(
     database: &Database<Store>,
     table: &Table,
     id: i64,
-    queue: bool,
+    work: &Work,
+    exclusive: bool,
 ) -> visaldb::Result<()> {
-    if queue {
-        let mut txn = database.write(MAIN_BRANCH).await?;
-        rows::insert(&mut txn, table, row(id)).await?;
-        txn.commit().await?;
+    let mut txn = if exclusive {
+        database.write_exclusive(MAIN_BRANCH).await?
     } else {
-        let mut txn = WriteTxn::begin(database.store(), MAIN_BRANCH).await?;
-        rows::insert(&mut txn, table, row(id)).await?;
-        txn.commit().await?;
-    }
+        database.write(MAIN_BRANCH).await?
+    };
+    rows::insert(&mut txn, table, row(id)).await?;
+    work.pause();
+    txn.commit().await?;
     Ok(())
 }
 
@@ -179,7 +204,7 @@ fn row(id: i64) -> Vec<Value> {
     ]
 }
 
-fn sqlite(path: &Path, threads: usize, journal: &str) -> f64 {
+fn sqlite(path: &Path, work: &Work, journal: &str) -> f64 {
     let open = || {
         let connection = Connection::open(path).unwrap();
         connection.busy_timeout(Duration::from_secs(60)).unwrap();
@@ -191,8 +216,8 @@ fn sqlite(path: &Path, threads: usize, journal: &str) -> f64 {
         connection.execute_batch(&sql).unwrap();
         connection
     };
-    let insert = |connection: &mut Connection, ids: &mut dyn Iterator<Item = i64>| {
-        // Takes the write lock at the start, like our queue.
+    let insert = |connection: &mut Connection, ids: &mut dyn Iterator<Item = i64>, pause: bool| {
+        // Takes the write lock at the start, like `write_exclusive`.
         let behavior = TransactionBehavior::Immediate;
         let txn = connection.transaction_with_behavior(behavior).unwrap();
         {
@@ -203,6 +228,9 @@ fn sqlite(path: &Path, threads: usize, journal: &str) -> f64 {
                 statement.execute(row).unwrap();
             }
         }
+        if pause {
+            work.pause();
+        }
         txn.commit().unwrap();
     };
     let mut connection = open();
@@ -212,15 +240,15 @@ fn sqlite(path: &Path, threads: usize, journal: &str) -> f64 {
                );
                CREATE UNIQUE INDEX by_email ON users (email);";
     connection.execute_batch(sql).unwrap();
-    insert(&mut connection, &mut (0..ROWS));
-    let rate = measure(threads, |ids| {
+    insert(&mut connection, &mut (0..ROWS), false);
+    let rate = measure(work, |ids| {
         let mut connection = open();
         for id in ids {
-            insert(&mut connection, &mut std::iter::once(id));
+            insert(&mut connection, &mut std::iter::once(id), true);
         }
     });
     let sql = "SELECT count(*) FROM users";
     let count: i64 = connection.query_row(sql, [], |row| row.get(0)).unwrap();
-    assert_eq!(count, ROWS + COMMITS);
+    assert_eq!(count, ROWS + work.commits);
     rate
 }

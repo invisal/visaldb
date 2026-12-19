@@ -1,14 +1,11 @@
 use std::{
-    collections::{HashMap, VecDeque},
-    future::poll_fn,
     ops::{Deref, DerefMut},
-    sync::{Mutex, MutexGuard, PoisonError},
-    task::{Poll, Waker},
     time::{Duration, Instant},
 };
 
 use crate::{
-    Result,
+    Error, Result,
+    branches::{Branches, Registration, Turn},
     btree::{Snapshot, WriteTxn},
     store::{PageStore, Root},
 };
@@ -16,13 +13,18 @@ use crate::{
 /// How long a write transaction can be open, unless set otherwise.
 const WRITE_TIME_LIMIT: Duration = Duration::from_secs(60);
 
-/// Gives out transactions, so that writers take turns instead of failing.
+/// Gives out transactions, and makes those that run at the same time work
+/// together.
 ///
-/// Each branch has one writer at a time, and the others wait in the order they
-/// came. Readers never wait, and writers never wait for them.
+/// Transactions are serializable: the result is always the same as if they had
+/// run one after another, in the order they committed. Readers never wait, and
+/// nobody waits for them.
+///
+/// This only works if all changes to the store are made through one `Database`.
+/// Others are safe, but transactions that are open meanwhile get a conflict.
 pub struct Database<S> {
     store: S,
-    queues: Queues,
+    branches: Branches,
     write_time_limit: Duration,
 }
 
@@ -30,7 +32,7 @@ impl<S: PageStore> Database<S> {
     pub fn new(store: S) -> Self {
         Self {
             store,
-            queues: Queues::default(),
+            branches: Branches::default(),
             write_time_limit: WRITE_TIME_LIMIT,
         }
     }
@@ -51,45 +53,111 @@ impl<S: PageStore> Database<S> {
         Snapshot::open(&self.store, branch).await
     }
 
-    /// Waits until no one else writes to `branch`, then starts a transaction from
-    /// its latest version. Dropping the future gives up the place in the queue.
+    /// Starts a transaction from the latest version of `branch`. Any number of
+    /// them can be open at the same time.
     ///
-    /// Once the transaction has been open for longer than the time limit, using or
-    /// committing it fails with [`Error::TransactionExpired`](crate::Error).
+    /// It remembers what it reads. If someone else changes any of that before it
+    /// commits, committing fails with [`Error::Conflict`], and the whole
+    /// transaction must be run again. This is also how it notices changes to a
+    /// table, so it must look up the definition of each table it uses itself.
     ///
-    /// A task that already has a transaction on this branch must not ask for
-    /// another one, because it would wait for itself.
+    /// Once it has been open for longer than the time limit, everything fails
+    /// with [`Error::TransactionExpired`].
     pub async fn write(&self, branch: &str) -> Result<Writer<'_, S>> {
-        let turn = self.queues.join(branch);
-        turn.wait().await;
         let deadline = Instant::now() + self.write_time_limit;
+        // First this, so that no commit is missed in between.
+        let registration = self.branches.open(branch, deadline);
         let txn = WriteTxn::begin_tracked(&self.store, branch, deadline).await?;
-        Ok(Writer { txn, _turn: turn })
+        Ok(Writer {
+            store: &self.store,
+            branches: &self.branches,
+            branch: branch.to_owned(),
+            txn,
+            access: Access::Shared(registration),
+        })
     }
 
-    /// Like `write`, but without a time limit. Use this for work that takes long
-    /// or changes a lot, such as loading data or creating an index.
+    /// Waits for its turn, then starts a transaction that never conflicts and has
+    /// no time limit. Until it ends, nobody else can commit to the branch, and
+    /// those who began before it get a conflict if it changed anything.
+    ///
+    /// Use this for work that takes long or changes a lot, such as loading data or
+    /// creating an index. Dropping the future gives up the place in the queue.
+    ///
+    /// Committing another transaction on this branch before this one ends would
+    /// wait forever if the same task does both.
     pub async fn write_exclusive(&self, branch: &str) -> Result<Writer<'_, S>> {
-        let turn = self.queues.join(branch);
+        let turn = self.branches.join(branch);
         turn.wait().await;
         let txn = WriteTxn::begin(&self.store, branch).await?;
-        Ok(Writer { txn, _turn: turn })
+        Ok(Writer {
+            store: &self.store,
+            branches: &self.branches,
+            branch: branch.to_owned(),
+            txn,
+            access: Access::Exclusive(turn),
+        })
     }
 }
 
-/// The only write transaction on a branch. Committing or dropping it lets the
-/// next one start.
+/// A write transaction. Dropping it discards the changes.
 pub struct Writer<'a, S> {
+    store: &'a S,
+    branches: &'a Branches,
+    branch: String,
     txn: WriteTxn<'a, S>,
-    _turn: Turn<'a>,
+    access: Access<'a>,
+}
+
+enum Access<'a> {
+    /// Keeps the commits in memory that this one may conflict with.
+    Shared(#[expect(dead_code, reason = "only dropped")] Registration<'a>),
+    Exclusive(Turn<'a>),
 }
 
 impl<S: PageStore> Writer<'_, S> {
-    /// See [`WriteTxn::commit`]. This cannot conflict with other writers of the
-    /// same `Database`.
-    pub async fn commit(self) -> Result<Root> {
-        // `_turn` is dropped only after this, when the commit is visible.
-        self.txn.commit().await
+    /// Saves the changes in one atomic step.
+    ///
+    /// A transaction that changed nothing never fails with a conflict, because
+    /// everything it read is from one version.
+    pub async fn commit(mut self) -> Result<Root> {
+        let tracked = self.txn.finish_tracking()?;
+        if !self.txn.is_changed() {
+            return Ok(self.txn.base());
+        }
+        let own_turn;
+        let turn = match &self.access {
+            Access::Exclusive(turn) => turn,
+            Access::Shared(_) => {
+                own_turn = self.branches.join(&self.branch);
+                own_turn.wait().await;
+                &own_turn
+            }
+        };
+
+        let base = self.txn.base();
+        let latest = self.store.root(&self.branch).await?;
+        let mut txn = self.txn;
+        if *latest != base {
+            let conflict = Error::Conflict {
+                expected: base.version,
+                actual: latest.version,
+            };
+            let (Some(tracked), Some(changes)) = (&tracked, turn.changes(base, *latest)) else {
+                return Err(conflict);
+            };
+            let Some(writes) = &tracked.writes else {
+                return Err(conflict);
+            };
+            if changes.iter().any(|keys| tracked.has_read_any(keys)) {
+                return Err(conflict);
+            }
+            txn = txn.rebase(latest, writes).await?;
+        }
+        let before = txn.base();
+        let after = txn.commit().await?;
+        turn.committed(before, after, tracked.and_then(|tracked| tracked.writes));
+        Ok(after)
     }
 }
 
@@ -107,103 +175,21 @@ impl<S> DerefMut for Writer<'_, S> {
     }
 }
 
-/// The writers of each branch. The first one in a queue is active, and the
-/// others wait. A branch without writers has no queue.
-#[derive(Default)]
-struct Queues(Mutex<State>);
-
-#[derive(Default)]
-struct State {
-    next_id: u64,
-    queues: HashMap<String, VecDeque<Place>>,
-}
-
-struct Place {
-    id: u64,
-    /// Set once the writer waits.
-    waker: Option<Waker>,
-}
-
-/// A place in a queue. Dropping it leaves the queue.
-struct Turn<'a> {
-    queues: &'a Queues,
-    branch: String,
-    id: u64,
-}
-
-impl Queues {
-    fn join(&self, branch: &str) -> Turn<'_> {
-        let mut state = self.lock();
-        let id = state.next_id;
-        state.next_id += 1;
-        let queue = state.queues.entry(branch.to_owned()).or_default();
-        queue.push_back(Place { id, waker: None });
-        Turn {
-            queues: self,
-            branch: branch.to_owned(),
-            id,
-        }
-    }
-
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl Turn<'_> {
-    async fn wait(&self) {
-        poll_fn(|context| {
-            let mut state = self.queues.lock();
-            let queue = state.queues.get_mut(&self.branch);
-            let queue = queue.expect("this place is in the queue");
-            if queue[0].id == self.id {
-                return Poll::Ready(());
-            }
-            let place = queue.iter_mut().find(|place| place.id == self.id);
-            let place = place.expect("this place is in the queue");
-            place.waker = Some(context.waker().clone());
-            Poll::Pending
-        })
-        .await;
-    }
-}
-
-impl Drop for Turn<'_> {
-    fn drop(&mut self) {
-        let mut state = self.queues.lock();
-        let Some(queue) = state.queues.get_mut(&self.branch) else {
-            return;
-        };
-        let was_active = queue[0].id == self.id;
-        queue.retain(|place| place.id != self.id);
-        let next = queue.front_mut().and_then(|place| place.waker.take());
-        if queue.is_empty() {
-            state.queues.remove(&self.branch);
-        }
-        // Waking can run other code, which may need the lock.
-        drop(state);
-        if let Some(waker) = next
-            && was_active
-        {
-            waker.wake();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::BTreeMap,
         pin::{Pin, pin},
         sync::Arc,
-        task::{Context, Wake},
+        task::{Context, Poll, Wake, Waker},
         thread::{self, Thread},
     };
 
     use super::*;
     use crate::{
-        Error,
+        btree::collect_garbage,
         store::{MAIN_BRANCH, MemoryStore},
-        test_util::run,
+        test_util::{Random, read_all, run},
     };
 
     struct Unpark(Thread);
@@ -235,6 +221,14 @@ mod tests {
         Database::new(MemoryStore::new())
     }
 
+    async fn increment(database: &Database<MemoryStore>) -> Result<Root> {
+        let mut txn = database.write(MAIN_BRANCH).await?;
+        let old = txn.get(b"n").await?;
+        let old = old.map_or(0, |n| u16::from_be_bytes([n[0], n[1]]));
+        txn.put(b"n", &(old + 1).to_be_bytes()).await?;
+        txn.commit().await
+    }
+
     #[test]
     fn threads_lose_no_updates() {
         let database = database();
@@ -242,34 +236,26 @@ mod tests {
             for _ in 0..8 {
                 scope.spawn(|| {
                     for _ in 0..200 {
-                        block_on(async {
-                            let mut txn = database.write(MAIN_BRANCH).await?;
-                            let old = txn
-                                .get(b"n")
-                                .await?
-                                .map_or(0, |n| n[0] as u32 * 256 + n[1] as u32);
-                            let new = old + 1;
-                            txn.put(b"n", &[(new / 256) as u8, new as u8]).await?;
-                            txn.commit().await
-                        })
-                        .unwrap();
+                        while let Err(error) = block_on(increment(&database)) {
+                            assert!(matches!(error, Error::Conflict { .. }));
+                        }
                     }
                 });
             }
         });
         let snapshot = run(database.read(MAIN_BRANCH)).unwrap();
-        let expected = [(1_600 / 256) as u8, (1_600 % 256) as u8];
+        let expected = 1_600u16.to_be_bytes();
         assert_eq!(run(snapshot.get(b"n")).unwrap().unwrap(), expected);
-        assert!(database.queues.lock().queues.is_empty());
+        assert!(database.branches.is_empty());
     }
 
     #[test]
     fn writers_take_turns_in_order() {
         let database = database();
-        let first = run(database.write(MAIN_BRANCH)).unwrap();
-        let mut second = Box::pin(database.write(MAIN_BRANCH));
-        let mut third = Box::pin(database.write(MAIN_BRANCH));
-        let mut fourth = Box::pin(database.write(MAIN_BRANCH));
+        let first = run(database.write_exclusive(MAIN_BRANCH)).unwrap();
+        let mut second = Box::pin(database.write_exclusive(MAIN_BRANCH));
+        let mut third = Box::pin(database.write_exclusive(MAIN_BRANCH));
+        let mut fourth = Box::pin(database.write_exclusive(MAIN_BRANCH));
         assert!(poll(&mut second).is_pending());
         assert!(poll(&mut third).is_pending());
         assert!(poll(&mut fourth).is_pending());
@@ -290,12 +276,12 @@ mod tests {
     #[test]
     fn a_writer_that_gives_up_when_it_is_next_wakes_another() {
         let database = database();
-        let first = run(database.write(MAIN_BRANCH)).unwrap();
-        let mut second = Box::pin(database.write(MAIN_BRANCH));
+        let first = run(database.write_exclusive(MAIN_BRANCH)).unwrap();
+        let mut second = Box::pin(database.write_exclusive(MAIN_BRANCH));
         assert!(poll(&mut second).is_pending());
         thread::scope(|scope| {
-            let third = scope.spawn(|| block_on(database.write(MAIN_BRANCH)).map(|_| ()));
-            while database.queues.lock().queues[MAIN_BRANCH].len() < 3 {
+            let third = scope.spawn(|| block_on(database.write_exclusive(MAIN_BRANCH)).map(|_| ()));
+            while database.branches.queue_len(MAIN_BRANCH) < 3 {
                 thread::yield_now();
             }
             // Now it is the turn of the second one, which never looks.
@@ -309,11 +295,11 @@ mod tests {
     fn readers_and_other_branches_do_not_wait() {
         let database = database();
         run(database.store().create_branch("dev", MAIN_BRANCH)).unwrap();
-        let mut main = run(database.write(MAIN_BRANCH)).unwrap();
+        let mut main = run(database.write_exclusive(MAIN_BRANCH)).unwrap();
         run(main.put(b"a", b"1")).unwrap();
         // `run` panics if a future has to wait.
         let snapshot = run(database.read(MAIN_BRANCH)).unwrap();
-        let dev = run(database.write("dev")).unwrap();
+        let dev = run(database.write_exclusive("dev")).unwrap();
         run(dev.commit()).unwrap();
         run(main.commit()).unwrap();
         assert_eq!(run(snapshot.get(b"a")).unwrap(), None);
@@ -402,11 +388,325 @@ mod tests {
         assert!(txn.tracker().has_read(&[0]));
     }
 
+    type Txn<'a> = Writer<'a, MemoryStore>;
+
+    /// Runs two transactions at the same time on keys 0 to 9, which all exist. The
+    /// first one commits first. Returns whether the second one could commit too.
+    fn both_commit(
+        first: impl AsyncFnOnce(&mut Txn) -> Result<()>,
+        second: impl AsyncFnOnce(&mut Txn) -> Result<()>,
+    ) -> bool {
+        let database = database();
+        let mut txn = run(database.write(MAIN_BRANCH)).unwrap();
+        for key in 0..10 {
+            run(txn.put(&[key], b"old")).unwrap();
+        }
+        run(txn.commit()).unwrap();
+
+        let mut a = run(database.write(MAIN_BRANCH)).unwrap();
+        let mut b = run(database.write(MAIN_BRANCH)).unwrap();
+        run(first(&mut a)).unwrap();
+        run(second(&mut b)).unwrap();
+        run(a.commit()).unwrap();
+        let result = run(b.commit());
+        assert!(matches!(result, Ok(_) | Err(Error::Conflict { .. })));
+        assert!(database.branches.is_empty());
+        result.is_ok()
+    }
+
+    #[test]
+    fn only_related_changes_conflict() {
+        async fn scan(txn: &Txn<'_>, range: std::ops::Range<u8>) -> Result<()> {
+            let mut cursor = txn.scan(vec![range.start]..vec![range.end]).await?;
+            while cursor.next().await?.is_some() {}
+            Ok(())
+        }
+        // Different keys.
+        assert!(both_commit(
+            async |a| a.put(&[1], b"a").await,
+            async |b| b.put(&[2], b"b").await,
+        ));
+        // Neither depends on the old value, so one of them is simply the last.
+        assert!(both_commit(
+            async |a| a.put(&[1], b"a").await,
+            async |b| b.put(&[1], b"b").await,
+        ));
+        // Reading what the other one changed.
+        assert!(!both_commit(
+            async |a| a.put(&[1], b"a").await,
+            async |b| {
+                b.get(&[1]).await?;
+                b.put(&[2], b"b").await
+            },
+        ));
+        // The same, but the reader commits first.
+        assert!(both_commit(
+            async |a| {
+                a.get(&[1]).await?;
+                a.put(&[2], b"a").await
+            },
+            async |b| b.put(&[1], b"b").await,
+        ));
+        // Without changes, it all happened before the other one.
+        assert!(both_commit(
+            async |a| a.put(&[1], b"a").await,
+            async |b| b.get(&[1]).await.map(|_| ()),
+        ));
+        // Write skew: each reads what the other one changes.
+        assert!(!both_commit(
+            async |a| {
+                scan(a, 1..3).await?;
+                a.delete(&[1]).await.map(|_| ())
+            },
+            async |b| {
+                scan(b, 1..3).await?;
+                b.delete(&[2]).await.map(|_| ())
+            },
+        ));
+        // A new key in a range that was read, and one right after it.
+        for (key, expected) in [(19, false), (20, true)] {
+            let commits = both_commit(
+                async |a| a.insert(&[key], b"a").await.map(|_| ()),
+                async |b| {
+                    scan(b, 10..20).await?;
+                    b.put(&[1], b"b").await
+                },
+            );
+            assert_eq!(commits, expected);
+        }
+        // Both insert the same key.
+        assert!(!both_commit(
+            async |a| a.insert(&[50], b"a").await.map(|_| ()),
+            async |b| b.insert(&[50], b"b").await.map(|_| ()),
+        ));
+    }
+
+    #[test]
+    fn tables_and_unique_indexes_stay_correct() {
+        use crate::relational::{
+            Column, Type, Value, create_index, create_table, find_table, rows,
+        };
+
+        let database = database();
+        let column = |name: &str, column_type| Column {
+            name: name.to_owned(),
+            column_type,
+            not_null: false,
+            default: Value::Null,
+        };
+        let columns = vec![column("id", Type::Integer), column("email", Type::Text)];
+        let mut txn = run(database.write(MAIN_BRANCH)).unwrap();
+        run(create_table(&mut txn, "users", columns, &["id"])).unwrap();
+        run(txn.commit()).unwrap();
+
+        let insert = async |txn: &mut Txn, id, email: &str| {
+            let table = find_table(&**txn, "users").await?;
+            let row = vec![Value::Integer(id), Value::Text(email.to_owned())];
+            rows::insert(txn, &table, row).await
+        };
+        // A new index must have all rows, also one added at the same time.
+        let mut a = run(database.write(MAIN_BRANCH)).unwrap();
+        let mut b = run(database.write(MAIN_BRANCH)).unwrap();
+        run(create_index(&mut a, "by_email", "users", &["email"], true)).unwrap();
+        run(insert(&mut b, 1, "a@x")).unwrap();
+        run(a.commit()).unwrap();
+        assert!(matches!(run(b.commit()), Err(Error::Conflict { .. })));
+
+        // Two rows with the same email have different keys in the index.
+        let mut a = run(database.write(MAIN_BRANCH)).unwrap();
+        let mut b = run(database.write(MAIN_BRANCH)).unwrap();
+        let mut c = run(database.write(MAIN_BRANCH)).unwrap();
+        run(insert(&mut a, 1, "a@x")).unwrap();
+        run(insert(&mut b, 2, "a@x")).unwrap();
+        run(insert(&mut c, 3, "c@x")).unwrap();
+        run(a.commit()).unwrap();
+        assert!(matches!(run(b.commit()), Err(Error::Conflict { .. })));
+        run(c.commit()).unwrap();
+        assert!(database.branches.is_empty());
+    }
+
+    #[test]
+    fn exclusive_writers_wait_and_conflict_with_open_ones() {
+        let database = database();
+        let mut shared = run(database.write(MAIN_BRANCH)).unwrap();
+        run(shared.put(b"a", b"")).unwrap();
+        let mut exclusive = run(database.write_exclusive(MAIN_BRANCH)).unwrap();
+        run(exclusive.put(b"b", b"")).unwrap();
+        // Others can work, but not commit.
+        let mut other = run(database.write(MAIN_BRANCH)).unwrap();
+        run(other.put(b"c", b"")).unwrap();
+        let mut commit = Box::pin(other.commit());
+        assert!(poll(&mut commit).is_pending());
+        run(exclusive.commit()).unwrap();
+        // What it changed is not known, so everyone who began before conflicts.
+        let conflicts = |result| matches!(result, Poll::Ready(Err(Error::Conflict { .. })));
+        assert!(conflicts(poll(&mut commit)));
+        drop(commit);
+        assert!(conflicts(Poll::Ready(run(shared.commit()))));
+        assert!(database.branches.is_empty());
+    }
+
+    #[test]
+    fn changes_from_outside_are_a_conflict() {
+        let database = database();
+        let commit_inside = || {
+            let mut txn = run(database.write(MAIN_BRANCH)).unwrap();
+            run(txn.put(b"a", b"")).unwrap();
+            run(txn.commit()).unwrap();
+        };
+        let mut txn = run(database.write(MAIN_BRANCH)).unwrap();
+        run(txn.get(b"b")).unwrap();
+        run(txn.put(b"c", b"")).unwrap();
+
+        // We know the commits before and after this one, but not this one.
+        commit_inside();
+        let mut outside = run(WriteTxn::begin(database.store(), MAIN_BRANCH)).unwrap();
+        run(outside.put(b"b", b"")).unwrap();
+        run(outside.commit()).unwrap();
+        commit_inside();
+        assert!(matches!(run(txn.commit()), Err(Error::Conflict { .. })));
+    }
+
+    #[test]
+    fn commits_are_only_remembered_while_needed() {
+        let limit = Duration::from_millis(300);
+        let database = database().with_write_time_limit(limit);
+        let commit = || {
+            let mut txn = run(database.write(MAIN_BRANCH)).unwrap();
+            run(txn.put(b"a", b"")).unwrap();
+            run(txn.commit()).unwrap();
+        };
+        commit();
+        assert_eq!(database.branches.log_len(MAIN_BRANCH), 0);
+        let forgotten = run(database.write(MAIN_BRANCH)).unwrap();
+        commit();
+        let open = run(database.write(MAIN_BRANCH)).unwrap();
+        commit();
+        assert_eq!(database.branches.log_len(MAIN_BRANCH), 2);
+        drop(open);
+        assert_eq!(database.branches.log_len(MAIN_BRANCH), 2);
+        thread::sleep(limit);
+        commit();
+        assert_eq!(database.branches.log_len(MAIN_BRANCH), 0);
+        drop(forgotten);
+        assert!(database.branches.is_empty());
+    }
+
+    /// Something a transaction did, and what it got back.
+    enum Step {
+        Get(Vec<u8>, Option<Vec<u8>>),
+        Scan(Vec<u8>, Vec<u8>, usize, Vec<Vec<u8>>),
+        Put(Vec<u8>, Vec<u8>),
+        Insert(Vec<u8>, Vec<u8>, bool),
+        Delete(Vec<u8>, bool),
+    }
+
+    async fn random_step(txn: &mut Txn<'_>, random: &mut Random) -> Result<Step> {
+        let key = random.bytes(6);
+        // Some values are large enough for overflow pages.
+        let max_size = [10, 10, 10, 3_000][random.below(4)];
+        let value = random.bytes(max_size);
+        Ok(match random.below(5) {
+            0 => {
+                let found = txn.get(&key).await?;
+                Step::Get(key, found)
+            }
+            1 => {
+                let end = [&key[..], &random.bytes(3), b"\xff"].concat();
+                let limit = random.below(4);
+                let mut found = Vec::new();
+                let mut cursor = txn.scan(key.clone()..end.clone()).await?;
+                while found.len() < limit
+                    && let Some(entry) = cursor.next().await?
+                {
+                    found.push(entry.key().to_vec());
+                }
+                Step::Scan(key, end, limit, found)
+            }
+            2 => {
+                txn.put(&key, &value).await?;
+                Step::Put(key, value)
+            }
+            3 => {
+                let inserted = txn.insert(&key, &value).await?;
+                Step::Insert(key, value, inserted)
+            }
+            _ => {
+                let deleted = txn.delete(&key).await?;
+                Step::Delete(key, deleted)
+            }
+        })
+    }
+
+    /// Does the same step on a list, and checks that it returns the same.
+    fn replay(step: Step, model: &mut BTreeMap<Vec<u8>, Vec<u8>>) {
+        match step {
+            Step::Get(key, found) => assert_eq!(model.get(&key), found.as_ref()),
+            Step::Scan(start, end, limit, found) => {
+                let keys = model.range(start..end).map(|(key, _)| key).take(limit);
+                assert!(keys.eq(&found));
+            }
+            Step::Put(key, value) => {
+                model.insert(key, value);
+            }
+            Step::Insert(key, value, inserted) => {
+                assert_eq!(!model.contains_key(&key), inserted);
+                model.entry(key).or_insert(value);
+            }
+            Step::Delete(key, deleted) => assert_eq!(model.remove(&key).is_some(), deleted),
+        }
+    }
+
+    /// The definition of serializable: running the transactions again, one after
+    /// another in the order they committed, gives every one the same results.
+    #[test]
+    fn random_transactions_are_serializable() {
+        let database = database();
+        let mut random = Random(1);
+        let mut model = BTreeMap::new();
+        let mut open: Vec<(Txn, Vec<Step>)> = Vec::new();
+        let (mut commits, mut conflicts) = (0, 0);
+        for round in 0..60_000 {
+            if open.is_empty() || (open.len() < 5 && random.below(10) == 0) {
+                open.push((run(database.write(MAIN_BRANCH)).unwrap(), Vec::new()));
+            }
+            let index = random.below(open.len());
+            if random.below(8) > 0 {
+                let (txn, steps) = &mut open[index];
+                steps.push(run(random_step(txn, &mut random)).unwrap());
+                continue;
+            }
+            let (txn, steps) = open.swap_remove(index);
+            let has_changes = txn.is_changed();
+            match run(txn.commit()) {
+                // Without changes it belongs where it began, not here.
+                Ok(_) if !has_changes => {}
+                Ok(_) => {
+                    commits += 1;
+                    steps.into_iter().for_each(|step| replay(step, &mut model));
+                    if commits % 20 == 0 {
+                        let snapshot = run(database.read(MAIN_BRANCH)).unwrap();
+                        assert!(run(read_all(&snapshot)).unwrap() == model);
+                    }
+                }
+                Err(Error::Conflict { .. }) => conflicts += 1,
+                Err(error) => panic!("{error}"),
+            }
+            if round % 7 == 0 {
+                run(collect_garbage(database.store())).unwrap();
+            }
+        }
+        assert!(
+            commits > 1_000 && conflicts > 1_000,
+            "{commits} {conflicts}"
+        );
+    }
+
     #[test]
     fn missing_branch_leaves_no_queue() {
         let database = database();
         let result = run(database.write("missing"));
         assert!(matches!(result, Err(Error::BranchNotFound(_))));
-        assert!(database.queues.lock().queues.is_empty());
+        assert!(database.branches.is_empty());
     }
 }

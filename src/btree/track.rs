@@ -2,15 +2,19 @@
 //! it conflicts with transactions that were committed in the meantime.
 
 use std::{
+    collections::HashMap,
     ops::{Bound, RangeBounds},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Instant,
 };
 
 use crate::{Error, Result};
 
-/// Most memory for the keys that one transaction read, and for those it wrote.
-const MAX_BYTES: usize = 4 << 20;
+/// Most memory for the keys that one transaction wrote.
+const MAX_WRITE_BYTES: usize = 4 << 20;
+
+/// Most keys and ranges to remember for one group of keys.
+const MAX_READS: usize = 10_000;
 
 pub struct Tracker {
     /// The transaction fails after this.
@@ -25,7 +29,7 @@ impl Tracker {
     pub fn new(deadline: Instant) -> Self {
         Self {
             deadline,
-            reads: Mutex::new(Reads::new(MAX_BYTES)),
+            reads: Mutex::new(Reads::new(MAX_READS)),
             writes: Some(Keys::default()),
         }
     }
@@ -56,9 +60,20 @@ impl Tracker {
     pub fn wrote(&mut self, key: &[u8]) {
         if let Some(writes) = &mut self.writes {
             writes.push(key);
-            if writes.size() > MAX_BYTES {
+            if writes.size() > MAX_WRITE_BYTES {
                 self.writes = None;
             }
+        }
+    }
+
+    /// Ends the tracking, when the transaction commits.
+    pub fn finish(self) -> Tracked {
+        let reads = self.reads.into_inner();
+        let mut reads = reads.unwrap_or_else(PoisonError::into_inner);
+        reads.sort();
+        Tracked {
+            reads,
+            writes: self.writes.map(Arc::new),
         }
     }
 
@@ -67,9 +82,24 @@ impl Tracker {
     }
 }
 
+/// What a transaction read and wrote.
+pub struct Tracked {
+    reads: Reads,
+    /// `None` if these were too many to remember.
+    pub writes: Option<Arc<Keys>>,
+}
+
+impl Tracked {
+    /// Returns whether the transaction read any of these keys, also if the key
+    /// did not exist then.
+    pub fn has_read_any(&self, keys: &Keys) -> bool {
+        keys.iter().any(|key| self.reads.covers(key))
+    }
+}
+
 /// Many keys in one allocation.
 #[derive(Default)]
-struct Keys {
+pub struct Keys {
     bytes: Vec<u8>,
     /// Where each key ends in `bytes`.
     ends: Vec<usize>,
@@ -84,7 +114,7 @@ impl Keys {
         }
     }
 
-    fn iter(&self) -> impl DoubleEndedIterator<Item = &[u8]> {
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &[u8]> {
         (0..self.ends.len()).map(|index| {
             let start = index
                 .checked_sub(1)
@@ -93,7 +123,7 @@ impl Keys {
         })
     }
 
-    fn size(&self) -> usize {
+    pub fn size(&self) -> usize {
         self.bytes.len() + self.ends.len() * size_of::<usize>()
     }
 }
@@ -105,16 +135,11 @@ struct Range {
 }
 
 impl Range {
-    fn size(&self) -> usize {
-        size_of::<Self>() + self.start.len() + self.end.as_ref().map_or(0, Vec::len)
-    }
-
     fn is_empty(&self) -> bool {
         self.end.as_ref().is_some_and(|end| *end <= self.start)
     }
 
-    /// Makes this range cover another one too, which must not start earlier, and
-    /// everything in between.
+    /// Makes this range cover another one too, which must start inside it.
     fn extend(&mut self, other: Self) {
         let is_longer = match (&self.end, &other.end) {
             (Some(end), Some(other)) => other > end,
@@ -127,64 +152,104 @@ impl Range {
     }
 }
 
+/// The first bytes of a key. In a database this is the ID of a table or index.
+type Prefix = [u8; 4];
+
 /// The keys and ranges that a transaction read.
 ///
-/// If they take too much memory, close ones are combined. This may cover keys
-/// that were not read, which can only lead to a conflict that was not needed,
-/// and never hides one.
+/// If there are too many with the same prefix, all keys with that prefix count as
+/// read. This can only lead to a conflict that was not needed, and never hides
+/// one.
 struct Reads {
-    keys: Keys,
-    ranges: Vec<Range>,
-    range_bytes: usize,
-    max_bytes: usize,
+    groups: HashMap<Prefix, Group>,
+    /// Ranges with more than one prefix, and keys that are shorter than one.
+    others: Group,
+    max_reads: usize,
     /// Cursors that did not report yet what they read.
     open_scans: usize,
 }
 
+#[derive(Default)]
+struct Group {
+    keys: Keys,
+    ranges: Vec<Range>,
+    /// There were too many, so this counts as everything.
+    is_full: bool,
+}
+
 impl Reads {
-    fn new(max_bytes: usize) -> Self {
+    fn new(max_reads: usize) -> Self {
         Self {
-            keys: Keys::default(),
-            ranges: Vec::new(),
-            range_bytes: 0,
-            max_bytes,
+            groups: HashMap::new(),
+            others: Group::default(),
+            max_reads,
             open_scans: 0,
         }
     }
 
     fn add_key(&mut self, key: &[u8]) {
-        self.keys.push(key);
-        self.limit_size();
+        let group = match key.first_chunk() {
+            Some(prefix) => self.groups.entry(*prefix).or_default(),
+            None => &mut self.others,
+        };
+        if !group.is_full {
+            group.keys.push(key);
+            group.limit(self.max_reads);
+        }
     }
 
     fn add_range(&mut self, range: Range) {
-        if !range.is_empty() {
-            self.range_bytes += range.size();
-            self.ranges.push(range);
-            self.limit_size();
+        if range.is_empty() {
+            return;
+        }
+        let group = match range.prefix() {
+            Some(prefix) => self.groups.entry(prefix).or_default(),
+            None => &mut self.others,
+        };
+        if !group.is_full {
+            group.ranges.push(range);
+            group.limit(self.max_reads);
         }
     }
 
-    fn limit_size(&mut self) {
-        if self.keys.size() + self.range_bytes <= self.max_bytes {
-            return;
-        }
-        self.merge();
-        // Go well below the limit, so that this does not happen all the time.
-        while self.range_bytes > self.max_bytes / 2 && self.ranges.len() > 1 {
-            let mut ranges = std::mem::take(&mut self.ranges).into_iter();
-            while let Some(mut range) = ranges.next() {
-                if let Some(next) = ranges.next() {
-                    range.extend(next);
-                }
-                self.ranges.push(range);
-            }
-            self.range_bytes = self.ranges.iter().map(Range::size).sum();
+    /// Must be called before `covers`.
+    fn sort(&mut self) {
+        self.others.sort();
+        self.groups.values_mut().for_each(Group::sort);
+    }
+
+    /// Returns whether `key` was read, also if it did not exist then.
+    fn covers(&self, key: &[u8]) -> bool {
+        let group = key.first_chunk().and_then(|prefix| self.groups.get(prefix));
+        // A cursor that was leaked may have read anything.
+        self.open_scans > 0
+            || self.others.covers(key)
+            || group.is_some_and(|group| group.covers(key))
+    }
+}
+
+impl Range {
+    /// Returns the prefix that all keys in the range have, if there is one.
+    fn prefix(&self) -> Option<Prefix> {
+        let prefix = *self.start.first_chunk()?;
+        let next = u32::from_be_bytes(prefix).checked_add(1)?;
+        let is_inside = *self.end.as_deref()? <= next.to_be_bytes()[..];
+        is_inside.then_some(prefix)
+    }
+}
+
+impl Group {
+    fn limit(&mut self, max_reads: usize) {
+        if self.keys.ends.len() + self.ranges.len() > max_reads {
+            *self = Self {
+                is_full: true,
+                ..Self::default()
+            };
         }
     }
 
     /// Turns everything into sorted ranges that do not overlap.
-    fn merge(&mut self) {
+    fn sort(&mut self) {
         let keys = std::mem::take(&mut self.keys);
         self.ranges.extend(keys.iter().map(|key| Range {
             start: key.to_vec(),
@@ -200,24 +265,15 @@ impl Reads {
                 _ => merged.push(range),
             }
         }
-        self.range_bytes = merged.iter().map(Range::size).sum();
         self.ranges = merged;
     }
 
-    /// Returns whether `key` was read, also if it did not exist then.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the conflict check"))]
-    fn covers(&mut self, key: &[u8]) -> bool {
-        if self.open_scans > 0 {
-            return true; // A cursor was leaked, so anything may have been read.
-        }
-        self.merge();
+    fn covers(&self, key: &[u8]) -> bool {
         let after = self
             .ranges
             .partition_point(|range| range.start.as_slice() <= key);
-        after > 0 && {
-            let end = &self.ranges[after - 1].end;
-            end.as_ref().is_none_or(|end| key < end.as_slice())
-        }
+        let end = after.checked_sub(1).map(|index| &self.ranges[index].end);
+        self.is_full || end.is_some_and(|end| end.as_ref().is_none_or(|end| key < end.as_slice()))
     }
 }
 
@@ -245,7 +301,9 @@ pub fn normalize(range: &impl RangeBounds<Vec<u8>>) -> (Vec<u8>, Option<Vec<u8>>
 impl Tracker {
     /// Returns whether a change of `key` by someone else would be a conflict.
     pub fn has_read(&self, key: &[u8]) -> bool {
-        self.reads().covers(key)
+        let mut reads = self.reads();
+        reads.sort();
+        reads.covers(key)
     }
 
     pub fn written(&self) -> Option<Vec<&[u8]>> {
@@ -261,17 +319,20 @@ mod tests {
     #[test]
     fn reads_match_a_list_of_ranges() {
         let mut random = Random(1);
-        for max_bytes in [MAX_BYTES, 2_000] {
-            let mut reads = Reads::new(max_bytes);
+        for max_reads in [MAX_READS, 5] {
+            let mut reads = Reads::new(max_reads);
             let mut model = Vec::new();
-            for _ in 0..500 {
-                let (start, end) = (random.bytes(8), random.bytes(8));
+            for _ in 0..300 {
+                let (start, end) = (random.bytes(9), random.bytes(9));
                 if random.below(10) > 0 {
                     reads.add_key(&start);
                     model.push((start.clone(), next_key(&start)));
                 } else if start.len() > 5 {
                     // Short ones would soon cover everything.
-                    let end = [&start[..], &end].concat();
+                    let end = match random.below(10) {
+                        0 => [&start[..3], b"\xff\xff"].concat(), // Other prefixes.
+                        _ => [&start[..], &end].concat(),
+                    };
                     let range = Range {
                         start: start.clone(),
                         end: Some(end.clone()),
@@ -279,30 +340,46 @@ mod tests {
                     reads.add_range(range);
                     model.push((start, end));
                 }
-                assert!(reads.keys.size() + reads.range_bytes <= max_bytes);
             }
+            reads.sort();
             let mut extra = 0;
             for _ in 0..5_000 {
-                let key = random.bytes(9);
+                let key = random.bytes(10);
                 let expected = model.iter().any(|(start, end)| *start <= key && key < *end);
                 let found = reads.covers(&key);
                 assert!(found || !expected, "missed {key:?}");
                 extra += usize::from(found && !expected);
             }
-            // Exact, unless memory was short.
-            assert_eq!(extra > 0, max_bytes == 2_000);
+            // Exact, unless there were too many.
+            assert_eq!(extra > 0, max_reads == 5);
         }
     }
 
     #[test]
+    fn too_many_reads_only_count_for_their_prefix() {
+        let mut reads = Reads::new(MAX_READS);
+        for i in 0..=MAX_READS as u32 {
+            reads.add_key(&[&[0, 0, 0, 1], &i.to_be_bytes()[..]].concat());
+            reads.add_key(&[0, 0, 0, 2, (i % 2) as u8]);
+        }
+        reads.add_key(&[0, 0, 0, 3, 5]);
+        reads.sort();
+        assert!(reads.covers(&[0, 0, 0, 1, 99, 99]));
+        assert!(reads.covers(&[0, 0, 0, 3, 5]));
+        assert!(!reads.covers(&[0, 0, 0, 3, 6]));
+        assert!(!reads.covers(&[0, 0, 0, 4]));
+    }
+
+    #[test]
     fn range_without_an_end_covers_the_rest() {
-        let mut reads = Reads::new(MAX_BYTES);
+        let mut reads = Reads::new(MAX_READS);
         let (start, end) = normalize(&(b"b".to_vec()..));
         reads.add_range(Range { start, end });
         reads.add_key(b"c");
+        reads.sort();
         assert!(!reads.covers(b"a"));
         assert!(reads.covers(b"b"));
-        assert!(reads.covers(b"zzz"));
+        assert!(reads.covers(b"zzzzzz"));
     }
 
     #[test]
@@ -311,7 +388,7 @@ mod tests {
         tracker.wrote(b"a");
         tracker.wrote(b"a");
         assert_eq!(tracker.written().unwrap(), [b"a"]);
-        for i in 0..MAX_BYTES as u32 / 100 {
+        for i in 0..MAX_WRITE_BYTES as u32 / 100 {
             tracker.wrote(&[&i.to_be_bytes()[..], &[0; 100]].concat());
         }
         assert!(tracker.written().is_none());
