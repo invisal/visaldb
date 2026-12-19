@@ -5,6 +5,7 @@ mod gc;
 mod node;
 mod reader;
 mod snapshot;
+mod track;
 mod write;
 
 pub use cursor::{Cursor, Entry};

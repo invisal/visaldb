@@ -1,4 +1,4 @@
-use std::{ops::RangeBounds, vec};
+use std::{ops::RangeBounds, time::Instant, vec};
 
 use super::{
     Cursor, Located, find, load, load_value,
@@ -6,6 +6,7 @@ use super::{
         CAPACITY, Child, InternalRef, MAX_KEY_SIZE, NodeBuf, OFFSET_SIZE, Overflow, Summary,
         ValueRef, internal_record, leaf_record, needs_overflow, overflow_pages,
     },
+    track::Tracker,
 };
 use crate::store::{Commit, Error, Page, PageId, PageStore, PinnedRoot, Result, Root};
 
@@ -27,6 +28,7 @@ pub struct WriteTxn<'a, S> {
     path: Vec<(usize, usize)>,
     /// Something was deleted, so `commit` has to look for nodes to merge.
     deleted: bool,
+    tracker: Option<Tracker>,
 }
 
 /// Everything a transaction has changed but not stored yet.
@@ -93,7 +95,24 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
             changes: Changes::default(),
             path: Vec::new(),
             deleted: false,
+            tracker: None,
         })
+    }
+
+    /// Like `begin`, but the transaction remembers what it reads and writes, and
+    /// everything fails with [`Error::TransactionExpired`] from `deadline` on.
+    pub(crate) async fn begin_tracked(
+        store: &'a S,
+        branch: &str,
+        deadline: Instant,
+    ) -> Result<Self> {
+        let mut txn = Self::begin(store, branch).await?;
+        txn.tracker = Some(Tracker::new(deadline));
+        Ok(txn)
+    }
+
+    fn check_time(&self) -> Result<()> {
+        self.tracker.as_ref().map_or(Ok(()), Tracker::check_time)
     }
 
     /// Returns the value of `key`, including changes made by this transaction.
@@ -122,11 +141,17 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
     /// including changes made by this transaction. The transaction cannot be
     /// changed until the cursor is dropped.
     pub async fn scan(&self, range: impl RangeBounds<Vec<u8>>) -> Result<Cursor<'_, S>> {
-        let changes = Some(&self.changes);
-        Cursor::open(self.store, self.base.clone(), self.root, changes, range).await
+        self.check_time()?;
+        let (changes, tracker) = (Some(&self.changes), self.tracker.as_ref());
+        let root = self.base.clone();
+        Cursor::open(self.store, root, self.root, changes, tracker, range).await
     }
 
     async fn find(&self, key: &[u8]) -> Result<Option<Located<'_>>> {
+        self.check_time()?;
+        if let Some(tracker) = &self.tracker {
+            tracker.read(key);
+        }
         let Some(mut id) = self.root else {
             return Ok(None);
         };
@@ -156,6 +181,10 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
     /// Inserts `key`. Returns false, changing nothing, if it already exists.
     pub async fn insert(&mut self, key: &[u8], value: &[u8]) -> Result<bool> {
         let (leaf, found) = self.prepare(key).await?;
+        if let Some(tracker) = &self.tracker {
+            // The result tells the caller whether the key exists.
+            tracker.read(key);
+        }
         if found.is_err() {
             self.write(leaf, found, key, value);
         }
@@ -170,6 +199,9 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
         }
         let (leaf, found) = self.prepare(key).await?;
         let index = found.expect("key exists");
+        if let Some(tracker) = &mut self.tracker {
+            tracker.wrote(key);
+        }
         self.changes.forget_value(leaf, index);
         self.changes.nodes[leaf].remove(index);
         self.deleted = true;
@@ -182,6 +214,7 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
     /// since `begin`. The whole transaction must then be run again. If the branch
     /// was deleted, this fails with [`Error::BranchNotFound`].
     pub async fn commit(mut self) -> Result<Root> {
+        self.check_time()?;
         if self.root == self.base.page {
             return Ok(*self.base);
         }
@@ -213,6 +246,7 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
     /// This is the part of a change that can fail. What follows cannot, so an
     /// error never leaves a half-finished change.
     async fn prepare(&mut self, key: &[u8]) -> Result<(usize, std::result::Result<usize, usize>)> {
+        self.check_time()?;
         if key.len() > MAX_KEY_SIZE {
             return Err(Error::KeyTooLarge(key.len()));
         }
@@ -265,6 +299,9 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
         key: &[u8],
         value: &[u8],
     ) {
+        if let Some(tracker) = &mut self.tracker {
+            tracker.wrote(key);
+        }
         if let Ok(index) = found {
             self.changes.forget_value(leaf, index);
         }
@@ -574,6 +611,13 @@ fn split_index(
 fn separator(left: &[u8], right: &[u8]) -> Vec<u8> {
     let common = left.iter().zip(right).take_while(|(l, r)| l == r).count();
     right[..common + 1].to_vec()
+}
+
+#[cfg(test)]
+impl<S> WriteTxn<'_, S> {
+    pub(crate) fn tracker(&self) -> &Tracker {
+        self.tracker.as_ref().expect("transaction is tracked")
+    }
 }
 
 #[cfg(test)]

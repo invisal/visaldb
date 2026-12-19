@@ -18,6 +18,8 @@ pub enum Error {
         expected: Version,
         actual: Version,
     },
+    /// The transaction was open for longer than its time limit.
+    TransactionExpired,
     InvalidCommit(&'static str),
     CorruptPage(&'static str),
     CorruptRow(&'static str),
@@ -85,6 +87,7 @@ impl fmt::Display for Error {
             Error::IndexNotFound(name) => write!(f, "index {name:?} not found"),
             Error::IndexExists(name) => write!(f, "index {name:?} already exists"),
             Error::InvalidTable(reason) => write!(f, "invalid table: {reason}"),
+            Error::TransactionExpired => f.write_str("the transaction was open for too long"),
             Error::GcRunning => f.write_str("GC is already running"),
             Error::BranchTableFull => f.write_str("no space for another branch"),
             Error::Io(error) => write!(f, "I/O error: {error}"),

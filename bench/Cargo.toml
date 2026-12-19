@@ -2,6 +2,7 @@
 name = "bench"
 version = "0.1.0"
 edition = "2024"
+default-run = "bench"
 
 # Separate from the database, so that SQLite is not one of its dependencies.
 [workspace]

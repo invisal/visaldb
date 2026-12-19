@@ -1,8 +1,10 @@
 pub mod btree;
+mod database;
 mod error;
 pub mod relational;
 pub mod store;
 
+pub use database::{Database, Writer};
 pub use error::{Error, Result};
 
 #[cfg(test)]

@@ -6,6 +6,7 @@ use std::{
 use super::{
     load, load_value,
     node::{Internal, InternalRef, Leaf, LeafRef, Node, ValueRef},
+    track::{Tracker, next_key, normalize},
     write::Changes,
 };
 use crate::store::{PageId, PageStore, PinnedRoot, Result};
@@ -25,6 +26,15 @@ pub struct Cursor<'a, S> {
     /// index of the child to visit next.
     path: Vec<(Children<'a>, usize)>,
     leaf: Option<Position<'a>>,
+    /// Where to report what was read.
+    scan: Option<Scan<'a>>,
+}
+
+struct Scan<'a> {
+    tracker: &'a Tracker,
+    /// The range, as `normalize` returns it.
+    start: Vec<u8>,
+    end: Option<Vec<u8>>,
 }
 
 /// The current leaf.
@@ -133,6 +143,7 @@ impl<'a, S: PageStore> Cursor<'a, S> {
         root: PinnedRoot,
         top: Option<PageId>,
         changes: Option<&'a Changes>,
+        tracker: Option<&'a Tracker>,
         range: impl RangeBounds<Vec<u8>>,
     ) -> Result<Self> {
         let mut cursor = Self {
@@ -142,6 +153,15 @@ impl<'a, S: PageStore> Cursor<'a, S> {
             end: range.end_bound().cloned(),
             path: Vec::new(),
             leaf: None,
+            scan: tracker.map(|tracker| {
+                tracker.begin_scan();
+                let (start, end) = normalize(&range);
+                Scan {
+                    tracker,
+                    start,
+                    end,
+                }
+            }),
         };
         let Some(mut id) = top else {
             return Ok(cursor);
@@ -197,6 +217,9 @@ impl<'a, S: PageStore> Cursor<'a, S> {
     /// Moves to the next leaf if the current one has no records left. After the
     /// last leaf in the range, `self.leaf` is `None`.
     async fn find_leaf(&mut self) -> Result<()> {
+        if let Some(scan) = &self.scan {
+            scan.tracker.check_time()?;
+        }
         loop {
             if let Some(leaf) = &self.leaf {
                 if leaf.index < leaf.end {
@@ -232,6 +255,22 @@ impl<'a, S: PageStore> Cursor<'a, S> {
                 Opened::Leaf(leaf) => self.leaf = Some(Position::new(leaf, 0, &self.end)),
             }
         }
+    }
+}
+
+impl<S> Drop for Cursor<'_, S> {
+    fn drop(&mut self) {
+        let Some(scan) = self.scan.take() else {
+            return;
+        };
+        // If the cursor stopped early, what comes after it was not read.
+        let end = match &self.leaf {
+            Some(leaf) if leaf.index > 0 => {
+                Some(next_key(leaf.records.view().get(leaf.index - 1).0))
+            }
+            _ => scan.end,
+        };
+        scan.tracker.scanned(scan.start, end);
     }
 }
 

@@ -38,7 +38,15 @@ impl<'a, S: PageStore> Snapshot<'a, S> {
     /// Starts reading the records whose keys are in `range`, in key order. Use
     /// `..` for all of them.
     pub async fn scan(&self, range: impl RangeBounds<Vec<u8>>) -> Result<Cursor<'a, S>> {
-        Cursor::open(self.store, self.root.clone(), self.root.page, None, range).await
+        Cursor::open(
+            self.store,
+            self.root.clone(),
+            self.root.page,
+            None,
+            None,
+            range,
+        )
+        .await
     }
 }
 
