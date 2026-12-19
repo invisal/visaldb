@@ -19,7 +19,7 @@ use visaldb::{
     store::{Cache, FileStore, MAIN_BRANCH},
 };
 
-const COMMITS: usize = 300;
+const COMMITS: usize = 3_000;
 /// Page cache for each database.
 const CACHE_BYTES: usize = 64 << 20;
 
@@ -71,8 +71,8 @@ trait Database {
     fn scan(&mut self) -> i64;
     /// Changes the age of rows in one transaction.
     fn update(&mut self, ids: &[i64], age: i64);
-    /// Anything the database does from time to time to clean up.
-    fn clean(&mut self) {}
+    /// Prints anything else worth knowing.
+    fn print_details(&self) {}
     fn path(&self) -> &Path;
 }
 
@@ -111,13 +111,13 @@ fn run(database: &mut dyn Database, rows: usize) -> Vec<Measured> {
         database.update(&shuffled[..rows / 10], 1);
     });
     print_size("after updates");
-    database.clean();
     measure("insert, commit each row", COMMITS, &mut || {
         for id in rows..rows + COMMITS {
             database.insert(&[id as i64]);
         }
     });
     print_size("at the end");
+    database.print_details();
     results
 }
 
@@ -150,6 +150,10 @@ struct Ours {
     path: PathBuf,
     store: Cache<FileStore>,
     table: Table,
+    /// Collect garbage once the file is larger than this.
+    gc_above: u64,
+    gc_count: usize,
+    gc_time: Duration,
 }
 
 /// The file store never waits, so its futures finish on the first poll.
@@ -182,7 +186,32 @@ impl Ours {
             txn.commit().await?;
             Ok(table)
         });
-        Self { path, store, table }
+        Self {
+            path,
+            store,
+            table,
+            gc_above: 0,
+            gc_count: 0,
+            gc_time: Duration::ZERO,
+        }
+    }
+
+    /// Collects garbage from time to time, as a real application has to. This is
+    /// called after every commit, and is part of the measured time.
+    ///
+    /// The file only grows when no free pages are left. If it is then at least a
+    /// quarter larger than its live data was after the last GC, it is time for
+    /// another one.
+    fn collect_garbage_if_needed(&mut self) {
+        let size = std::fs::metadata(&self.path).unwrap().len();
+        if size <= self.gc_above {
+            return;
+        }
+        let start = Instant::now();
+        let freed = wait(collect_garbage(&self.store)) * 4096;
+        self.gc_above = size.max((size - freed) / 4 * 5);
+        self.gc_count += 1;
+        self.gc_time += start.elapsed();
     }
 }
 
@@ -212,6 +241,7 @@ impl Database for Ours {
             }
             txn.commit().await
         });
+        self.collect_garbage_if_needed();
     }
 
     fn get_by_id(&mut self, ids: &[i64]) -> i64 {
@@ -266,12 +296,14 @@ impl Database for Ours {
             }
             txn.commit().await
         });
+        self.collect_garbage_if_needed();
     }
 
-    fn clean(&mut self) {
-        let start = Instant::now();
-        let freed = wait(collect_garbage(&self.store));
-        println!("GC freed {freed} pages in {:?}", start.elapsed());
+    fn print_details(&self) {
+        println!(
+            "ours.db    GC ran {} times, {:?}",
+            self.gc_count, self.gc_time
+        );
     }
 }
 
