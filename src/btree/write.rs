@@ -442,7 +442,7 @@ struct PageWriter {
 
 impl PageWriter {
     fn write(&mut self, node: &MemNode) -> Child {
-        let (page, summary) = match node {
+        let (id, page, summary) = match node {
             MemNode::Leaf(records) => {
                 let mut builder = LeafBuilder::new();
                 let mut no_overflow = true;
@@ -461,7 +461,8 @@ impl PageWriter {
                     count: records.len() as u64,
                     no_overflow,
                 };
-                (builder.finish(), summary)
+                let id = self.next_id();
+                (id, builder.finish(id), summary)
             }
             MemNode::Internal { level, children } => {
                 let mut builder = InternalBuilder::new(*level);
@@ -478,32 +479,27 @@ impl PageWriter {
                     summary.no_overflow &= child.summary.no_overflow;
                     assert!(builder.push(key, child), "node must fit in a page");
                 }
-                (builder.finish(), summary)
+                let id = self.next_id();
+                (id, builder.finish(id), summary)
             }
         };
-        Child {
-            page: self.add(page),
-            summary,
-        }
+        self.pages.push((id, page));
+        Child { page: id, summary }
     }
 
     fn write_overflow(&mut self, value: &[u8]) -> Overflow {
-        let first = PageId(self.next_id);
-        for page in overflow_pages(value) {
-            self.add(page);
-        }
-        Overflow {
-            first,
+        let overflow = Overflow {
+            first: PageId(self.next_id),
             length: value.len() as u64,
-        }
+        };
+        self.pages.extend(overflow_pages(overflow.first, value));
+        self.next_id += overflow.page_count();
+        overflow
     }
 
-    /// Gives the page the next ID, so pages added in a row have consecutive IDs.
-    fn add(&mut self, page: Page) -> PageId {
-        let id = PageId(self.next_id);
+    fn next_id(&mut self) -> PageId {
         self.next_id += 1;
-        self.pages.push((id, page));
-        id
+        PageId(self.next_id - 1)
     }
 }
 

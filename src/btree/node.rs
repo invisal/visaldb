@@ -18,6 +18,9 @@
 //! Level 0 is a leaf, and level 255 is an overflow page. An internal record's key is a lower bound for the keys
 //! under its child. The first one is empty, which sorts before everything.
 //!
+//! The checksum also covers the page's own ID, so that an intact page that was
+//! read from the wrong place is detected.
+//!
 //! Prefix length is reserved for prefix compression and is always 0 for now.
 
 use std::ops::Range;
@@ -159,8 +162,8 @@ pub enum Node {
 }
 
 impl Node {
-    pub fn open(page: Page) -> Result<Self> {
-        match verify(&page)? {
+    pub fn open(id: PageId, page: Page) -> Result<Self> {
+        match verify(id, &page)? {
             0 => Ok(Node::Leaf(Leaf(page))),
             OVERFLOW_LEVEL => Err(Error::CorruptPage("expected a tree node")),
             _ => Ok(Node::Internal(Internal(page))),
@@ -270,8 +273,9 @@ impl LeafBuilder {
         self.0.push(&head, key, value)
     }
 
-    pub fn finish(self) -> Page {
-        self.0.finish(0)
+    /// Returns the page, which must be stored as `id`.
+    pub fn finish(self, id: PageId) -> Page {
+        self.0.finish(id, 0)
     }
 }
 
@@ -303,25 +307,27 @@ impl InternalBuilder {
         self.builder.push(&head, key, &[])
     }
 
-    pub fn finish(self) -> Page {
+    /// Returns the page, which must be stored as `id`.
+    pub fn finish(self, id: PageId) -> Page {
         debug_assert!(self.builder.count > 0);
-        self.builder.finish(self.level)
+        self.builder.finish(id, self.level)
     }
 }
 
-/// Splits a large value into overflow pages.
-pub fn overflow_pages(value: &[u8]) -> impl Iterator<Item = Page> {
-    value.chunks(OVERFLOW_CAPACITY).map(|chunk| {
+/// Splits a large value into overflow pages with consecutive IDs.
+pub fn overflow_pages(first: PageId, value: &[u8]) -> impl Iterator<Item = (PageId, Page)> {
+    let ids = (first.0..).map(PageId);
+    ids.zip(value.chunks(OVERFLOW_CAPACITY)).map(|(id, chunk)| {
         let mut builder = Builder::new();
         builder.bytes[HEADER_SIZE..HEADER_SIZE + chunk.len()].copy_from_slice(chunk);
-        builder.finish(OVERFLOW_LEVEL)
+        (id, builder.finish(id, OVERFLOW_LEVEL))
     })
 }
 
 /// Returns the value bytes in an overflow page. In the last page of a value,
 /// only the first part belongs to the value.
-pub fn open_overflow(page: &Page) -> Result<&[u8]> {
-    if verify(page)? != OVERFLOW_LEVEL {
+pub fn open_overflow(id: PageId, page: &Page) -> Result<&[u8]> {
+    if verify(id, page)? != OVERFLOW_LEVEL {
         return Err(Error::CorruptPage("expected an overflow page"));
     }
     Ok(&page.bytes()[HEADER_SIZE..])
@@ -369,12 +375,12 @@ impl Builder {
         true
     }
 
-    fn finish(mut self, level: u8) -> Page {
+    fn finish(mut self, id: PageId, level: u8) -> Page {
         self.bytes[0] = level;
         self.bytes[1] = FORMAT_VERSION;
         self.write_u16(2, self.count);
         self.write_u16(4, self.records_start);
-        let checksum = checksum(&self.bytes);
+        let checksum = checksum(id, &self.bytes);
         self.bytes[CHECKSUM].copy_from_slice(&checksum.to_le_bytes());
         Page::new(self.bytes)
     }
@@ -385,9 +391,9 @@ impl Builder {
 }
 
 /// Checks the header, which all pages share, and returns the level.
-fn verify(page: &Page) -> Result<u8> {
+fn verify(id: PageId, page: &Page) -> Result<u8> {
     let bytes = page.bytes();
-    if read_array(bytes, CHECKSUM.start) != checksum(bytes).to_le_bytes() {
+    if read_array(bytes, CHECKSUM.start) != checksum(id, bytes).to_le_bytes() {
         return Err(Error::CorruptPage("checksum does not match"));
     }
     if bytes[1] != FORMAT_VERSION {
@@ -399,9 +405,10 @@ fn verify(page: &Page) -> Result<u8> {
     Ok(bytes[0])
 }
 
-/// CRC-32 of the whole page except the checksum itself.
-fn checksum(bytes: &[u8; PAGE_SIZE]) -> u32 {
+/// CRC-32 of the page ID and the whole page except the checksum itself.
+fn checksum(id: PageId, bytes: &[u8; PAGE_SIZE]) -> u32 {
     let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&id.0.to_le_bytes());
     hasher.update(&bytes[..CHECKSUM.start]);
     hasher.update(&bytes[CHECKSUM.end..]);
     hasher.finalize()
@@ -445,12 +452,14 @@ fn read_u16(bytes: &[u8], at: usize) -> usize {
 mod tests {
     use super::*;
 
+    const ID: PageId = PageId(9);
+
     fn leaf(records: &[(&[u8], &[u8])]) -> Leaf {
         let mut builder = LeafBuilder::new();
         for (key, value) in records {
             assert!(builder.push(key, ValueRef::Inline(value)));
         }
-        match Node::open(builder.finish()).unwrap() {
+        match Node::open(ID, builder.finish(ID)).unwrap() {
             Node::Leaf(leaf) => leaf,
             Node::Internal(_) => panic!("expected a leaf"),
         }
@@ -461,7 +470,7 @@ mod tests {
         for (key, child) in children {
             assert!(builder.push(key, *child));
         }
-        match Node::open(builder.finish()).unwrap() {
+        match Node::open(ID, builder.finish(ID)).unwrap() {
             Node::Internal(internal) => internal,
             Node::Leaf(_) => panic!("expected an internal node"),
         }
@@ -545,7 +554,7 @@ mod tests {
         // Each record takes 2 + 5 + 4 + 7 = 18 bytes of the 4084 available.
         assert_eq!(pushed, 226);
 
-        let Node::Leaf(leaf) = Node::open(builder.finish()).unwrap() else {
+        let Node::Leaf(leaf) = Node::open(ID, builder.finish(ID)).unwrap() else {
             panic!("expected a leaf");
         };
         assert_eq!(leaf.len(), 226);
@@ -575,7 +584,7 @@ mod tests {
         let mut builder = LeafBuilder::new();
         assert!(builder.push(b"a", ValueRef::Inline(b"small")));
         assert!(builder.push(&[b'b'; MAX_KEY_SIZE], ValueRef::Overflow(overflow)));
-        let Node::Leaf(leaf) = Node::open(builder.finish()).unwrap() else {
+        let Node::Leaf(leaf) = Node::open(ID, builder.finish(ID)).unwrap() else {
             panic!("expected a leaf");
         };
         assert_eq!(leaf.get(0).1, ValueRef::Inline(b"small"));
@@ -584,39 +593,57 @@ mod tests {
 
     #[test]
     fn overflow_pages_and_nodes_are_not_mixed_up() {
-        let page = overflow_pages(b"value").next().unwrap();
-        assert!(open_overflow(&page).unwrap().starts_with(b"value"));
-        assert!(matches!(Node::open(page), Err(Error::CorruptPage(_))));
+        let (id, page) = overflow_pages(ID, b"value").next().unwrap();
+        assert_eq!(id, ID);
+        assert!(open_overflow(ID, &page).unwrap().starts_with(b"value"));
+        assert!(matches!(Node::open(ID, page), Err(Error::CorruptPage(_))));
 
-        let leaf = LeafBuilder::new().finish();
-        assert!(matches!(open_overflow(&leaf), Err(Error::CorruptPage(_))));
+        let leaf = LeafBuilder::new().finish(ID);
+        assert!(matches!(
+            open_overflow(ID, &leaf),
+            Err(Error::CorruptPage(_))
+        ));
     }
 
     #[test]
     fn any_changed_byte_is_detected() {
         let mut builder = LeafBuilder::new();
         assert!(builder.push(b"key", ValueRef::Inline(b"value")));
-        let page = builder.finish();
+        let page = builder.finish(ID);
         for i in 0..PAGE_SIZE {
             let mut bytes = Box::new(*page.bytes());
             bytes[i] ^= 1;
             assert!(matches!(
-                Node::open(Page::new(bytes)),
+                Node::open(ID, Page::new(bytes)),
                 Err(Error::CorruptPage(_))
             ));
         }
     }
 
     #[test]
+    fn page_with_another_id_is_detected() {
+        let leaf = LeafBuilder::new().finish(PageId(10));
+        assert!(matches!(Node::open(ID, leaf), Err(Error::CorruptPage(_))));
+
+        let mut pages = overflow_pages(ID, &[0; 5_000]);
+        let (_, second) = pages.nth(1).unwrap();
+        assert!(open_overflow(PageId(10), &second).is_ok());
+        assert!(matches!(
+            open_overflow(ID, &second),
+            Err(Error::CorruptPage(_))
+        ));
+    }
+
+    #[test]
     fn unknown_formats_are_rejected() {
         // Byte 1 is the format version and byte 6 is the prefix length.
         for at in [1, 6] {
-            let mut bytes = Box::new(*LeafBuilder::new().finish().bytes());
+            let mut bytes = Box::new(*LeafBuilder::new().finish(ID).bytes());
             bytes[at] += 1;
-            let checksum = checksum(&bytes);
+            let checksum = checksum(ID, &bytes);
             bytes[CHECKSUM].copy_from_slice(&checksum.to_le_bytes());
             assert!(matches!(
-                Node::open(Page::new(bytes)),
+                Node::open(ID, Page::new(bytes)),
                 Err(Error::CorruptPage(_))
             ));
         }

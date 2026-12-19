@@ -43,15 +43,15 @@ mod tests {
         test_util::run,
     };
 
-    fn leaf(records: &[(&str, &str)]) -> Page {
+    fn leaf(id: u64, records: &[(&str, &str)]) -> Page {
         let mut builder = LeafBuilder::new();
         for (key, value) in records {
             assert!(builder.push(key.as_bytes(), ValueRef::Inline(value.as_bytes())));
         }
-        builder.finish()
+        builder.finish(PageId(id))
     }
 
-    fn internal(level: u8, children: &[(&str, u64)]) -> Page {
+    fn internal(id: u64, level: u8, children: &[(&str, u64)]) -> Page {
         let mut builder = InternalBuilder::new(level);
         for (key, page) in children {
             // `get` does not look at the summary.
@@ -64,11 +64,11 @@ mod tests {
             };
             assert!(builder.push(key.as_bytes(), child));
         }
-        builder.finish()
+        builder.finish(PageId(id))
     }
 
-    /// Commits `pages` to main. A page's ID is its index, counting every page
-    /// committed so far, and the last one becomes the root.
+    /// Commits `pages` to main. Each page must be built with the ID it gets
+    /// here, counting up from 0, and the last one becomes the root.
     fn commit(store: &MemoryStore, pages: Vec<Page>) {
         let first = run(store.allocate(pages.len() as u64)).unwrap().0;
         let pages: Vec<_> = (first..).map(PageId).zip(pages).collect();
@@ -100,12 +100,12 @@ mod tests {
         commit(
             &store,
             vec![
-                leaf(&[("ant", "0"), ("apple", "1")]),
-                leaf(&[("banana", "2"), ("cherry", "3")]),
-                leaf(&[("mango", "4")]),
-                internal(1, &[("", 0), ("b", 1)]),
-                internal(1, &[("", 2)]),
-                internal(2, &[("", 3), ("m", 4)]),
+                leaf(0, &[("ant", "0"), ("apple", "1")]),
+                leaf(1, &[("banana", "2"), ("cherry", "3")]),
+                leaf(2, &[("mango", "4")]),
+                internal(3, 1, &[("", 0), ("b", 1)]),
+                internal(4, 1, &[("", 2)]),
+                internal(5, 2, &[("", 3), ("m", 4)]),
             ],
         );
         let snapshot = open(&store);
@@ -124,9 +124,9 @@ mod tests {
     #[test]
     fn snapshot_ignores_later_commits() {
         let store = MemoryStore::new();
-        commit(&store, vec![leaf(&[("a", "old")])]);
+        commit(&store, vec![leaf(0, &[("a", "old")])]);
         let before = open(&store);
-        commit(&store, vec![leaf(&[("a", "new")])]);
+        commit(&store, vec![leaf(1, &[("a", "new")])]);
 
         assert_eq!(get(&before, "a").as_deref(), Some("old"));
         assert_eq!(get(&open(&store), "a").as_deref(), Some("new"));
@@ -136,7 +136,7 @@ mod tests {
     fn child_at_wrong_level_is_an_error() {
         let store = MemoryStore::new();
         // The root points to itself.
-        commit(&store, vec![internal(1, &[("", 0)])]);
+        commit(&store, vec![internal(0, 1, &[("", 0)])]);
         assert!(matches!(
             run(open(&store).get(b"a")),
             Err(Error::CorruptPage(_))

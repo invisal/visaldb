@@ -19,7 +19,7 @@ use node::{Node, OVERFLOW_CAPACITY, Overflow, Value, ValueRef, open_overflow};
 /// damaged tree cannot send us around in circles.
 async fn load<S: PageStore>(store: &S, id: PageId, level: Option<u8>) -> Result<Node> {
     let mut pages = store.read(&[id]).await?;
-    let node = Node::open(pages.pop().ok_or(Error::PageNotFound(id))?)?;
+    let node = Node::open(id, pages.pop().ok_or(Error::PageNotFound(id))?)?;
     if level.is_some_and(|level| level != node.level()) {
         return Err(Error::CorruptPage("child is at the wrong level"));
     }
@@ -66,10 +66,10 @@ async fn load_overflow<S: PageStore>(store: &S, overflow: Overflow) -> Result<Ve
     while next < end {
         let batch_end = end.min(next + OVERFLOW_BATCH);
         let ids: Vec<_> = (next..batch_end).map(PageId).collect();
-        for page in store.read(&ids).await? {
+        for (id, page) in ids.iter().zip(store.read(&ids).await?) {
             let missing = overflow.length - value.len() as u64;
             let length = missing.min(OVERFLOW_CAPACITY as u64) as usize;
-            value.extend_from_slice(&open_overflow(&page)?[..length]);
+            value.extend_from_slice(&open_overflow(*id, &page)?[..length]);
         }
         next = batch_end;
     }
