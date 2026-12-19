@@ -69,6 +69,7 @@ pub enum Error {
     BranchExists(String),
     Conflict { expected: Version, actual: Version },
     InvalidCommit(&'static str),
+    CorruptPage(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -83,6 +84,7 @@ impl fmt::Display for Error {
                 expected.0, actual.0
             ),
             Error::InvalidCommit(reason) => write!(f, "invalid commit: {reason}"),
+            Error::CorruptPage(reason) => write!(f, "corrupt page: {reason}"),
         }
     }
 }
