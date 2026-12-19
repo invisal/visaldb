@@ -9,9 +9,13 @@
 //! that change rows check everything first, so after an error about the row
 //! itself, such as a duplicate key, the transaction is unchanged.
 
-use std::ops::Bound;
+use std::{borrow::Cow, ops::Bound};
 
-use super::{Index, Row, Table, Value, decode_key, encode_key, encode_row, prefix_range};
+use super::{
+    Index, Table, Value, decode_row, encode_key, encode_row,
+    key::{decode_value as decode_key_value, encode_value as encode_key_value, split_key},
+    prefix_range,
+};
 use crate::{
     Error, Result,
     btree::{Cursor, KeyRange, MAX_KEY_SIZE, Reader, WriteTxn},
@@ -26,11 +30,10 @@ pub async fn insert<S: PageStore>(
     row: Vec<Value>,
 ) -> Result<()> {
     let new = encode(table, row)?;
-    if txn.contains(&new.key).await? {
+    check_unique(txn, table, &new, None).await?;
+    if !txn.insert(&new.key, &new.value).await? {
         return Err(Error::DuplicateKey(table.name.clone()));
     }
-    check_unique(txn, table, &new, None).await?;
-    txn.put(&new.key, &new.value).await?;
     for key in &new.index_keys {
         txn.put(key, &[]).await?;
     }
@@ -44,10 +47,7 @@ pub async fn get(
     primary_key: &[Value],
 ) -> Result<Option<Vec<Value>>> {
     let key = full_key(table, primary_key)?;
-    match reader.get(&key).await? {
-        Some(value) => Ok(Some(decode(table, &key, &value)?)),
-        None => Ok(None),
-    }
+    reader.read(&key, |value| decode(table, &key, value)).await
 }
 
 /// Replaces the row with this primary key. The new row can have another primary
@@ -123,10 +123,8 @@ async fn stored_index_keys<S: PageStore>(
         // Without indexes there is no need to read the row.
         return Ok(txn.contains(key).await?.then(Vec::new));
     }
-    match txn.get(key).await? {
-        Some(value) => Ok(Some(index_keys(table, &decode(table, key, &value)?)?)),
-        None => Ok(None),
-    }
+    let decode = |value: &[u8]| index_keys(table, &decode(table, key, value)?);
+    txn.read(key, decode).await
 }
 
 /// Checks all unique indexes for a new row. `old_index_keys` are the entries of
@@ -152,14 +150,11 @@ async fn check_unique_index<S: PageStore>(
     row: &[Value],
     old_key: Option<&[u8]>,
 ) -> Result<()> {
-    let columns = index.columns.iter();
-    let values: Vec<_> = columns.map(|column| row[*column].clone()).collect();
-    if values.contains(&Value::Null) {
+    let values = index.columns.iter().map(|column| &row[*column]);
+    if values.clone().any(|value| *value == Value::Null) {
         return Ok(());
     }
-    let mut cursor = txn
-        .scan(prefix_range(encode_key(index.id, &values)))
-        .await?;
+    let mut cursor = txn.scan(prefix_range(encode_key(index.id, values))).await?;
     while let Some(entry) = cursor.next().await? {
         if Some(entry.key()) != old_key {
             return Err(Error::DuplicateValue(index.name.clone()));
@@ -220,6 +215,11 @@ fn key_range(
     let encode = |values| partial_key(table, id, columns, values);
     // `prefix_range` ends right after the last key with the prefix.
     let after = |values| Ok::<_, Error>(prefix_range(encode(values)?).1);
+    if let (Bound::Included(first), Bound::Included(last)) = (start, end)
+        && first == last
+    {
+        return Ok(prefix_range(encode(first)?));
+    }
     let start = match start {
         Bound::Unbounded => all_start,
         Bound::Included(values) => Bound::Included(encode(values)?),
@@ -269,12 +269,14 @@ impl<R: Reader> IndexCursor<'_, R> {
         let Some(entry) = self.cursor.next().await? else {
             return Ok(None);
         };
-        let (_, mut values) = decode_key(entry.key())?;
-        if values.len() != self.index.columns.len() + self.table.primary_key.len() {
-            return Err(Error::CorruptKey("wrong number of values in an index"));
+        // The rest of the entry is the primary key as it is in the key of the row.
+        let (_, mut primary_key) = split_key(entry.key())?;
+        for _ in &self.index.columns {
+            decode_key_value(&mut primary_key)?;
         }
-        let primary_key = values.split_off(self.index.columns.len());
-        let row = get(self.reader, self.table, &primary_key).await?;
+        let key = [&self.table.id.to_be_bytes(), primary_key].concat();
+        let decode = |value: &[u8]| decode(self.table, &key, value);
+        let row = self.reader.read(&key, decode).await?;
         row.map(Some)
             .ok_or(Error::CorruptKey("index entry without a row"))
     }
@@ -316,7 +318,7 @@ fn encode(table: &Table, row: Vec<Value>) -> Result<Encoded> {
     check_count(table.columns.len(), row.len())?;
     let mut checked = Vec::with_capacity(row.len());
     for (index, value) in row.into_iter().enumerate() {
-        let value = check_type(table, index, value)?;
+        let value = check_type(table, index, Cow::Owned(value))?.into_owned();
         let column = &table.columns[index];
         if column.not_null && value == Value::Null {
             return Err(Error::NullNotAllowed(column.name.clone()));
@@ -324,15 +326,14 @@ fn encode(table: &Table, row: Vec<Value>) -> Result<Encoded> {
         checked.push(value);
     }
 
-    let key = encode_key(table.id, &table.key_of(&checked));
+    let key = encode_key(table.id, table.primary_key.iter().map(|i| &checked[*i]));
     check_key_size(&key)?;
     let others = checked.iter().enumerate();
-    let others: Vec<_> = others
+    let others = others
         .filter(|(index, _)| !table.primary_key.contains(index))
-        .map(|(_, value)| value.clone())
-        .collect();
+        .map(|(_, value)| value);
     Ok(Encoded {
-        value: encode_row(&others),
+        value: encode_row(others),
         index_keys: index_keys(table, &checked)?,
         row: checked,
         key,
@@ -347,8 +348,7 @@ fn index_keys(table: &Table, row: &[Value]) -> Result<Vec<Vec<u8>>> {
 /// Ends with the primary key, so that rows with equal values have other keys.
 fn index_key(table: &Table, index: &Index, row: &[Value]) -> Result<Vec<u8>> {
     let columns = index.columns.iter().chain(&table.primary_key);
-    let values: Vec<_> = columns.map(|column| row[*column].clone()).collect();
-    let key = encode_key(index.id, &values);
+    let key = encode_key(index.id, columns.map(|column| &row[*column]));
     check_key_size(&key)?;
     Ok(key)
 }
@@ -362,23 +362,35 @@ fn check_key_size(key: &[u8]) -> Result<()> {
 }
 
 fn decode(table: &Table, key: &[u8], value: &[u8]) -> Result<Vec<Value>> {
-    let (_, key_values) = decode_key(key)?;
-    if key_values.len() != table.primary_key.len() {
-        return Err(Error::CorruptKey("wrong number of primary key columns"));
+    let count = table.columns.len();
+    let mut row = Vec::with_capacity(count);
+    // The primary key is not in the value. It is set below, as the key may have
+    // another order.
+    let skip_key = |row: &mut Vec<Value>| {
+        while table.primary_key.contains(&row.len()) {
+            row.push(Value::Null);
+        }
+    };
+    skip_key(&mut row);
+    decode_row(value, |value| {
+        row.push(value);
+        skip_key(&mut row);
+    })?;
+    // Rows written before a column was added do not have it.
+    while row.len() < count {
+        row.push(table.columns[row.len()].default.clone());
+        skip_key(&mut row);
     }
-    let mut row = vec![Value::Null; table.columns.len()];
-    for (index, value) in table.primary_key.iter().zip(key_values) {
-        row[*index] = value;
+    if row.len() > count {
+        return Err(Error::CorruptRow("more columns than the table has"));
     }
 
-    let stored = Row::open(value)?;
-    let others = (0..row.len()).filter(|index| !table.primary_key.contains(index));
-    for (position, index) in others.enumerate() {
-        // Rows written before a column was added do not have it.
-        row[index] = match stored.get(position)? {
-            Some(value) => value,
-            None => table.columns[index].default.clone(),
-        };
+    let (_, mut key_values) = split_key(key)?;
+    for index in &table.primary_key {
+        row[*index] = decode_key_value(&mut key_values)?;
+    }
+    if !key_values.is_empty() {
+        return Err(Error::CorruptKey("too many primary key columns"));
     }
     Ok(row)
 }
@@ -393,12 +405,12 @@ fn partial_key(table: &Table, id: u32, columns: &[usize], values: &[Value]) -> R
     if values.len() > columns.len() {
         check_count(columns.len(), values.len())?;
     }
-    let values: Vec<_> = columns
-        .iter()
-        .zip(values)
-        .map(|(index, value)| check_type(table, *index, value.clone()))
-        .collect::<Result<_>>()?;
-    Ok(encode_key(id, &values))
+    let mut key = encode_key(id, &[]);
+    for (index, value) in columns.iter().zip(values) {
+        let value = check_type(table, *index, Cow::Borrowed(value))?;
+        encode_key_value(&mut key, &value);
+    }
+    Ok(key)
 }
 
 fn check_count(expected: usize, found: usize) -> Result<()> {
@@ -410,7 +422,7 @@ fn check_count(expected: usize, found: usize) -> Result<()> {
 }
 
 /// Returns the value as the column stores it.
-fn check_type(table: &Table, index: usize, value: Value) -> Result<Value> {
+fn check_type<'v>(table: &Table, index: usize, value: Cow<'v, Value>) -> Result<Cow<'v, Value>> {
     let column = &table.columns[index];
     let accepted = column.column_type.accept(value);
     accepted.ok_or_else(|| Error::WrongType(column.name.clone()))

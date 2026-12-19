@@ -151,7 +151,7 @@ mod tests {
     use crate::{store::PAGE_SIZE, test_util::run};
 
     fn page(fill: u8) -> Page {
-        Page::new(Box::new([fill; PAGE_SIZE]))
+        Page::new(&[fill; PAGE_SIZE])
     }
 
     /// Commits a single new page as the root of `branch`.

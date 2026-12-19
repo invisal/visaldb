@@ -5,7 +5,7 @@
 //! [1]["next_id"]           -> ID for the next table or index
 //! ```
 
-use std::{collections::HashSet, ops::Bound};
+use std::{borrow::Cow, collections::HashSet, ops::Bound};
 
 use super::{Column, Index, Row, Table, Value, encode_key, encode_row, prefix_range, rows};
 use crate::{
@@ -217,8 +217,9 @@ fn check_definition(
         if !names.insert(column.name.to_ascii_lowercase()) {
             return invalid(format!("there are two columns called {:?}", column.name));
         }
-        match column.column_type.accept(column.default.clone()) {
-            Some(default) => column.default = default,
+        let default = std::mem::replace(&mut column.default, Value::Null);
+        match column.column_type.accept(Cow::Owned(default)) {
+            Some(default) => column.default = default.into_owned(),
             None => {
                 return invalid(format!(
                     "the default of column {:?} has the wrong type",

@@ -29,58 +29,75 @@ const BLOB: u8 = 5;
 
 const SIGN: u64 = 1 << 63;
 
-pub fn encode_key(id: u32, values: &[Value]) -> Vec<u8> {
-    let mut key = id.to_be_bytes().to_vec();
+pub fn encode_key<'v>(id: u32, values: impl IntoIterator<Item = &'v Value>) -> Vec<u8> {
+    let mut key = Vec::with_capacity(32);
+    key.extend_from_slice(&id.to_be_bytes());
     for value in values {
-        match value {
-            Value::Null => key.push(NULL),
-            Value::Boolean(value) => key.extend([BOOLEAN, u8::from(*value)]),
-            Value::Integer(value) => {
-                key.push(INTEGER);
-                key.extend((*value as u64 ^ SIGN).to_be_bytes());
-            }
-            Value::Real(value) => {
-                key.push(REAL);
-                key.extend(encode_real(*value).to_be_bytes());
-            }
-            Value::Text(text) => {
-                key.push(TEXT);
-                encode_bytes(&mut key, text.as_bytes());
-            }
-            Value::Blob(bytes) => {
-                key.push(BLOB);
-                encode_bytes(&mut key, bytes);
-            }
-        }
+        encode_value(&mut key, value);
     }
     key
 }
 
+/// Adds a value to the end of a key.
+pub(super) fn encode_value(key: &mut Vec<u8>, value: &Value) {
+    match value {
+        Value::Null => key.push(NULL),
+        Value::Boolean(value) => key.extend_from_slice(&[BOOLEAN, u8::from(*value)]),
+        Value::Integer(value) => {
+            key.push(INTEGER);
+            key.extend_from_slice(&(*value as u64 ^ SIGN).to_be_bytes());
+        }
+        Value::Real(value) => {
+            key.push(REAL);
+            key.extend_from_slice(&encode_real(*value).to_be_bytes());
+        }
+        Value::Text(text) => {
+            key.push(TEXT);
+            encode_bytes(key, text.as_bytes());
+        }
+        Value::Blob(bytes) => {
+            key.push(BLOB);
+            encode_bytes(key, bytes);
+        }
+    }
+}
+
 /// Returns the table or index ID and the values.
-pub fn decode_key(mut key: &[u8]) -> Result<(u32, Vec<Value>)> {
-    let id = u32::from_be_bytes(take(&mut key)?);
+pub fn decode_key(key: &[u8]) -> Result<(u32, Vec<Value>)> {
+    let (id, mut rest) = split_key(key)?;
     let mut values = Vec::new();
-    while !key.is_empty() {
-        let [kind] = take(&mut key)?;
-        values.push(match kind {
-            NULL => Value::Null,
-            BOOLEAN => match take(&mut key)? {
-                [0] => Value::Boolean(false),
-                [1] => Value::Boolean(true),
-                _ => return Err(Error::CorruptKey("boolean is not 0 or 1")),
-            },
-            INTEGER => Value::Integer((u64::from_be_bytes(take(&mut key)?) ^ SIGN) as i64),
-            REAL => Value::Real(decode_real(u64::from_be_bytes(take(&mut key)?))),
-            TEXT => {
-                let text = String::from_utf8(decode_bytes(&mut key)?)
-                    .map_err(|_| Error::CorruptKey("text is not valid UTF-8"))?;
-                Value::Text(text)
-            }
-            BLOB => Value::Blob(decode_bytes(&mut key)?),
-            _ => return Err(Error::CorruptKey("unknown value type")),
-        });
+    while !rest.is_empty() {
+        values.push(decode_value(&mut rest)?);
     }
     Ok((id, values))
+}
+
+/// Returns the table or index ID and the encoded values.
+pub(super) fn split_key(mut key: &[u8]) -> Result<(u32, &[u8])> {
+    let id = u32::from_be_bytes(take(&mut key)?);
+    Ok((id, key))
+}
+
+/// Decodes the first of some encoded values, and removes it from them.
+pub(super) fn decode_value(values: &mut &[u8]) -> Result<Value> {
+    let [kind] = take(values)?;
+    Ok(match kind {
+        NULL => Value::Null,
+        BOOLEAN => match take(values)? {
+            [0] => Value::Boolean(false),
+            [1] => Value::Boolean(true),
+            _ => return Err(Error::CorruptKey("boolean is not 0 or 1")),
+        },
+        INTEGER => Value::Integer((u64::from_be_bytes(take(values)?) ^ SIGN) as i64),
+        REAL => Value::Real(decode_real(u64::from_be_bytes(take(values)?))),
+        TEXT => {
+            let text = String::from_utf8(decode_bytes(values)?)
+                .map_err(|_| Error::CorruptKey("text is not valid UTF-8"))?;
+            Value::Text(text)
+        }
+        BLOB => Value::Blob(decode_bytes(values)?),
+        _ => return Err(Error::CorruptKey("unknown value type")),
+    })
 }
 
 /// Returns the range of all keys that start with `prefix`. With a key from
@@ -117,25 +134,26 @@ fn decode_real(bits: u64) -> f64 {
 }
 
 fn encode_bytes(key: &mut Vec<u8>, bytes: &[u8]) {
-    for byte in bytes {
-        key.push(*byte);
-        if *byte == 0 {
-            key.push(0xff);
+    for (index, part) in bytes.split(|byte| *byte == 0).enumerate() {
+        if index > 0 {
+            key.extend_from_slice(&[0, 0xff]);
         }
+        key.extend_from_slice(part);
     }
-    key.extend([0, 0]);
+    key.extend_from_slice(&[0, 0]);
 }
 
 fn decode_bytes(key: &mut &[u8]) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     loop {
+        let zero = key.iter().position(|byte| *byte == 0);
+        let (part, rest) = key.split_at(zero.unwrap_or(key.len()));
+        bytes.extend_from_slice(part);
+        *key = rest;
         match take(key)? {
-            [0] => match take(key)? {
-                [0] => return Ok(bytes),
-                [0xff] => bytes.push(0),
-                _ => return Err(Error::CorruptKey("wrong byte after a zero")),
-            },
-            [byte] => bytes.push(byte),
+            [0, 0] => return Ok(bytes),
+            [0, 0xff] => bytes.push(0),
+            _ => return Err(Error::CorruptKey("wrong byte after a zero")),
         }
     }
 }

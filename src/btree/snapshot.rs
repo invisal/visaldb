@@ -1,6 +1,6 @@
 use std::ops::RangeBounds;
 
-use super::{Cursor, cursor::NodeRef, find, into_bytes};
+use super::{Cursor, find, load_value};
 use crate::store::{PageStore, PinnedRoot, Result};
 
 /// A read-only view of a branch at one version. Later commits do not affect it.
@@ -17,11 +17,20 @@ impl<'a, S: PageStore> Snapshot<'a, S> {
     }
 
     pub async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.read(key, |value| Ok(value.to_vec())).await
+    }
+
+    /// Like `get`, but passes the value to `decode` instead of copying it.
+    pub async fn read<T>(
+        &self,
+        key: &[u8],
+        decode: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
         let Some(id) = self.root.page else {
             return Ok(None);
         };
         match find(self.store, id, None, key).await? {
-            Some(value) => Ok(Some(into_bytes(self.store, value).await?)),
+            Some(found) => Ok(Some(decode(&load_value(self.store, found.value()).await?)?)),
             None => Ok(None),
         }
     }
@@ -29,8 +38,7 @@ impl<'a, S: PageStore> Snapshot<'a, S> {
     /// Starts reading the records whose keys are in `range`, in key order. Use
     /// `..` for all of them.
     pub async fn scan(&self, range: impl RangeBounds<Vec<u8>>) -> Result<Cursor<'a, S>> {
-        let node = self.root.page.map(NodeRef::Stored);
-        Cursor::open(self.store, self.root.clone(), node, range).await
+        Cursor::open(self.store, self.root.clone(), self.root.page, None, range).await
     }
 }
 
@@ -38,21 +46,25 @@ impl<'a, S: PageStore> Snapshot<'a, S> {
 mod tests {
     use super::*;
     use crate::{
-        btree::node::{Child, InternalBuilder, LeafBuilder, Summary, ValueRef},
+        btree::node::{Child, NodeBuf, Summary, ValueRef},
         store::{Commit, Error, MAIN_BRANCH, MemoryStore, Page, PageId},
         test_util::run,
     };
 
     fn leaf(id: u64, records: &[(&str, &str)]) -> Page {
-        let mut builder = LeafBuilder::new();
+        let mut node = NodeBuf::new(0);
         for (key, value) in records {
-            assert!(builder.push(key.as_bytes(), ValueRef::Inline(value.as_bytes())));
+            assert!(node.insert_value(
+                node.len(),
+                key.as_bytes(),
+                ValueRef::Inline(value.as_bytes())
+            ));
         }
-        builder.finish(PageId(id))
+        node.finish(PageId(id))
     }
 
     fn internal(id: u64, level: u8, children: &[(&str, u64)]) -> Page {
-        let mut builder = InternalBuilder::new(level);
+        let mut node = NodeBuf::new(level);
         for (key, page) in children {
             // `get` does not look at the summary.
             let child = Child {
@@ -62,9 +74,9 @@ mod tests {
                     no_overflow: true,
                 },
             };
-            assert!(builder.push(key.as_bytes(), child));
+            assert!(node.insert_child(node.len(), key.as_bytes(), child));
         }
-        builder.finish(PageId(id))
+        node.finish(PageId(id))
     }
 
     /// Commits `pages` to main. Each page must be built with the ID it gets

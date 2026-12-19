@@ -23,12 +23,14 @@ async fn find_live<S: PageStore>(store: &S, roots: &[PageId]) -> Result<HashSet<
         }
         match load(store, id, level).await? {
             Node::Leaf(leaf) => {
+                let leaf = leaf.view();
                 for overflow in (0..leaf.len()).filter_map(|i| leaf.overflow(i)) {
                     let first = overflow.first.0;
                     live.extend((first..first + overflow.page_count()).map(PageId));
                 }
             }
             Node::Internal(node) => {
+                let node = node.view();
                 let level = node.level() - 1;
                 for child in (0..node.len()).map(|i| node.get(i).1) {
                     if level == 0 && child.summary.no_overflow {

@@ -1,13 +1,10 @@
-use std::ops::RangeBounds;
+use std::{ops::RangeBounds, vec};
 
 use super::{
-    Cursor,
-    cursor::NodeRef,
-    find, into_bytes, load,
+    Cursor, Located, find, load, load_value,
     node::{
-        CAPACITY, Child, InternalBuilder, LeafBuilder, MAX_KEY_SIZE, Node, OVERFLOW_CAPACITY,
-        Overflow, Summary, Value, ValueRef, internal_record_size, leaf_record_size, needs_overflow,
-        overflow_pages,
+        CAPACITY, Child, InternalRef, MAX_KEY_SIZE, NodeBuf, OFFSET_SIZE, Overflow, Summary,
+        ValueRef, internal_record, leaf_record, needs_overflow, overflow_pages,
     },
 };
 use crate::store::{Commit, Error, Page, PageId, PageStore, PinnedRoot, Result, Root};
@@ -22,52 +19,96 @@ pub struct WriteTxn<'a, S> {
     branch: String,
     /// Also keeps GC from freeing the pages this transaction builds on.
     base: PinnedRoot,
-    /// Root of the changed tree, or `None` while nothing has changed.
-    changed: Option<MemNode>,
+    /// Top of the tree with the changes, which can be a changed node.
+    root: Option<PageId>,
+    changes: Changes,
+    /// The internal nodes from the root to the leaf that `load_path` went to,
+    /// each with the index of the child it took.
+    path: Vec<(usize, usize)>,
     /// Something was deleted, so `commit` has to look for nodes to merge.
     deleted: bool,
 }
 
-/// A node changed by this transaction. It may be larger than a page only
-/// during `insert`, which splits it before returning. It may be nearly or
-/// completely empty until `commit` merges it.
-pub(super) enum MemNode {
-    Leaf(Vec<(Vec<u8>, Value)>),
-    Internal {
-        level: u8,
-        children: Vec<(Vec<u8>, Link)>,
-    },
+/// Everything a transaction has changed but not stored yet.
+///
+/// Changed nodes and large values have no page ID yet. Where a stored one would
+/// have its ID, there is an index into these lists, marked with `CHANGED`.
+#[derive(Default)]
+pub(super) struct Changes {
+    /// Also has nodes that are no longer part of the tree after a merge.
+    nodes: Vec<NodeBuf>,
+    /// Values that are too large for a leaf. Empty if no longer used.
+    large_values: Vec<Vec<u8>>,
 }
 
-pub(super) enum Link {
-    Stored(Child),
-    Changed(MemNode),
+const CHANGED: u64 = 1 << 63;
+
+/// Returns the index in `Changes`, or `None` if this is the ID of a stored page.
+fn changed_index(id: PageId) -> Option<usize> {
+    (id.0 & CHANGED != 0).then_some((id.0 & !CHANGED) as usize)
 }
 
-/// The new right half of a node that was split.
-struct Split {
-    separator: Vec<u8>,
-    right: MemNode,
-    /// The split was caused by adding a key at the very end of the tree.
-    appended: bool,
+impl Changes {
+    /// Returns the node if it was changed, or `None` if it is stored.
+    pub(super) fn node(&self, id: PageId) -> Option<&NodeBuf> {
+        Some(&self.nodes[changed_index(id)?])
+    }
+
+    /// Returns a value in a changed leaf, where large ones may not be stored.
+    pub(super) fn value<'v>(&'v self, value: ValueRef<'v>) -> ValueRef<'v> {
+        match value {
+            ValueRef::Overflow(overflow) => match changed_index(overflow.first) {
+                Some(index) => ValueRef::Inline(&self.large_values[index]),
+                None => value,
+            },
+            ValueRef::Inline(_) => value,
+        }
+    }
+
+    fn add_node(&mut self, node: NodeBuf) -> PageId {
+        self.nodes.push(node);
+        PageId(CHANGED | (self.nodes.len() - 1) as u64)
+    }
+
+    /// Frees the memory of the value at `index`, if it is a large one that is
+    /// not stored yet.
+    fn forget_value(&mut self, leaf: usize, index: usize) {
+        if let Some(overflow) = self.nodes[leaf].leaf().overflow(index)
+            && let Some(value) = changed_index(overflow.first)
+        {
+            self.large_values[value] = Vec::new();
+        }
+    }
 }
 
 impl<'a, S: PageStore> WriteTxn<'a, S> {
     /// Starts from the latest version of `branch`.
     pub async fn begin(store: &'a S, branch: &str) -> Result<Self> {
+        let base = store.root(branch).await?;
         Ok(Self {
             store,
             branch: branch.to_owned(),
-            base: store.root(branch).await?,
-            changed: None,
+            root: base.page,
+            base,
+            changes: Changes::default(),
+            path: Vec::new(),
             deleted: false,
         })
     }
 
     /// Returns the value of `key`, including changes made by this transaction.
     pub async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.read(key, |value| Ok(value.to_vec())).await
+    }
+
+    /// Like `get`, but passes the value to `decode` instead of copying it.
+    pub async fn read<T>(
+        &self,
+        key: &[u8],
+        decode: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
         match self.find(key).await? {
-            Some(value) => Ok(Some(into_bytes(self.store, value).await?)),
+            Some(found) => Ok(Some(decode(&load_value(self.store, found.value()).await?)?)),
             None => Ok(None),
         }
     }
@@ -81,60 +122,44 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
     /// including changes made by this transaction. The transaction cannot be
     /// changed until the cursor is dropped.
     pub async fn scan(&self, range: impl RangeBounds<Vec<u8>>) -> Result<Cursor<'_, S>> {
-        let node = match &self.changed {
-            Some(root) => Some(NodeRef::Changed(root)),
-            None => self.base.page.map(NodeRef::Stored),
-        };
-        Cursor::open(self.store, self.base.clone(), node, range).await
+        let changes = Some(&self.changes);
+        Cursor::open(self.store, self.base.clone(), self.root, changes, range).await
     }
 
-    /// Like `get`, but does not read overflow pages.
-    async fn find(&self, key: &[u8]) -> Result<Option<Value>> {
-        let Some(mut node) = self.changed.as_ref() else {
-            return match self.base.page {
-                Some(id) => find(self.store, id, None, key).await,
-                None => Ok(None),
-            };
+    async fn find(&self, key: &[u8]) -> Result<Option<Located<'_>>> {
+        let Some(mut id) = self.root else {
+            return Ok(None);
         };
-        loop {
-            match node {
-                MemNode::Leaf(records) => {
-                    let found = search(records, key).ok();
-                    return Ok(found.map(|index| records[index].1.clone()));
-                }
-                MemNode::Internal { level, children } => {
-                    match &children[child_index(children, key)].1 {
-                        Link::Changed(child) => node = child,
-                        Link::Stored(child) => {
-                            return find(self.store, child.page, Some(*level - 1), key).await;
-                        }
-                    }
-                }
+        let mut level = None;
+        while let Some(node) = self.changes.node(id) {
+            if node.level() == 0 {
+                let leaf = node.leaf();
+                let found = leaf.search(key).ok();
+                return Ok(
+                    found.map(|index| Located::Changed(self.changes.value(leaf.get(index).1)))
+                );
             }
+            let node = node.internal();
+            id = node.page(node.search(key));
+            level = Some(node.level() - 1);
         }
+        find(self.store, id, level, key).await
     }
 
     /// Inserts `key`, or replaces its value if it already exists.
     pub async fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        if key.len() > MAX_KEY_SIZE {
-            return Err(Error::KeyTooLarge(key.len()));
-        }
-
-        // First load every node on the path, which can fail. Then insert,
-        // which cannot, so an error never leaves a half-finished change.
-        let root = self.load_path(key).await?;
-        if let Some(split) = root.insert(key, value, true) {
-            let level = root.level() + 1;
-            let left = std::mem::replace(root, MemNode::Leaf(Vec::new()));
-            *root = MemNode::Internal {
-                level,
-                children: vec![
-                    (Vec::new(), Link::Changed(left)),
-                    (split.separator, Link::Changed(split.right)),
-                ],
-            };
-        }
+        let (leaf, found) = self.prepare(key).await?;
+        self.write(leaf, found, key, value);
         Ok(())
+    }
+
+    /// Inserts `key`. Returns false, changing nothing, if it already exists.
+    pub async fn insert(&mut self, key: &[u8], value: &[u8]) -> Result<bool> {
+        let (leaf, found) = self.prepare(key).await?;
+        if found.is_err() {
+            self.write(leaf, found, key, value);
+        }
+        Ok(found.is_err())
     }
 
     /// Removes `key`. Returns false, changing nothing, if it does not exist.
@@ -143,7 +168,10 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
         if !self.contains(key).await? {
             return Ok(false);
         }
-        self.load_path(key).await?.remove(key);
+        let (leaf, found) = self.prepare(key).await?;
+        let index = found.expect("key exists");
+        self.changes.forget_value(leaf, index);
+        self.changes.nodes[leaf].remove(index);
         self.deleted = true;
         Ok(true)
     }
@@ -153,30 +181,25 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
     /// Fails with [`Error::Conflict`] if someone else committed to the branch
     /// since `begin`. The whole transaction must then be run again. If the branch
     /// was deleted, this fails with [`Error::BranchNotFound`].
-    pub async fn commit(self) -> Result<Root> {
-        let Some(mut root) = self.changed else {
+    pub async fn commit(mut self) -> Result<Root> {
+        if self.root == self.base.page {
             return Ok(*self.base);
-        };
+        }
         if self.deleted {
-            merge_small_nodes(self.store, &mut root).await?;
+            let root = self.root.and_then(changed_index);
+            self.merge_small_nodes(root.expect("root was changed"))
+                .await?;
+            self.shrink();
         }
 
         let mut pages = Vec::new();
-        let root = match shrink(root) {
-            None => None,
-            Some(Link::Stored(child)) => Some(child.page),
-            Some(Link::Changed(node)) => {
-                let mut runs = Vec::new();
-                node.page_runs(&mut runs);
-                let mut writer = PageWriter {
-                    ids: self.store.allocate(&runs).await?.into_iter(),
-                    pages,
-                };
-                let child = writer.write(&node);
-                pages = writer.pages;
-                Some(child.page)
-            }
-        };
+        let mut root = self.root;
+        if let Some(node) = root.and_then(changed_index) {
+            let mut runs = Vec::new();
+            self.changes.page_runs(node, &mut runs);
+            let mut ids = self.store.allocate(&runs).await?.into_iter();
+            root = Some(self.changes.store(node, &mut ids, &mut pages).page);
+        }
         let commit = Commit {
             base: *self.base,
             root,
@@ -185,385 +208,366 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
         self.store.commit(&self.branch, commit).await
     }
 
-    /// Brings every node from the root to the leaf for `key` into memory, and
-    /// returns the root.
-    async fn load_path(&mut self, key: &[u8]) -> Result<&mut MemNode> {
-        if self.changed.is_none() {
-            self.changed = Some(match self.base.page {
-                Some(id) => load(self.store, id, None).await?.into(),
-                None => MemNode::Leaf(Vec::new()),
-            });
+    /// Finds the leaf for `key` and the place in it, as `LeafRef::search` does.
+    ///
+    /// This is the part of a change that can fail. What follows cannot, so an
+    /// error never leaves a half-finished change.
+    async fn prepare(&mut self, key: &[u8]) -> Result<(usize, std::result::Result<usize, usize>)> {
+        if key.len() > MAX_KEY_SIZE {
+            return Err(Error::KeyTooLarge(key.len()));
         }
-        let root = self.changed.as_mut().expect("root was just loaded");
+        let leaf = self.load_path(key).await?;
+        Ok((leaf, self.changes.nodes[leaf].leaf().search(key)))
+    }
 
-        let mut node = &mut *root;
-        while let MemNode::Internal { level, children } = node {
-            let index = child_index(children, key);
-            let link = &mut children[index].1;
-            if let Link::Stored(child) = link {
-                let loaded = load(self.store, child.page, Some(*level - 1)).await?;
-                *link = Link::Changed(loaded.into());
+    /// Copies every stored node from the root to the leaf for `key` into memory.
+    /// Remembers the path, and returns the leaf.
+    async fn load_path(&mut self, key: &[u8]) -> Result<usize> {
+        self.path.clear();
+        let mut id = match self.root {
+            Some(id) => id,
+            None => {
+                let id = self.changes.add_node(NodeBuf::new(0));
+                self.root = Some(id);
+                id
             }
-            node = link.changed_mut();
-        }
-        Ok(root)
-    }
-}
-
-impl From<Node> for MemNode {
-    fn from(node: Node) -> Self {
-        match node {
-            Node::Leaf(leaf) => MemNode::Leaf(
-                (0..leaf.len())
-                    .map(|i| leaf.get(i))
-                    .map(|(key, value)| (key.to_vec(), value.into()))
-                    .collect(),
-            ),
-            Node::Internal(node) => MemNode::Internal {
-                level: node.level(),
-                children: (0..node.len())
-                    .map(|i| node.get(i))
-                    .map(|(key, child)| (key.to_vec(), Link::Stored(child)))
-                    .collect(),
-            },
-        }
-    }
-}
-
-impl Link {
-    fn changed_mut(&mut self) -> &mut MemNode {
-        match self {
-            Link::Changed(node) => node,
-            Link::Stored(_) => unreachable!("load_path loads the whole path"),
-        }
-    }
-}
-
-impl MemNode {
-    fn level(&self) -> u8 {
-        match self {
-            MemNode::Leaf(_) => 0,
-            MemNode::Internal { level, .. } => *level,
-        }
-    }
-
-    /// Inserts into the subtree, whose path for `key` must be loaded. Returns
-    /// the right half if this node had to split. `last` says whether this is
-    /// the last node on its level.
-    fn insert(&mut self, key: &[u8], value: &[u8], last: bool) -> Option<Split> {
-        match self {
-            MemNode::Leaf(records) => {
-                let mut appended = false;
-                match search(records, key) {
-                    Ok(index) => records[index].1 = Value::Bytes(value.to_vec()),
-                    Err(index) => {
-                        appended = last && index == records.len();
-                        records.insert(index, (key.to_vec(), Value::Bytes(value.to_vec())));
+        };
+        let mut level = None;
+        loop {
+            let node = match changed_index(id) {
+                Some(node) => node,
+                None => {
+                    let node = NodeBuf::copy_of(&load(self.store, id, level).await?);
+                    let id = self.changes.add_node(node);
+                    match self.path.last() {
+                        Some((parent, index)) => self.changes.set_page(*parent, *index, id),
+                        None => self.root = Some(id),
                     }
+                    self.changes.nodes.len() - 1
                 }
-                let at = split_index(records, appended, |(k, v)| leaf_record_size(k, v))?;
-                let right = records.split_off(at);
-                Some(Split {
-                    separator: separator(&records[at - 1].0, &right[0].0),
-                    right: MemNode::Leaf(right),
-                    appended,
-                })
+            };
+            if self.changes.nodes[node].level() == 0 {
+                return Ok(node);
             }
-            MemNode::Internal { level, children } => {
-                let index = child_index(children, key);
-                let last = last && index == children.len() - 1;
-                let split = children[index].1.changed_mut().insert(key, value, last)?;
-                let appended = split.appended;
-                children.insert(index + 1, (split.separator, Link::Changed(split.right)));
-
-                let at = split_index(children, appended, |(k, _)| internal_record_size(k))?;
-                let mut right = children.split_off(at);
-                // The first key moves up to the parent, leaving an empty one.
-                let separator = std::mem::take(&mut right[0].0);
-                Some(Split {
-                    separator,
-                    right: MemNode::Internal {
-                        level: *level,
-                        children: right,
-                    },
-                    appended,
-                })
-            }
+            let internal = self.changes.nodes[node].internal();
+            let index = internal.search(key);
+            id = internal.page(index);
+            level = Some(internal.level() - 1);
+            self.path.push((node, index));
         }
     }
 
-    /// Removes an existing key, whose path must be loaded.
-    fn remove(&mut self, key: &[u8]) {
-        match self {
-            MemNode::Leaf(records) => {
-                let index = search(records, key).expect("key exists");
-                records.remove(index);
+    /// Changes the leaf that `prepare` found.
+    fn write(
+        &mut self,
+        leaf: usize,
+        found: std::result::Result<usize, usize>,
+        key: &[u8],
+        value: &[u8],
+    ) {
+        if let Ok(index) = found {
+            self.changes.forget_value(leaf, index);
+        }
+        let value = if needs_overflow(key, value) {
+            let values = &mut self.changes.large_values;
+            values.push(value.to_vec());
+            ValueRef::Overflow(Overflow {
+                first: PageId(CHANGED | (values.len() - 1) as u64),
+                length: value.len() as u64,
+            })
+        } else {
+            ValueRef::Inline(value)
+        };
+
+        let node = &mut self.changes.nodes[leaf];
+        let index = match found {
+            Ok(index) if node.replace_value(index, value) => return,
+            Ok(index) => {
+                node.remove(index);
+                index
             }
-            MemNode::Internal { children, .. } => {
-                let index = child_index(children, key);
-                children[index].1.changed_mut().remove(key);
-            }
+            Err(index) => index,
+        };
+        if !node.insert_value(index, key, value) {
+            self.split(leaf, index, leaf_record(key, value));
         }
     }
 
-    fn is_empty(&self) -> bool {
-        match self {
-            MemNode::Leaf(records) => records.is_empty(),
-            MemNode::Internal { children, .. } => children.is_empty(),
+    /// Inserts a record that does not fit in the last node of the path, by
+    /// splitting that node, and those above it as far as needed.
+    fn split(&mut self, mut node: usize, mut index: usize, mut record: Vec<u8>) {
+        loop {
+            let (separator, right) = self.changes.split_node(node, index, &record);
+            let right = Child {
+                page: self.changes.add_node(right),
+                summary: Summary::EMPTY, // Set when it is stored.
+            };
+            let Some((parent, child_index)) = self.path.pop() else {
+                let mut root = NodeBuf::new(self.changes.nodes[node].level() + 1);
+                let left = Child {
+                    page: PageId(CHANGED | node as u64),
+                    summary: Summary::EMPTY,
+                };
+                let fits = root.insert_child(0, &[], left);
+                assert!(fits && root.insert_child(1, &separator, right));
+                self.root = Some(self.changes.add_node(root));
+                return;
+            };
+            index = child_index + 1;
+            if self.changes.nodes[parent].insert_child(index, &separator, right) {
+                return;
+            }
+            record = internal_record(&separator, right);
+            node = parent;
         }
     }
 
-    /// Space the records take in a page.
-    fn size(&self) -> usize {
-        match self {
-            MemNode::Leaf(records) => records.iter().map(|(k, v)| leaf_record_size(k, v)).sum(),
-            MemNode::Internal { children, .. } => {
-                children.iter().map(|(k, _)| internal_record_size(k)).sum()
+    /// Removes empty nodes below `node`, and merges small changed ones with a
+    /// neighbor where both fit in one page. `node` itself may end up small or
+    /// empty.
+    async fn merge_small_nodes(&mut self, node: usize) -> Result<()> {
+        if self.changes.nodes[node].level() == 0 {
+            return Ok(());
+        }
+        let mut index = 0;
+        while index < self.changes.nodes[node].len() {
+            if let Some(child) = changed_index(self.changes.internal(node).page(index)) {
+                Box::pin(self.merge_small_nodes(child)).await?;
+                if self.changes.nodes[child].len() == 0 {
+                    self.changes.nodes[node].remove(index);
+                    continue;
+                }
+            }
+            index += 1;
+        }
+        if self.changes.nodes[node].len() > 0 {
+            // The first child now also covers any removed before it.
+            self.changes.nodes[node].clear_first_key();
+        }
+
+        let mut index = 0;
+        while index < self.changes.nodes[node].len() {
+            let child = self.changes.internal(node).page(index);
+            let child = self.changes.node(child);
+            let small = child.is_some_and(|child| child.size() < MERGE_BELOW);
+            if small && index > 0 && self.try_merge(node, index - 1).await? {
+                index -= 1; // The merged node may still be small, so look again.
+            } else if !small
+                || index + 1 == self.changes.nodes[node].len()
+                || !self.try_merge(node, index).await?
+            {
+                index += 1;
             }
         }
+        Ok(())
     }
 
-    /// Moves everything from `right`, the next node on the same level, to the
-    /// end of this one. `separator` is the key of `right` in their parent.
-    fn append(&mut self, separator: Vec<u8>, right: MemNode) {
-        match (self, right) {
-            (MemNode::Leaf(left), MemNode::Leaf(right)) => left.extend(right),
-            (
-                MemNode::Internal { children: left, .. },
-                MemNode::Internal {
-                    children: mut right,
-                    ..
-                },
-            ) => {
+    /// Merges the children of `node` at `left` and `left + 1`, at least one of
+    /// which is changed. Returns false, changing nothing, if they do not fit in
+    /// one page.
+    async fn try_merge(&mut self, node: usize, left: usize) -> Result<bool> {
+        let parent = self.changes.internal(node);
+        let level = parent.level() - 1;
+        let separator = parent.get(left + 1).0.to_vec();
+        let mut ids = [parent.page(left), parent.page(left + 1)];
+        // The separator moves down into a merged internal node.
+        let mut size = if level > 0 { separator.len() } else { 0 };
+        let mut loaded = None;
+        for (position, id) in ids.into_iter().enumerate() {
+            size += match self.changes.node(id) {
+                Some(child) => child.size(),
+                None => {
+                    let child = NodeBuf::copy_of(&load(self.store, id, Some(level)).await?);
+                    let size = child.size();
+                    loaded = Some((position, child));
+                    size
+                }
+            };
+        }
+        if size > CAPACITY {
+            return Ok(false);
+        }
+
+        if let Some((position, child)) = loaded {
+            ids[position] = self.changes.add_node(child);
+            self.changes.set_page(node, left + position, ids[position]);
+        }
+        let indexes = ids.map(|id| changed_index(id).expect("both nodes are in memory"));
+        let nodes = self.changes.nodes.get_disjoint_mut(indexes);
+        let [to, from] = nodes.expect("children are different nodes");
+        for index in 0..from.len() {
+            let end = to.len();
+            let fits = if level > 0 && index == 0 {
                 // This key is empty only in the first child of a node.
-                right[0].0 = separator;
-                left.extend(right);
-            }
-            _ => unreachable!("neighbors are on the same level"),
+                to.insert_child(end, &separator, from.internal().get(0).1)
+            } else {
+                to.insert(end, from.record(index))
+            };
+            assert!(fits, "the size was checked");
         }
+        self.changes.nodes[node].remove(left + 1);
+        Ok(true)
     }
 
-    /// Collects the runs of page IDs that writing this subtree takes, in the
-    /// order `PageWriter` uses them.
-    fn page_runs(&self, runs: &mut Vec<u64>) {
-        match self {
-            MemNode::Leaf(records) => {
-                for (key, value) in records {
-                    if let Value::Bytes(bytes) = value
-                        && needs_overflow(key, bytes)
-                    {
-                        runs.push(bytes.len().div_ceil(OVERFLOW_CAPACITY) as u64);
-                    }
+    /// Removes levels at the top that have only one child.
+    fn shrink(&mut self) {
+        while let Some(node) = self.root.and_then(|root| self.changes.node(root)) {
+            if node.len() == 0 {
+                self.root = None;
+            } else if node.level() > 0 && node.len() == 1 {
+                self.root = Some(node.internal().page(0));
+            } else {
+                return;
+            }
+        }
+    }
+}
+
+impl Changes {
+    fn internal(&self, node: usize) -> InternalRef<'_> {
+        self.nodes[node].internal()
+    }
+
+    /// Changes only where a child is, as its summary is set when it is stored.
+    fn set_page(&mut self, node: usize, index: usize, page: PageId) {
+        let summary = Summary::EMPTY;
+        self.nodes[node].set_child(index, Child { page, summary });
+    }
+
+    /// Splits a node to make space for a new record at `index`. Keeps the left
+    /// part, and returns the right one with its key for the parent.
+    ///
+    /// If keys arrive in order, everything up to the new record stays together,
+    /// which leaves a full page behind. Otherwise the split is at the middle,
+    /// measured in bytes.
+    fn split_node(&mut self, node: usize, index: usize, record: &[u8]) -> (Vec<u8>, NodeBuf) {
+        let old = &self.nodes[node];
+        let count = old.len() + 1;
+        let get = |i: usize| match i.cmp(&index) {
+            std::cmp::Ordering::Less => old.record(i),
+            std::cmp::Ordering::Equal => record,
+            std::cmp::Ordering::Greater => old.record(i - 1),
+        };
+        let in_order = index > 0 && old.is_last_insert(index - 1);
+        let sizes = (0..count).map(|i| OFFSET_SIZE + get(i).len());
+        let at = split_index(sizes, in_order.then_some(index));
+
+        let build = |range: std::ops::Range<usize>| {
+            let mut part = NodeBuf::new(old.level());
+            let others = range.clone().filter(|i| *i != index);
+            for (position, i) in others.enumerate() {
+                assert!(part.insert(position, get(i)), "each part fits in a page");
+            }
+            // Last, so that the next split can see where it was inserted.
+            if range.contains(&index) {
+                assert!(part.insert(index - range.start, record));
+            }
+            part
+        };
+        let mut right = build(at..count);
+        // Nothing to do if only the new record moves.
+        let left = (at < count - 1 || index < at).then(|| build(0..at));
+        if let Some(left) = left {
+            self.nodes[node] = left;
+        }
+
+        let separator = if right.level() == 0 {
+            let left = &self.nodes[node];
+            separator(left.key(left.len() - 1), right.key(0))
+        } else {
+            // The first key moves up to the parent, leaving an empty one.
+            let key = right.key(0).to_vec();
+            right.clear_first_key();
+            key
+        };
+        (separator, right)
+    }
+
+    /// Collects the runs of page IDs that storing this subtree takes, in the
+    /// order `store` uses them.
+    fn page_runs(&self, node: usize, runs: &mut Vec<u64>) {
+        let node = &self.nodes[node];
+        if node.level() == 0 {
+            let leaf = node.leaf();
+            for overflow in (0..leaf.len()).filter_map(|i| leaf.overflow(i)) {
+                if changed_index(overflow.first).is_some() {
+                    runs.push(overflow.page_count());
                 }
             }
-            MemNode::Internal { children, .. } => {
-                for (_, link) in children {
-                    if let Link::Changed(node) = link {
-                        node.page_runs(runs);
-                    }
-                }
+        } else {
+            let node = node.internal();
+            for child in (0..node.len()).filter_map(|i| changed_index(node.page(i))) {
+                self.page_runs(child, runs);
             }
         }
         runs.push(1);
     }
-}
 
-/// Removes empty nodes below `node`, and merges small changed ones with a
-/// neighbor where both fit in one page. `node` itself may end up small or empty.
-async fn merge_small_nodes<S: PageStore>(store: &S, node: &mut MemNode) -> Result<()> {
-    let MemNode::Internal { level, children } = node else {
-        return Ok(());
-    };
-    for (_, link) in children.iter_mut() {
-        if let Link::Changed(child) = link {
-            Box::pin(merge_small_nodes(store, child)).await?;
-        }
-    }
-
-    children.retain(|(_, link)| !matches!(link, Link::Changed(child) if child.is_empty()));
-    if let Some((key, _)) = children.first_mut() {
-        key.clear(); // The first child now also covers any removed before it.
-    }
-
-    let child_level = *level - 1;
-    let mut index = 0;
-    while index < children.len() {
-        let small =
-            matches!(&children[index].1, Link::Changed(child) if child.size() < MERGE_BELOW);
-        if small && index > 0 && try_merge(store, child_level, children, index - 1).await? {
-            index -= 1; // The merged node may still be small, so look again.
-        } else if !small
-            || index + 1 == children.len()
-            || !try_merge(store, child_level, children, index).await?
-        {
-            index += 1;
-        }
-    }
-    Ok(())
-}
-
-/// Merges the children at `left` and `left + 1`, at least one of which is
-/// changed. Returns false, changing nothing, if they do not fit in one page.
-async fn try_merge<S: PageStore>(
-    store: &S,
-    level: u8,
-    children: &mut Vec<(Vec<u8>, Link)>,
-    left: usize,
-) -> Result<bool> {
-    let mut size = 0;
-    let mut loaded = None;
-    for (index, (_, link)) in children.iter().enumerate().skip(left).take(2) {
-        size += match link {
-            Link::Changed(node) => node.size(),
-            Link::Stored(child) => {
-                let node = MemNode::from(load(store, child.page, Some(level)).await?);
-                let size = node.size();
-                loaded = Some((index, node));
-                size
-            }
-        };
-    }
-    if level > 0 {
-        // The separator moves down into the merged node.
-        size += children[left + 1].0.len();
-    }
-    if size > CAPACITY {
-        return Ok(false);
-    }
-
-    if let Some((index, node)) = loaded {
-        children[index].1 = Link::Changed(node);
-    }
-    let (separator, right) = children.remove(left + 1);
-    let Link::Changed(right) = right else {
-        unreachable!("both nodes are loaded");
-    };
-    children[left].1.changed_mut().append(separator, right);
-    Ok(true)
-}
-
-/// Removes levels at the top that have only one child. Returns `None` if the
-/// tree is empty.
-fn shrink(mut root: MemNode) -> Option<Link> {
-    if root.is_empty() {
-        return None;
-    }
-    while let MemNode::Internal { children, .. } = &mut root
-        && children.len() == 1
-    {
-        match children.remove(0).1 {
-            Link::Changed(child) => root = child,
-            stored => return Some(stored),
-        }
-    }
-    Some(Link::Changed(root))
-}
-
-/// Turns changed nodes into pages, children before parents.
-struct PageWriter {
-    /// The first ID of each run from `MemNode::page_runs`.
-    ids: std::vec::IntoIter<PageId>,
-    pages: Vec<(PageId, Page)>,
-}
-
-impl PageWriter {
-    fn write(&mut self, node: &MemNode) -> Child {
-        let (id, page, summary) = match node {
-            MemNode::Leaf(records) => {
-                let mut builder = LeafBuilder::new();
-                let mut no_overflow = true;
-                for (key, value) in records {
-                    let value = match value {
-                        Value::Bytes(bytes) if needs_overflow(key, bytes) => {
-                            ValueRef::Overflow(self.write_overflow(bytes))
-                        }
-                        Value::Bytes(bytes) => ValueRef::Inline(bytes),
-                        Value::Overflow(overflow) => ValueRef::Overflow(*overflow),
-                    };
-                    no_overflow &= matches!(value, ValueRef::Inline(_));
-                    assert!(builder.push(key, value), "leaf must fit in a page");
-                }
-                let summary = Summary {
-                    count: records.len() as u64,
-                    no_overflow,
+    /// Turns a changed subtree into pages, children before parents.
+    fn store(
+        &mut self,
+        node: usize,
+        ids: &mut vec::IntoIter<PageId>,
+        pages: &mut Vec<(PageId, Page)>,
+    ) -> Child {
+        const COUNTED: &str = "page_runs counted every page";
+        let mut summary = Summary::EMPTY;
+        if self.nodes[node].level() == 0 {
+            summary.count = self.nodes[node].len() as u64;
+            for index in 0..self.nodes[node].len() {
+                let Some(mut overflow) = self.nodes[node].leaf().overflow(index) else {
+                    continue;
                 };
-                let id = self.next_id();
-                (id, builder.finish(id), summary)
-            }
-            MemNode::Internal { level, children } => {
-                let mut builder = InternalBuilder::new(*level);
-                let mut summary = Summary {
-                    count: 0,
-                    no_overflow: true,
-                };
-                for (key, link) in children {
-                    let child = match link {
-                        Link::Stored(child) => *child,
-                        Link::Changed(node) => self.write(node),
-                    };
-                    summary.count += child.summary.count;
-                    summary.no_overflow &= child.summary.no_overflow;
-                    assert!(builder.push(key, child), "node must fit in a page");
+                summary.no_overflow = false;
+                if let Some(value) = changed_index(overflow.first) {
+                    overflow.first = ids.next().expect(COUNTED);
+                    pages.extend(overflow_pages(overflow.first, &self.large_values[value]));
+                    let value = ValueRef::Overflow(overflow);
+                    assert!(self.nodes[node].replace_value(index, value));
                 }
-                let id = self.next_id();
-                (id, builder.finish(id), summary)
             }
-        };
-        self.pages.push((id, page));
-        Child { page: id, summary }
-    }
-
-    fn write_overflow(&mut self, value: &[u8]) -> Overflow {
-        let overflow = Overflow {
-            first: self.next_id(),
-            length: value.len() as u64,
-        };
-        self.pages.extend(overflow_pages(overflow.first, value));
-        overflow
-    }
-
-    fn next_id(&mut self) -> PageId {
-        self.ids.next().expect("page_runs counted every page")
+        } else {
+            for index in 0..self.nodes[node].len() {
+                let mut child = self.internal(node).get(index).1;
+                if let Some(changed) = changed_index(child.page) {
+                    child = self.store(changed, ids, pages);
+                    self.nodes[node].set_child(index, child);
+                }
+                summary.count += child.summary.count;
+                summary.no_overflow &= child.summary.no_overflow;
+            }
+        }
+        let page = ids.next().expect(COUNTED);
+        pages.push((page, self.nodes[node].finish(page)));
+        Child { page, summary }
     }
 }
 
-/// Returns `Ok` with the index of `key`, or `Err` with the index where it would
-/// be inserted.
-pub(super) fn search(
-    records: &[(Vec<u8>, Value)],
-    key: &[u8],
-) -> std::result::Result<usize, usize> {
-    records.binary_search_by(|(k, _)| k.as_slice().cmp(key))
-}
-
-/// Returns the index of the only child that can contain `key`.
-pub(super) fn child_index(children: &[(Vec<u8>, Link)], key: &[u8]) -> usize {
-    // The first key is empty, so at least one key is always <= `key`.
-    children.partition_point(|(k, _)| k.as_slice() <= key) - 1
-}
-
-/// Returns where to split `records`, or `None` if they fit in a page.
+/// Returns where to split a node that is too large, given the size of each
+/// record. `in_order` is the position of the new record, if keys are arriving in
+/// order.
 ///
-/// After an append, only the new record moves, which leaves a full page behind.
-/// Otherwise the split is at the middle, measured in bytes.
-fn split_index<T>(records: &[T], appended: bool, size: impl Fn(&T) -> usize) -> Option<usize> {
-    let total: usize = records.iter().map(&size).sum();
-    if total <= CAPACITY {
-        return None;
+/// The records fitted before one was added or replaced, and one takes at most
+/// about a quarter of a page. So both sides fit, and neither is empty.
+fn split_index(
+    sizes: impl ExactSizeIterator<Item = usize> + Clone,
+    in_order: Option<usize>,
+) -> usize {
+    let count = sizes.len();
+    if in_order == Some(count - 1) {
+        return count - 1;
     }
-    if appended {
-        return Some(records.len() - 1);
-    }
-    // The records fitted before one was added or replaced, and one takes at
-    // most about a quarter of a page. So both sides fit and neither is empty.
+    let total: usize = sizes.clone().sum();
     let mut left = 0;
-    records
-        .iter()
-        .position(|record| {
-            left += size(record);
-            left >= total / 2
-        })
-        .map(|index| index + 1)
+    for (index, size) in sizes.enumerate() {
+        left += size;
+        match in_order {
+            Some(new) if index == new => return if left > CAPACITY { new } else { new + 1 },
+            None if left >= total / 2 => return index + 1,
+            _ => {}
+        }
+    }
+    unreachable!("the total is the sum of the sizes")
 }
 
 /// Returns the shortest key that is greater than `left` and at most `right`.
@@ -578,7 +582,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        btree::{Snapshot, load_value, node::MAX_INLINE_SIZE},
+        btree::{
+            Snapshot,
+            node::{MAX_INLINE_SIZE, Node, OVERFLOW_CAPACITY},
+        },
         store::{MAIN_BRANCH, MemoryStore, Version},
         test_util::{Random, run},
     };
@@ -627,6 +634,7 @@ mod tests {
         };
         match run(load(store, id, level)).unwrap() {
             Node::Leaf(leaf) => {
+                let leaf = leaf.view();
                 assert!(leaf.len() > 0, "empty leaves must not be stored");
                 for i in 0..leaf.len() {
                     let (key, value) = leaf.get(i);
@@ -635,13 +643,14 @@ mod tests {
                         assert!(previous.as_slice() < key, "keys out of order");
                     }
                     summary.no_overflow &= matches!(value, ValueRef::Inline(_));
-                    let value = run(load_value(store, value)).unwrap();
+                    let value = run(load_value(store, value)).unwrap().into_owned();
                     tree.records.insert(key.to_vec(), value);
                 }
                 tree.leaves += 1;
                 summary.count = leaf.len() as u64;
             }
             Node::Internal(node) => {
+                let node = node.view();
                 assert!(node.get(0).0.is_empty());
                 for i in 0..node.len() {
                     let (key, child) = node.get(i);
@@ -786,6 +795,33 @@ mod tests {
         // A record takes 2 + 5 + 8 + 100 = 115 bytes, so 35 fit in a leaf.
         assert_eq!(tree.leaves, 50_000usize.div_ceil(35));
         assert_eq!(tree.height, 3);
+    }
+
+    #[test]
+    fn sequences_in_the_middle_of_the_tree_fill_leaves() {
+        for rows_per_commit in [1, 7, 5_000] {
+            let store = MemoryStore::new();
+            let mut txn = begin(&store);
+            // Other records after both sequences, as from another table.
+            for i in 0..100u64 {
+                run(txn.put(&[&[9], &i.to_be_bytes()[..]].concat(), &[7; 99])).unwrap();
+            }
+            run(txn.commit()).unwrap();
+            for start in (0..5_000u64).step_by(rows_per_commit) {
+                let mut txn = begin(&store);
+                for i in start..start + rows_per_commit as u64 {
+                    for table in [1, 2] {
+                        let key = [&[table], &i.to_be_bytes()[..]].concat();
+                        run(txn.put(&key, &[7; 99])).unwrap();
+                    }
+                }
+                run(txn.commit()).unwrap();
+            }
+            let tree = check(&store, *run(store.root(MAIN_BRANCH)).unwrap());
+            // 35 records fit in a leaf.
+            let full = tree.records.len().div_ceil(35);
+            assert!(tree.leaves < full + 10, "{} of {full}", tree.leaves);
+        }
     }
 
     #[test]

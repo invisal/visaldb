@@ -31,37 +31,62 @@ const REAL: u64 = 11;
 const BLOB: u64 = 20;
 const TEXT: u64 = 21;
 
-pub fn encode_row(values: &[Value]) -> Vec<u8> {
-    let mut row = Vec::new();
-    let mut data = Vec::new();
-    write_varint(&mut row, values.len() as u64);
-    for value in values {
+pub fn encode_row<'v>(values: impl IntoIterator<Item = &'v Value, IntoIter: Clone>) -> Vec<u8> {
+    let values = values.into_iter();
+    let mut row = Vec::with_capacity(64);
+    write_varint(&mut row, values.clone().count() as u64);
+    for value in values.clone() {
         let tag = match value {
             Value::Null => NULL,
             Value::Boolean(false) => FALSE,
             Value::Boolean(true) => TRUE,
-            Value::Integer(value) => {
-                let size = integer_size(*value);
-                data.extend(&value.to_le_bytes()[..size]);
-                INTEGER + size as u64 - 1
-            }
-            Value::Real(value) => {
-                data.extend(value.to_le_bytes());
-                REAL
-            }
-            Value::Blob(bytes) => {
-                data.extend(bytes);
-                BLOB + 2 * bytes.len() as u64
-            }
-            Value::Text(text) => {
-                data.extend(text.as_bytes());
-                TEXT + 2 * text.len() as u64
-            }
+            Value::Integer(value) => INTEGER + integer_size(*value) as u64 - 1,
+            Value::Real(_) => REAL,
+            Value::Blob(bytes) => BLOB + 2 * bytes.len() as u64,
+            Value::Text(text) => TEXT + 2 * text.len() as u64,
         };
         write_varint(&mut row, tag);
     }
-    row.extend(data);
+    for value in values {
+        match value {
+            Value::Null | Value::Boolean(_) => {}
+            Value::Integer(value) => {
+                row.extend_from_slice(&value.to_le_bytes()[..integer_size(*value)]);
+            }
+            Value::Real(value) => row.extend_from_slice(&value.to_le_bytes()),
+            Value::Blob(bytes) => row.extend_from_slice(bytes),
+            Value::Text(text) => row.extend_from_slice(text.as_bytes()),
+        }
+    }
     row
+}
+
+/// Decodes all columns of a row and passes them to `add` in order.
+///
+/// This does the same as `Row`, but in one loop that keeps everything in
+/// registers. Reading a whole table spends most of its time here.
+#[inline]
+pub fn decode_row(mut bytes: &[u8], mut add: impl FnMut(Value)) -> Result<()> {
+    let count = read_varint(&mut bytes)?;
+    let mut tags = bytes;
+    for _ in 0..count {
+        read_varint(&mut bytes)?;
+    }
+    let mut data = bytes;
+    for _ in 0..count {
+        let tag = read_varint(&mut tags)?;
+        let size = data_size(tag)?;
+        if size > data.len() as u64 {
+            return Err(Error::CorruptRow("row ends too early"));
+        }
+        let (column, rest) = data.split_at(size as usize);
+        data = rest;
+        add(decode_value(tag, column)?);
+    }
+    if !data.is_empty() {
+        return Err(Error::CorruptRow("length does not match the columns"));
+    }
+    Ok(())
 }
 
 /// An encoded row. Only the columns that are asked for are decoded.
@@ -106,26 +131,32 @@ impl<'a> Row<'a> {
         let Some((tag, range)) = self.columns.get(index) else {
             return Ok(None);
         };
-        let data = &self.data[range.clone()];
-        Ok(Some(match *tag {
-            NULL => Value::Null,
-            FALSE => Value::Boolean(false),
-            TRUE => Value::Boolean(true),
-            INTEGER..REAL => Value::Integer(read_integer(data)),
-            REAL => Value::Real(f64::from_le_bytes(
-                data.try_into().expect("a real has 8 bytes"),
-            )),
-            tag if tag % 2 == BLOB % 2 => Value::Blob(data.to_vec()),
-            _ => {
-                let text = std::str::from_utf8(data)
-                    .map_err(|_| Error::CorruptRow("text is not valid UTF-8"))?;
-                Value::Text(text.to_owned())
-            }
-        }))
+        decode_value(*tag, &self.data[range.clone()]).map(Some)
     }
 }
 
+/// Decodes the data of a column, which must have the size for this tag.
+#[inline]
+fn decode_value(tag: u64, data: &[u8]) -> Result<Value> {
+    Ok(match tag {
+        NULL => Value::Null,
+        FALSE => Value::Boolean(false),
+        TRUE => Value::Boolean(true),
+        INTEGER..REAL => Value::Integer(read_integer(data)),
+        REAL => Value::Real(f64::from_le_bytes(
+            data.try_into().expect("a real has 8 bytes"),
+        )),
+        tag if tag % 2 == BLOB % 2 => Value::Blob(data.to_vec()),
+        _ => {
+            let text = std::str::from_utf8(data)
+                .map_err(|_| Error::CorruptRow("text is not valid UTF-8"))?;
+            Value::Text(text.to_owned())
+        }
+    })
+}
+
 /// Returns how many bytes of data a column with this tag has.
+#[inline]
 fn data_size(tag: u64) -> Result<u64> {
     match tag {
         NULL | FALSE | TRUE => Ok(0),
@@ -164,7 +195,21 @@ fn write_varint(bytes: &mut Vec<u8>, mut value: u64) {
     bytes.push(value as u8);
 }
 
+#[inline]
 fn read_varint(bytes: &mut &[u8]) -> Result<u64> {
+    match bytes {
+        // Almost all of them are this short.
+        [byte @ 0..0x80, rest @ ..] => {
+            let value = u64::from(*byte);
+            *bytes = rest;
+            Ok(value)
+        }
+        _ => read_long_varint(bytes),
+    }
+}
+
+#[cold]
+fn read_long_varint(bytes: &mut &[u8]) -> Result<u64> {
     let mut value = 0;
     for shift in (0..64).step_by(7) {
         let (byte, rest) = bytes
@@ -188,11 +233,20 @@ mod tests {
     use super::*;
     use crate::test_util::Random;
 
+    /// Decodes in both ways, which must agree.
     fn decode(bytes: &[u8]) -> Result<Vec<Value>> {
-        let row = Row::open(bytes)?;
-        (0..row.len())
-            .map(|i| Ok(row.get(i)?.expect("column exists")))
-            .collect()
+        let with_row = Row::open(bytes).and_then(|row| {
+            let columns = (0..row.len()).map(|i| Ok(row.get(i)?.expect("column exists")));
+            columns.collect::<Result<Vec<_>>>()
+        });
+        let mut values = Vec::new();
+        let at_once = decode_row(bytes, |value| values.push(value)).map(|()| values);
+        match (&with_row, &at_once) {
+            // Compared as text, because NaN does not equal itself.
+            (Ok(a), Ok(b)) => assert_eq!(format!("{a:?}"), format!("{b:?}")),
+            (a, b) => assert!(a.is_err() && b.is_err()),
+        }
+        with_row
     }
 
     fn text(length: usize) -> Value {

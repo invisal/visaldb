@@ -43,7 +43,7 @@ pub async fn read_all<S: PageStore>(
     let mut cursor = snapshot.scan(..).await?;
     let mut records = BTreeMap::new();
     while let Some(entry) = cursor.next().await? {
-        records.insert(entry.key().to_vec(), entry.value().await?);
+        records.insert(entry.key().to_vec(), entry.value().await?.into_owned());
     }
     Ok(records)
 }

@@ -1,10 +1,12 @@
 //! The boundary between compute (B-tree, SQL) and storage (memory, file, S3).
 
+mod cache;
 mod file;
 mod memory;
 mod page;
 mod space;
 
+pub use cache::Cache;
 pub use file::FileStore;
 pub use memory::MemoryStore;
 pub use page::{PAGE_SIZE, Page, PageId};
@@ -39,6 +41,7 @@ pub struct Commit {
     /// Top page of the new tree, or `None` when the tree is now empty.
     pub root: Option<PageId>,
     /// New pages. Their IDs must come from [`PageStore::allocate`].
+    /// The new tree must use all of them, as GC frees any others.
     pub pages: Vec<(PageId, Page)>,
 }
 
@@ -63,6 +66,14 @@ pub trait PageStore: Send + Sync {
 
     /// Returns the pages in the same order as `ids`.
     fn read(&self, ids: &[PageId]) -> impl Future<Output = Result<Vec<Page>>> + Send;
+
+    /// Like `read`, for a single page.
+    fn read_one(&self, id: PageId) -> impl Future<Output = Result<Page>> + Send {
+        async move {
+            let mut pages = self.read(&[id]).await?;
+            pages.pop().ok_or(Error::PageNotFound(id))
+        }
+    }
 
     /// Stores the pages and moves `branch` to the new root in one atomic step.
     /// Returns the new root, whose version is one higher than `commit.base`.

@@ -12,6 +12,13 @@ pub trait Reader: Sync {
 
     fn get(&self, key: &[u8]) -> impl Future<Output = Result<Option<Vec<u8>>>> + Send;
 
+    /// Like `get`, but passes the value to `decode` instead of copying it.
+    fn read<T>(
+        &self,
+        key: &[u8],
+        decode: impl FnOnce(&[u8]) -> Result<T> + Send,
+    ) -> impl Future<Output = Result<Option<T>>> + Send;
+
     fn scan(&self, range: KeyRange)
     -> impl Future<Output = Result<Cursor<'_, Self::Store>>> + Send;
 }
@@ -21,6 +28,14 @@ impl<S: PageStore> Reader for Snapshot<'_, S> {
 
     async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.get(key).await
+    }
+
+    async fn read<T>(
+        &self,
+        key: &[u8],
+        decode: impl FnOnce(&[u8]) -> Result<T> + Send,
+    ) -> Result<Option<T>> {
+        self.read(key, decode).await
     }
 
     async fn scan(&self, range: KeyRange) -> Result<Cursor<'_, S>> {
@@ -33,6 +48,14 @@ impl<S: PageStore> Reader for WriteTxn<'_, S> {
 
     async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.get(key).await
+    }
+
+    async fn read<T>(
+        &self,
+        key: &[u8],
+        decode: impl FnOnce(&[u8]) -> Result<T> + Send,
+    ) -> Result<Option<T>> {
+        self.read(key, decode).await
     }
 
     async fn scan(&self, range: KeyRange) -> Result<Cursor<'_, S>> {

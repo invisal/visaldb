@@ -5,6 +5,12 @@
 //! power fails while a slot is written, its checksum does not match and the
 //! other slot is used.
 //!
+//! A commit writes its pages and the slot, then waits for the disk once. Power
+//! may fail when the slot is on disk but some of the pages are not. So the slot
+//! also lists those pages with a checksum of their content, and if that does not
+//! match, the other slot is used too. Large commits do not fit in that list.
+//! They wait for the pages first, and then for the slot.
+//!
 //! I/O is blocking, so the futures here finish on the first poll.
 
 use std::{
@@ -25,6 +31,13 @@ const MAGIC: &[u8; 8] = b"visaldb\0";
 const FORMAT_VERSION: u32 = 1;
 const SLOTS: u64 = 2;
 const CHECKSUM_AT: usize = PAGE_SIZE - 4;
+
+/// Most pages of a commit to list in its slot. Opening the store reads them all,
+/// and for a larger commit, waiting for the disk twice matters less.
+const MAX_LISTED_PAGES: usize = 128;
+
+/// Most pages to write at once (1 MB).
+const WRITE_BATCH: usize = 256;
 
 /// The file operations the store needs. Tests replace the real file with one
 /// that simulates power failures.
@@ -58,20 +71,12 @@ impl Disk for File {
 /// the next change.
 pub struct FileStore<D = File> {
     disk: D,
-    /// The content of the root slots. It is locked only briefly, so that reading
-    /// a root never waits for the disk.
-    slots: RwLock<Slots>,
+    /// The content of the newest root slot, which is always safe on disk. It is
+    /// locked only briefly, so that reading a root never waits for the disk.
+    meta: RwLock<Meta>,
     /// Held while saving a change, so that changes happen one after another.
     writing: Mutex<()>,
     space: Space,
-}
-
-struct Slots {
-    newest: Meta,
-    /// GC must keep the pages of this one too. If the process was killed during a
-    /// commit, `newest` may not be safe on disk until the next sync, and a power
-    /// failure before that takes us back to this one.
-    older: Option<Meta>,
 }
 
 /// The content of a root slot.
@@ -83,6 +88,16 @@ struct Meta {
     /// No page of any branch has this ID or a higher one.
     next_page_id: u64,
     branches: BTreeMap<String, Root>,
+    /// The pages that may be missing if power failed while this was saved.
+    written: Written,
+}
+
+/// Pages that were written together with a slot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Written {
+    ids: Vec<PageId>,
+    /// CRC-32 of the content of all these pages, one after another.
+    checksum: u32,
 }
 
 impl FileStore {
@@ -120,13 +135,14 @@ impl<D: Disk> FileStore<D> {
             sequence: 0,
             next_page_id: SLOTS,
             branches: BTreeMap::from([(MAIN_BRANCH.to_owned(), empty)]),
+            written: Written::default(),
         };
         let bytes = meta.encode()?;
         for slot in 0..SLOTS {
             disk.write_at(&bytes, slot * PAGE_SIZE as u64)?;
         }
         disk.sync()?;
-        Ok(Self::new(disk, meta, None))
+        Ok(Self::new(disk, meta))
     }
 
     fn load(disk: D) -> Result<Self> {
@@ -139,65 +155,117 @@ impl<D: Disk> FileStore<D> {
             }
             found.extend(Meta::decode(&bytes));
         }
-        found.sort_by_key(|meta| meta.sequence);
-        let newest = found
-            .pop()
-            .ok_or(Error::CorruptPage("no valid root slot"))?;
-        Ok(Self::new(disk, newest, found.pop()))
+        // From the newest to the oldest.
+        found.sort_by_key(|meta| std::cmp::Reverse(meta.sequence));
+        for meta in found {
+            if meta.written.is_complete(&disk)? {
+                // If the process was killed during a commit, this slot may not be
+                // on disk yet. It must be before the other one is overwritten.
+                disk.sync()?;
+                return Ok(Self::new(disk, meta));
+            }
+        }
+        Err(Error::CorruptPage("no valid root slot"))
     }
 
-    fn new(disk: D, newest: Meta, older: Option<Meta>) -> Self {
+    fn new(disk: D, meta: Meta) -> Self {
         Self {
             disk,
-            space: Space::new(SLOTS, newest.next_page_id),
-            slots: RwLock::new(Slots { newest, older }),
+            space: Space::new(SLOTS, meta.next_page_id),
+            meta: RwLock::new(meta),
             writing: Mutex::new(()),
         }
     }
 
-    fn slots(&self) -> RwLockReadGuard<'_, Slots> {
-        self.slots.read().expect("store lock poisoned")
-    }
-
-    fn meta(&self) -> Meta {
-        self.slots().newest.clone()
+    fn meta(&self) -> RwLockReadGuard<'_, Meta> {
+        self.meta.read().expect("store lock poisoned")
     }
 
     fn start_writing(&self) -> MutexGuard<'_, ()> {
         self.writing.lock().expect("store lock poisoned")
     }
 
-    /// Saves `meta`, then makes it visible. The caller must hold the `writing`
-    /// lock, and `meta` must be the latest state with changed branches.
-    fn save(&self, mut meta: Meta) -> Result<()> {
+    /// Saves `pages` and `meta`, then makes `meta` visible. The caller must hold
+    /// the `writing` lock, and `meta` must be the latest state with changed
+    /// branches.
+    fn save(&self, mut meta: Meta, pages: &[(PageId, Page)]) -> Result<()> {
         meta.sequence += 1;
         meta.next_page_id = self.space.next();
+        meta.written = Written::default();
+        // First without the list, because this fails if there are too many
+        // branches, and then nothing must be written.
+        let mut slot = meta.encode()?;
+        let mut is_listed = pages.is_empty();
+        if !is_listed && pages.len() <= MAX_LISTED_PAGES {
+            meta.written = Written::new(pages);
+            if let Ok(with_list) = meta.encode() {
+                slot = with_list;
+                is_listed = true;
+            }
+        }
 
-        let slot = meta.sequence % SLOTS;
+        // Writing many pages at once is much faster than one by one, and new
+        // pages mostly are next to each other.
+        for run in pages.chunk_by(|(a, _), (b, _)| a.0 + 1 == b.0) {
+            for batch in run.chunks(WRITE_BATCH) {
+                let bytes: Vec<_> = batch.iter().map(|(_, page)| &page.bytes()[..]).collect();
+                self.disk.write_at(&bytes.concat(), offset(batch[0].0))?;
+            }
+        }
+        if !is_listed {
+            // The pages must be safe on disk before a slot points to them.
+            self.disk.sync()?;
+        }
         self.disk
-            .write_at(&meta.encode()?, slot * PAGE_SIZE as u64)?;
+            .write_at(&slot, offset(PageId(meta.sequence % SLOTS)))?;
         self.disk.sync()?;
-        let mut slots = self.slots.write().expect("store lock poisoned");
-        slots.older = Some(std::mem::replace(&mut slots.newest, meta));
+        *self.meta.write().expect("store lock poisoned") = meta;
         Ok(())
+    }
+}
+
+impl Written {
+    fn new(pages: &[(PageId, Page)]) -> Self {
+        let mut hasher = crc32fast::Hasher::new();
+        for (_, page) in pages {
+            hasher.update(page.bytes());
+        }
+        Self {
+            ids: pages.iter().map(|(id, _)| *id).collect(),
+            checksum: hasher.finalize(),
+        }
+    }
+
+    /// Returns whether the disk has the pages as they were written.
+    fn is_complete(&self, disk: &impl Disk) -> Result<bool> {
+        let mut hasher = crc32fast::Hasher::new();
+        for id in &self.ids {
+            let mut bytes = [0; PAGE_SIZE];
+            match disk.read_at(&mut bytes, offset(*id)) {
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+                result => result?,
+            }
+            hasher.update(&bytes);
+        }
+        Ok(hasher.finalize() == self.checksum)
     }
 }
 
 impl<D: Disk> PageStore for FileStore<D> {
     async fn root(&self, branch: &str) -> Result<PinnedRoot> {
-        let slots = self.slots();
-        Ok(self.space.pin(slots.newest.root(branch)?))
+        let meta = self.meta();
+        Ok(self.space.pin(meta.root(branch)?))
     }
 
     async fn create_branch(&self, name: &str, from: &str) -> Result<Root> {
         let _writing = self.start_writing();
-        let mut meta = self.meta();
+        let mut meta = self.meta().clone();
         let root = meta.root(from)?;
         if meta.branches.contains_key(name) {
             return Err(Error::BranchExists(name.to_owned()));
         }
         meta.branches.insert(name.to_owned(), root);
-        self.save(meta)?;
+        self.save(meta, &[])?;
         Ok(root)
     }
 
@@ -206,10 +274,10 @@ impl<D: Disk> PageStore for FileStore<D> {
             return Err(Error::DeleteMainBranch);
         }
         let _writing = self.start_writing();
-        let mut meta = self.meta();
+        let mut meta = self.meta().clone();
         meta.root(name)?;
         meta.branches.remove(name);
-        self.save(meta)
+        self.save(meta, &[])
     }
 
     async fn allocate(&self, runs: &[u64]) -> Result<Vec<PageId>> {
@@ -223,9 +291,9 @@ impl<D: Disk> PageStore for FileStore<D> {
                 if !(SLOTS..next_page_id).contains(&id.0) {
                     return Err(Error::PageNotFound(*id));
                 }
-                let mut bytes = Box::new([0; PAGE_SIZE]);
+                let mut bytes = [0; PAGE_SIZE];
                 match self.disk.read_at(&mut bytes[..], offset(*id)) {
-                    Ok(()) => Ok(Page::new(bytes)),
+                    Ok(()) => Ok(Page::new(&bytes)),
                     Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
                         Err(Error::PageNotFound(*id))
                     }
@@ -237,7 +305,7 @@ impl<D: Disk> PageStore for FileStore<D> {
 
     async fn commit(&self, branch: &str, commit: Commit) -> Result<Root> {
         let _writing = self.start_writing();
-        let mut meta = self.meta();
+        let mut meta = self.meta().clone();
 
         let ids = commit.pages.iter().map(|(id, _)| *id);
         let current = meta.root(branch);
@@ -250,34 +318,23 @@ impl<D: Disk> PageStore for FileStore<D> {
         }
         self.space.validate(&commit)?;
 
-        // The pages must be safe on disk before any root points to them. If this
-        // or saving the root fails, the IDs stay reserved until the store is
-        // opened again, because the root may have reached the disk after all.
-        for (id, page) in &commit.pages {
-            self.disk.write_at(page.bytes(), offset(*id))?;
-        }
-        self.disk.sync()?;
-
         let root = Root {
             version: Version(commit.base.version.0 + 1),
             page: commit.root,
         };
         meta.branches.insert(branch.to_owned(), root);
-        self.save(meta)?;
+        // If this fails, the IDs stay reserved until the store is opened again,
+        // because the root may have reached the disk after all.
+        self.save(meta, &commit.pages)?;
         self.space.committed(ids);
         Ok(root)
     }
 
     async fn begin_gc(&self) -> Result<Gc> {
-        let slots = self.slots();
+        let meta = self.meta();
         let mut gc = self.space.begin_gc()?;
-        for meta in [Some(&slots.newest), slots.older.as_ref()]
-            .into_iter()
-            .flatten()
-        {
-            gc.roots
-                .extend(meta.branches.values().filter_map(|root| root.page));
-        }
+        gc.roots
+            .extend(meta.branches.values().filter_map(|root| root.page));
         Ok(gc)
     }
 
@@ -294,7 +351,8 @@ fn offset(id: PageId) -> u64 {
 ///
 /// ```text
 /// magic(8) | format version(4) | page size(4) | sequence(8) | next page ID(8)
-/// | branch count(4) | branches | zeros | checksum(4)
+/// | branch count(4) | branches | written count(4) | written checksum(4)
+/// | written page IDs(8 each) | zeros | checksum(4)
 ///
 /// Branch:  name length(2) | name | version(8) | root page ID(8), 0 if empty
 /// ```
@@ -319,6 +377,11 @@ impl Meta {
             bytes.extend(name.as_bytes());
             bytes.extend(root.version.0.to_le_bytes());
             bytes.extend(root.page.map_or(0, |id| id.0).to_le_bytes());
+        }
+        bytes.extend((self.written.ids.len() as u32).to_le_bytes());
+        bytes.extend(self.written.checksum.to_le_bytes());
+        for id in &self.written.ids {
+            bytes.extend(id.0.to_le_bytes());
         }
         if bytes.len() > CHECKSUM_AT {
             return Err(Error::BranchTableFull);
@@ -350,10 +413,15 @@ impl Meta {
             };
             branches.insert(name.to_owned(), root);
         }
+        let written_count = take_u32(&mut rest)?;
+        let checksum = take_u32(&mut rest)?;
+        let ids = (0..written_count).map(|_| take_u64(&mut rest).map(PageId));
+        let ids = ids.collect::<Option<_>>()?;
         Some(Self {
             sequence,
             next_page_id,
             branches,
+            written: Written { ids, checksum },
         })
     }
 }
@@ -522,9 +590,10 @@ mod tests {
         put(&store, MAIN_BRANCH, b"key", b"1").unwrap();
         put(&store, MAIN_BRANCH, b"key", b"2").unwrap();
 
-        // The process is killed right before the final sync. The system still
-        // has all writes, so the new root is found, but it may not be on disk.
-        disk.0.lock().unwrap().operations.pop();
+        // The process is killed right before the sync. The system still has all
+        // writes, so the new root is found, but it may not be on disk.
+        let last = disk.0.lock().unwrap().operations.pop();
+        assert!(matches!(last, Some(Operation::Sync)));
         let store = FileStore::load(disk.clone()).unwrap();
         assert_eq!(read_all(&store, MAIN_BRANCH)[&b"key"[..]], b"2");
         let start = disk.0.lock().unwrap().operations.len();
@@ -537,9 +606,25 @@ mod tests {
             for _ in 0..50 {
                 let disk = crash(&sim.operations[..crash_at], &mut random);
                 let records = read_all(&FileStore::load(disk).unwrap(), MAIN_BRANCH);
-                assert!([&b"1"[..], b"2", b"3"].contains(&&records[&b"key"[..]][..]));
+                assert!([&b"2"[..], b"3"].contains(&&records[&b"key"[..]][..]));
             }
         }
+    }
+
+    #[test]
+    fn small_commits_wait_for_the_disk_once() {
+        let disk = SimDisk::default();
+        let store = FileStore::create(disk.clone()).unwrap();
+        let syncs = |value_size| {
+            let start = disk.0.lock().unwrap().operations.len();
+            put(&store, MAIN_BRANCH, b"key", &vec![1; value_size]).unwrap();
+            let operations = &disk.0.lock().unwrap().operations[start..];
+            let syncs = operations.iter();
+            syncs.filter(|o| matches!(o, Operation::Sync)).count()
+        };
+        assert_eq!(syncs(10), 1);
+        assert_eq!(syncs(100_000), 1);
+        assert_eq!(syncs(1_000_000), 2);
     }
 
     /// A disk in memory that remembers every operation, so that a test can ask
@@ -644,6 +729,12 @@ mod tests {
                     run(txn.put(&key, &value)).unwrap();
                     records.insert(key, value);
                 }
+                if i % 8 == 0 {
+                    // Too many pages to list in the slot.
+                    let value = vec![i as u8; 2 * MAX_LISTED_PAGES * PAGE_SIZE];
+                    run(txn.put(b"large", &value)).unwrap();
+                    records.insert(b"large".to_vec(), value);
+                }
                 let key = records.keys().next().unwrap().clone();
                 run(txn.delete(&key)).unwrap();
                 records.remove(&key);
@@ -661,7 +752,7 @@ mod tests {
             for _ in 0..5 {
                 let disk = crash(&sim.operations[..crash_at], &mut random);
                 let store = FileStore::load(disk).unwrap();
-                let names: Vec<_> = store.meta().branches.into_keys().collect();
+                let names: Vec<_> = store.meta().branches.keys().cloned().collect();
                 let found: BTreeMap<&str, Records> = names
                     .iter()
                     .map(|name| (name.as_str(), read_all(&store, name)))

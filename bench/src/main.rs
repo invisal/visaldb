@@ -16,10 +16,12 @@ use rusqlite::{Connection, params};
 use visaldb::{
     btree::{Snapshot, WriteTxn, collect_garbage},
     relational::{Column, Table, Type, Value, create_index, create_table, rows},
-    store::{FileStore, MAIN_BRANCH},
+    store::{Cache, FileStore, MAIN_BRANCH},
 };
 
 const COMMITS: usize = 300;
+/// Page cache for each database.
+const CACHE_BYTES: usize = 64 << 20;
 
 fn main() {
     let rows = std::env::args().nth(1);
@@ -146,7 +148,7 @@ fn shuffle(ids: &[i64]) -> Vec<i64> {
 
 struct Ours {
     path: PathBuf,
-    store: FileStore,
+    store: Cache<FileStore>,
     table: Table,
 }
 
@@ -160,7 +162,7 @@ fn wait<T>(future: impl Future<Output = visaldb::Result<T>>) -> T {
 
 impl Ours {
     fn new(path: PathBuf) -> Self {
-        let store = FileStore::open(&path).unwrap();
+        let store = Cache::new(FileStore::open(&path).unwrap(), CACHE_BYTES);
         let columns = [
             ("id", Type::Integer),
             ("name", Type::Text),
@@ -283,11 +285,13 @@ impl Sqlite {
             .execute_batch(&format!(
                 "PRAGMA journal_mode = {journal};
                  PRAGMA synchronous = FULL;
+                 PRAGMA cache_size = -{};
                  CREATE TABLE users (
                      id INTEGER PRIMARY KEY, name TEXT NOT NULL,
                      email TEXT NOT NULL, age INTEGER NOT NULL
                  );
-                 CREATE UNIQUE INDEX by_email ON users (email);"
+                 CREATE UNIQUE INDEX by_email ON users (email);",
+                CACHE_BYTES / 1024
             ))
             .unwrap();
         Self(connection, path)

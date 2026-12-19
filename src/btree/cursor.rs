@@ -1,9 +1,12 @@
-use std::ops::{Bound, RangeBounds};
+use std::{
+    borrow::Cow,
+    ops::{Bound, RangeBounds},
+};
 
 use super::{
     load, load_value,
-    node::{Internal, Leaf, Node, Value, ValueRef},
-    write::{Link, MemNode, child_index, search},
+    node::{Internal, InternalRef, Leaf, LeafRef, Node, ValueRef},
+    write::Changes,
 };
 use crate::store::{PageId, PageStore, PinnedRoot, Result};
 
@@ -15,125 +18,92 @@ pub struct Cursor<'a, S> {
     store: &'a S,
     /// Keeps GC from freeing the pages, even if the snapshot is gone.
     _root: PinnedRoot,
+    /// What the transaction that this cursor belongs to has changed.
+    changes: Option<&'a Changes>,
     end: Bound<Vec<u8>>,
     /// Internal nodes above the current leaf, from the root down, each with the
     /// index of the child to visit next.
     path: Vec<(Children<'a>, usize)>,
-    /// The current leaf, with the index of the record to return next.
-    leaf: Option<(Records<'a>, usize)>,
+    leaf: Option<Position<'a>>,
 }
 
-/// Where a node is: stored in a page, or changed in memory by a transaction.
-#[derive(Clone, Copy)]
-pub(super) enum NodeRef<'a> {
-    Stored(PageId),
-    Changed(&'a MemNode),
+/// The current leaf.
+struct Position<'a> {
+    records: Records<'a>,
+    /// The record to return next.
+    index: usize,
+    /// Where the range ends in this leaf, or the number of records.
+    end: usize,
 }
 
-/// An opened node.
-enum Opened<'a> {
-    Internal(Children<'a>),
-    Leaf(Records<'a>),
+impl<'a> Position<'a> {
+    fn new(records: Records<'a>, index: usize, end: &Bound<Vec<u8>>) -> Self {
+        let leaf = records.view();
+        let end = match end {
+            Bound::Included(key) => leaf.search(key).map_or_else(|i| i, |i| i + 1),
+            Bound::Excluded(key) => leaf.search(key).unwrap_or_else(|i| i),
+            Bound::Unbounded => leaf.len(),
+        };
+        Self {
+            records,
+            index,
+            end,
+        }
+    }
 }
 
+/// An internal node, either stored or changed by a transaction.
 enum Children<'a> {
     Stored(Internal),
-    Changed(u8, &'a [(Vec<u8>, Link)]),
+    Changed(InternalRef<'a>),
 }
 
+/// A leaf, either stored or changed by a transaction.
 enum Records<'a> {
     Stored(Leaf),
-    Changed(&'a [(Vec<u8>, Value)]),
+    Changed(LeafRef<'a>),
 }
 
-impl<'a> NodeRef<'a> {
-    /// `level` is as for `load`.
-    async fn open<S: PageStore>(self, store: &S, level: Option<u8>) -> Result<Opened<'a>> {
-        Ok(match self {
-            NodeRef::Stored(id) => match load(store, id, level).await? {
-                Node::Internal(node) => Opened::Internal(Children::Stored(node)),
-                Node::Leaf(leaf) => Opened::Leaf(Records::Stored(leaf)),
-            },
-            NodeRef::Changed(MemNode::Internal { level, children }) => {
-                Opened::Internal(Children::Changed(*level, children))
-            }
-            NodeRef::Changed(MemNode::Leaf(records)) => Opened::Leaf(Records::Changed(records)),
-        })
-    }
-}
-
-impl<'a> Children<'a> {
-    fn level(&self) -> u8 {
+impl Children<'_> {
+    fn view(&self) -> InternalRef<'_> {
         match self {
-            Children::Stored(node) => node.level(),
-            Children::Changed(level, _) => *level,
-        }
-    }
-
-    fn len(&self) -> usize {
-        match self {
-            Children::Stored(node) => node.len(),
-            Children::Changed(_, children) => children.len(),
-        }
-    }
-
-    /// Returns the lower bound key and the child at `index`.
-    fn get(&self, index: usize) -> (&[u8], NodeRef<'a>) {
-        match self {
-            Children::Stored(node) => {
-                let (key, child) = node.get(index);
-                (key, NodeRef::Stored(child.page))
-            }
-            Children::Changed(_, children) => {
-                let (key, link) = &children[index];
-                let node = match link {
-                    Link::Stored(child) => NodeRef::Stored(child.page),
-                    Link::Changed(node) => NodeRef::Changed(node),
-                };
-                (key, node)
-            }
-        }
-    }
-
-    /// Returns the index of the only child that can contain `key`.
-    fn search(&self, key: &[u8]) -> usize {
-        match self {
-            Children::Stored(node) => node.search(key),
-            Children::Changed(_, children) => child_index(children, key),
+            Children::Stored(node) => node.view(),
+            Children::Changed(node) => *node,
         }
     }
 }
 
 impl Records<'_> {
-    fn len(&self) -> usize {
+    fn view(&self) -> LeafRef<'_> {
         match self {
-            Records::Stored(leaf) => leaf.len(),
-            Records::Changed(records) => records.len(),
+            Records::Stored(leaf) => leaf.view(),
+            Records::Changed(leaf) => *leaf,
         }
     }
+}
 
-    fn get(&self, index: usize) -> (&[u8], ValueRef<'_>) {
-        match self {
-            Records::Stored(leaf) => leaf.get(index),
-            Records::Changed(records) => {
-                let (key, value) = &records[index];
-                let value = match value {
-                    Value::Bytes(bytes) => ValueRef::Inline(bytes),
-                    Value::Overflow(overflow) => ValueRef::Overflow(*overflow),
-                };
-                (key, value)
-            }
-        }
-    }
+enum Opened<'a> {
+    Internal(Children<'a>),
+    Leaf(Records<'a>),
+}
 
-    /// Returns `Ok` with the index of `key`, or `Err` with the index of the
-    /// first record after it.
-    fn search(&self, key: &[u8]) -> std::result::Result<usize, usize> {
-        match self {
-            Records::Stored(leaf) => leaf.search(key),
-            Records::Changed(records) => search(records, key),
-        }
+/// Opens a node. `level` is as for `load`.
+async fn open_node<'a, S: PageStore>(
+    store: &S,
+    changes: Option<&'a Changes>,
+    id: PageId,
+    level: Option<u8>,
+) -> Result<Opened<'a>> {
+    if let Some(node) = changes.and_then(|changes| changes.node(id)) {
+        return Ok(match node.level() {
+            0 => Opened::Leaf(Records::Changed(node.leaf())),
+            _ => Opened::Internal(Children::Changed(node.internal())),
+        });
     }
+    Ok(match load(store, id, level).await? {
+        Node::Internal(node) => Opened::Internal(Children::Stored(node)),
+        Node::Leaf(leaf) => Opened::Leaf(Records::Stored(leaf)),
+    })
 }
 
 /// A record the cursor has reached.
@@ -143,58 +113,60 @@ pub struct Entry<'c, S> {
     value: ValueRef<'c>,
 }
 
-impl<S: PageStore> Entry<'_, S> {
-    pub fn key(&self) -> &[u8] {
+impl<'c, S: PageStore> Entry<'c, S> {
+    pub fn key(&self) -> &'c [u8] {
         self.key
     }
 
     /// Returns the value. A large value is in overflow pages, which are read only
     /// when this is called.
-    pub async fn value(&self) -> Result<Vec<u8>> {
+    pub async fn value(&self) -> Result<Cow<'c, [u8]>> {
         load_value(self.store, self.value).await
     }
 }
 
 impl<'a, S: PageStore> Cursor<'a, S> {
-    /// Goes down to the first record in the range. `node` is the top of the tree,
+    /// Goes down to the first record in the range. `top` is the top of the tree,
     /// or `None` if it is empty, and `root` keeps its stored pages alive.
     pub(super) async fn open(
         store: &'a S,
         root: PinnedRoot,
-        node: Option<NodeRef<'a>>,
+        top: Option<PageId>,
+        changes: Option<&'a Changes>,
         range: impl RangeBounds<Vec<u8>>,
     ) -> Result<Self> {
-        let (start, end) = (range.start_bound().cloned(), range.end_bound().cloned());
         let mut cursor = Self {
             store,
             _root: root,
-            end,
+            changes,
+            end: range.end_bound().cloned(),
             path: Vec::new(),
             leaf: None,
         };
-        let Some(mut node) = node else {
+        let Some(mut id) = top else {
             return Ok(cursor);
         };
-        let (key, skip_equal) = match &start {
+        let (key, skip_equal) = match range.start_bound() {
             Bound::Included(key) => (key.as_slice(), false),
             Bound::Excluded(key) => (key.as_slice(), true),
             Bound::Unbounded => (&[][..], false),
         };
         let mut level = None;
         loop {
-            match node.open(store, level).await? {
+            match open_node(store, changes, id, level).await? {
                 Opened::Internal(children) => {
-                    let index = children.search(key);
-                    node = children.get(index).1;
-                    level = Some(children.level() - 1);
+                    let node = children.view();
+                    let index = node.search(key);
+                    id = node.page(index);
+                    level = Some(node.level() - 1);
                     cursor.path.push((children, index + 1));
                 }
                 Opened::Leaf(leaf) => {
-                    let index = match leaf.search(key) {
+                    let index = match leaf.view().search(key) {
                         Ok(index) => index + usize::from(skip_equal),
                         Err(index) => index,
                     };
-                    cursor.leaf = Some((leaf, index));
+                    cursor.leaf = Some(Position::new(leaf, index, &cursor.end));
                     return Ok(cursor);
                 }
             }
@@ -203,16 +175,18 @@ impl<'a, S: PageStore> Cursor<'a, S> {
 
     /// Returns the next record, or `None` at the end of the range.
     pub async fn next(&mut self) -> Result<Option<Entry<'_, S>>> {
-        self.find_leaf().await?;
-        let Some((leaf, index)) = &mut self.leaf else {
+        // Most calls stay in the same leaf.
+        if !self.leaf.as_ref().is_some_and(|leaf| leaf.index < leaf.end) {
+            self.find_leaf().await?;
+        }
+        let Some(leaf) = &mut self.leaf else {
             return Ok(None);
         };
-        let (key, value) = leaf.get(*index);
-        if is_past(&self.end, key) {
-            // Stay here, so that calling `next` again also returns `None`.
-            return Ok(None);
+        let (key, mut value) = leaf.records.view().get(leaf.index);
+        if let Some(changes) = self.changes {
+            value = changes.value(value);
         }
-        *index += 1;
+        leaf.index += 1;
         Ok(Some(Entry {
             store: self.store,
             key,
@@ -224,32 +198,38 @@ impl<'a, S: PageStore> Cursor<'a, S> {
     /// last leaf in the range, `self.leaf` is `None`.
     async fn find_leaf(&mut self) -> Result<()> {
         loop {
-            if let Some((leaf, index)) = &self.leaf
-                && *index < leaf.len()
-            {
-                return Ok(());
+            if let Some(leaf) = &self.leaf {
+                if leaf.index < leaf.end {
+                    return Ok(());
+                }
+                if leaf.end < leaf.records.view().len() {
+                    // The range ends in this leaf.
+                    self.path.clear();
+                }
+                self.leaf = None;
             }
-            self.leaf = None;
 
             let Some((node, index)) = self.path.last_mut() else {
                 return Ok(());
             };
-            if *index == node.len() {
+            let children = node.view();
+            if *index == children.len() {
                 self.path.pop();
                 continue;
             }
-            let (lower_bound, child) = node.get(*index);
+            let (lower_bound, child) = children.get(*index);
             if is_past(&self.end, lower_bound) {
                 // Nothing from here on can be in the range.
                 self.path.clear();
                 return Ok(());
             }
-            let opened = child.open(self.store, Some(node.level() - 1)).await?;
+            let level = Some(children.level() - 1);
+            let opened = open_node(self.store, self.changes, child.page, level).await?;
             // Only move on once the page is loaded, so an error skips nothing.
             *index += 1;
             match opened {
                 Opened::Internal(children) => self.path.push((children, 0)),
-                Opened::Leaf(leaf) => self.leaf = Some((leaf, 0)),
+                Opened::Leaf(leaf) => self.leaf = Some(Position::new(leaf, 0, &self.end)),
             }
         }
     }
@@ -285,7 +265,7 @@ mod tests {
     async fn read_to_end<S: PageStore>(mut cursor: Cursor<'_, S>) -> Result<Records> {
         let mut records = vec![];
         while let Some(entry) = cursor.next().await? {
-            records.push((entry.key().to_vec(), entry.value().await?));
+            records.push((entry.key().to_vec(), entry.value().await?.into_owned()));
         }
         assert!(cursor.next().await?.is_none(), "the end must be final");
         Ok(records)
@@ -424,7 +404,7 @@ mod tests {
         assert_eq!(run(cursor.next()).unwrap().unwrap().key(), b"a");
         let entry = run(cursor.next()).unwrap().unwrap();
         assert_eq!(store.take_reads(), 1);
-        assert_eq!(run(entry.value()).unwrap(), [2; 10_000]);
+        assert_eq!(*run(entry.value()).unwrap(), [2; 10_000]);
         assert_eq!(store.take_reads(), 3);
     }
 

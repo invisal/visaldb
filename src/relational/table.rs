@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::{Row, Value, encode_row};
 use crate::{Error, Result};
 
@@ -44,16 +46,16 @@ pub struct Index {
 impl Type {
     /// Returns the value as it is stored in a column of this type, or `None` if
     /// it has the wrong type. NULL fits every type.
-    pub fn accept(self, value: Value) -> Option<Value> {
-        match (self, value) {
+    pub fn accept(self, value: Cow<'_, Value>) -> Option<Cow<'_, Value>> {
+        match (self, &*value) {
             // Integers above 2^53 are rounded to the nearest real.
-            (Type::Real, Value::Integer(value)) => Some(Value::Real(value as f64)),
-            (Type::Boolean, value @ Value::Boolean(_))
-            | (Type::Integer, value @ Value::Integer(_))
-            | (Type::Real, value @ Value::Real(_))
-            | (Type::Text, value @ Value::Text(_))
-            | (Type::Blob, value @ Value::Blob(_))
-            | (_, value @ Value::Null) => Some(value),
+            (Type::Real, Value::Integer(value)) => Some(Cow::Owned(Value::Real(*value as f64))),
+            (Type::Boolean, Value::Boolean(_))
+            | (Type::Integer, Value::Integer(_))
+            | (Type::Real, Value::Real(_))
+            | (Type::Text, Value::Text(_))
+            | (Type::Blob, Value::Blob(_))
+            | (_, Value::Null) => Some(value),
             _ => None,
         }
     }
