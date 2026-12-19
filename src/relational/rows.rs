@@ -202,6 +202,23 @@ pub async fn scan_index<'r, R: Reader>(
     })
 }
 
+/// Returns about how many rows `scan` would find between these bounds, or
+/// `scan_index` if there is an index, without reading them all.
+pub async fn estimate(
+    reader: &impl Reader,
+    table: &Table,
+    index: Option<&Index>,
+    start: Bound<&[Value]>,
+    end: Bound<&[Value]>,
+) -> Result<u64> {
+    let (id, columns) = match index {
+        Some(index) => (index.id, &index.columns),
+        None => (table.id, &table.primary_key),
+    };
+    let range = key_range(table, id, columns, start, end)?;
+    reader.estimate(&range).await
+}
+
 /// Returns the range of keys between values of `columns`, which are the first
 /// ones in the keys that start with `id`.
 fn key_range(

@@ -70,6 +70,11 @@ impl Scope<'_> {
     }
 
     fn bind(&self, expression: &syntax::Expression, depth: usize) -> Result<Typed> {
+        let (bound, found) = self.bind_parts(expression, depth)?;
+        Ok((bound.fold(), found))
+    }
+
+    fn bind_parts(&self, expression: &syntax::Expression, depth: usize) -> Result<Typed> {
         use syntax::Expression as Syntax;
 
         if depth > MAX_DEPTH {

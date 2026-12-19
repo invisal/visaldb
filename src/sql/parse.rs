@@ -232,6 +232,19 @@ impl Converter {
             ast::Statement::CreateIndex(create) => Statement::CreateIndex(create_index(create)?),
             ast::Statement::Insert(insert) => Statement::Insert(self.insert(insert)?),
             ast::Statement::Query(query) => Statement::Select(self.query(*query)?),
+            ast::Statement::Explain {
+                describe_alias: ast::DescribeAlias::Explain,
+                analyze: false,
+                verbose: false,
+                query_plan: _, // SQLite has these words, and they mean the same here.
+                estimate: false,
+                statement,
+                format: None,
+                options: None,
+            } => match *statement {
+                ast::Statement::Query(query) => Statement::Explain(self.query(*query)?),
+                _ => return unsupported("EXPLAIN for something else than SELECT"),
+            },
             _ => return unsupported(&self.start),
         })
     }
@@ -777,6 +790,8 @@ mod tests {
             "CREATE INDEX i ON t (a DESC)",
             "CREATE INDEX i ON t (a + 1)",
             "DROP TABLE t",
+            "EXPLAIN ANALYZE SELECT 1",
+            "EXPLAIN INSERT INTO t VALUES (1)",
             "UPDATE t SET a = 1",
             "BEGIN",
         ] {

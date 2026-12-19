@@ -74,6 +74,31 @@ impl Expression {
         })
     }
 
+    /// Replaces an expression that only has constants with its value. If it has none,
+    /// as in `1 / 0`, the error should only happen when a row needs it.
+    pub fn fold(self) -> Self {
+        let is_constant = |part: &Self| matches!(part, Expression::Constant(_));
+        let can_fold = match &self {
+            Expression::Constant(_) | Expression::Column(_) => false,
+            Expression::Not(value) | Expression::Negate(value) | Expression::IsNull(value) => {
+                is_constant(value)
+            }
+            Expression::And(all) | Expression::Or(all) => all.iter().all(is_constant),
+            Expression::Compare(_, left, right) | Expression::Arithmetic(_, left, right) => {
+                is_constant(left) && is_constant(right)
+            }
+            Expression::Between(value, low, high) => {
+                is_constant(value) && is_constant(low) && is_constant(high)
+            }
+            Expression::In(value, list) => is_constant(value) && list.iter().all(is_constant),
+        };
+        let value = match can_fold {
+            true => self.evaluate(&[]).ok().map(Cow::into_owned),
+            false => None,
+        };
+        value.map_or(self, Expression::Constant)
+    }
+
     /// Calculates a condition. `None` means NULL.
     pub fn is_true(&self, row: &[Value]) -> Result<Option<bool>> {
         Ok(match *self.evaluate(row)? {
@@ -102,6 +127,17 @@ fn truth(value: Option<bool>) -> Cow<'static, Value> {
 }
 
 impl Comparison {
+    /// Returns the same comparison with both sides swapped.
+    pub fn reversed(self) -> Self {
+        match self {
+            Comparison::Less => Comparison::Greater,
+            Comparison::LessOrEqual => Comparison::GreaterOrEqual,
+            Comparison::Greater => Comparison::Less,
+            Comparison::GreaterOrEqual => Comparison::LessOrEqual,
+            same => same,
+        }
+    }
+
     fn accepts(self, order: Ordering) -> bool {
         match self {
             Comparison::Equal => order.is_eq(),

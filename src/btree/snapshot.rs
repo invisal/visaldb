@@ -1,6 +1,6 @@
 use std::ops::RangeBounds;
 
-use super::{Cursor, find, load_value};
+use super::{Cursor, KeyRange, count, find, load_value};
 use crate::store::{PageStore, PinnedRoot, Result};
 
 /// A read-only view of a branch at one version. Later commits do not affect it.
@@ -35,6 +35,11 @@ impl<'a, S: PageStore> Snapshot<'a, S> {
         }
     }
 
+    /// Returns the number of records in `range`, without reading them all.
+    pub async fn estimate(&self, range: &KeyRange) -> Result<u64> {
+        count(self.store, self.root.page, range).await
+    }
+
     /// Starts reading the records whose keys are in `range`, in key order. Use
     /// `..` for all of them.
     pub async fn scan(&self, range: impl RangeBounds<Vec<u8>>) -> Result<Cursor<'a, S>> {
@@ -52,11 +57,16 @@ impl<'a, S: PageStore> Snapshot<'a, S> {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Bound;
+
     use super::*;
     use crate::{
-        btree::node::{Child, NodeBuf, Summary, ValueRef},
+        btree::{
+            WriteTxn,
+            node::{Child, NodeBuf, Summary, ValueRef},
+        },
         store::{Commit, Error, MAIN_BRANCH, MemoryStore, Page, PageId},
-        test_util::run,
+        test_util::{Random, read_all, run},
     };
 
     fn leaf(id: u64, records: &[(&str, &str)]) -> Page {
@@ -161,5 +171,29 @@ mod tests {
             run(open(&store).get(b"a")),
             Err(Error::CorruptPage(_))
         ));
+    }
+
+    #[test]
+    fn estimate_counts_the_records_in_a_range() {
+        let store = MemoryStore::new();
+        let mut random = Random(7);
+        let mut txn = run(WriteTxn::begin(&store, MAIN_BRANCH)).unwrap();
+        for _ in 0..5_000 {
+            run(txn.put(&random.bytes(12), &[0; 100])).unwrap();
+        }
+        run(txn.commit()).unwrap();
+        let snapshot = run(Snapshot::open(&store, MAIN_BRANCH)).unwrap();
+        let records = run(read_all(&snapshot)).unwrap();
+        let mut bound = || match random.below(5) {
+            0 => Bound::Unbounded,
+            1 | 2 => Bound::Included(random.bytes(12)),
+            _ => Bound::Excluded(random.bytes(12)),
+        };
+        for _ in 0..2_000 {
+            let range = (bound(), bound());
+            let expected = records.keys().filter(|key| range.contains(*key)).count();
+            let found = run(snapshot.estimate(&range)).unwrap();
+            assert_eq!(found, expected as u64, "{range:?}");
+        }
     }
 }

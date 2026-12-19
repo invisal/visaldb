@@ -12,6 +12,8 @@ pub enum Statement {
     CreateIndex(CreateIndex),
     Insert(Insert),
     Select(Select),
+    /// Describe how the query would be run.
+    Explain(Select),
 }
 
 #[derive(Debug, PartialEq)]

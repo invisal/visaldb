@@ -21,6 +21,11 @@ pub trait Reader: Sync {
 
     fn scan(&self, range: KeyRange)
     -> impl Future<Output = Result<Cursor<'_, Self::Store>>> + Send;
+
+    /// Returns about how many records are in `range`, without reading them all. In a
+    /// transaction, this is the number before its own changes, and it does not count
+    /// as reading them. So use it only to decide how to do something.
+    fn estimate(&self, range: &KeyRange) -> impl Future<Output = Result<u64>> + Send;
 }
 
 impl<S: PageStore> Reader for Snapshot<'_, S> {
@@ -41,6 +46,10 @@ impl<S: PageStore> Reader for Snapshot<'_, S> {
     async fn scan(&self, range: KeyRange) -> Result<Cursor<'_, S>> {
         self.scan(range).await
     }
+
+    async fn estimate(&self, range: &KeyRange) -> Result<u64> {
+        self.estimate(range).await
+    }
 }
 
 impl<S: PageStore> Reader for WriteTxn<'_, S> {
@@ -60,5 +69,9 @@ impl<S: PageStore> Reader for WriteTxn<'_, S> {
 
     async fn scan(&self, range: KeyRange) -> Result<Cursor<'_, S>> {
         self.scan(range).await
+    }
+
+    async fn estimate(&self, range: &KeyRange) -> Result<u64> {
+        self.estimate(range).await
     }
 }

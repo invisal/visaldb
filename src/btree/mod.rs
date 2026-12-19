@@ -17,7 +17,7 @@ pub use snapshot::Snapshot;
 pub(crate) use track::Keys;
 pub use write::WriteTxn;
 
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Bound};
 
 use crate::store::{Error, PageId, PageStore, Result};
 use node::{Leaf, Node, OVERFLOW_CAPACITY, Overflow, ValueRef, open_overflow};
@@ -70,6 +70,56 @@ async fn find<'a, S: PageStore>(
                 let node = node.view();
                 level = Some(node.level() - 1);
                 id = node.page(node.search(key));
+            }
+        }
+    }
+}
+
+/// Returns the number of stored records in `range`. This needs only two paths down
+/// the tree, as each node knows how many records are under its children.
+async fn count<S: PageStore>(store: &S, root: Option<PageId>, range: &KeyRange) -> Result<u64> {
+    let Some(root) = root else {
+        return Ok(0);
+    };
+    let start = match &range.0 {
+        Bound::Unbounded => 0,
+        Bound::Included(key) => count_before(store, root, key, false).await?,
+        Bound::Excluded(key) => count_before(store, root, key, true).await?,
+    };
+    let end = match &range.1 {
+        // Greater than every key.
+        Bound::Unbounded => count_before(store, root, &[0xff; MAX_KEY_SIZE + 1], false).await?,
+        Bound::Included(key) => count_before(store, root, key, true).await?,
+        Bound::Excluded(key) => count_before(store, root, key, false).await?,
+    };
+    Ok(end.saturating_sub(start))
+}
+
+/// Returns the number of records before `key`, and also `key` itself if `with_key`.
+async fn count_before<S: PageStore>(
+    store: &S,
+    mut id: PageId,
+    key: &[u8],
+    with_key: bool,
+) -> Result<u64> {
+    let mut count = 0;
+    let mut level = None;
+    loop {
+        match load(store, id, level).await? {
+            Node::Leaf(leaf) => {
+                let index = match leaf.view().search(key) {
+                    Ok(index) => index + usize::from(with_key),
+                    Err(index) => index,
+                };
+                return Ok(count + index as u64);
+            }
+            Node::Internal(node) => {
+                let node = node.view();
+                let index = node.search(key);
+                let before = (0..index).map(|index| node.get(index).1.summary.count);
+                count += before.sum::<u64>();
+                level = Some(node.level() - 1);
+                id = node.page(index);
             }
         }
     }

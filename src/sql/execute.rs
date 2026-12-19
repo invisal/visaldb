@@ -1,30 +1,15 @@
-use std::ops::Bound;
-
 use super::{
     QueryResult,
-    bind::{Output, Scope},
-    expression::Expression,
+    bind::Scope,
+    plan::{SelectPlan, Source, plan_select},
     syntax::{CreateIndex, CreateTable, Insert, Select},
 };
 use crate::{
     Error, Result,
     btree::{Reader, WriteTxn},
-    relational::{self, Column, Table, Value, find_table, rows},
+    relational::{self, Column, Value, find_table, rows},
     store::PageStore,
 };
-
-/// How to run a SELECT.
-///
-/// ```text
-/// outputs             calculates the columns of the result
-///   filter            keeps the rows where this is true
-///     table           reads all rows, or one empty row without a table
-/// ```
-struct SelectPlan {
-    table: Option<Table>,
-    filter: Option<Expression>,
-    outputs: Vec<Output>,
-}
 
 pub async fn select(
     reader: &impl Reader,
@@ -32,47 +17,53 @@ pub async fn select(
     parameters: &[Value],
 ) -> Result<QueryResult> {
     let plan = plan_select(reader, select, parameters).await?;
-    let mut rows = Vec::new();
-    match &plan.table {
-        None => plan.add_row(&[], &mut rows)?,
-        Some(table) => {
-            let all = Bound::Unbounded;
-            let mut cursor = rows::scan(reader, table, all, all).await?;
-            while let Some(row) = cursor.next().await? {
-                plan.add_row(&row, &mut rows)?;
-            }
-        }
-    }
-    let columns = plan.outputs.into_iter();
+    run_select(reader, &plan).await
+}
+
+/// Describes how a query would be run, without running it.
+pub async fn explain(
+    reader: &impl Reader,
+    select: Select,
+    parameters: &[Value],
+) -> Result<QueryResult> {
+    let plan = plan_select(reader, select, parameters).await?;
     Ok(QueryResult {
-        columns: columns.map(|output| output.name).collect(),
-        rows,
+        columns: vec!["plan".to_owned()],
+        rows: vec![vec![Value::Text(plan.to_string())]],
         changes: 0,
     })
 }
 
-async fn plan_select(
-    reader: &impl Reader,
-    select: Select,
-    parameters: &[Value],
-) -> Result<SelectPlan> {
-    let table = match &select.from {
-        Some(from) => Some(find_table(reader, &from.name).await?),
-        None => None,
-    };
-    let name = select.from.as_ref();
-    let name = name.map_or("", |from| from.alias.as_ref().unwrap_or(&from.name));
-    let scope = Scope {
-        table: table.as_ref().map(|table| (table, name)),
-        parameters,
-    };
-    let outputs = scope.outputs(select.items)?;
-    let filter = select.filter.as_ref();
-    let filter = filter.map(|filter| scope.condition(filter)).transpose()?;
-    Ok(SelectPlan {
-        table,
-        filter,
-        outputs,
+pub async fn run_select(reader: &impl Reader, plan: &SelectPlan) -> Result<QueryResult> {
+    let mut rows = Vec::new();
+    match &plan.source {
+        None => plan.add_row(&[], &mut rows)?,
+        Some(Source { table, access }) => {
+            for range in &access.ranges {
+                let (start, end) = (range.start(), range.end());
+                match access.index {
+                    None => {
+                        let mut cursor = rows::scan(reader, table, start, end).await?;
+                        while let Some(row) = cursor.next().await? {
+                            plan.add_row(&row, &mut rows)?;
+                        }
+                    }
+                    Some(index) => {
+                        let index = &table.indexes[index];
+                        let mut cursor = rows::scan_index(reader, table, index, start, end).await?;
+                        while let Some(row) = cursor.next().await? {
+                            plan.add_row(&row, &mut rows)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let names = plan.outputs.iter().map(|output| output.name.clone());
+    Ok(QueryResult {
+        columns: names.collect(),
+        rows,
+        changes: 0,
     })
 }
 

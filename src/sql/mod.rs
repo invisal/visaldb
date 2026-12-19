@@ -8,6 +8,7 @@ mod bind;
 mod execute;
 mod expression;
 mod parse;
+mod plan;
 mod syntax;
 
 use crate::{Database, Error, Result, relational::Value, store::PageStore};
@@ -46,6 +47,10 @@ impl<S: PageStore> Database<S> {
             Statement::Select(select) => {
                 let snapshot = self.read(branch).await?;
                 execute::select(&snapshot, select, parameters).await
+            }
+            Statement::Explain(select) => {
+                let snapshot = self.read(branch).await?;
+                execute::explain(&snapshot, select, parameters).await
             }
             Statement::Insert(insert) => {
                 self.transaction(branch, async |txn| {
