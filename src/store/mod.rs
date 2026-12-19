@@ -99,6 +99,7 @@ pub enum Error {
     InvalidCommit(&'static str),
     CorruptPage(&'static str),
     CorruptRow(&'static str),
+    CorruptKey(&'static str),
     /// The key has this many bytes, more than the B-tree allows.
     KeyTooLarge(usize),
     /// Only one GC can run at a time.
@@ -120,6 +121,7 @@ impl fmt::Display for Error {
             Error::InvalidCommit(reason) => write!(f, "invalid commit: {reason}"),
             Error::CorruptPage(reason) => write!(f, "corrupt page: {reason}"),
             Error::CorruptRow(reason) => write!(f, "corrupt row: {reason}"),
+            Error::CorruptKey(reason) => write!(f, "corrupt key: {reason}"),
             Error::KeyTooLarge(size) => write!(f, "key of {size} bytes is too large"),
             Error::DeleteMainBranch => f.write_str("the main branch cannot be deleted"),
             Error::GcRunning => f.write_str("GC is already running"),
