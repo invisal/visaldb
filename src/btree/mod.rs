@@ -9,6 +9,7 @@ mod track;
 mod write;
 
 pub use cursor::{Cursor, Entry};
+pub(crate) use gc::collect_and_count_live;
 pub use gc::collect_garbage;
 pub use node::MAX_KEY_SIZE;
 pub use reader::{KeyRange, Reader};

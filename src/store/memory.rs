@@ -125,6 +125,10 @@ impl PageStore for MemoryStore {
         Ok(root)
     }
 
+    async fn used_pages(&self) -> Result<u64> {
+        Ok(self.space.used())
+    }
+
     async fn begin_gc(&self) -> Result<Gc> {
         let state = self.state();
         let mut gc = self.space.begin_gc()?;

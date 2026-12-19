@@ -6,11 +6,20 @@ use crate::store::{PageId, PageStore, Result};
 /// Frees all pages that no branch, snapshot or transaction can reach, so that
 /// new pages can use their space. Returns the number of pages freed.
 ///
-/// This never runs by itself. Reads and writes can continue while it does.
+/// Reads and writes can continue while this runs. A `Database` calls it when
+/// there is enough to free.
 pub async fn collect_garbage<S: PageStore>(store: &S) -> Result<u64> {
     let gc = store.begin_gc().await?;
     let live = find_live(store, &gc.roots).await?;
     store.finish_gc(gc, &live).await
+}
+
+/// Like `collect_garbage`, but returns the number of pages that are in use.
+pub(crate) async fn collect_and_count_live<S: PageStore>(store: &S) -> Result<u64> {
+    let gc = store.begin_gc().await?;
+    let live = find_live(store, &gc.roots).await?;
+    store.finish_gc(gc, &live).await?;
+    Ok(live.len() as u64)
 }
 
 /// Returns all pages reachable from `roots`.

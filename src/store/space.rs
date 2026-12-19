@@ -19,6 +19,8 @@ struct State {
     next: u64,
     /// Free IDs as runs: the first ID and how many follow it, including itself.
     free: BTreeMap<u64, u64>,
+    /// Number of IDs in all runs together.
+    free_count: u64,
     /// IDs that were handed out, but that no commit has used yet.
     uncommitted: HashSet<PageId>,
     /// While GC runs, the IDs committed since it began. GC may not have seen
@@ -80,6 +82,7 @@ impl Space {
             first,
             next,
             free: BTreeMap::new(),
+            free_count: 0,
             uncommitted: HashSet::new(),
             committed_during_gc: None,
             pins: HashMap::new(),
@@ -93,6 +96,12 @@ impl Space {
 
     pub fn next(&self) -> u64 {
         self.lock().next
+    }
+
+    /// Returns how many IDs are not free.
+    pub fn used(&self) -> u64 {
+        let state = self.lock();
+        state.next - state.first - state.free_count
     }
 
     /// See `PageStore::allocate`.
@@ -137,6 +146,7 @@ impl Space {
         for id in ids {
             if state.uncommitted.remove(&id) {
                 state.free.insert(id.0, 1);
+                state.free_count += 1;
             }
         }
     }
@@ -168,7 +178,7 @@ impl Space {
     /// Frees every page that is not in `live`, and returns how many that were.
     pub fn finish_gc(&self, _gc: Gc, live: &HashSet<PageId>) -> u64 {
         let mut state = self.lock();
-        let before: u64 = state.free.values().sum();
+        let before = state.free_count;
         let mut free = BTreeMap::new();
         let mut run_start = None;
         for id in state.first..=state.next {
@@ -183,7 +193,8 @@ impl Space {
             }
         }
         state.free = free;
-        state.free.values().sum::<u64>() - before
+        state.free_count = state.free.values().sum();
+        state.free_count - before
         // `state` is unlocked before `_gc` is dropped, which locks it again.
     }
 
@@ -202,6 +213,7 @@ impl State {
         let first = match run.map(|(start, length)| (*start, *length)) {
             Some((start, length)) => {
                 self.free.remove(&start);
+                self.free_count -= count;
                 if length > count {
                     self.free.insert(start + count, length - count);
                 }

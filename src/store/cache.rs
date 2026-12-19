@@ -162,6 +162,10 @@ impl<S: PageStore> PageStore for Cache<S> {
         self.store.allocate(runs).await
     }
 
+    async fn used_pages(&self) -> Result<u64> {
+        self.store.used_pages().await
+    }
+
     async fn begin_gc(&self) -> Result<Gc> {
         self.store.begin_gc().await
     }

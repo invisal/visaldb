@@ -82,6 +82,10 @@ impl PageStore for CountingStore {
     async fn commit(&self, branch: &str, commit: Commit) -> Result<Root> {
         self.inner.commit(branch, commit).await
     }
+    async fn used_pages(&self) -> Result<u64> {
+        self.inner.used_pages().await
+    }
+
     async fn begin_gc(&self) -> Result<Gc> {
         self.inner.begin_gc().await
     }

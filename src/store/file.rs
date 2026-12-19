@@ -330,6 +330,10 @@ impl<D: Disk> PageStore for FileStore<D> {
         Ok(root)
     }
 
+    async fn used_pages(&self) -> Result<u64> {
+        Ok(self.space.used())
+    }
+
     async fn begin_gc(&self) -> Result<Gc> {
         let meta = self.meta();
         let mut gc = self.space.begin_gc()?;

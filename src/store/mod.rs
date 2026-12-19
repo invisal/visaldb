@@ -82,6 +82,10 @@ pub trait PageStore: Send + Sync {
     /// of `branch` is no longer `commit.base`.
     fn commit(&self, branch: &str, commit: Commit) -> impl Future<Output = Result<Root>> + Send;
 
+    /// Returns how many pages are not free. This includes garbage, which is only
+    /// free after a GC.
+    fn used_pages(&self) -> impl Future<Output = Result<u64>> + Send;
+
     /// Begins a GC, and returns the roots of all trees that must be kept. The
     /// store does not know what is in a page, so the caller has to find every
     /// page reachable from them. Other operations can continue meanwhile.

@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     pin::pin,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll, Wake, Waker},
@@ -17,7 +17,6 @@ use std::{
 use rusqlite::{Connection, TransactionBehavior, params};
 use visaldb::{
     Database, Error,
-    btree::collect_garbage,
     relational::{Column, Table, Type, Value, create_index, create_table, rows},
     store::{Cache, FileStore, MAIN_BRANCH},
 };
@@ -120,21 +119,12 @@ fn ours(path: PathBuf, work: &Work, exclusive: bool) -> (f64, usize) {
     let store = Cache::new(FileStore::open(&path).unwrap(), CACHE_BYTES);
     let database = Database::new(store);
     let table = block_on(create(&database)).unwrap();
-    let gc_above = Mutex::new(0);
     let retries = AtomicUsize::new(0);
     let rate = measure(work, |ids| {
         for id in ids {
             while let Err(error) = block_on(insert(&database, &table, id, work, exclusive)) {
                 assert!(matches!(error, Error::Conflict { .. }), "{error:?}");
                 retries.fetch_add(1, Ordering::Relaxed);
-            }
-            // The same rule as in the other benchmark, by one thread at a time.
-            if let Ok(mut gc_above) = gc_above.try_lock() {
-                let size = std::fs::metadata(&path).unwrap().len();
-                if size > *gc_above {
-                    let freed = block_on(collect_garbage(database.store())).unwrap() * 4096;
-                    *gc_above = size.max((size - freed) / 4 * 5);
-                }
             }
         }
     });

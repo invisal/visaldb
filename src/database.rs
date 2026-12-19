@@ -1,12 +1,13 @@
 use std::{
     ops::{Deref, DerefMut},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
 use crate::{
     Error, Result,
     branches::{Branches, Registration, Turn},
-    btree::{Snapshot, WriteTxn},
+    btree::{Snapshot, WriteTxn, collect_and_count_live},
     store::{PageStore, Root},
 };
 
@@ -16,6 +17,10 @@ const WRITE_TIME_LIMIT: Duration = Duration::from_secs(60);
 /// How often `transaction` tries before it makes everyone else wait.
 const SHARED_ATTEMPTS: usize = 3;
 
+/// Least number of new pages before the next GC (1 MB), so that it does not run all
+/// the time in a small database.
+const MIN_GC_PAGES: u64 = 256;
+
 /// Gives out transactions, and makes those that run at the same time work
 /// together.
 ///
@@ -23,12 +28,17 @@ const SHARED_ATTEMPTS: usize = 3;
 /// run one after another, in the order they committed. Readers never wait, and
 /// nobody waits for them.
 ///
+/// It also frees pages that are no longer needed, from time to time after a commit.
+///
 /// This only works if all changes to the store are made through one `Database`.
 /// Others are safe, but transactions that are open meanwhile get a conflict.
 pub struct Database<S> {
     store: S,
     branches: Branches,
     write_time_limit: Duration,
+    /// Collect garbage once more pages than this are in use.
+    gc_above: AtomicU64,
+    gc_running: AtomicBool,
 }
 
 impl<S: PageStore> Database<S> {
@@ -37,6 +47,8 @@ impl<S: PageStore> Database<S> {
             store,
             branches: Branches::default(),
             write_time_limit: WRITE_TIME_LIMIT,
+            gc_above: AtomicU64::new(MIN_GC_PAGES),
+            gc_running: AtomicBool::new(false),
         }
     }
 
@@ -72,8 +84,7 @@ impl<S: PageStore> Database<S> {
         let registration = self.branches.open(branch, deadline);
         let txn = WriteTxn::begin_tracked(&self.store, branch, deadline).await?;
         Ok(Writer {
-            store: &self.store,
-            branches: &self.branches,
+            database: self,
             branch: branch.to_owned(),
             txn,
             access: Access::Shared(registration),
@@ -141,19 +152,48 @@ impl<S: PageStore> Database<S> {
             None => WriteTxn::begin(&self.store, branch).await?,
         };
         Ok(Writer {
-            store: &self.store,
-            branches: &self.branches,
+            database: self,
             branch: branch.to_owned(),
             txn,
             access: Access::Exclusive(turn),
         })
     }
+
+    /// Collects garbage if a quarter more pages are in use than there was live data
+    /// after the last GC. This way the cost is small compared to the writes since
+    /// then, and the store stays at most about a quarter larger than it must be.
+    ///
+    /// Free pages are not remembered when the store is closed, so the first commit
+    /// to a large store that was opened again also does this.
+    async fn collect_garbage_if_needed(&self) -> Result<()> {
+        let used = self.store.used_pages().await?;
+        if used <= self.gc_above.load(Ordering::Relaxed)
+            || self.gc_running.swap(true, Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        let _running = ResetOnDrop(&self.gc_running);
+        let result = collect_and_count_live(&self.store).await;
+        // If it failed, do not try again after every commit.
+        let live = *result.as_ref().unwrap_or(&used);
+        let next = live + (live / 4).max(MIN_GC_PAGES);
+        self.gc_above.store(next, Ordering::Relaxed);
+        result.map(|_| ())
+    }
+}
+
+/// Sets a flag back to false, also if the future that holds this is dropped.
+struct ResetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for ResetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// A write transaction. Dropping it discards the changes.
 pub struct Writer<'a, S> {
-    store: &'a S,
-    branches: &'a Branches,
+    database: &'a Database<S>,
     branch: String,
     txn: WriteTxn<'a, S>,
     access: Access<'a>,
@@ -170,7 +210,16 @@ impl<S: PageStore> Writer<'_, S> {
     ///
     /// A transaction that changed nothing never fails with a conflict, because
     /// everything it read is from one version.
-    pub async fn commit(mut self) -> Result<Root> {
+    pub async fn commit(self) -> Result<Root> {
+        let database = self.database;
+        let root = self.save().await?;
+        // The changes are saved, so an error here must not look like a failed
+        // commit. A damaged page also fails when someone reads it.
+        let _ = database.collect_garbage_if_needed().await;
+        Ok(root)
+    }
+
+    async fn save(mut self) -> Result<Root> {
         let tracked = self.txn.finish_tracking()?;
         if !self.txn.is_changed() {
             return Ok(self.txn.base());
@@ -179,14 +228,14 @@ impl<S: PageStore> Writer<'_, S> {
         let turn = match &self.access {
             Access::Exclusive(turn) => turn,
             Access::Shared(_) => {
-                own_turn = self.branches.join(&self.branch);
+                own_turn = self.database.branches.join(&self.branch);
                 own_turn.wait().await;
                 &own_turn
             }
         };
 
         let base = self.txn.base();
-        let latest = self.store.root(&self.branch).await?;
+        let latest = self.database.store.root(&self.branch).await?;
         let mut txn = self.txn;
         if *latest != base {
             let conflict = Error::Conflict {
@@ -238,7 +287,7 @@ mod tests {
     use super::*;
     use crate::{
         btree::collect_garbage,
-        store::{MAIN_BRANCH, MemoryStore},
+        store::{FileStore, MAIN_BRANCH, MemoryStore},
         test_util::{Random, read_all, run},
     };
 
@@ -795,6 +844,42 @@ mod tests {
         let snapshot = run(database.read(MAIN_BRANCH)).unwrap();
         assert_eq!(run(snapshot.get(b"a")).unwrap(), None);
         assert!(database.branches.is_empty());
+    }
+
+    #[test]
+    fn garbage_is_collected_by_itself() {
+        let path = std::env::temp_dir().join(format!("visaldb-{}-gc", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let value = vec![1; 20_000];
+        let write = |database: &Database<FileStore>, count| {
+            for _ in 0..count {
+                run(database.transaction(MAIN_BRANCH, async |txn| txn.put(b"key", &value).await))
+                    .unwrap();
+            }
+            std::fs::metadata(&path).unwrap().len() / 4096
+        };
+        let database = Database::new(FileStore::open(&path).unwrap());
+        // Each commit writes 6 pages, so this would be 60,000 without GC.
+        let limit = MIN_GC_PAGES + 5 * 6;
+        let size = write(&database, 1_000);
+        assert_eq!(write(&database, 10_000), size, "must not keep growing");
+        assert!(size < limit, "{size} pages");
+
+        // An old snapshot keeps its pages, and nothing else.
+        let snapshot = run(database.read(MAIN_BRANCH)).unwrap();
+        let size = write(&database, 1_000);
+        assert!(size < limit, "{size} pages");
+        assert!(run(snapshot.get(b"key")).unwrap().unwrap() == value);
+        drop(snapshot);
+
+        // Opening it again loses the free pages, and GC finds them.
+        drop(database);
+        let database = Database::new(FileStore::open(&path).unwrap());
+        let size = write(&database, 1_000);
+        assert_eq!(write(&database, 1_000), size);
+        assert!(size < limit, "{size} pages");
+        drop(database);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
