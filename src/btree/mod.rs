@@ -10,7 +10,7 @@ mod write;
 pub use cursor::{Cursor, Entry};
 pub use gc::collect_garbage;
 pub use node::MAX_KEY_SIZE;
-pub use reader::Reader;
+pub use reader::{KeyRange, Reader};
 pub use snapshot::Snapshot;
 pub use write::WriteTxn;
 

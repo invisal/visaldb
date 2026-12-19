@@ -7,8 +7,8 @@ pub mod rows;
 mod table;
 mod value;
 
-pub use catalog::{create_table, drop_table, find_table, list_tables};
+pub use catalog::{create_index, create_table, drop_index, drop_table, find_table, list_tables};
 pub use key::{decode_key, encode_key, prefix_range};
 pub use row::{Row, encode_row};
-pub use table::{Column, Table, Type};
+pub use table::{Column, Index, Table, Type};
 pub use value::Value;

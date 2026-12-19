@@ -28,6 +28,8 @@ pub enum Error {
     GcRunning,
     /// A row with this primary key is already in the table with this name.
     DuplicateKey(String),
+    /// Another row has the same values in the unique index with this name.
+    DuplicateValue(String),
     ColumnNotFound(String),
     /// The value does not fit the type of the column with this name.
     WrongType(String),
@@ -39,7 +41,9 @@ pub enum Error {
     },
     TableNotFound(String),
     TableExists(String),
-    /// A table definition that is not allowed, with the reason.
+    IndexNotFound(String),
+    IndexExists(String),
+    /// A table or index definition that is not allowed, with the reason.
     InvalidTable(String),
     Io(io::Error),
 }
@@ -64,6 +68,12 @@ impl fmt::Display for Error {
             Error::DuplicateKey(table) => {
                 write!(f, "table {table:?} already has a row with this primary key")
             }
+            Error::DuplicateValue(index) => {
+                write!(
+                    f,
+                    "another row has the same value in unique index {index:?}"
+                )
+            }
             Error::ColumnNotFound(name) => write!(f, "column {name:?} not found"),
             Error::WrongType(column) => write!(f, "wrong type for column {column:?}"),
             Error::NullNotAllowed(column) => write!(f, "column {column:?} cannot be NULL"),
@@ -72,6 +82,8 @@ impl fmt::Display for Error {
             }
             Error::TableNotFound(name) => write!(f, "table {name:?} not found"),
             Error::TableExists(name) => write!(f, "table {name:?} already exists"),
+            Error::IndexNotFound(name) => write!(f, "index {name:?} not found"),
+            Error::IndexExists(name) => write!(f, "index {name:?} already exists"),
             Error::InvalidTable(reason) => write!(f, "invalid table: {reason}"),
             Error::GcRunning => f.write_str("GC is already running"),
             Error::BranchTableFull => f.write_str("no space for another branch"),

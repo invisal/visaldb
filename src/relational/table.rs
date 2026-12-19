@@ -27,6 +27,18 @@ pub struct Table {
     pub columns: Vec<Column>,
     /// Indexes into `columns`, in the order they have in the key.
     pub primary_key: Vec<usize>,
+    pub indexes: Vec<Index>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Index {
+    /// The keys of all entries start with this.
+    pub id: u32,
+    pub name: String,
+    /// Indexes into the columns of the table.
+    pub columns: Vec<usize>,
+    /// No two rows can have the same values, unless one of them is NULL.
+    pub unique: bool,
 }
 
 impl Type {
@@ -73,19 +85,21 @@ impl Type {
 /// inside a blob. More fields can be added at the end of each later.
 ///
 /// ```text
-/// Table:    ID | name | list of columns | list of primary key column indexes
+/// Table:    ID | name | list of columns | list of primary key column numbers
+///           | list of indexes
 /// Column:   name | type | not null | default
+/// Index:    ID | name | list of column numbers | unique
 /// ```
 impl Table {
     pub(super) fn encode(&self) -> Vec<u8> {
         let columns: Vec<_> = self.columns.iter().map(Column::encode).collect();
-        let key = self.primary_key.iter();
-        let key: Vec<_> = key.map(|index| Value::Integer(*index as i64)).collect();
+        let indexes: Vec<_> = self.indexes.iter().map(Index::encode).collect();
         encode_row(&[
             Value::Integer(self.id.into()),
             Value::Text(self.name.clone()),
             Value::Blob(encode_row(&columns)),
-            Value::Blob(encode_row(&key)),
+            encode_numbers(&self.primary_key),
+            Value::Blob(encode_row(&indexes)),
         ])
     }
 
@@ -101,7 +115,14 @@ impl Table {
             Some(Value::Text(name)),
             Some(Value::Blob(column_list)),
             Some(Value::Blob(key_list)),
-        ) = (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)
+            Some(Value::Blob(index_list)),
+        ) = (
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+        )
         else {
             return Ok(None);
         };
@@ -121,21 +142,26 @@ impl Table {
             columns.push(column);
         }
 
-        let mut primary_key = Vec::new();
-        let list = Row::open(&key_list)?;
+        let Some(primary_key) = decode_numbers(&key_list, columns.len())? else {
+            return Ok(None);
+        };
+        let mut indexes = Vec::new();
+        let list = Row::open(&index_list)?;
         for index in 0..list.len() {
-            match list.get(index)? {
-                Some(Value::Integer(column)) if (0..columns.len() as i64).contains(&column) => {
-                    primary_key.push(column as usize);
-                }
-                _ => return Ok(None),
-            }
+            let Some(Value::Blob(index)) = list.get(index)? else {
+                return Ok(None);
+            };
+            let Some(index) = Index::try_decode(&index, columns.len())? else {
+                return Ok(None);
+            };
+            indexes.push(index);
         }
         Ok(Some(Self {
             id,
             name,
             columns,
             primary_key,
+            indexes,
         }))
     }
 }
@@ -168,4 +194,59 @@ impl Column {
             default,
         }))
     }
+}
+
+impl Index {
+    fn encode(&self) -> Value {
+        Value::Blob(encode_row(&[
+            Value::Integer(self.id.into()),
+            Value::Text(self.name.clone()),
+            encode_numbers(&self.columns),
+            Value::Boolean(self.unique),
+        ]))
+    }
+
+    fn try_decode(bytes: &[u8], column_count: usize) -> Result<Option<Self>> {
+        let row = Row::open(bytes)?;
+        let (
+            Some(Value::Integer(id)),
+            Some(Value::Text(name)),
+            Some(Value::Blob(columns)),
+            Some(Value::Boolean(unique)),
+        ) = (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)
+        else {
+            return Ok(None);
+        };
+        let columns = decode_numbers(&columns, column_count)?;
+        let (Ok(id), Some(columns)) = (u32::try_from(id), columns) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            id,
+            name,
+            columns,
+            unique,
+        }))
+    }
+}
+
+fn encode_numbers(numbers: &[usize]) -> Value {
+    let numbers = numbers.iter();
+    let values: Vec<_> = numbers.map(|n| Value::Integer(*n as i64)).collect();
+    Value::Blob(encode_row(&values))
+}
+
+/// Returns `None` if a number is not below `limit`.
+fn decode_numbers(bytes: &[u8], limit: usize) -> Result<Option<Vec<usize>>> {
+    let list = Row::open(bytes)?;
+    let mut numbers = Vec::new();
+    for index in 0..list.len() {
+        match list.get(index)? {
+            Some(Value::Integer(number)) if (0..limit as i64).contains(&number) => {
+                numbers.push(number as usize);
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(numbers))
 }

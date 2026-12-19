@@ -18,7 +18,7 @@
 use std::ops::Bound;
 
 use super::Value;
-use crate::{Error, Result};
+use crate::{Error, Result, btree::KeyRange};
 
 const NULL: u8 = 0;
 const BOOLEAN: u8 = 1;
@@ -85,7 +85,7 @@ pub fn decode_key(mut key: &[u8]) -> Result<(u32, Vec<Value>)> {
 
 /// Returns the range of all keys that start with `prefix`. With a key from
 /// `encode_key`, these are all the keys whose first values are the same.
-pub fn prefix_range(prefix: Vec<u8>) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
+pub fn prefix_range(prefix: Vec<u8>) -> KeyRange {
     // The end is the next key of at most this length: 01 02 FF gives 01 03.
     let mut end = prefix.clone();
     while end.pop_if(|byte| *byte == 0xff).is_some() {}

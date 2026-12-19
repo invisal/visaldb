@@ -5,9 +5,9 @@
 //! [1]["next_id"]           -> ID for the next table or index
 //! ```
 
-use std::collections::HashSet;
+use std::{collections::HashSet, ops::Bound};
 
-use super::{Column, Row, Table, Value, encode_key, encode_row, prefix_range};
+use super::{Column, Index, Row, Table, Value, encode_key, encode_row, prefix_range, rows};
 use crate::{
     Error, Result,
     btree::{Reader, WriteTxn},
@@ -19,8 +19,8 @@ const SETTINGS_ID: u32 = 1;
 /// Lower IDs are reserved for the database itself.
 const FIRST_TABLE_ID: u32 = 100;
 
-/// Rows to delete at a time when a table is dropped.
-const DROP_BATCH: usize = 1_000;
+/// Rows to read at a time when all rows of a table are changed.
+const BATCH: usize = 1_000;
 
 /// Returns the table called `name`, ignoring upper and lower case.
 pub async fn find_table(reader: &impl Reader, name: &str) -> Result<Table> {
@@ -60,33 +60,120 @@ pub async fn create_table<S: PageStore>(
         name: name.to_owned(),
         columns,
         primary_key,
+        indexes: Vec::new(),
     };
     txn.put(&key, &table.encode()).await?;
     Ok(table)
 }
 
-/// Deletes a table and all its rows. If this fails, the transaction may have
-/// deleted only some of them, and must not be committed.
+/// Deletes a table with its rows and indexes. If this fails, the transaction may
+/// have deleted only some of them, and must not be committed.
 pub async fn drop_table<S: PageStore>(txn: &mut WriteTxn<'_, S>, name: &str) -> Result<()> {
     let table = find_table(txn, name).await?;
+    delete_all(txn, table.id).await?;
+    for index in &table.indexes {
+        delete_all(txn, index.id).await?;
+    }
+    txn.delete(&table_key(name)).await?;
+    Ok(())
+}
+
+/// Creates an index on some columns of a table, and adds all existing rows to
+/// it. Returns the new table definition, which must be used from now on. Index
+/// names are unique in the whole database.
+///
+/// If this fails, for example because a unique index finds duplicates, the
+/// transaction must not be committed.
+pub async fn create_index<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    name: &str,
+    table_name: &str,
+    columns: &[&str],
+    unique: bool,
+) -> Result<Table> {
+    let mut table = find_table(txn, table_name).await?;
+    if name.is_empty() {
+        return Err(Error::InvalidTable("the index name is empty".into()));
+    }
+    if columns.is_empty() {
+        return Err(Error::InvalidTable("an index needs a column".into()));
+    }
+    let columns = find_columns(&table.columns, columns)?;
+    if find_index(txn, name).await?.is_some() {
+        return Err(Error::IndexExists(name.to_owned()));
+    }
+    let index = Index {
+        id: next_id(txn).await?,
+        name: name.to_owned(),
+        columns,
+        unique,
+    };
+
+    let mut last_key: Option<Vec<Value>> = None;
+    loop {
+        let start = last_key
+            .as_deref()
+            .map_or(Bound::Unbounded, Bound::Excluded);
+        let mut batch = Vec::new();
+        let mut cursor = rows::scan(txn, &table, start, Bound::Unbounded).await?;
+        while batch.len() < BATCH
+            && let Some(row) = cursor.next().await?
+        {
+            batch.push(row);
+        }
+        drop(cursor);
+        let Some(last) = batch.last() else {
+            break;
+        };
+        last_key = Some(table.key_of(last));
+        for row in &batch {
+            rows::add_to_index(txn, &table, &index, row).await?;
+        }
+    }
+
+    table.indexes.push(index);
+    txn.put(&table_key(table_name), &table.encode()).await?;
+    Ok(table)
+}
+
+/// Deletes an index. If this fails, the transaction must not be committed.
+pub async fn drop_index<S: PageStore>(txn: &mut WriteTxn<'_, S>, name: &str) -> Result<()> {
+    let Some((mut table, position)) = find_index(txn, name).await? else {
+        return Err(Error::IndexNotFound(name.to_owned()));
+    };
+    let index = table.indexes.remove(position);
+    delete_all(txn, index.id).await?;
+    txn.put(&table_key(&table.name), &table.encode()).await
+}
+
+/// Returns the table with this index, and the position of the index in it.
+async fn find_index(reader: &impl Reader, name: &str) -> Result<Option<(Table, usize)>> {
+    let tables = list_tables(reader).await?;
+    Ok(tables.into_iter().find_map(|table| {
+        let mut indexes = table.indexes.iter();
+        let position = indexes.position(|index| index.name.eq_ignore_ascii_case(name))?;
+        Some((table, position))
+    }))
+}
+
+/// Deletes every key of a table or index.
+async fn delete_all<S: PageStore>(txn: &mut WriteTxn<'_, S>, id: u32) -> Result<()> {
     loop {
         let mut keys = Vec::new();
-        let mut cursor = txn.scan(prefix_range(encode_key(table.id, &[]))).await?;
-        while keys.len() < DROP_BATCH
+        let mut cursor = txn.scan(prefix_range(encode_key(id, &[]))).await?;
+        while keys.len() < BATCH
             && let Some(entry) = cursor.next().await?
         {
             keys.push(entry.key().to_vec());
         }
         drop(cursor);
         if keys.is_empty() {
-            break;
+            return Ok(());
         }
         for key in keys {
             txn.delete(&key).await?;
         }
     }
-    txn.delete(&table_key(name)).await?;
-    Ok(())
 }
 
 fn table_key(name: &str) -> Vec<u8> {
@@ -144,18 +231,25 @@ fn check_definition(
     if primary_key.is_empty() {
         return invalid("a primary key is required".into());
     }
+    let indexes = find_columns(columns, primary_key)?;
+    for index in &indexes {
+        columns[*index].not_null = true;
+    }
+    Ok(indexes)
+}
+
+/// Returns the positions of columns by name. Each can be used only once.
+fn find_columns(columns: &[Column], names: &[&str]) -> Result<Vec<usize>> {
     let mut indexes = Vec::new();
-    for name in primary_key {
+    for name in names {
         let found = columns
             .iter()
             .position(|column| column.name.eq_ignore_ascii_case(name));
-        let Some(index) = found else {
-            return invalid(format!("primary key column {name:?} does not exist"));
-        };
+        let index = found.ok_or_else(|| Error::ColumnNotFound((*name).to_owned()))?;
         if indexes.contains(&index) {
-            return invalid(format!("column {name:?} is in the primary key twice"));
+            let reason = format!("column {name:?} is used twice in the same key");
+            return Err(Error::InvalidTable(reason));
         }
-        columns[index].not_null = true;
         indexes.push(index);
     }
     Ok(indexes)
@@ -268,7 +362,10 @@ mod tests {
         ];
         for (name, columns, primary_key) in cases {
             let result = run(create_table(&mut txn, name, columns, primary_key));
-            assert!(matches!(result, Err(Error::InvalidTable(_))));
+            assert!(matches!(
+                result,
+                Err(Error::InvalidTable(_) | Error::ColumnNotFound(_))
+            ));
         }
 
         create(&mut txn, "users");

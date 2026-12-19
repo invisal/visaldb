@@ -1,7 +1,8 @@
 //! Reading and changing the rows of a table.
 //!
 //! ```text
-//! [table ID][primary key columns]  -> the other columns, in table order
+//! [table ID][primary key columns]                   -> the other columns
+//! [index ID][indexed columns][primary key columns]  -> empty
 //! ```
 //!
 //! A row is a list with one value for each column, in table order. Functions
@@ -10,24 +11,30 @@
 
 use std::ops::Bound;
 
-use super::{Row, Table, Value, decode_key, encode_key, encode_row, prefix_range};
+use super::{Index, Row, Table, Value, decode_key, encode_key, encode_row, prefix_range};
 use crate::{
     Error, Result,
-    btree::{Cursor, Reader, WriteTxn},
+    btree::{Cursor, KeyRange, MAX_KEY_SIZE, Reader, WriteTxn},
     store::PageStore,
 };
 
-/// Adds a row. Fails if there already is one with the same primary key.
+/// Adds a row. Fails if there already is one with the same primary key, or with
+/// the same values in a unique index.
 pub async fn insert<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     table: &Table,
     row: Vec<Value>,
 ) -> Result<()> {
-    let (key, value) = encode(table, row)?;
-    if txn.contains(&key).await? {
+    let new = encode(table, row)?;
+    if txn.contains(&new.key).await? {
         return Err(Error::DuplicateKey(table.name.clone()));
     }
-    txn.put(&key, &value).await
+    check_unique(txn, table, &new, None).await?;
+    txn.put(&new.key, &new.value).await?;
+    for key in &new.index_keys {
+        txn.put(key, &[]).await?;
+    }
+    Ok(())
 }
 
 /// Returns the row with this primary key.
@@ -52,17 +59,24 @@ pub async fn update<S: PageStore>(
     row: Vec<Value>,
 ) -> Result<bool> {
     let old_key = full_key(table, primary_key)?;
-    let (key, value) = encode(table, row)?;
-    if !txn.contains(&old_key).await? {
+    let new = encode(table, row)?;
+    let Some(old_index_keys) = stored_index_keys(txn, table, &old_key).await? else {
         return Ok(false);
-    }
-    if key != old_key && txn.contains(&key).await? {
+    };
+    if new.key != old_key && txn.contains(&new.key).await? {
         return Err(Error::DuplicateKey(table.name.clone()));
     }
-    // The new key may be too large, so write it before deleting the old one.
-    txn.put(&key, &value).await?;
-    if key != old_key {
+    check_unique(txn, table, &new, Some(&old_index_keys)).await?;
+
+    if new.key != old_key {
         txn.delete(&old_key).await?;
+    }
+    txn.put(&new.key, &new.value).await?;
+    for (old, new) in old_index_keys.iter().zip(&new.index_keys) {
+        if old != new {
+            txn.delete(old).await?;
+            txn.put(new, &[]).await?;
+        }
     }
     Ok(true)
 }
@@ -73,7 +87,85 @@ pub async fn delete<S: PageStore>(
     table: &Table,
     primary_key: &[Value],
 ) -> Result<bool> {
-    txn.delete(&full_key(table, primary_key)?).await
+    let key = full_key(table, primary_key)?;
+    let Some(index_keys) = stored_index_keys(txn, table, &key).await? else {
+        return Ok(false);
+    };
+    txn.delete(&key).await?;
+    for key in &index_keys {
+        txn.delete(key).await?;
+    }
+    Ok(true)
+}
+
+/// Adds an existing row to a new index.
+pub(super) async fn add_to_index<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    table: &Table,
+    index: &Index,
+    row: &[Value],
+) -> Result<()> {
+    let key = index_key(table, index, row)?;
+    if index.unique {
+        check_unique_index(txn, index, row, None).await?;
+    }
+    txn.put(&key, &[]).await
+}
+
+/// Returns the key of each index entry of a stored row, or `None` if there is no
+/// such row.
+async fn stored_index_keys<S: PageStore>(
+    txn: &WriteTxn<'_, S>,
+    table: &Table,
+    key: &[u8],
+) -> Result<Option<Vec<Vec<u8>>>> {
+    if table.indexes.is_empty() {
+        // Without indexes there is no need to read the row.
+        return Ok(txn.contains(key).await?.then(Vec::new));
+    }
+    match txn.get(key).await? {
+        Some(value) => Ok(Some(index_keys(table, &decode(table, key, &value)?)?)),
+        None => Ok(None),
+    }
+}
+
+/// Checks all unique indexes for a new row. `old_index_keys` are the entries of
+/// the row it replaces, which do not count as duplicates.
+async fn check_unique<S: PageStore>(
+    txn: &WriteTxn<'_, S>,
+    table: &Table,
+    new: &Encoded,
+    old_index_keys: Option<&[Vec<u8>]>,
+) -> Result<()> {
+    for (position, index) in table.indexes.iter().enumerate() {
+        let old_key = old_index_keys.map(|keys| keys[position].as_slice());
+        if index.unique && old_key != Some(&new.index_keys[position]) {
+            check_unique_index(txn, index, &new.row, old_key).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn check_unique_index<S: PageStore>(
+    txn: &WriteTxn<'_, S>,
+    index: &Index,
+    row: &[Value],
+    old_key: Option<&[u8]>,
+) -> Result<()> {
+    let columns = index.columns.iter();
+    let values: Vec<_> = columns.map(|column| row[*column].clone()).collect();
+    if values.contains(&Value::Null) {
+        return Ok(());
+    }
+    let mut cursor = txn
+        .scan(prefix_range(encode_key(index.id, &values)))
+        .await?;
+    while let Some(entry) = cursor.next().await? {
+        if Some(entry.key()) != old_key {
+            return Err(Error::DuplicateValue(index.name.clone()));
+        }
+    }
+    Ok(())
 }
 
 /// Starts reading rows in primary key order.
@@ -88,24 +180,60 @@ pub async fn scan<'r, R: Reader>(
     start: Bound<&[Value]>,
     end: Bound<&[Value]>,
 ) -> Result<RowCursor<'r, R::Store>> {
-    let (table_start, table_end) = prefix_range(encode_key(table.id, &[]));
+    let range = key_range(table, table.id, &table.primary_key, start, end)?;
+    let cursor = reader.scan(range).await?;
+    Ok(RowCursor { cursor, table })
+}
+
+/// Starts reading rows in the order of an index of the table. The bounds are
+/// values of the indexed columns, and otherwise work as for `scan`.
+///
+/// NULL sorts before all other values, so a range without a start has the rows
+/// with NULL too.
+pub async fn scan_index<'r, R: Reader>(
+    reader: &'r R,
+    table: &'r Table,
+    index: &'r Index,
+    start: Bound<&[Value]>,
+    end: Bound<&[Value]>,
+) -> Result<IndexCursor<'r, R>> {
+    let range = key_range(table, index.id, &index.columns, start, end)?;
+    let cursor = reader.scan(range).await?;
+    Ok(IndexCursor {
+        cursor,
+        reader,
+        table,
+        index,
+    })
+}
+
+/// Returns the range of keys between values of `columns`, which are the first
+/// ones in the keys that start with `id`.
+fn key_range(
+    table: &Table,
+    id: u32,
+    columns: &[usize],
+    start: Bound<&[Value]>,
+    end: Bound<&[Value]>,
+) -> Result<KeyRange> {
+    let (all_start, all_end) = prefix_range(encode_key(id, &[]));
+    let encode = |values| partial_key(table, id, columns, values);
     // `prefix_range` ends right after the last key with the prefix.
-    let after = |values| Ok::<_, Error>(prefix_range(partial_key(table, values)?).1);
+    let after = |values| Ok::<_, Error>(prefix_range(encode(values)?).1);
     let start = match start {
-        Bound::Unbounded => table_start,
-        Bound::Included(values) => Bound::Included(partial_key(table, values)?),
+        Bound::Unbounded => all_start,
+        Bound::Included(values) => Bound::Included(encode(values)?),
         Bound::Excluded(values) => match after(values)? {
             Bound::Excluded(key) => Bound::Included(key),
             other => other,
         },
     };
     let end = match end {
-        Bound::Unbounded => table_end,
+        Bound::Unbounded => all_end,
         Bound::Included(values) => after(values)?,
-        Bound::Excluded(values) => Bound::Excluded(partial_key(table, values)?),
+        Bound::Excluded(values) => Bound::Excluded(encode(values)?),
     };
-    let cursor = reader.scan((start, end)).await?;
-    Ok(RowCursor { cursor, table })
+    Ok((start, end))
 }
 
 /// Reads rows one at a time.
@@ -124,6 +252,31 @@ impl<S: PageStore> RowCursor<'_, S> {
             }
             None => Ok(None),
         }
+    }
+}
+
+/// Reads rows one at a time, in the order of an index.
+pub struct IndexCursor<'r, R: Reader> {
+    cursor: Cursor<'r, R::Store>,
+    reader: &'r R,
+    table: &'r Table,
+    index: &'r Index,
+}
+
+impl<R: Reader> IndexCursor<'_, R> {
+    /// Returns the next row, or `None` at the end of the range.
+    pub async fn next(&mut self) -> Result<Option<Vec<Value>>> {
+        let Some(entry) = self.cursor.next().await? else {
+            return Ok(None);
+        };
+        let (_, mut values) = decode_key(entry.key())?;
+        if values.len() != self.index.columns.len() + self.table.primary_key.len() {
+            return Err(Error::CorruptKey("wrong number of values in an index"));
+        }
+        let primary_key = values.split_off(self.index.columns.len());
+        let row = get(self.reader, self.table, &primary_key).await?;
+        row.map(Some)
+            .ok_or(Error::CorruptKey("index entry without a row"))
     }
 }
 
@@ -150,8 +303,16 @@ impl Table {
     }
 }
 
-/// Checks a row and returns its key and value in the tree.
-fn encode(table: &Table, row: Vec<Value>) -> Result<(Vec<u8>, Vec<u8>)> {
+/// A checked row, with everything that is stored for it.
+struct Encoded {
+    row: Vec<Value>,
+    key: Vec<u8>,
+    value: Vec<u8>,
+    /// One for each index of the table.
+    index_keys: Vec<Vec<u8>>,
+}
+
+fn encode(table: &Table, row: Vec<Value>) -> Result<Encoded> {
     check_count(table.columns.len(), row.len())?;
     let mut checked = Vec::with_capacity(row.len());
     for (index, value) in row.into_iter().enumerate() {
@@ -164,12 +325,40 @@ fn encode(table: &Table, row: Vec<Value>) -> Result<(Vec<u8>, Vec<u8>)> {
     }
 
     let key = encode_key(table.id, &table.key_of(&checked));
-    let others = checked.into_iter().enumerate();
+    check_key_size(&key)?;
+    let others = checked.iter().enumerate();
     let others: Vec<_> = others
         .filter(|(index, _)| !table.primary_key.contains(index))
-        .map(|(_, value)| value)
+        .map(|(_, value)| value.clone())
         .collect();
-    Ok((key, encode_row(&others)))
+    Ok(Encoded {
+        value: encode_row(&others),
+        index_keys: index_keys(table, &checked)?,
+        row: checked,
+        key,
+    })
+}
+
+fn index_keys(table: &Table, row: &[Value]) -> Result<Vec<Vec<u8>>> {
+    let indexes = table.indexes.iter();
+    indexes.map(|index| index_key(table, index, row)).collect()
+}
+
+/// Ends with the primary key, so that rows with equal values have other keys.
+fn index_key(table: &Table, index: &Index, row: &[Value]) -> Result<Vec<u8>> {
+    let columns = index.columns.iter().chain(&table.primary_key);
+    let values: Vec<_> = columns.map(|column| row[*column].clone()).collect();
+    let key = encode_key(index.id, &values);
+    check_key_size(&key)?;
+    Ok(key)
+}
+
+/// The tree checks this too, but only after some keys may have been written.
+fn check_key_size(key: &[u8]) -> Result<()> {
+    if key.len() > MAX_KEY_SIZE {
+        return Err(Error::KeyTooLarge(key.len()));
+    }
+    Ok(())
 }
 
 fn decode(table: &Table, key: &[u8], value: &[u8]) -> Result<Vec<Value>> {
@@ -196,21 +385,20 @@ fn decode(table: &Table, key: &[u8], value: &[u8]) -> Result<Vec<Value>> {
 
 fn full_key(table: &Table, values: &[Value]) -> Result<Vec<u8>> {
     check_count(table.primary_key.len(), values.len())?;
-    partial_key(table, values)
+    partial_key(table, table.id, &table.primary_key, values)
 }
 
-/// Encodes values for the first columns of the primary key.
-fn partial_key(table: &Table, values: &[Value]) -> Result<Vec<u8>> {
-    if values.len() > table.primary_key.len() {
-        check_count(table.primary_key.len(), values.len())?;
+/// Encodes a key that starts with `id` and values for the first of `columns`.
+fn partial_key(table: &Table, id: u32, columns: &[usize], values: &[Value]) -> Result<Vec<u8>> {
+    if values.len() > columns.len() {
+        check_count(columns.len(), values.len())?;
     }
-    let values: Vec<_> = table
-        .primary_key
+    let values: Vec<_> = columns
         .iter()
         .zip(values)
         .map(|(index, value)| check_type(table, *index, value.clone()))
         .collect::<Result<_>>()?;
-    Ok(encode_key(table.id, &values))
+    Ok(encode_key(id, &values))
 }
 
 fn check_count(expected: usize, found: usize) -> Result<()> {
@@ -235,7 +423,9 @@ mod tests {
     use super::*;
     use crate::{
         btree::Snapshot,
-        relational::{Column, Type, create_table},
+        relational::{
+            Column, Type, create_index, create_table, drop_index, drop_table, find_table,
+        },
         store::{MAIN_BRANCH, MemoryStore},
         test_util::{Random, run},
     };
@@ -346,6 +536,222 @@ mod tests {
             let found = run(get(&snapshot, &table, &table.key_of(row))).unwrap();
             assert!(found.as_ref() == Some(row));
         }
+    }
+
+    /// Creates users with an index on `(name, score)` and a unique one on `score`.
+    fn create_indexed_users(txn: &mut WriteTxn<MemoryStore>) -> Table {
+        create_users(txn);
+        run(create_index(
+            txn,
+            "by_name",
+            "users",
+            &["name", "score"],
+            false,
+        ))
+        .unwrap();
+        run(create_index(txn, "by_score", "users", &["score"], true)).unwrap()
+    }
+
+    /// Checks that each index has exactly the rows of the table, in its order.
+    fn check_indexes(reader: &impl Reader, table: &Table) {
+        use Bound::Unbounded;
+        let rows = read_all(reader, table, Unbounded, Unbounded);
+        for index in &table.indexes {
+            let key = |row: &Vec<Value>| index_key(table, index, row).unwrap();
+            let mut expected = rows.clone();
+            expected.sort_by_key(key);
+            let cursor = run(scan_index(reader, table, index, Unbounded, Unbounded)).unwrap();
+            assert!(read_index(cursor) == expected);
+        }
+    }
+
+    fn read_index(mut cursor: IndexCursor<impl Reader>) -> Vec<Vec<Value>> {
+        let mut rows = vec![];
+        while let Some(row) = run(cursor.next()).unwrap() {
+            rows.push(row);
+        }
+        rows
+    }
+
+    #[test]
+    fn indexes_follow_random_changes() {
+        let store = MemoryStore::new();
+        let mut txn = begin(&store);
+        create_indexed_users(&mut txn);
+        let mut table = find_table_now(&txn);
+        let mut random = Random(1);
+        let (mut duplicates, mut changed) = (0, 0);
+        for step in 0..5_000 {
+            let mut key = || {
+                let region = ["asia", "europe"][random.below(2)];
+                [text(region), integer(random.below(100) as i64)]
+            };
+            let (old, new) = (key(), key());
+            let name = match random.below(4) {
+                0 => Value::Null,
+                n => text(["a", "a\0", "b"][n - 1]),
+            };
+            let score = Value::Real(random.below(300) as f64);
+            let row = vec![name, new[1].clone(), score, new[0].clone()];
+
+            let before = if step % 10 == 0 {
+                read_all(&txn, &table, Bound::Unbounded, Bound::Unbounded)
+            } else {
+                vec![]
+            };
+            let result = match random.below(5) {
+                0..=2 => run(insert(&mut txn, &table, row)).map(|()| true),
+                3 => run(update(&mut txn, &table, &old, row)),
+                _ => run(delete(&mut txn, &table, &old)),
+            };
+            match result {
+                Ok(true) => changed += 1,
+                Ok(false) | Err(Error::DuplicateKey(_)) => {}
+                Err(Error::DuplicateValue(name)) => {
+                    assert_eq!(name, "by_score");
+                    duplicates += 1;
+                    if step % 10 == 0 {
+                        let after = read_all(&txn, &table, Bound::Unbounded, Bound::Unbounded);
+                        assert!(after == before);
+                    }
+                }
+                Err(error) => panic!("{error}"),
+            }
+            if step % 50 == 0 {
+                check_indexes(&txn, &table);
+            }
+            if step == 2_500 {
+                // An index created now must also have the rows from before.
+                let columns = ["region", "name"];
+                table = run(create_index(&mut txn, "late", "users", &columns, false)).unwrap();
+            }
+        }
+        check_indexes(&txn, &table);
+        assert!(changed > 1_000 && duplicates > 100);
+
+        let rows = read_all(&txn, &table, Bound::Unbounded, Bound::Unbounded);
+        let mut scores: Vec<_> = rows.iter().map(|row| encode_key(0, &row[2..3])).collect();
+        scores.sort();
+        scores.dedup();
+        assert_eq!(scores.len(), rows.len(), "scores must be unique");
+    }
+
+    fn find_table_now(reader: &impl Reader) -> Table {
+        run(find_table(reader, "users")).unwrap()
+    }
+
+    #[test]
+    fn unique_index_allows_nulls_and_keeping_the_same_value() {
+        let store = MemoryStore::new();
+        let mut txn = begin(&store);
+        create_users(&mut txn);
+        let table = run(create_index(&mut txn, "by_name", "users", &["name"], true)).unwrap();
+        let without_name = |id| {
+            let mut row = user("asia", id, "");
+            row[0] = Value::Null;
+            row
+        };
+        run(insert(&mut txn, &table, without_name(1))).unwrap();
+        run(insert(&mut txn, &table, without_name(2))).unwrap();
+        run(insert(&mut txn, &table, user("asia", 3, "Carol"))).unwrap();
+        assert!(matches!(
+            run(insert(&mut txn, &table, user("asia", 4, "Carol"))),
+            Err(Error::DuplicateValue(_))
+        ));
+        // The row itself is not a duplicate, also if its primary key changes.
+        let key = [text("asia"), integer(3)];
+        assert!(run(update(&mut txn, &table, &key, user("asia", 4, "Carol"))).unwrap());
+        check_indexes(&txn, &table);
+    }
+
+    #[test]
+    fn index_scan_ranges() {
+        use Bound::{Excluded, Included, Unbounded};
+        let store = MemoryStore::new();
+        let mut txn = begin(&store);
+        create_users(&mut txn);
+        let table = run(create_index(&mut txn, "by_name", "users", &["name"], false)).unwrap();
+        for (id, name) in ["b", "a", "b", "c"].into_iter().enumerate() {
+            run(insert(&mut txn, &table, user("asia", id as i64, name))).unwrap();
+        }
+        let ids = |start, end| -> Vec<Value> {
+            let cursor = run(scan_index(&txn, &table, &table.indexes[0], start, end)).unwrap();
+            let rows = read_index(cursor).into_iter();
+            rows.map(|row| row[1].clone()).collect()
+        };
+        let b = [text("b")];
+        assert_eq!(ids(Unbounded, Unbounded), [1, 0, 2, 3].map(integer));
+        assert_eq!(ids(Included(&b), Included(&b)), [0, 2].map(integer));
+        assert_eq!(ids(Excluded(&b), Unbounded), [integer(3)]);
+        assert_eq!(ids(Unbounded, Excluded(&b)), [integer(1)]);
+    }
+
+    #[test]
+    fn creating_and_dropping_indexes() {
+        let store = MemoryStore::new();
+        let mut txn = begin(&store);
+        let table = create_indexed_users(&mut txn);
+        assert_eq!(find_table_now(&txn), table);
+        run(insert(&mut txn, &table, user("asia", 1, "Alice"))).unwrap();
+
+        let mut create =
+            |name, columns: &[&str]| run(create_index(&mut txn, name, "users", columns, false));
+        assert!(matches!(
+            create("BY_NAME", &["name"]),
+            Err(Error::IndexExists(_))
+        ));
+        assert!(matches!(
+            create("x", &["age"]),
+            Err(Error::ColumnNotFound(_))
+        ));
+        assert!(matches!(create("x", &[]), Err(Error::InvalidTable(_))));
+
+        let count_keys = |txn: &WriteTxn<_>| {
+            let mut cursor = run(txn.scan(..)).unwrap();
+            let mut count = 0;
+            while run(cursor.next()).unwrap().is_some() {
+                count += 1;
+            }
+            count
+        };
+        // The definition, the next ID, the row and two index entries.
+        assert_eq!(count_keys(&txn), 5);
+        run(drop_index(&mut txn, "By_Name")).unwrap();
+        assert_eq!(count_keys(&txn), 4);
+        assert_eq!(find_table_now(&txn).indexes.len(), 1);
+        assert!(matches!(
+            run(drop_index(&mut txn, "by_name")),
+            Err(Error::IndexNotFound(_))
+        ));
+        run(drop_table(&mut txn, "users")).unwrap();
+        assert_eq!(count_keys(&txn), 1);
+    }
+
+    #[test]
+    fn unique_index_cannot_be_created_with_duplicates() {
+        let store = MemoryStore::new();
+        let mut txn = begin(&store);
+        let table = create_users(&mut txn);
+        for id in 0..2 {
+            run(insert(&mut txn, &table, user("asia", id, "Alice"))).unwrap();
+        }
+        assert!(matches!(
+            run(create_index(&mut txn, "x", "users", &["name"], true)),
+            Err(Error::DuplicateValue(_))
+        ));
+    }
+
+    #[test]
+    fn too_large_index_key_changes_nothing() {
+        let store = MemoryStore::new();
+        let mut txn = begin(&store);
+        let table = create_indexed_users(&mut txn);
+        let row = user("asia", 1, &"x".repeat(2_000));
+        assert!(matches!(
+            run(insert(&mut txn, &table, row)),
+            Err(Error::KeyTooLarge(_))
+        ));
+        assert!(read_all(&txn, &table, Bound::Unbounded, Bound::Unbounded).is_empty());
     }
 
     #[test]
@@ -466,5 +872,7 @@ mod tests {
         assert_send(get(&txn, &table, &[]));
         let mut cursor = run(scan(&txn, &table, Bound::Unbounded, Bound::Unbounded)).unwrap();
         assert_send(cursor.next());
+        assert_send(drop_index(&mut begin(&store), "x"));
+        assert_send(create_index(&mut begin(&store), "x", "t", &[], false));
     }
 }
