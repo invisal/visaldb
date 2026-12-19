@@ -1,12 +1,14 @@
 //! The boundary between compute (B-tree, SQL) and storage (memory, file, S3).
 
+mod file;
 mod memory;
 mod page;
 
+pub use file::FileStore;
 pub use memory::MemoryStore;
 pub use page::{PAGE_SIZE, Page, PageId};
 
-use std::{fmt, future::Future};
+use std::{fmt, future::Future, io};
 
 /// The branch that exists in every new store.
 pub const MAIN_BRANCH: &str = "main";
@@ -67,6 +69,8 @@ pub enum Error {
     PageNotFound(PageId),
     BranchNotFound(String),
     BranchExists(String),
+    /// There is no space to store another branch.
+    BranchTableFull,
     Conflict {
         expected: Version,
         actual: Version,
@@ -75,6 +79,7 @@ pub enum Error {
     CorruptPage(&'static str),
     /// The key has this many bytes, more than the B-tree allows.
     KeyTooLarge(usize),
+    Io(io::Error),
 }
 
 impl fmt::Display for Error {
@@ -91,8 +96,23 @@ impl fmt::Display for Error {
             Error::InvalidCommit(reason) => write!(f, "invalid commit: {reason}"),
             Error::CorruptPage(reason) => write!(f, "corrupt page: {reason}"),
             Error::KeyTooLarge(size) => write!(f, "key of {size} bytes is too large"),
+            Error::BranchTableFull => f.write_str("no space for another branch"),
+            Error::Io(error) => write!(f, "I/O error: {error}"),
         }
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Error::Io(error)
+    }
+}

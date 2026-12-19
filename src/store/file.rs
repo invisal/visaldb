@@ -1,0 +1,599 @@
+//! Stores everything in one file. Page `n` is at byte `n * PAGE_SIZE`.
+//!
+//! Pages 0 and 1 are the root slots. Each holds a complete `Meta`, and every
+//! change overwrites the older slot, so the newest one is never at risk. If
+//! power fails while a slot is written, its checksum does not match and the
+//! other slot is used.
+//!
+//! I/O is blocking, so the futures here finish on the first poll.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::{File, OpenOptions},
+    io,
+    os::unix::fs::FileExt,
+    path::Path,
+    sync::{
+        Mutex, MutexGuard, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use super::{
+    Commit, Error, MAIN_BRANCH, PAGE_SIZE, Page, PageId, PageStore, Result, Root, Version,
+};
+
+const MAGIC: &[u8; 8] = b"visaldb\0";
+const FORMAT_VERSION: u32 = 1;
+const SLOTS: u64 = 2;
+const CHECKSUM_AT: usize = PAGE_SIZE - 4;
+
+/// The file operations the store needs. Tests replace the real file with one
+/// that simulates power failures.
+pub trait Disk: Send + Sync {
+    fn read_at(&self, bytes: &mut [u8], offset: u64) -> io::Result<()>;
+    fn write_at(&self, bytes: &[u8], offset: u64) -> io::Result<()>;
+    /// Returns once all earlier writes would survive a power failure.
+    fn sync(&self) -> io::Result<()>;
+}
+
+impl Disk for File {
+    fn read_at(&self, bytes: &mut [u8], offset: u64) -> io::Result<()> {
+        self.read_exact_at(bytes, offset)
+    }
+
+    fn write_at(&self, bytes: &[u8], offset: u64) -> io::Result<()> {
+        self.write_all_at(bytes, offset)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.sync_data()
+    }
+}
+
+/// A store in a local file, which only one process can have open at a time.
+///
+/// Pages are never deleted, as there is no GC yet. If `commit` or
+/// `create_branch` returns [`Error::Io`], the change is not visible, but it may
+/// still turn up if the store is closed or crashes before the next change.
+pub struct FileStore<D = File> {
+    disk: D,
+    /// The latest saved state. It is locked only briefly, so that reading a
+    /// root never waits for the disk.
+    meta: RwLock<Meta>,
+    /// Held while saving a change, so that changes happen one after another.
+    writing: Mutex<()>,
+    next_page_id: AtomicU64,
+}
+
+/// The content of a root slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Meta {
+    /// Increases by one with every change to any branch. The slot with the
+    /// higher number is the newer one.
+    sequence: u64,
+    /// No page of any branch has this ID or a higher one.
+    next_page_id: u64,
+    branches: BTreeMap<String, Root>,
+}
+
+impl FileStore {
+    /// Opens the store at `path`, creating it if the file is missing or empty.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        file.try_lock().map_err(io::Error::from)?;
+        if file.metadata()?.len() > 0 {
+            return Self::load(file);
+        }
+        let store = Self::create(file)?;
+        // The name of a new file is saved separately, in its directory.
+        let directory = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        File::open(directory)?.sync_all()?;
+        Ok(store)
+    }
+}
+
+impl<D: Disk> FileStore<D> {
+    fn create(disk: D) -> Result<Self> {
+        let empty = Root {
+            version: Version(0),
+            page: None,
+        };
+        let meta = Meta {
+            sequence: 0,
+            next_page_id: SLOTS,
+            branches: BTreeMap::from([(MAIN_BRANCH.to_owned(), empty)]),
+        };
+        let bytes = meta.encode()?;
+        for slot in 0..SLOTS {
+            disk.write_at(&bytes, slot * PAGE_SIZE as u64)?;
+        }
+        disk.sync()?;
+        Ok(Self::new(disk, meta))
+    }
+
+    fn load(disk: D) -> Result<Self> {
+        let mut newest: Option<Meta> = None;
+        for slot in 0..SLOTS {
+            let mut bytes = [0; PAGE_SIZE];
+            match disk.read_at(&mut bytes, slot * PAGE_SIZE as u64) {
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => continue,
+                result => result?,
+            }
+            if let Some(meta) = Meta::decode(&bytes)
+                && newest.as_ref().is_none_or(|n| n.sequence < meta.sequence)
+            {
+                newest = Some(meta);
+            }
+        }
+        let meta = newest.ok_or(Error::CorruptPage("no valid root slot"))?;
+        Ok(Self::new(disk, meta))
+    }
+
+    fn new(disk: D, meta: Meta) -> Self {
+        Self {
+            disk,
+            next_page_id: AtomicU64::new(meta.next_page_id),
+            meta: RwLock::new(meta),
+            writing: Mutex::new(()),
+        }
+    }
+
+    fn meta(&self) -> Meta {
+        self.meta.read().expect("store lock poisoned").clone()
+    }
+
+    fn start_writing(&self) -> MutexGuard<'_, ()> {
+        self.writing.lock().expect("store lock poisoned")
+    }
+
+    /// Saves `branch` with a new root, then makes it visible. The caller must
+    /// hold the `writing` lock, and `meta` must be the latest state.
+    fn save(&self, mut meta: Meta, branch: &str, root: Root) -> Result<()> {
+        meta.sequence += 1;
+        meta.next_page_id = self.next_page_id.load(Ordering::SeqCst);
+        meta.branches.insert(branch.to_owned(), root);
+
+        let slot = meta.sequence % SLOTS;
+        self.disk
+            .write_at(&meta.encode()?, slot * PAGE_SIZE as u64)?;
+        self.disk.sync()?;
+        *self.meta.write().expect("store lock poisoned") = meta;
+        Ok(())
+    }
+}
+
+impl<D: Disk> PageStore for FileStore<D> {
+    async fn root(&self, branch: &str) -> Result<Root> {
+        let meta = self.meta.read().expect("store lock poisoned");
+        meta.root(branch)
+    }
+
+    async fn create_branch(&self, name: &str, from: &str) -> Result<Root> {
+        let _writing = self.start_writing();
+        let meta = self.meta();
+        let root = meta.root(from)?;
+        if meta.branches.contains_key(name) {
+            return Err(Error::BranchExists(name.to_owned()));
+        }
+        self.save(meta, name, root)?;
+        Ok(root)
+    }
+
+    async fn allocate(&self, count: u64) -> Result<PageId> {
+        // After a crash, IDs that no commit has used may be handed out again.
+        // That is safe, because nothing points to them.
+        Ok(PageId(self.next_page_id.fetch_add(count, Ordering::SeqCst)))
+    }
+
+    async fn read(&self, ids: &[PageId]) -> Result<Vec<Page>> {
+        let next_page_id = self.next_page_id.load(Ordering::SeqCst);
+        ids.iter()
+            .map(|id| {
+                if !(SLOTS..next_page_id).contains(&id.0) {
+                    return Err(Error::PageNotFound(*id));
+                }
+                let mut bytes = Box::new([0; PAGE_SIZE]);
+                match self.disk.read_at(&mut bytes[..], offset(*id)) {
+                    Ok(()) => Ok(Page::new(bytes)),
+                    Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                        Err(Error::PageNotFound(*id))
+                    }
+                    Err(error) => Err(error.into()),
+                }
+            })
+            .collect()
+    }
+
+    async fn commit(&self, branch: &str, commit: Commit) -> Result<Root> {
+        let _writing = self.start_writing();
+        let meta = self.meta();
+
+        let current = meta.root(branch)?;
+        if current.version != commit.base {
+            return Err(Error::Conflict {
+                expected: commit.base,
+                actual: current.version,
+            });
+        }
+        let allocated = SLOTS..self.next_page_id.load(Ordering::SeqCst);
+        let mut new_ids = HashSet::new();
+        for (id, _) in &commit.pages {
+            if !allocated.contains(&id.0) {
+                return Err(Error::InvalidCommit("page ID was never allocated"));
+            }
+            if !new_ids.insert(*id) {
+                return Err(Error::InvalidCommit("page ID is already used"));
+            }
+        }
+        if commit.root.is_some_and(|id| !allocated.contains(&id.0)) {
+            return Err(Error::InvalidCommit("root page does not exist"));
+        }
+
+        // The pages must be safe on disk before any root points to them.
+        for (id, page) in &commit.pages {
+            self.disk.write_at(page.bytes(), offset(*id))?;
+        }
+        self.disk.sync()?;
+
+        let root = Root {
+            version: Version(commit.base.0 + 1),
+            page: commit.root,
+        };
+        self.save(meta, branch, root)?;
+        Ok(root)
+    }
+}
+
+fn offset(id: PageId) -> u64 {
+    id.0 * PAGE_SIZE as u64
+}
+
+/// The layout of a root slot. All integers are little-endian.
+///
+/// ```text
+/// magic(8) | format version(4) | page size(4) | sequence(8) | next page ID(8)
+/// | branch count(4) | branches | zeros | checksum(4)
+///
+/// Branch:  name length(2) | name | version(8) | root page ID(8), 0 if empty
+/// ```
+impl Meta {
+    fn root(&self, branch: &str) -> Result<Root> {
+        self.branches
+            .get(branch)
+            .copied()
+            .ok_or_else(|| Error::BranchNotFound(branch.to_owned()))
+    }
+
+    fn encode(&self) -> Result<[u8; PAGE_SIZE]> {
+        let mut bytes = Vec::with_capacity(PAGE_SIZE);
+        bytes.extend(MAGIC);
+        bytes.extend(FORMAT_VERSION.to_le_bytes());
+        bytes.extend((PAGE_SIZE as u32).to_le_bytes());
+        bytes.extend(self.sequence.to_le_bytes());
+        bytes.extend(self.next_page_id.to_le_bytes());
+        bytes.extend((self.branches.len() as u32).to_le_bytes());
+        for (name, root) in &self.branches {
+            bytes.extend((name.len() as u16).to_le_bytes());
+            bytes.extend(name.as_bytes());
+            bytes.extend(root.version.0.to_le_bytes());
+            bytes.extend(root.page.map_or(0, |id| id.0).to_le_bytes());
+        }
+        if bytes.len() > CHECKSUM_AT {
+            return Err(Error::BranchTableFull);
+        }
+        bytes.resize(CHECKSUM_AT, 0);
+        bytes.extend(crc32fast::hash(&bytes).to_le_bytes());
+        Ok(bytes.try_into().expect("slot is one page"))
+    }
+
+    /// Returns `None` if the slot is damaged or not in a format we know.
+    fn decode(bytes: &[u8; PAGE_SIZE]) -> Option<Self> {
+        let (mut rest, checksum) = bytes.split_at(CHECKSUM_AT);
+        if checksum != crc32fast::hash(rest).to_le_bytes()
+            || take(&mut rest, 8)? != MAGIC
+            || take_u32(&mut rest)? != FORMAT_VERSION
+            || take_u32(&mut rest)? != PAGE_SIZE as u32
+        {
+            return None;
+        }
+        let sequence = take_u64(&mut rest)?;
+        let next_page_id = take_u64(&mut rest)?;
+        let mut branches = BTreeMap::new();
+        for _ in 0..take_u32(&mut rest)? {
+            let length = u16::from_le_bytes(take(&mut rest, 2)?.try_into().ok()?);
+            let name = std::str::from_utf8(take(&mut rest, length.into())?).ok()?;
+            let root = Root {
+                version: Version(take_u64(&mut rest)?),
+                page: Some(take_u64(&mut rest)?).filter(|id| *id != 0).map(PageId),
+            };
+            branches.insert(name.to_owned(), root);
+        }
+        Some(Self {
+            sequence,
+            next_page_id,
+            branches,
+        })
+    }
+}
+
+fn take<'b>(bytes: &mut &'b [u8], length: usize) -> Option<&'b [u8]> {
+    let (taken, rest) = bytes.split_at_checked(length)?;
+    *bytes = rest;
+    Some(taken)
+}
+
+fn take_u32(bytes: &mut &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(take(bytes, 4)?.try_into().ok()?))
+}
+
+fn take_u64(bytes: &mut &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(take(bytes, 8)?.try_into().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{path::PathBuf, sync::Arc};
+
+    use super::*;
+    use crate::{
+        btree::{Snapshot, WriteTxn},
+        test_util::{Random, run},
+    };
+
+    type Records = BTreeMap<Vec<u8>, Vec<u8>>;
+
+    async fn read_all<S: PageStore>(store: &S, branch: &str) -> Result<Records> {
+        let mut cursor = Snapshot::open(store, branch).await?.scan(..).await?;
+        let mut records = Records::new();
+        while let Some(entry) = cursor.next().await? {
+            records.insert(entry.key().to_vec(), entry.value().await?);
+        }
+        Ok(records)
+    }
+
+    fn put<S: PageStore>(store: &S, branch: &str, key: &[u8], value: &[u8]) -> Result<Root> {
+        let mut txn = run(WriteTxn::begin(store, branch))?;
+        run(txn.put(key, value))?;
+        run(txn.commit())
+    }
+
+    /// A path for a test database, which is deleted when this is dropped.
+    struct TempPath(PathBuf);
+
+    impl TempPath {
+        fn new(name: &str) -> Self {
+            let name = format!("visaldb-{}-{name}", std::process::id());
+            Self(std::env::temp_dir().join(name))
+        }
+    }
+
+    impl Drop for TempPath {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn data_survives_reopening() {
+        let path = TempPath::new("reopen");
+        let large = vec![7; 100_000];
+        {
+            let store = FileStore::open(&path.0).unwrap();
+            put(&store, MAIN_BRANCH, b"a", b"1").unwrap();
+            run(store.create_branch("dev", MAIN_BRANCH)).unwrap();
+            put(&store, "dev", b"large", &large).unwrap();
+        }
+        let store = FileStore::open(&path.0).unwrap();
+        let main = run(read_all(&store, MAIN_BRANCH)).unwrap();
+        let dev = run(read_all(&store, "dev")).unwrap();
+        assert_eq!(main, Records::from([(b"a".to_vec(), b"1".to_vec())]));
+        assert_eq!(dev.len(), 2);
+        assert!(dev[&b"large"[..]] == large);
+
+        // New pages must not overwrite the ones from before.
+        put(&store, MAIN_BRANCH, b"b", b"2").unwrap();
+        assert!(run(read_all(&store, "dev")).unwrap() == dev);
+        assert_eq!(run(read_all(&store, MAIN_BRANCH)).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn file_can_only_be_opened_once() {
+        let path = TempPath::new("lock");
+        let store = FileStore::open(&path.0).unwrap();
+        assert!(matches!(FileStore::open(&path.0), Err(Error::Io(_))));
+        drop(store);
+        FileStore::open(&path.0).unwrap();
+    }
+
+    #[test]
+    fn other_files_are_left_alone() {
+        let path = TempPath::new("other");
+        let content = vec![b'x'; 10_000];
+        std::fs::write(&path.0, &content).unwrap();
+        assert!(matches!(
+            FileStore::open(&path.0),
+            Err(Error::CorruptPage(_))
+        ));
+        assert_eq!(std::fs::read(&path.0).unwrap(), content);
+    }
+
+    #[test]
+    fn rejected_changes_write_nothing() {
+        let disk = SimDisk::default();
+        let store = FileStore::create(disk.clone()).unwrap();
+        put(&store, MAIN_BRANCH, b"a", b"1").unwrap();
+        let first = run(store.allocate(1)).unwrap();
+        let page = run(store.read(&[PageId(first.0 - 1)])).unwrap().remove(0);
+        let operations = disk.0.lock().unwrap().operations.len();
+
+        let commit = |base, root, ids: &[u64]| {
+            let commit = Commit {
+                base: Version(base),
+                root: Some(PageId(root)),
+                pages: ids.iter().map(|id| (PageId(*id), page.clone())).collect(),
+            };
+            run(store.commit(MAIN_BRANCH, commit)).unwrap_err()
+        };
+        let id = first.0;
+        assert!(matches!(commit(0, id, &[id]), Error::Conflict { .. }));
+        // A slot, an ID that was not allocated, a duplicate, and a bad root.
+        assert!(matches!(commit(1, id, &[id, 0]), Error::InvalidCommit(_)));
+        assert!(matches!(
+            commit(1, id, &[id, id + 1]),
+            Error::InvalidCommit(_)
+        ));
+        assert!(matches!(commit(1, id, &[id, id]), Error::InvalidCommit(_)));
+        assert!(matches!(commit(1, id + 1, &[id]), Error::InvalidCommit(_)));
+        assert!(matches!(
+            run(store.create_branch(&"x".repeat(5_000), MAIN_BRANCH)),
+            Err(Error::BranchTableFull)
+        ));
+        assert_eq!(disk.0.lock().unwrap().operations.len(), operations);
+    }
+
+    /// A disk in memory that remembers every operation, so that a test can ask
+    /// what would be left after a power failure at any moment.
+    #[derive(Clone, Default)]
+    struct SimDisk(Arc<Mutex<Sim>>);
+
+    #[derive(Default)]
+    struct Sim {
+        bytes: Vec<u8>,
+        operations: Vec<Operation>,
+    }
+
+    enum Operation {
+        Write(u64, Vec<u8>),
+        Sync,
+    }
+
+    impl Disk for SimDisk {
+        fn read_at(&self, bytes: &mut [u8], offset: u64) -> io::Result<()> {
+            let sim = self.0.lock().unwrap();
+            let start = offset as usize;
+            let stored = sim.bytes.get(start..start + bytes.len());
+            bytes.copy_from_slice(stored.ok_or(io::ErrorKind::UnexpectedEof)?);
+            Ok(())
+        }
+
+        fn write_at(&self, bytes: &[u8], offset: u64) -> io::Result<()> {
+            let mut sim = self.0.lock().unwrap();
+            write(&mut sim.bytes, offset as usize, bytes);
+            let operation = Operation::Write(offset, bytes.to_vec());
+            sim.operations.push(operation);
+            Ok(())
+        }
+
+        fn sync(&self) -> io::Result<()> {
+            self.0.lock().unwrap().operations.push(Operation::Sync);
+            Ok(())
+        }
+    }
+
+    fn write(disk: &mut Vec<u8>, start: usize, bytes: &[u8]) {
+        disk.resize(disk.len().max(start + bytes.len()), 0);
+        disk[start..start + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// Returns the disk after a power failure following `operations`. Synced
+    /// writes are complete. Of the others, each 512-byte sector may be lost.
+    fn crash(operations: &[Operation], random: &mut Random) -> SimDisk {
+        let synced = operations
+            .iter()
+            .rposition(|operation| matches!(operation, Operation::Sync))
+            .unwrap_or(0);
+        // Lose nothing, everything, or a random part.
+        let lost_percent = [0, 100, 10, 50, 90][random.below(5)];
+        let mut bytes = Vec::new();
+        for (i, operation) in operations.iter().enumerate() {
+            let Operation::Write(offset, written) = operation else {
+                continue;
+            };
+            for (sector, chunk) in written.chunks(512).enumerate() {
+                if i < synced || random.below(100) >= lost_percent {
+                    write(&mut bytes, *offset as usize + sector * 512, chunk);
+                }
+            }
+        }
+        SimDisk(Arc::new(Mutex::new(Sim {
+            bytes,
+            operations: Vec::new(),
+        })))
+    }
+
+    #[test]
+    fn power_failure_never_loses_or_damages_a_commit() {
+        let disk = SimDisk::default();
+        let store = FileStore::create(disk.clone()).unwrap();
+        let operation_count = || disk.0.lock().unwrap().operations.len();
+        let mut random = Random(1);
+
+        // The content of every branch after each change, and the number of disk
+        // operations at the moment the change was reported as done.
+        let mut branches = BTreeMap::from([(MAIN_BRANCH, Records::new())]);
+        let mut states = vec![(operation_count(), branches.clone())];
+        for i in 0..40 {
+            if i == 10 {
+                run(store.create_branch("dev", MAIN_BRANCH)).unwrap();
+                branches.insert("dev", branches[MAIN_BRANCH].clone());
+            } else {
+                let branch = if i > 10 && random.below(2) == 0 {
+                    "dev"
+                } else {
+                    MAIN_BRANCH
+                };
+                let records = branches.get_mut(branch).unwrap();
+                let mut txn = run(WriteTxn::begin(&store, branch)).unwrap();
+                for _ in 0..10 {
+                    let (key, value) = (random.bytes(6), random.bytes(3_000));
+                    run(txn.put(&key, &value)).unwrap();
+                    records.insert(key, value);
+                }
+                let key = records.keys().next().unwrap().clone();
+                run(txn.delete(&key)).unwrap();
+                records.remove(&key);
+                run(txn.commit()).unwrap();
+            }
+            states.push((operation_count(), branches.clone()));
+        }
+
+        let sim = disk.0.lock().unwrap();
+        for crash_at in states[0].0..=sim.operations.len() {
+            for _ in 0..5 {
+                let disk = crash(&sim.operations[..crash_at], &mut random);
+                let store = FileStore::load(disk).unwrap();
+                let names: Vec<_> = store.meta().branches.into_keys().collect();
+                let found: BTreeMap<&str, Records> = names
+                    .iter()
+                    .map(|name| (name.as_str(), run(read_all(&store, name)).unwrap()))
+                    .collect();
+
+                // Every change reported as done must be there. The one being
+                // saved may be there too, but only as a whole.
+                let done = states.partition_point(|(count, _)| *count <= crash_at);
+                let saved = found == states[done - 1].1;
+                let in_progress = states.get(done).is_some_and(|(_, state)| found == *state);
+                assert!(saved || in_progress, "wrong state after {crash_at}");
+
+                // The store must keep working, without damaging other branches.
+                put(&store, MAIN_BRANCH, b"after", b"crash").unwrap();
+                let mut expected = found[MAIN_BRANCH].clone();
+                expected.insert(b"after".to_vec(), b"crash".to_vec());
+                assert!(run(read_all(&store, MAIN_BRANCH)).unwrap() == expected);
+                if let Some(dev) = found.get("dev") {
+                    assert!(run(read_all(&store, "dev")).unwrap() == *dev);
+                }
+            }
+        }
+    }
+}
