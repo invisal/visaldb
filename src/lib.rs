@@ -3,6 +3,7 @@ pub mod btree;
 mod database;
 mod error;
 pub mod relational;
+pub mod sql;
 pub mod store;
 
 pub use database::{Database, Writer};

@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, fmt};
 
 use super::{Row, Value, encode_row};
 use crate::{Error, Result};
@@ -41,6 +41,18 @@ pub struct Index {
     pub columns: Vec<usize>,
     /// No two rows can have the same values, unless one of them is NULL.
     pub unique: bool,
+}
+
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Type::Boolean => "BOOLEAN",
+            Type::Integer => "INTEGER",
+            Type::Real => "REAL",
+            Type::Text => "TEXT",
+            Type::Blob => "BLOB",
+        })
+    }
 }
 
 impl Type {
@@ -93,6 +105,12 @@ impl Type {
 /// Index:    ID | name | list of column numbers | unique
 /// ```
 impl Table {
+    /// Returns the positions of columns by name. Each can be used only once.
+    pub fn positions<N: AsRef<str>>(&self, names: &[N]) -> Result<Vec<usize>> {
+        let names: Vec<_> = names.iter().map(AsRef::as_ref).collect();
+        super::catalog::find_columns(&self.columns, &names)
+    }
+
     pub(super) fn encode(&self) -> Vec<u8> {
         let columns: Vec<_> = self.columns.iter().map(Column::encode).collect();
         let indexes: Vec<_> = self.indexes.iter().map(Index::encode).collect();

@@ -47,6 +47,18 @@ pub enum Error {
     IndexExists(String),
     /// A table or index definition that is not allowed, with the reason.
     InvalidTable(String),
+    /// The text is not valid SQL.
+    Syntax(String),
+    /// Valid SQL, but this part of it does not work here.
+    Unsupported(String),
+    /// The statement makes no sense, for example because types do not match.
+    InvalidQuery(String),
+    /// A calculation in a statement has no result.
+    Calculation(&'static str),
+    WrongParameterCount {
+        expected: usize,
+        found: usize,
+    },
     Io(io::Error),
 }
 
@@ -90,6 +102,13 @@ impl fmt::Display for Error {
             Error::TransactionExpired => f.write_str("the transaction was open for too long"),
             Error::GcRunning => f.write_str("GC is already running"),
             Error::BranchTableFull => f.write_str("no space for another branch"),
+            Error::Syntax(reason) => write!(f, "invalid SQL: {reason}"),
+            Error::Unsupported(what) => write!(f, "not supported: {what}"),
+            Error::InvalidQuery(reason) => write!(f, "invalid query: {reason}"),
+            Error::Calculation(reason) => f.write_str(reason),
+            Error::WrongParameterCount { expected, found } => {
+                write!(f, "expected {expected} parameters, found {found}")
+            }
             Error::Io(error) => write!(f, "I/O error: {error}"),
         }
     }

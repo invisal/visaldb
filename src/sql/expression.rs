@@ -1,0 +1,152 @@
+//! Expressions that are ready to be calculated for a row.
+
+use std::{borrow::Cow, cmp::Ordering};
+
+use super::syntax::{Arithmetic, Comparison};
+use crate::{Error, Result, relational::Value};
+
+/// The types of all parts were checked before.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Expression {
+    Constant(Value),
+    /// A column of the row, by its position.
+    Column(usize),
+    Not(Box<Expression>),
+    Negate(Box<Expression>),
+    IsNull(Box<Expression>),
+    And(Vec<Expression>),
+    Or(Vec<Expression>),
+    Compare(Comparison, Box<Expression>, Box<Expression>),
+    Arithmetic(Arithmetic, Box<Expression>, Box<Expression>),
+    Between(Box<Expression>, Box<Expression>, Box<Expression>),
+    In(Box<Expression>, Vec<Expression>),
+}
+
+impl Expression {
+    /// Calculates the value for a row.
+    ///
+    /// NULL stands for an unknown value, so most operations with it are NULL. But
+    /// `NULL AND false` is false, as this is so whatever the unknown value is.
+    pub fn evaluate<'v>(&'v self, row: &'v [Value]) -> Result<Cow<'v, Value>> {
+        Ok(match self {
+            Expression::Constant(value) => Cow::Borrowed(value),
+            Expression::Column(index) => Cow::Borrowed(&row[*index]),
+            Expression::Not(value) => truth(value.is_true(row)?.map(|value| !value)),
+            Expression::Negate(value) => Cow::Owned(match &*value.evaluate(row)? {
+                Value::Integer(value) => Value::Integer(value.checked_neg().ok_or(TOO_LARGE)?),
+                Value::Real(value) => Value::Real(-value),
+                _ => Value::Null,
+            }),
+            Expression::IsNull(value) => truth(Some(*value.evaluate(row)? == Value::Null)),
+            Expression::And(all) => truth(any(all, row, false)?),
+            Expression::Or(all) => truth(any(all, row, true)?),
+            Expression::Compare(comparison, left, right) => {
+                let order = left.evaluate(row)?.compare(&*right.evaluate(row)?);
+                truth(order.map(|order| comparison.accepts(order)))
+            }
+            Expression::Arithmetic(operator, left, right) => Cow::Owned(calculate(
+                *operator,
+                &*left.evaluate(row)?,
+                &*right.evaluate(row)?,
+            )?),
+            Expression::Between(value, low, high) => {
+                let value = value.evaluate(row)?;
+                let above = value.compare(&*low.evaluate(row)?).map(Ordering::is_ge);
+                let below = value.compare(&*high.evaluate(row)?).map(Ordering::is_le);
+                truth(match (above, below) {
+                    (Some(false), _) | (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                })
+            }
+            Expression::In(value, list) => {
+                let value = value.evaluate(row)?;
+                let mut result = Some(false);
+                for item in list {
+                    match value.compare(&*item.evaluate(row)?) {
+                        Some(Ordering::Equal) => return Ok(truth(Some(true))),
+                        Some(_) => {}
+                        None => result = None,
+                    }
+                }
+                truth(result)
+            }
+        })
+    }
+
+    /// Calculates a condition. `None` means NULL.
+    pub fn is_true(&self, row: &[Value]) -> Result<Option<bool>> {
+        Ok(match *self.evaluate(row)? {
+            Value::Boolean(value) => Some(value),
+            _ => None,
+        })
+    }
+}
+
+/// Returns `wanted` if any of the conditions is that, and otherwise NULL if any is
+/// NULL. Does not calculate more of them than needed.
+fn any(conditions: &[Expression], row: &[Value], wanted: bool) -> Result<Option<bool>> {
+    let mut result = Some(!wanted);
+    for condition in conditions {
+        match condition.is_true(row)? {
+            Some(value) if value == wanted => return Ok(Some(wanted)),
+            Some(_) => {}
+            None => result = None,
+        }
+    }
+    Ok(result)
+}
+
+fn truth(value: Option<bool>) -> Cow<'static, Value> {
+    Cow::Owned(value.map_or(Value::Null, Value::Boolean))
+}
+
+impl Comparison {
+    fn accepts(self, order: Ordering) -> bool {
+        match self {
+            Comparison::Equal => order.is_eq(),
+            Comparison::NotEqual => order.is_ne(),
+            Comparison::Less => order.is_lt(),
+            Comparison::LessOrEqual => order.is_le(),
+            Comparison::Greater => order.is_gt(),
+            Comparison::GreaterOrEqual => order.is_ge(),
+        }
+    }
+}
+
+const TOO_LARGE: Error = Error::Calculation("the result is too large for an integer");
+
+fn calculate(operator: Arithmetic, left: &Value, right: &Value) -> Result<Value> {
+    let (left, right) = match (left, right) {
+        (Value::Integer(left), Value::Integer(right)) => {
+            return calculate_integer(operator, *left, *right).map(Value::Integer);
+        }
+        (Value::Real(left), Value::Real(right)) => (*left, *right),
+        (Value::Integer(left), Value::Real(right)) => (*left as f64, *right),
+        (Value::Real(left), Value::Integer(right)) => (*left, *right as f64),
+        _ => return Ok(Value::Null),
+    };
+    Ok(Value::Real(match operator {
+        Arithmetic::Add => left + right,
+        Arithmetic::Subtract => left - right,
+        Arithmetic::Multiply => left * right,
+        Arithmetic::Divide | Arithmetic::Remainder if right == 0.0 => return Err(BY_ZERO),
+        Arithmetic::Divide => left / right,
+        Arithmetic::Remainder => left % right,
+    }))
+}
+
+const BY_ZERO: Error = Error::Calculation("division by zero");
+
+fn calculate_integer(operator: Arithmetic, left: i64, right: i64) -> Result<i64> {
+    let result = match operator {
+        Arithmetic::Add => left.checked_add(right),
+        Arithmetic::Subtract => left.checked_sub(right),
+        Arithmetic::Multiply => left.checked_mul(right),
+        Arithmetic::Divide | Arithmetic::Remainder if right == 0 => return Err(BY_ZERO),
+        Arithmetic::Divide => left.checked_div(right),
+        // This overflows only for the smallest integer and -1, where it is 0.
+        Arithmetic::Remainder => Some(left.wrapping_rem(right)),
+    };
+    result.ok_or(TOO_LARGE)
+}

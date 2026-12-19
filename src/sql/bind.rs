@@ -1,0 +1,206 @@
+//! Finds the columns that a statement refers to, and checks all types.
+
+use super::{
+    expression::Expression,
+    syntax::{self, MAX_DEPTH, SelectItem},
+};
+use crate::{
+    Error, Result,
+    relational::{Table, Type, Value},
+};
+
+/// What an expression can refer to.
+pub struct Scope<'a> {
+    /// A table, and how it is called in the statement.
+    pub table: Option<(&'a Table, &'a str)>,
+    pub parameters: &'a [Value],
+}
+
+/// An expression with its type. `None` means that it is always NULL, which fits
+/// every type.
+type Typed = (Expression, Option<Type>);
+
+/// A column of the result.
+pub struct Output {
+    pub name: String,
+    pub expression: Expression,
+}
+
+impl Scope<'_> {
+    pub fn condition(&self, expression: &syntax::Expression) -> Result<Expression> {
+        let (bound, found) = self.bind(expression, 0)?;
+        expect(found, Type::Boolean, "a condition")?;
+        Ok(bound)
+    }
+
+    pub fn expression(&self, expression: &syntax::Expression) -> Result<Expression> {
+        Ok(self.bind(expression, 0)?.0)
+    }
+
+    pub fn outputs(&self, items: Vec<SelectItem>) -> Result<Vec<Output>> {
+        let mut outputs = Vec::new();
+        for item in items {
+            match item {
+                SelectItem::All => {
+                    let Some((table, _)) = self.table else {
+                        return invalid("SELECT * needs a table");
+                    };
+                    let columns = table.columns.iter().enumerate();
+                    outputs.extend(columns.map(|(index, column)| Output {
+                        name: column.name.clone(),
+                        expression: Expression::Column(index),
+                    }));
+                }
+                SelectItem::Expression {
+                    expression,
+                    mut name,
+                    has_alias,
+                } => {
+                    let expression = self.expression(&expression)?;
+                    if let (Expression::Column(index), false) = (&expression, has_alias)
+                        && let Some((table, _)) = self.table
+                    {
+                        name = table.columns[*index].name.clone();
+                    }
+                    outputs.push(Output { name, expression });
+                }
+            }
+        }
+        Ok(outputs)
+    }
+
+    fn bind(&self, expression: &syntax::Expression, depth: usize) -> Result<Typed> {
+        use syntax::Expression as Syntax;
+
+        if depth > MAX_DEPTH {
+            return invalid("an expression is nested too deeply");
+        }
+        let bind = |expression| self.bind(expression, depth + 1);
+        Ok(match expression {
+            Syntax::Constant(value) => constant(value),
+            Syntax::Parameter(index) => {
+                // The caller checked how many there are.
+                constant(&self.parameters[*index])
+            }
+            Syntax::Column { table, name } => self.column(table.as_deref(), name)?,
+            Syntax::Not(value) => {
+                let (value, found) = bind(value)?;
+                expect(found, Type::Boolean, "NOT")?;
+                (Expression::Not(Box::new(value)), Some(Type::Boolean))
+            }
+            Syntax::Negate(value) => {
+                let (value, found) = bind(value)?;
+                expect_number(found)?;
+                (Expression::Negate(Box::new(value)), found)
+            }
+            Syntax::IsNull(value) => {
+                let (value, _) = bind(value)?;
+                (Expression::IsNull(Box::new(value)), Some(Type::Boolean))
+            }
+            Syntax::And(all) => (
+                Expression::And(self.conditions(all, depth)?),
+                Some(Type::Boolean),
+            ),
+            Syntax::Or(all) => (
+                Expression::Or(self.conditions(all, depth)?),
+                Some(Type::Boolean),
+            ),
+            Syntax::Compare(comparison, left, right) => {
+                let ((left, left_type), (right, right_type)) = (bind(left)?, bind(right)?);
+                expect_comparable(left_type, right_type)?;
+                let (left, right) = (Box::new(left), Box::new(right));
+                let compare = Expression::Compare(*comparison, left, right);
+                (compare, Some(Type::Boolean))
+            }
+            Syntax::Arithmetic(operator, left, right) => {
+                let ((left, left_type), (right, right_type)) = (bind(left)?, bind(right)?);
+                expect_number(left_type)?;
+                expect_number(right_type)?;
+                let result = match (left_type, right_type) {
+                    (None, _) | (_, None) => None,
+                    (Some(Type::Integer), Some(Type::Integer)) => Some(Type::Integer),
+                    _ => Some(Type::Real),
+                };
+                let (left, right) = (Box::new(left), Box::new(right));
+                (Expression::Arithmetic(*operator, left, right), result)
+            }
+            Syntax::Between(value, low, high) => {
+                let (value, value_type) = bind(value)?;
+                let ((low, low_type), (high, high_type)) = (bind(low)?, bind(high)?);
+                expect_comparable(value_type, low_type)?;
+                expect_comparable(value_type, high_type)?;
+                let (value, low, high) = (Box::new(value), Box::new(low), Box::new(high));
+                (Expression::Between(value, low, high), Some(Type::Boolean))
+            }
+            Syntax::In(value, list) => {
+                let (value, value_type) = bind(value)?;
+                let list = list.iter().map(|item| {
+                    let (item, item_type) = bind(item)?;
+                    expect_comparable(value_type, item_type)?;
+                    Ok(item)
+                });
+                let list = list.collect::<Result<_>>()?;
+                (Expression::In(Box::new(value), list), Some(Type::Boolean))
+            }
+        })
+    }
+
+    fn conditions(&self, all: &[syntax::Expression], depth: usize) -> Result<Vec<Expression>> {
+        let bound = all.iter().map(|condition| {
+            let (bound, found) = self.bind(condition, depth + 1)?;
+            expect(found, Type::Boolean, "AND and OR")?;
+            Ok(bound)
+        });
+        bound.collect()
+    }
+
+    fn column(&self, table: Option<&str>, name: &str) -> Result<Typed> {
+        let found = self.table.and_then(|(definition, table_name)| {
+            let is_this_table = table.is_none_or(|table| table.eq_ignore_ascii_case(table_name));
+            let mut columns = definition.columns.iter().enumerate();
+            columns.find(|(_, column)| is_this_table && column.name.eq_ignore_ascii_case(name))
+        });
+        match found {
+            Some((index, column)) => Ok((Expression::Column(index), Some(column.column_type))),
+            None => {
+                let table = table.map(|table| format!("{table}."));
+                let name = format!("{}{name}", table.unwrap_or_default());
+                Err(Error::ColumnNotFound(name))
+            }
+        }
+    }
+}
+
+fn constant(value: &Value) -> Typed {
+    (Expression::Constant(value.clone()), value.value_type())
+}
+
+fn invalid<T>(reason: &str) -> Result<T> {
+    Err(Error::InvalidQuery(reason.to_owned()))
+}
+
+fn expect(found: Option<Type>, expected: Type, what: &str) -> Result<()> {
+    match found {
+        Some(found) if found != expected => {
+            invalid(&format!("{what} must be {expected}, not {found}"))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn expect_number(found: Option<Type>) -> Result<()> {
+    match found {
+        None | Some(Type::Integer | Type::Real) => Ok(()),
+        Some(found) => invalid(&format!("cannot calculate with {found}")),
+    }
+}
+
+fn expect_comparable(left: Option<Type>, right: Option<Type>) -> Result<()> {
+    use Type::{Integer, Real};
+
+    match (left, right) {
+        (None, _) | (_, None) | (Some(Integer), Some(Real)) | (Some(Real), Some(Integer)) => Ok(()),
+        (Some(left), Some(right)) if left == right => Ok(()),
+        (Some(left), Some(right)) => invalid(&format!("cannot compare {left} with {right}")),
+    }
+}

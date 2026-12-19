@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 crc32fast = "1.5.6"
+sqlparser = "0.64.0"
 
 # The crash and random tests are slow without optimization.
 [profile.test]

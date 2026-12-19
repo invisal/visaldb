@@ -1,0 +1,915 @@
+//! Turns SQL text into our syntax tree. Only this file uses the `sqlparser`
+//! crate, so that it can be replaced.
+//!
+//! The crate understands much more SQL than we do. Ignoring a part that we do not
+//! know would give wrong results, so it must be an error. To not miss anything, we
+//! take out the parts we know, and compare the rest with an empty statement.
+
+use std::sync::LazyLock;
+
+use sqlparser::{
+    ast::{self, Expr, Ident, ObjectName, ObjectNamePart},
+    dialect::SQLiteDialect,
+    keywords::Keyword,
+    parser::Parser,
+    tokenizer::{Token, TokenWithSpan, Tokenizer},
+};
+
+use super::syntax::{
+    Arithmetic, ColumnDefinition, Comparison, CreateIndex, CreateTable, Expression, Insert,
+    MAX_DEPTH, Select, SelectItem, Statement, TableReference, Unique,
+};
+use crate::{
+    Error, Result,
+    relational::{Type, Value},
+};
+
+/// Most tokens in one part of a statement, where commas separate parts. Each could
+/// make the tree one level deeper, and a very deep one would overflow the stack.
+const MAX_TOKENS: usize = 4_000;
+
+/// Parses one statement, and returns it with the number of its parameters.
+///
+/// Never turn an expression of the crate back into text, for example for an error.
+/// This needs so much stack for each level that it can overflow.
+pub fn parse(sql: &str) -> Result<(Statement, usize)> {
+    let tokens = tokenize(sql)?;
+    let mut converter = Converter {
+        item_names: item_names(&tokens).into_iter(),
+        start: start(&tokens),
+        ..Converter::default()
+    };
+    let mut statements = parse_tokens(tokens)?.into_iter();
+    let (Some(statement), None) = (statements.next(), statements.next()) else {
+        return Err(Error::Syntax("expected exactly one statement".into()));
+    };
+    let statement = converter.statement(statement)?;
+    Ok((statement, converter.parameters))
+}
+
+fn tokenize(sql: &str) -> Result<Vec<TokenWithSpan>> {
+    let tokens = Tokenizer::new(&SQLiteDialect {}, sql).tokenize_with_location();
+    let tokens = tokens.map_err(|error| Error::Syntax(error.to_string()))?;
+    check_length(&tokens)?;
+    Ok(tokens)
+}
+
+fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<Vec<ast::Statement>> {
+    let mut parser = Parser::new(&SQLiteDialect {}).with_tokens_with_locations(tokens);
+    let statements = parser.parse_statements();
+    statements.map_err(|error| Error::Syntax(error.to_string()))
+}
+
+/// Returns the first two words, such as `DROP TABLE`.
+fn start(tokens: &[TokenWithSpan]) -> String {
+    let words = tokens.iter().filter_map(|token| match &token.token {
+        Token::Word(word) => Some(word.value.to_uppercase()),
+        _ => None,
+    });
+    words.take(2).collect::<Vec<_>>().join(" ")
+}
+
+/// Returns the text of everything that is selected, to name the result columns.
+fn item_names(tokens: &[TokenWithSpan]) -> Vec<String> {
+    let mut names = vec![String::new()];
+    let mut depth = 0;
+    let is_select = |token: &&TokenWithSpan| is_keyword(&token.token, Keyword::SELECT);
+    for token in tokens.iter().skip_while(|token| !is_select(token)).skip(1) {
+        let token = &token.token;
+        match token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::Comma if depth == 0 => {
+                names.push(String::new());
+                continue;
+            }
+            Token::SemiColon | Token::EOF => break,
+            _ if depth == 0
+                && (is_keyword(token, Keyword::FROM) || is_keyword(token, Keyword::WHERE)) =>
+            {
+                break;
+            }
+            _ => {}
+        }
+        if let Some(name) = names.last_mut() {
+            match token {
+                Token::Whitespace(_) if name.is_empty() || name.ends_with(' ') => {}
+                Token::Whitespace(_) => name.push(' '),
+                token => name.push_str(&token.to_string()),
+            }
+        }
+    }
+    for name in &mut names {
+        name.truncate(name.trim_end().len());
+    }
+    names
+}
+
+fn is_keyword(token: &Token, keyword: Keyword) -> bool {
+    matches!(token, Token::Word(word) if word.keyword == keyword)
+}
+
+fn check_length(tokens: &[TokenWithSpan]) -> Result<()> {
+    // The number of tokens since the last comma, for each open parenthesis.
+    let mut counts = vec![0];
+    let mut total = 0;
+    for token in tokens {
+        match token.token {
+            Token::Whitespace(_) => continue,
+            Token::LParen => counts.push(0),
+            Token::RParen if counts.len() > 1 => total -= counts.pop().unwrap_or(0),
+            Token::Comma => total -= counts.last_mut().map_or(0, std::mem::take),
+            _ => {}
+        }
+        if let Some(count) = counts.last_mut() {
+            *count += 1;
+            total += 1;
+        }
+        if total > MAX_TOKENS {
+            return Err(Error::Syntax("expression is too long".into()));
+        }
+    }
+    Ok(())
+}
+
+fn unsupported<T>(what: impl ToString) -> Result<T> {
+    Err(Error::Unsupported(what.to_string()))
+}
+
+/// Returns an error if `rest`, from which all known parts were removed, still has
+/// something that `empty` does not have.
+fn check_rest<T: PartialEq>(rest: &T, empty: &T, statement: &str) -> Result<()> {
+    if rest == empty {
+        return Ok(());
+    }
+    unsupported(format!("a part of this {statement}"))
+}
+
+/// The syntax trees of statements in which everything optional is missing, and from
+/// which the known parts were removed.
+struct Empty {
+    create_table: ast::CreateTable,
+    create_index: ast::CreateIndex,
+    insert: ast::Insert,
+    query: ast::Query,
+    select: ast::Select,
+    from: ast::TableFactor,
+}
+
+static EMPTY: LazyLock<Empty> = LazyLock::new(|| {
+    let parse = |sql| {
+        let statements = tokenize(sql).and_then(parse_tokens);
+        let mut statements = statements.expect("template is valid");
+        statements.pop().expect("template has a statement")
+    };
+    let (
+        ast::Statement::CreateTable(mut create_table),
+        ast::Statement::CreateIndex(mut create_index),
+        ast::Statement::Insert(mut insert),
+        ast::Statement::Query(mut query),
+    ) = (
+        parse("CREATE TABLE t (a INT)"),
+        parse("CREATE INDEX t ON t (a)"),
+        parse("INSERT INTO t VALUES (1)"),
+        parse("SELECT 1 FROM t"),
+    )
+    else {
+        unreachable!("templates are these statements");
+    };
+    create_table.columns.clear();
+    create_index.name = None;
+    create_index.columns.clear();
+    insert.source = None;
+    let body = std::mem::replace(&mut *query.body, no_body());
+    let ast::SetExpr::Select(mut select) = body else {
+        unreachable!("template is a SELECT");
+    };
+    select.projection.clear();
+    let from = select.from.remove(0).relation;
+    Empty {
+        create_table,
+        create_index,
+        insert,
+        query: *query,
+        select: *select,
+        from,
+    }
+});
+
+/// The name of the table in all templates.
+fn no_name() -> ObjectName {
+    ObjectName::from(vec![Ident::new("t")])
+}
+
+fn no_body() -> ast::SetExpr {
+    ast::SetExpr::Values(ast::Values {
+        explicit_row: false,
+        value_keyword: false,
+        rows: Vec::new(),
+    })
+}
+
+#[derive(Default)]
+struct Converter {
+    /// The text of each selected item.
+    item_names: std::vec::IntoIter<String>,
+    /// The first words of the statement.
+    start: String,
+    /// Number of parameters found so far.
+    parameters: usize,
+    /// Set by the first parameter: whether they have numbers.
+    numbered: Option<bool>,
+    /// Number of expressions around the current one.
+    depth: usize,
+}
+
+impl Converter {
+    fn statement(&mut self, statement: ast::Statement) -> Result<Statement> {
+        Ok(match statement {
+            ast::Statement::CreateTable(create) => {
+                Statement::CreateTable(self.create_table(create)?)
+            }
+            ast::Statement::CreateIndex(create) => Statement::CreateIndex(create_index(create)?),
+            ast::Statement::Insert(insert) => Statement::Insert(self.insert(insert)?),
+            ast::Statement::Query(query) => Statement::Select(self.query(*query)?),
+            _ => return unsupported(&self.start),
+        })
+    }
+
+    fn create_table(&mut self, mut create: ast::CreateTable) -> Result<CreateTable> {
+        let name = std::mem::replace(&mut create.name, no_name());
+        let columns = std::mem::take(&mut create.columns);
+        let constraints = std::mem::take(&mut create.constraints);
+        let if_not_exists = std::mem::take(&mut create.if_not_exists);
+        check_rest(&create, &EMPTY.create_table, "CREATE TABLE")?;
+
+        let mut table = CreateTable {
+            name: single_name(name)?,
+            if_not_exists,
+            columns: Vec::new(),
+            primary_key: Vec::new(),
+            unique: Vec::new(),
+        };
+        let mut has_primary_key = false;
+        let mut set_primary_key = |table: &mut CreateTable, columns| {
+            if std::mem::replace(&mut has_primary_key, true) {
+                let reason = "there is more than one primary key";
+                return Err(Error::InvalidTable(reason.into()));
+            }
+            table.primary_key = columns;
+            Ok(())
+        };
+        for column in columns {
+            let name = column.name.value;
+            let mut definition = ColumnDefinition {
+                name: name.clone(),
+                column_type: column_type(&column.data_type)?,
+                not_null: false,
+                default: None,
+            };
+            for option in column.options {
+                match option.option {
+                    ast::ColumnOption::Null => definition.not_null = false,
+                    ast::ColumnOption::NotNull => definition.not_null = true,
+                    ast::ColumnOption::Default(value) => {
+                        definition.default = Some(self.expression(value)?);
+                    }
+                    // Anything more than this would be in the text.
+                    ref key @ ast::ColumnOption::PrimaryKey(_)
+                        if key.to_string() == "PRIMARY KEY" =>
+                    {
+                        set_primary_key(&mut table, vec![name.clone()])?;
+                    }
+                    ref key @ ast::ColumnOption::Unique(_) if key.to_string() == "UNIQUE" => {
+                        table.unique.push(Unique {
+                            name: option.name.map(|name| name.value),
+                            columns: vec![name.clone()],
+                        });
+                    }
+                    _ => return unsupported(format!("an option of column {name:?}")),
+                }
+            }
+            table.columns.push(definition);
+        }
+        for constraint in constraints {
+            match constraint {
+                ast::TableConstraint::PrimaryKey(ast::PrimaryKeyConstraint {
+                    name: _, // We have no use for it, and nothing can refer to it.
+                    index_name: None,
+                    index_type: None,
+                    columns,
+                    include,
+                    index_options,
+                    characteristics: None,
+                }) if index_options.is_empty() && include.is_empty() => {
+                    set_primary_key(&mut table, index_columns(columns)?)?;
+                }
+                ast::TableConstraint::Unique(ast::UniqueConstraint {
+                    name,
+                    index_name: None,
+                    index_type_display: ast::KeyOrIndexDisplay::None,
+                    index_type: None,
+                    columns,
+                    include,
+                    index_options,
+                    characteristics: None,
+                    nulls_distinct: ast::NullsDistinctOption::None,
+                }) if index_options.is_empty() && include.is_empty() => {
+                    table.unique.push(Unique {
+                        name: name.map(|name| name.value),
+                        columns: index_columns(columns)?,
+                    });
+                }
+                _ => return unsupported("this table constraint"),
+            }
+        }
+        Ok(table)
+    }
+
+    fn insert(&mut self, mut insert: ast::Insert) -> Result<Insert> {
+        let table = std::mem::replace(&mut insert.table, ast::TableObject::TableName(no_name()));
+        let columns = std::mem::take(&mut insert.columns);
+        let source = insert.source.take();
+        check_rest(&insert, &EMPTY.insert, "INSERT")?;
+
+        let ast::TableObject::TableName(table) = table else {
+            return unsupported("INSERT into something else than a table");
+        };
+        let Some(source) = source else {
+            return unsupported("INSERT without VALUES");
+        };
+        let ast::SetExpr::Values(values) = query_body(*source)? else {
+            return unsupported("INSERT without VALUES");
+        };
+        let columns: Vec<_> = columns
+            .into_iter()
+            .map(single_name)
+            .collect::<Result<_>>()?;
+        let rows = values.rows.into_iter().map(|row| {
+            let values = row.content.into_iter();
+            values.map(|value| self.expression(value)).collect()
+        });
+        Ok(Insert {
+            table: single_name(table)?,
+            columns: (!columns.is_empty()).then_some(columns),
+            rows: rows.collect::<Result<_>>()?,
+        })
+    }
+
+    fn query(&mut self, query: ast::Query) -> Result<Select> {
+        let select = match query_body(query)? {
+            ast::SetExpr::Select(select) => *select,
+            ast::SetExpr::SetOperation { op, .. } => return unsupported(op),
+            _ => return unsupported("this kind of query"),
+        };
+        self.select(select)
+    }
+
+    fn select(&mut self, mut select: ast::Select) -> Result<Select> {
+        let items = std::mem::take(&mut select.projection);
+        let from = std::mem::take(&mut select.from);
+        let filter = select.selection.take();
+        for (is_used, name) in [
+            (select.distinct.is_some(), "DISTINCT"),
+            (select.group_by != EMPTY.select.group_by, "GROUP BY"),
+            (select.having.is_some(), "HAVING"),
+        ] {
+            if is_used {
+                return unsupported(name);
+            }
+        }
+        check_rest(&select, &EMPTY.select, "SELECT")?;
+
+        // In the order of the text, as this also numbers the parameters.
+        let items = items.into_iter().map(|item| self.select_item(item));
+        Ok(Select {
+            items: items.collect::<Result<_>>()?,
+            from: table_reference(from)?,
+            filter: filter.map(|filter| self.expression(filter)).transpose()?,
+        })
+    }
+
+    fn select_item(&mut self, item: ast::SelectItem) -> Result<SelectItem> {
+        Ok(match item {
+            ast::SelectItem::UnnamedExpr(expression) => SelectItem::Expression {
+                name: self.item_names.next().unwrap_or_default(),
+                expression: self.expression(expression)?,
+                has_alias: false,
+            },
+            ast::SelectItem::ExprWithAlias { expr, alias } => {
+                self.item_names.next();
+                SelectItem::Expression {
+                    expression: self.expression(expr)?,
+                    name: alias.value,
+                    has_alias: true,
+                }
+            }
+            ast::SelectItem::Wildcard(options)
+                if options == ast::WildcardAdditionalOptions::default() =>
+            {
+                self.item_names.next();
+                SelectItem::All
+            }
+            _ => return unsupported("this kind of SELECT item"),
+        })
+    }
+
+    fn expression(&mut self, expression: Expr) -> Result<Expression> {
+        if self.depth == MAX_DEPTH {
+            return Err(Error::Syntax("an expression is nested too deeply".into()));
+        }
+        self.depth += 1;
+        let result = self.nested_expression(expression);
+        self.depth -= 1;
+        result
+    }
+
+    fn nested_expression(&mut self, expression: Expr) -> Result<Expression> {
+        let boxed = |converter: &mut Self, expression: Box<Expr>| {
+            converter.expression(*expression).map(Box::new)
+        };
+        let not = |expression, negated| match negated {
+            true => Expression::Not(Box::new(expression)),
+            false => expression,
+        };
+        Ok(match expression {
+            Expr::Identifier(name) => Expression::Column {
+                table: None,
+                name: name.value,
+            },
+            Expr::CompoundIdentifier(mut parts) if parts.len() == 2 => {
+                let name = parts.pop().map(|part| part.value).unwrap_or_default();
+                let table = parts.pop().map(|part| part.value);
+                Expression::Column { table, name }
+            }
+            Expr::Value(value) => self.value(value.value, "")?,
+            Expr::Nested(inner) => self.expression(*inner)?,
+            Expr::IsNull(value) => Expression::IsNull(boxed(self, value)?),
+            Expr::IsNotNull(value) => not(Expression::IsNull(boxed(self, value)?), true),
+            Expr::UnaryOp { op, expr } => match (op, *expr) {
+                (ast::UnaryOperator::Not, expr) => not(self.expression(expr)?, true),
+                // The smallest integer only fits together with its sign.
+                (ast::UnaryOperator::Minus, Expr::Value(value))
+                    if matches!(value.value, ast::Value::Number(..)) =>
+                {
+                    self.value(value.value, "-")?
+                }
+                (ast::UnaryOperator::Minus, expr) => {
+                    Expression::Negate(Box::new(self.expression(expr)?))
+                }
+                (op, _) => return unsupported(format!("operator {op}")),
+            },
+            Expr::Between {
+                expr,
+                negated,
+                low,
+                high,
+            } => {
+                let value = boxed(self, expr)?;
+                let (low, high) = (boxed(self, low)?, boxed(self, high)?);
+                not(Expression::Between(value, low, high), negated)
+            }
+            Expr::In {
+                expr,
+                target: ast::InTarget::List(list),
+                negated,
+                global: false,
+            } => {
+                let value = boxed(self, expr)?;
+                let list = list.into_iter().map(|item| self.expression(item));
+                not(Expression::In(value, list.collect::<Result<_>>()?), negated)
+            }
+            Expr::BinaryOp { left, op, right } => self.binary(*left, op, *right)?,
+            Expr::Like { .. } | Expr::ILike { .. } => return unsupported("LIKE"),
+            Expr::Case { .. } => return unsupported("CASE"),
+            Expr::Cast { .. } => return unsupported("CAST"),
+            Expr::Collate { .. } => return unsupported("COLLATE"),
+            Expr::Function(function) => {
+                return unsupported(format!("function {}", function.name));
+            }
+            Expr::Subquery(_) | Expr::Exists { .. } | Expr::In { .. } => {
+                return unsupported("a query inside an expression");
+            }
+            _ => return unsupported("this kind of expression"),
+        })
+    }
+
+    /// Converts a chain of operators, such as `a AND b AND c`. The parser nests the
+    /// first ones most deeply, so this goes down in a loop.
+    fn binary(&mut self, left: Expr, op: ast::BinaryOperator, right: Expr) -> Result<Expression> {
+        let mut first = left;
+        let mut others = vec![(op, right)];
+        while let Expr::BinaryOp { left, op, right } = first {
+            others.push((op, *right));
+            first = *left;
+        }
+        let mut result = self.expression(first)?;
+        for (op, right) in others.into_iter().rev() {
+            let right = self.expression(right)?;
+            result = combine(result, op, right)?;
+        }
+        Ok(result)
+    }
+
+    /// `sign` is put before a number.
+    fn value(&mut self, value: ast::Value, sign: &str) -> Result<Expression> {
+        let constant = match value {
+            ast::Value::Null => Value::Null,
+            ast::Value::Boolean(value) => Value::Boolean(value),
+            ast::Value::SingleQuotedString(text) => Value::Text(text),
+            ast::Value::HexStringLiteral(digits) => Value::Blob(decode_hex(&digits)?),
+            ast::Value::Number(digits, false) => number(&format!("{sign}{digits}"))?,
+            ast::Value::Placeholder(name) => return self.parameter(&name),
+            other => return unsupported(other),
+        };
+        Ok(Expression::Constant(constant))
+    }
+
+    /// Either all parameters are `?`, or all have a number, such as `?1` or `$1`.
+    fn parameter(&mut self, name: &str) -> Result<Expression> {
+        let is_numbered = name != "?";
+        if *self.numbered.get_or_insert(is_numbered) != is_numbered {
+            let reason = "either all parameters or none must have a number";
+            return Err(Error::Syntax(reason.into()));
+        }
+        let number = if is_numbered {
+            // More could not be passed anyway, and would need a lot of memory.
+            let number = name[1..].parse().ok().filter(|n| (1..=65_535).contains(n));
+            number.ok_or_else(|| Error::Syntax(format!("invalid parameter {name}")))?
+        } else {
+            self.parameters + 1
+        };
+        self.parameters = self.parameters.max(number);
+        Ok(Expression::Parameter(number - 1))
+    }
+}
+
+fn combine(left: Expression, op: ast::BinaryOperator, right: Expression) -> Result<Expression> {
+    use ast::BinaryOperator as Op;
+
+    let compare = |op, left, right| Expression::Compare(op, Box::new(left), Box::new(right));
+    let arithmetic = |op, left, right| Expression::Arithmetic(op, Box::new(left), Box::new(right));
+    Ok(match op {
+        Op::And => match left {
+            Expression::And(mut all) => {
+                all.push(right);
+                Expression::And(all)
+            }
+            left => Expression::And(vec![left, right]),
+        },
+        Op::Or => match left {
+            Expression::Or(mut all) => {
+                all.push(right);
+                Expression::Or(all)
+            }
+            left => Expression::Or(vec![left, right]),
+        },
+        Op::Eq => compare(Comparison::Equal, left, right),
+        Op::NotEq => compare(Comparison::NotEqual, left, right),
+        Op::Lt => compare(Comparison::Less, left, right),
+        Op::LtEq => compare(Comparison::LessOrEqual, left, right),
+        Op::Gt => compare(Comparison::Greater, left, right),
+        Op::GtEq => compare(Comparison::GreaterOrEqual, left, right),
+        Op::Plus => arithmetic(Arithmetic::Add, left, right),
+        Op::Minus => arithmetic(Arithmetic::Subtract, left, right),
+        Op::Multiply => arithmetic(Arithmetic::Multiply, left, right),
+        Op::Divide => arithmetic(Arithmetic::Divide, left, right),
+        Op::Modulo => arithmetic(Arithmetic::Remainder, left, right),
+        other => return unsupported(format!("operator {other}")),
+    })
+}
+
+/// Returns the main part of a query that has nothing else, such as ORDER BY.
+fn query_body(mut query: ast::Query) -> Result<ast::SetExpr> {
+    for (is_used, name) in [
+        (query.with.is_some(), "WITH"),
+        (query.order_by.is_some(), "ORDER BY"),
+        (query.limit_clause.is_some(), "LIMIT"),
+    ] {
+        if is_used {
+            return unsupported(name);
+        }
+    }
+    let body = std::mem::replace(&mut *query.body, no_body());
+    check_rest(&query, &EMPTY.query, "query")?;
+    Ok(body)
+}
+
+fn table_reference(mut from: Vec<ast::TableWithJoins>) -> Result<Option<TableReference>> {
+    let Some(table) = from.pop() else {
+        return Ok(None);
+    };
+    if !from.is_empty() || !table.joins.is_empty() {
+        return unsupported("JOIN");
+    }
+    let mut relation = table.relation;
+    let ast::TableFactor::Table { name, alias, .. } = &mut relation else {
+        return unsupported("FROM with something else than a table");
+    };
+    let name = std::mem::replace(name, no_name());
+    let alias = alias.take();
+    check_rest(&relation, &EMPTY.from, "FROM")?;
+    if let Some(alias) = &alias
+        && (!alias.columns.is_empty() || alias.at.is_some())
+    {
+        return unsupported(alias);
+    }
+    Ok(Some(TableReference {
+        name: single_name(name)?,
+        alias: alias.map(|alias| alias.name.value),
+    }))
+}
+
+fn create_index(mut create: ast::CreateIndex) -> Result<CreateIndex> {
+    let name = create.name.take();
+    let table = std::mem::replace(&mut create.table_name, no_name());
+    let columns = std::mem::take(&mut create.columns);
+    let unique = std::mem::take(&mut create.unique);
+    let if_not_exists = std::mem::take(&mut create.if_not_exists);
+    check_rest(&create, &EMPTY.create_index, "CREATE INDEX")?;
+    let Some(name) = name else {
+        return unsupported("CREATE INDEX without a name");
+    };
+    Ok(CreateIndex {
+        name: single_name(name)?,
+        table: single_name(table)?,
+        columns: index_columns(columns)?,
+        unique,
+        if_not_exists,
+    })
+}
+
+fn index_columns(columns: Vec<ast::IndexColumn>) -> Result<Vec<String>> {
+    let names = columns.into_iter().map(|column| match column {
+        ast::IndexColumn {
+            column:
+                ast::OrderByExpr {
+                    expr: Expr::Identifier(name),
+                    options:
+                        ast::OrderByOptions {
+                            sort: None | Some(ast::OrderBySort::Asc),
+                            nulls_first: None,
+                        },
+                    with_fill: None,
+                },
+            operator_class: None,
+        } => Ok(name.value),
+        _ => unsupported("a key with something else than plain columns"),
+    });
+    names.collect()
+}
+
+fn single_name(name: ObjectName) -> Result<String> {
+    match name.0.as_slice() {
+        [ObjectNamePart::Identifier(Ident { value, .. })] => Ok(value.clone()),
+        _ => unsupported(format!("name {name}")),
+    }
+}
+
+fn column_type(data_type: &ast::DataType) -> Result<Type> {
+    use ast::{DataType, ExactNumberInfo};
+
+    // We do not check lengths, so types with one are not supported. Integers always
+    // have 64 bits, and reals too.
+    Ok(match data_type {
+        DataType::Bool | DataType::Boolean => Type::Boolean,
+        DataType::Int(None) | DataType::Integer(None) | DataType::BigInt(None) => Type::Integer,
+        DataType::Real
+        | DataType::Float(ExactNumberInfo::None)
+        | DataType::Double(ExactNumberInfo::None)
+        | DataType::DoublePrecision => Type::Real,
+        DataType::Text | DataType::Varchar(None) => Type::Text,
+        DataType::Blob(None) | DataType::Bytea => Type::Blob,
+        other => return unsupported(format!("type {other}")),
+    })
+}
+
+fn number(digits: &str) -> Result<Value> {
+    let is_real = digits.contains(['.', 'e', 'E']);
+    let value = if is_real {
+        let value = digits.parse().ok().filter(|value: &f64| value.is_finite());
+        value.map(Value::Real)
+    } else {
+        digits.parse().ok().map(Value::Integer)
+    };
+    value.ok_or_else(|| Error::Syntax(format!("number {digits} is too large")))
+}
+
+fn decode_hex(digits: &str) -> Result<Vec<u8>> {
+    let pairs = digits.as_bytes().chunks(2).map(|pair| {
+        let [high, low] = pair else { return None };
+        let digit = |byte: &u8| char::from(*byte).to_digit(16);
+        Some((digit(high)? * 16 + digit(low)?) as u8)
+    });
+    let bytes = pairs.collect::<Option<_>>();
+    bytes.ok_or_else(|| Error::Syntax(format!("invalid blob X'{digits}'")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn error(sql: &str) -> String {
+        match parse(sql) {
+            Ok((statement, _)) => panic!("{sql} became {statement:?}"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    fn filter(condition: &str) -> Expression {
+        let (statement, _) = parse(&format!("SELECT 1 WHERE {condition}")).unwrap();
+        match statement {
+            Statement::Select(select) => select.filter.unwrap(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_parts_are_never_ignored() {
+        for sql in [
+            "SELECT DISTINCT a FROM t",
+            "SELECT a FROM t ORDER BY a",
+            "SELECT a FROM t LIMIT 1",
+            "SELECT a FROM t GROUP BY a",
+            "SELECT a FROM t HAVING a > 1",
+            "SELECT a FROM t, u",
+            "SELECT a FROM t JOIN u ON t.a = u.a",
+            "SELECT a FROM (SELECT 1)",
+            "SELECT a FROM main.t",
+            "SELECT a FROM t AS x (b)",
+            "SELECT a FROM t INDEXED BY i",
+            "SELECT a FROM t FOR UPDATE",
+            "SELECT t.* FROM t",
+            "SELECT count(*) FROM t",
+            "SELECT a FROM t UNION SELECT 1",
+            "WITH x AS (SELECT 1) SELECT a FROM x",
+            "VALUES (1)",
+            "SELECT a WHERE a LIKE 'x'",
+            "SELECT a WHERE a IN (SELECT 1)",
+            "SELECT a WHERE EXISTS (SELECT 1)",
+            "SELECT a || b",
+            "SELECT CAST(a AS INT)",
+            "SELECT a COLLATE nocase",
+            "INSERT OR REPLACE INTO t VALUES (1)",
+            "REPLACE INTO t VALUES (1)",
+            "INSERT INTO t SELECT 1",
+            "INSERT INTO t DEFAULT VALUES",
+            "INSERT INTO t VALUES (1) RETURNING a",
+            "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING",
+            "INSERT INTO t VALUES (1) LIMIT 1",
+            "INSERT INTO t AS x VALUES (1)",
+            "CREATE TEMPORARY TABLE t (a INT)",
+            "CREATE TABLE t AS SELECT 1",
+            "CREATE TABLE t (a INT) STRICT",
+            "CREATE TABLE t (a INT) WITHOUT ROWID",
+            "CREATE TABLE t (a INT PRIMARY KEY AUTOINCREMENT)",
+            "CREATE TABLE t (a INT PRIMARY KEY ON CONFLICT IGNORE)",
+            "CREATE TABLE t (a INT CHECK (a > 1))",
+            "CREATE TABLE t (a INT REFERENCES u (a))",
+            "CREATE TABLE t (a INT UNIQUE DEFERRABLE)",
+            "CREATE TABLE t (a INT, CHECK (a > 1))",
+            "CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES u (a))",
+            "CREATE TABLE t (a INT, PRIMARY KEY (a DESC))",
+            "CREATE TABLE t (a TEXT COLLATE nocase)",
+            "CREATE TABLE t (a VARCHAR(10))",
+            "CREATE TABLE t (a DATE)",
+            "CREATE INDEX i ON t (a) WHERE a > 1",
+            "CREATE INDEX i ON t (a DESC)",
+            "CREATE INDEX i ON t (a + 1)",
+            "DROP TABLE t",
+            "UPDATE t SET a = 1",
+            "BEGIN",
+        ] {
+            let error = error(sql);
+            let is_rejected = ["not supported", "invalid SQL"]
+                .iter()
+                .any(|start| error.starts_with(start));
+            assert!(is_rejected, "{sql}: {error}");
+        }
+        assert_eq!(
+            error("SELECT a FROM t ORDER BY a"),
+            "not supported: ORDER BY"
+        );
+    }
+
+    #[test]
+    fn errors_say_what_is_not_supported() {
+        for (sql, expected) in [
+            ("drop table t", "DROP TABLE"),
+            ("SELECT count(a)", "function count"),
+            ("SELECT a LIKE 'x'", "LIKE"),
+            ("SELECT a || b", "operator ||"),
+            (
+                "CREATE TABLE t (a INT CHECK (a > 1))",
+                "an option of column \"a\"",
+            ),
+            ("CREATE TABLE t (a DATE)", "type DATE"),
+        ] {
+            assert_eq!(error(sql), format!("not supported: {expected}"));
+        }
+    }
+
+    #[test]
+    fn invalid_text_is_an_error() {
+        for sql in [
+            "",
+            "SELECT",
+            "SELEC 1",
+            "SELECT 1; SELECT 2",
+            "SELECT 'a",
+            "SELECT X'1'",
+            "SELECT X'zz'",
+            "SELECT 9223372036854775808",
+            "SELECT 1e999",
+            "SELECT ?, ?1",
+            "SELECT ?0",
+            "SELECT $x",
+            "CREATE TABLE t (a INT PRIMARY KEY, b INT PRIMARY KEY)",
+            "CREATE TABLE t (a INT PRIMARY KEY, PRIMARY KEY (a))",
+        ] {
+            error(sql);
+        }
+    }
+
+    #[test]
+    fn operators_bind_as_expected() {
+        assert_eq!(
+            filter("a = 1 OR b = 2 AND c = 3"),
+            filter("a = 1 OR (b = 2 AND c = 3)")
+        );
+        assert_eq!(filter("NOT a = 1 AND b"), filter("(NOT (a = 1)) AND b"));
+        assert_eq!(
+            filter("a + 2 * 3 - 4 < 5"),
+            filter("((a + (2 * 3)) - 4) < 5")
+        );
+        assert_eq!(filter("a NOT IN (1, 2)"), filter("NOT (a IN (1, 2))"));
+        assert_eq!(filter("a IS NOT NULL"), filter("NOT (a IS NULL)"));
+        assert_ne!(filter("1 - 2 - 3 = 0"), filter("1 - (2 - 3) = 0"));
+        let smallest = Expression::Constant(Value::Integer(i64::MIN));
+        assert_eq!(filter("-9223372036854775808"), smallest);
+    }
+
+    #[test]
+    fn parameters_are_counted_in_the_order_of_the_text() {
+        let sql = "SELECT ?, a FROM t WHERE a BETWEEN ? AND ? OR a IN (?)";
+        let numbered = "SELECT ?1, a FROM t WHERE a BETWEEN ?2 AND ?3 OR a IN ($4)";
+        let parsed = |sql| match parse(sql).unwrap() {
+            (Statement::Select(select), count) => (select.filter, count),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(parsed(sql), parsed(numbered));
+        assert_eq!(parsed(sql).1, 4);
+        assert_eq!(parse("INSERT INTO t VALUES (?2)").unwrap().1, 2);
+    }
+
+    #[test]
+    fn long_and_deep_statements_do_not_overflow_the_stack() {
+        let rows = vec!["(1, 'a')"; 100_000].join(", ");
+        let (statement, _) = parse(&format!("INSERT INTO t VALUES {rows}")).unwrap();
+        assert!(matches!(statement, Statement::Insert(insert) if insert.rows.len() == 100_000));
+        let Expression::Or(all) = filter(&vec!["a = 1"; 900].join(" OR ")) else {
+            panic!("expected a list");
+        };
+        assert_eq!(all.len(), 900);
+
+        for (start, middle, end) in [
+            ("1", " + 1", ""),
+            ("a", " OR a", ""),
+            ("a", " IS NULL", ""),
+            ("a", " IN (1, 2) OR a", ""),
+            ("a", " IN (1)", ""),
+            ("a", " BETWEEN 1 AND 2", ""),
+            ("a", " BETWEEN 1 AND 2 + 1", ""),
+            ("a", " LIKE a", ""),
+            ("a", " = a IS NULL", ""),
+            ("a", " COLLATE b", ""),
+            ("a", "::int", ""),
+            ("a", "[1]", ""),
+            ("", "CASE WHEN ", "1"),
+            ("", "f(", "1"),
+            ("", "(SELECT ", "1"),
+            ("", "(", "1"),
+            ("", "- ", "1"),
+            ("", "NOT ", "a"),
+            ("1", " UNION SELECT 1", ""),
+        ] {
+            for count in [40, 95, 500, 1_900, 20_000] {
+                let sql = format!("SELECT {start}{}{end}", middle.repeat(count));
+                let _ = parse(&sql); // Only must not crash.
+                let expression = &sql["SELECT ".len()..];
+                for statement in [
+                    format!("UPDATE t SET a = {expression}"),
+                    format!("DELETE FROM t WHERE {expression}"),
+                    format!("INSERT INTO t VALUES ({expression})"),
+                    format!("SELECT a FROM (SELECT {expression})"),
+                    format!("CREATE INDEX i ON t ({expression})"),
+                    format!("CREATE TABLE t (a INT DEFAULT {expression})"),
+                    format!("CREATE TABLE t (a INT CHECK ({expression}))"),
+                    format!("CREATE TABLE t (a INT, CHECK ({expression}))"),
+                ] {
+                    let _ = parse(&statement);
+                }
+            }
+        }
+    }
+}

@@ -240,7 +240,7 @@ fn check_definition(
 }
 
 /// Returns the positions of columns by name. Each can be used only once.
-fn find_columns(columns: &[Column], names: &[&str]) -> Result<Vec<usize>> {
+pub(super) fn find_columns(columns: &[Column], names: &[&str]) -> Result<Vec<usize>> {
     let mut indexes = Vec::new();
     for name in names {
         let found = columns
@@ -248,7 +248,7 @@ fn find_columns(columns: &[Column], names: &[&str]) -> Result<Vec<usize>> {
             .position(|column| column.name.eq_ignore_ascii_case(name));
         let index = found.ok_or_else(|| Error::ColumnNotFound((*name).to_owned()))?;
         if indexes.contains(&index) {
-            let reason = format!("column {name:?} is used twice in the same key");
+            let reason = format!("column {name:?} is used twice");
             return Err(Error::InvalidTable(reason));
         }
         indexes.push(index);

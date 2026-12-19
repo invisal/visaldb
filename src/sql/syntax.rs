@@ -1,0 +1,122 @@
+//! What a SQL statement says, before we know whether it makes sense.
+
+use crate::relational::{Type, Value};
+
+/// Deepest expression. Builds without optimization need about 10 KB of stack for
+/// each level, and threads usually have 2 MB.
+pub const MAX_DEPTH: usize = 100;
+
+#[derive(Debug, PartialEq)]
+pub enum Statement {
+    CreateTable(CreateTable),
+    CreateIndex(CreateIndex),
+    Insert(Insert),
+    Select(Select),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct CreateTable {
+    pub name: String,
+    pub if_not_exists: bool,
+    pub columns: Vec<ColumnDefinition>,
+    pub primary_key: Vec<String>,
+    pub unique: Vec<Unique>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ColumnDefinition {
+    pub name: String,
+    pub column_type: Type,
+    pub not_null: bool,
+    pub default: Option<Expression>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Unique {
+    pub name: Option<String>,
+    pub columns: Vec<String>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct CreateIndex {
+    pub name: String,
+    pub table: String,
+    pub columns: Vec<String>,
+    pub unique: bool,
+    pub if_not_exists: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Insert {
+    pub table: String,
+    /// `None` means all columns, in the order of the table.
+    pub columns: Option<Vec<String>>,
+    pub rows: Vec<Vec<Expression>>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Select {
+    pub items: Vec<SelectItem>,
+    pub from: Option<TableReference>,
+    pub filter: Option<Expression>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum SelectItem {
+    All,
+    Expression {
+        expression: Expression,
+        /// How the column is called in the result, unless it is just a column.
+        name: String,
+        has_alias: bool,
+    },
+}
+
+#[derive(Debug, PartialEq)]
+pub struct TableReference {
+    pub name: String,
+    pub alias: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Expression {
+    Constant(Value),
+    /// A value that is passed next to the SQL text, counted from 0.
+    Parameter(usize),
+    Column {
+        table: Option<String>,
+        name: String,
+    },
+    Not(Box<Expression>),
+    Negate(Box<Expression>),
+    IsNull(Box<Expression>),
+    /// All of them. These are lists, because there can be hundreds, which would
+    /// make a very deep tree.
+    And(Vec<Expression>),
+    Or(Vec<Expression>),
+    Compare(Comparison, Box<Expression>, Box<Expression>),
+    Arithmetic(Arithmetic, Box<Expression>, Box<Expression>),
+    /// A value, the smallest and the largest one that it may have. The value is not
+    /// copied into two comparisons, as that would double it for each nested one.
+    Between(Box<Expression>, Box<Expression>, Box<Expression>),
+    In(Box<Expression>, Vec<Expression>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Comparison {
+    Equal,
+    NotEqual,
+    Less,
+    LessOrEqual,
+    Greater,
+    GreaterOrEqual,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Arithmetic {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+}
