@@ -1,0 +1,290 @@
+//! How the columns of a row are stored in a B-tree value.
+//!
+//! ```text
+//! column count | one tag per column | data of each column
+//! ```
+//!
+//! The count and the tags are variable-length integers, which take one byte up
+//! to 127. A tag gives the type and the length of the data:
+//!
+//! ```text
+//! 0            NULL, no data
+//! 1, 2         false and true, no data
+//! 3 to 10      integer in 1 to 8 bytes, little-endian
+//! 11           real, 8 bytes, little-endian
+//! 12 to 19     reserved for new types
+//! 20, 22, ...  blob of (tag - 20) / 2 bytes
+//! 21, 23, ...  text of (tag - 21) / 2 bytes
+//! ```
+
+use std::ops::Range;
+
+use super::Value;
+use crate::store::{Error, Result};
+
+const NULL: u64 = 0;
+const FALSE: u64 = 1;
+const TRUE: u64 = 2;
+/// Tag of an integer in one byte. Each additional byte adds one.
+const INTEGER: u64 = 3;
+const REAL: u64 = 11;
+const BLOB: u64 = 20;
+const TEXT: u64 = 21;
+
+pub fn encode_row(values: &[Value]) -> Vec<u8> {
+    let mut row = Vec::new();
+    let mut data = Vec::new();
+    write_varint(&mut row, values.len() as u64);
+    for value in values {
+        let tag = match value {
+            Value::Null => NULL,
+            Value::Boolean(false) => FALSE,
+            Value::Boolean(true) => TRUE,
+            Value::Integer(value) => {
+                let size = integer_size(*value);
+                data.extend(&value.to_le_bytes()[..size]);
+                INTEGER + size as u64 - 1
+            }
+            Value::Real(value) => {
+                data.extend(value.to_le_bytes());
+                REAL
+            }
+            Value::Blob(bytes) => {
+                data.extend(bytes);
+                BLOB + 2 * bytes.len() as u64
+            }
+            Value::Text(text) => {
+                data.extend(text.as_bytes());
+                TEXT + 2 * text.len() as u64
+            }
+        };
+        write_varint(&mut row, tag);
+    }
+    row.extend(data);
+    row
+}
+
+/// An encoded row. Only the columns that are asked for are decoded.
+pub struct Row<'a> {
+    data: &'a [u8],
+    /// The tag of each column, and where its data is.
+    columns: Vec<(u64, Range<usize>)>,
+}
+
+impl<'a> Row<'a> {
+    pub fn open(mut bytes: &'a [u8]) -> Result<Self> {
+        let mut columns = Vec::new();
+        let mut end: usize = 0;
+        for _ in 0..read_varint(&mut bytes)? {
+            let tag = read_varint(&mut bytes)?;
+            let start = end;
+            end = usize::try_from(data_size(tag)?)
+                .ok()
+                .and_then(|size| start.checked_add(size))
+                .ok_or(Error::CorruptRow("column is too long"))?;
+            columns.push((tag, start..end));
+        }
+        // With this, every range in `columns` is inside `data`.
+        if end != bytes.len() {
+            return Err(Error::CorruptRow("length does not match the columns"));
+        }
+        Ok(Self {
+            data: bytes,
+            columns,
+        })
+    }
+
+    /// Returns a column, or `None` if the row does not have that many, because
+    /// it was written before the column was added to the table.
+    pub fn get(&self, index: usize) -> Result<Option<Value>> {
+        let Some((tag, range)) = self.columns.get(index) else {
+            return Ok(None);
+        };
+        let data = &self.data[range.clone()];
+        Ok(Some(match *tag {
+            NULL => Value::Null,
+            FALSE => Value::Boolean(false),
+            TRUE => Value::Boolean(true),
+            INTEGER..REAL => Value::Integer(read_integer(data)),
+            REAL => Value::Real(f64::from_le_bytes(
+                data.try_into().expect("a real has 8 bytes"),
+            )),
+            tag if tag % 2 == BLOB % 2 => Value::Blob(data.to_vec()),
+            _ => {
+                let text = std::str::from_utf8(data)
+                    .map_err(|_| Error::CorruptRow("text is not valid UTF-8"))?;
+                Value::Text(text.to_owned())
+            }
+        }))
+    }
+}
+
+/// Returns how many bytes of data a column with this tag has.
+fn data_size(tag: u64) -> Result<u64> {
+    match tag {
+        NULL | FALSE | TRUE => Ok(0),
+        INTEGER..REAL => Ok(tag - INTEGER + 1),
+        REAL => Ok(8),
+        BLOB.. => Ok((tag - BLOB) / 2),
+        _ => Err(Error::CorruptRow("unknown column type")),
+    }
+}
+
+/// Returns the smallest number of bytes that can hold `value` with its sign.
+fn integer_size(value: i64) -> usize {
+    // Bits that only repeat the sign are not needed, except for one of them.
+    let repeated = if value < 0 {
+        value.leading_ones()
+    } else {
+        value.leading_zeros()
+    };
+    (64 - repeated as usize + 1).div_ceil(8)
+}
+
+/// Reads an integer of 1 to 8 bytes.
+fn read_integer(data: &[u8]) -> i64 {
+    // Put the bytes at the top, then shift down, which repeats the sign.
+    let mut bytes = [0; 8];
+    bytes[8 - data.len()..].copy_from_slice(data);
+    i64::from_le_bytes(bytes) >> (64 - 8 * data.len())
+}
+
+/// Writes 7 bits per byte, lowest first. The top bit says that more follow.
+fn write_varint(bytes: &mut Vec<u8>, mut value: u64) {
+    while value > 0x7f {
+        bytes.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    bytes.push(value as u8);
+}
+
+fn read_varint(bytes: &mut &[u8]) -> Result<u64> {
+    let mut value = 0;
+    for shift in (0..64).step_by(7) {
+        let (byte, rest) = bytes
+            .split_first()
+            .ok_or(Error::CorruptRow("row ends too early"))?;
+        *bytes = rest;
+        let bits = u64::from(byte & 0x7f);
+        if bits << shift >> shift != bits {
+            break;
+        }
+        value |= bits << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+    Err(Error::CorruptRow("number is too large"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::Random;
+
+    fn decode(bytes: &[u8]) -> Result<Vec<Value>> {
+        let row = Row::open(bytes)?;
+        (0..row.columns.len())
+            .map(|i| Ok(row.get(i)?.expect("column exists")))
+            .collect()
+    }
+
+    fn text(length: usize) -> Value {
+        Value::Text("x".repeat(length))
+    }
+
+    #[test]
+    fn row_has_the_documented_layout() {
+        let row = encode_row(&[
+            Value::Text("Alice".into()),
+            Value::Integer(30),
+            Value::Boolean(true),
+            Value::Null,
+        ]);
+        assert_eq!(row, b"\x04\x1f\x03\x02\x00Alice\x1e");
+    }
+
+    #[test]
+    fn every_type_round_trips() {
+        let values = vec![
+            Value::Null,
+            Value::Boolean(false),
+            Value::Boolean(true),
+            Value::Integer(-5),
+            Value::Real(-0.1),
+            Value::Real(f64::INFINITY),
+            Value::Text(String::new()),
+            Value::Text("ភាសាខ្មែរ".into()),
+            text(100_000),
+            Value::Blob(vec![]),
+            Value::Blob(vec![0, 255, 128]),
+        ];
+        assert_eq!(decode(&encode_row(&values)).unwrap(), values);
+        assert_eq!(decode(&encode_row(&[])).unwrap(), []);
+    }
+
+    #[test]
+    fn integers_use_as_few_bytes_as_possible() {
+        for size in 1..=8 {
+            let max = i64::MAX >> (64 - 8 * size);
+            for value in [max, -max - 1, max / 2 + 1, -max / 2 - 2] {
+                let row = encode_row(&[Value::Integer(value)]);
+                assert_eq!(row.len(), 2 + size, "{value}");
+                assert_eq!(decode(&row).unwrap(), [Value::Integer(value)]);
+            }
+        }
+        for value in [0, 1, -1] {
+            let row = encode_row(&[Value::Integer(value)]);
+            assert_eq!(row.len(), 3);
+            assert_eq!(decode(&row).unwrap(), [Value::Integer(value)]);
+        }
+    }
+
+    #[test]
+    fn text_tag_takes_one_byte_up_to_53_bytes() {
+        assert_eq!(encode_row(&[text(53)]).len(), 1 + 1 + 53);
+        assert_eq!(encode_row(&[text(54)]).len(), 1 + 2 + 54);
+    }
+
+    #[test]
+    fn column_added_later_is_missing() {
+        let bytes = encode_row(&[Value::Integer(1)]);
+        let row = Row::open(&bytes).unwrap();
+        assert_eq!(row.get(0).unwrap(), Some(Value::Integer(1)));
+        assert_eq!(row.get(1).unwrap(), None);
+    }
+
+    #[test]
+    fn reserved_tags_are_rejected() {
+        for tag in 12..20 {
+            assert!(matches!(
+                Row::open(&[1, tag, 0, 0, 0, 0, 0, 0, 0, 0]),
+                Err(Error::CorruptRow(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn damaged_rows_never_panic() {
+        let row = encode_row(&[text(60), Value::Integer(1 << 40), Value::Real(1.5)]);
+        for length in 0..row.len() {
+            assert!(decode(&row[..length]).is_err());
+        }
+        let mut random = Random(1);
+        for _ in 0..100_000 {
+            // Random bytes, or a row with a few bytes changed.
+            let mut bytes = if random.below(2) == 0 {
+                vec![0; random.below(20)]
+            } else {
+                row.clone()
+            };
+            for _ in 0..1 + random.below(20) {
+                if !bytes.is_empty() {
+                    let index = random.below(bytes.len().min(20));
+                    bytes[index] = random.below(256) as u8;
+                }
+            }
+            let _ = decode(&bytes);
+        }
+    }
+}
