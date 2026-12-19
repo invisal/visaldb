@@ -72,6 +72,11 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
         }
     }
 
+    /// Returns whether `key` exists. Unlike `get`, this never reads its value.
+    pub async fn contains(&self, key: &[u8]) -> Result<bool> {
+        Ok(self.find(key).await?.is_some())
+    }
+
     /// Starts reading the records whose keys are in `range`, in key order,
     /// including changes made by this transaction. The transaction cannot be
     /// changed until the cursor is dropped.
@@ -135,7 +140,7 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
     /// Removes `key`. Returns false, changing nothing, if it does not exist.
     pub async fn delete(&mut self, key: &[u8]) -> Result<bool> {
         // Look first, because `load_path` marks the whole path as changed.
-        if self.find(key).await?.is_none() {
+        if !self.contains(key).await? {
             return Ok(false);
         }
         self.load_path(key).await?.remove(key);

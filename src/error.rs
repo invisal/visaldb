@@ -26,6 +26,17 @@ pub enum Error {
     KeyTooLarge(usize),
     /// Only one GC can run at a time.
     GcRunning,
+    /// A row with this primary key is already in the table with this name.
+    DuplicateKey(String),
+    ColumnNotFound(String),
+    /// The value does not fit the type of the column with this name.
+    WrongType(String),
+    /// The column with this name cannot be NULL.
+    NullNotAllowed(String),
+    WrongValueCount {
+        expected: usize,
+        found: usize,
+    },
     TableNotFound(String),
     TableExists(String),
     /// A table definition that is not allowed, with the reason.
@@ -50,6 +61,15 @@ impl fmt::Display for Error {
             Error::CorruptKey(reason) => write!(f, "corrupt key: {reason}"),
             Error::KeyTooLarge(size) => write!(f, "key of {size} bytes is too large"),
             Error::DeleteMainBranch => f.write_str("the main branch cannot be deleted"),
+            Error::DuplicateKey(table) => {
+                write!(f, "table {table:?} already has a row with this primary key")
+            }
+            Error::ColumnNotFound(name) => write!(f, "column {name:?} not found"),
+            Error::WrongType(column) => write!(f, "wrong type for column {column:?}"),
+            Error::NullNotAllowed(column) => write!(f, "column {column:?} cannot be NULL"),
+            Error::WrongValueCount { expected, found } => {
+                write!(f, "expected {expected} values, found {found}")
+            }
             Error::TableNotFound(name) => write!(f, "table {name:?} not found"),
             Error::TableExists(name) => write!(f, "table {name:?} already exists"),
             Error::InvalidTable(reason) => write!(f, "invalid table: {reason}"),

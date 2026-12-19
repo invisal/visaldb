@@ -3,6 +3,7 @@
 mod catalog;
 mod key;
 mod row;
+pub mod rows;
 mod table;
 mod value;
 
