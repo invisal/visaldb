@@ -1,6 +1,6 @@
 use std::ops::RangeBounds;
 
-use super::{Cursor, find, into_bytes};
+use super::{Cursor, cursor::NodeRef, find, into_bytes};
 use crate::store::{PageStore, PinnedRoot, Result};
 
 /// A read-only view of a branch at one version. Later commits do not affect it.
@@ -29,8 +29,8 @@ impl<'a, S: PageStore> Snapshot<'a, S> {
     /// Starts reading the records whose keys are in `range`, in key order. Use
     /// `..` for all of them.
     pub async fn scan(&self, range: impl RangeBounds<Vec<u8>>) -> Result<Cursor<'a, S>> {
-        let (start, end) = (range.start_bound().cloned(), range.end_bound().cloned());
-        Cursor::open(self.store, self.root.clone(), start, end).await
+        let node = self.root.page.map(NodeRef::Stored);
+        Cursor::open(self.store, self.root.clone(), node, range).await
     }
 }
 

@@ -1,10 +1,11 @@
-use std::ops::Bound;
+use std::ops::{Bound, RangeBounds};
 
 use super::{
     load, load_value,
-    node::{Internal, Leaf, Node, ValueRef},
+    node::{Internal, Leaf, Node, Value, ValueRef},
+    write::{Link, MemNode, child_index, search},
 };
-use crate::store::{PageStore, PinnedRoot, Result};
+use crate::store::{PageId, PageStore, PinnedRoot, Result};
 
 /// Reads the records in a key range one at a time, in key order.
 ///
@@ -17,9 +18,122 @@ pub struct Cursor<'a, S> {
     end: Bound<Vec<u8>>,
     /// Internal nodes above the current leaf, from the root down, each with the
     /// index of the child to visit next.
-    path: Vec<(Internal, usize)>,
+    path: Vec<(Children<'a>, usize)>,
     /// The current leaf, with the index of the record to return next.
-    leaf: Option<(Leaf, usize)>,
+    leaf: Option<(Records<'a>, usize)>,
+}
+
+/// Where a node is: stored in a page, or changed in memory by a transaction.
+#[derive(Clone, Copy)]
+pub(super) enum NodeRef<'a> {
+    Stored(PageId),
+    Changed(&'a MemNode),
+}
+
+/// An opened node.
+enum Opened<'a> {
+    Internal(Children<'a>),
+    Leaf(Records<'a>),
+}
+
+enum Children<'a> {
+    Stored(Internal),
+    Changed(u8, &'a [(Vec<u8>, Link)]),
+}
+
+enum Records<'a> {
+    Stored(Leaf),
+    Changed(&'a [(Vec<u8>, Value)]),
+}
+
+impl<'a> NodeRef<'a> {
+    /// `level` is as for `load`.
+    async fn open<S: PageStore>(self, store: &S, level: Option<u8>) -> Result<Opened<'a>> {
+        Ok(match self {
+            NodeRef::Stored(id) => match load(store, id, level).await? {
+                Node::Internal(node) => Opened::Internal(Children::Stored(node)),
+                Node::Leaf(leaf) => Opened::Leaf(Records::Stored(leaf)),
+            },
+            NodeRef::Changed(MemNode::Internal { level, children }) => {
+                Opened::Internal(Children::Changed(*level, children))
+            }
+            NodeRef::Changed(MemNode::Leaf(records)) => Opened::Leaf(Records::Changed(records)),
+        })
+    }
+}
+
+impl<'a> Children<'a> {
+    fn level(&self) -> u8 {
+        match self {
+            Children::Stored(node) => node.level(),
+            Children::Changed(level, _) => *level,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Children::Stored(node) => node.len(),
+            Children::Changed(_, children) => children.len(),
+        }
+    }
+
+    /// Returns the lower bound key and the child at `index`.
+    fn get(&self, index: usize) -> (&[u8], NodeRef<'a>) {
+        match self {
+            Children::Stored(node) => {
+                let (key, child) = node.get(index);
+                (key, NodeRef::Stored(child.page))
+            }
+            Children::Changed(_, children) => {
+                let (key, link) = &children[index];
+                let node = match link {
+                    Link::Stored(child) => NodeRef::Stored(child.page),
+                    Link::Changed(node) => NodeRef::Changed(node),
+                };
+                (key, node)
+            }
+        }
+    }
+
+    /// Returns the index of the only child that can contain `key`.
+    fn search(&self, key: &[u8]) -> usize {
+        match self {
+            Children::Stored(node) => node.search(key),
+            Children::Changed(_, children) => child_index(children, key),
+        }
+    }
+}
+
+impl Records<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Records::Stored(leaf) => leaf.len(),
+            Records::Changed(records) => records.len(),
+        }
+    }
+
+    fn get(&self, index: usize) -> (&[u8], ValueRef<'_>) {
+        match self {
+            Records::Stored(leaf) => leaf.get(index),
+            Records::Changed(records) => {
+                let (key, value) = &records[index];
+                let value = match value {
+                    Value::Bytes(bytes) => ValueRef::Inline(bytes),
+                    Value::Overflow(overflow) => ValueRef::Overflow(*overflow),
+                };
+                (key, value)
+            }
+        }
+    }
+
+    /// Returns `Ok` with the index of `key`, or `Err` with the index of the
+    /// first record after it.
+    fn search(&self, key: &[u8]) -> std::result::Result<usize, usize> {
+        match self {
+            Records::Stored(leaf) => leaf.search(key),
+            Records::Changed(records) => search(records, key),
+        }
+    }
 }
 
 /// A record the cursor has reached.
@@ -42,14 +156,15 @@ impl<S: PageStore> Entry<'_, S> {
 }
 
 impl<'a, S: PageStore> Cursor<'a, S> {
-    /// Goes down to the first record in the range.
+    /// Goes down to the first record in the range. `node` is the top of the tree,
+    /// or `None` if it is empty, and `root` keeps its stored pages alive.
     pub(super) async fn open(
         store: &'a S,
         root: PinnedRoot,
-        start: Bound<Vec<u8>>,
-        end: Bound<Vec<u8>>,
+        node: Option<NodeRef<'a>>,
+        range: impl RangeBounds<Vec<u8>>,
     ) -> Result<Self> {
-        let first = root.page;
+        let (start, end) = (range.start_bound().cloned(), range.end_bound().cloned());
         let mut cursor = Self {
             store,
             _root: root,
@@ -57,7 +172,7 @@ impl<'a, S: PageStore> Cursor<'a, S> {
             path: Vec::new(),
             leaf: None,
         };
-        let Some(mut id) = first else {
+        let Some(mut node) = node else {
             return Ok(cursor);
         };
         let (key, skip_equal) = match &start {
@@ -67,14 +182,14 @@ impl<'a, S: PageStore> Cursor<'a, S> {
         };
         let mut level = None;
         loop {
-            match load(store, id, level).await? {
-                Node::Internal(node) => {
-                    let index = node.search(key);
-                    id = node.get(index).1.page;
-                    level = Some(node.level() - 1);
-                    cursor.path.push((node, index + 1));
+            match node.open(store, level).await? {
+                Opened::Internal(children) => {
+                    let index = children.search(key);
+                    node = children.get(index).1;
+                    level = Some(children.level() - 1);
+                    cursor.path.push((children, index + 1));
                 }
-                Node::Leaf(leaf) => {
+                Opened::Leaf(leaf) => {
                     let index = match leaf.search(key) {
                         Ok(index) => index + usize::from(skip_equal),
                         Err(index) => index,
@@ -129,12 +244,12 @@ impl<'a, S: PageStore> Cursor<'a, S> {
                 self.path.clear();
                 return Ok(());
             }
-            let loaded = load(self.store, child.page, Some(node.level() - 1)).await?;
+            let opened = child.open(self.store, Some(node.level() - 1)).await?;
             // Only move on once the page is loaded, so an error skips nothing.
             *index += 1;
-            match loaded {
-                Node::Internal(node) => self.path.push((node, 0)),
-                Node::Leaf(leaf) => self.leaf = Some((leaf, 0)),
+            match opened {
+                Opened::Internal(children) => self.path.push((children, 0)),
+                Opened::Leaf(leaf) => self.leaf = Some((leaf, 0)),
             }
         }
     }
@@ -164,7 +279,10 @@ mod tests {
 
     async fn collect<S: PageStore>(store: &S, range: impl RangeBounds<Vec<u8>>) -> Result<Records> {
         let snapshot = Snapshot::open(store, MAIN_BRANCH).await?;
-        let mut cursor = snapshot.scan(range).await?;
+        read_to_end(snapshot.scan(range).await?).await
+    }
+
+    async fn read_to_end<S: PageStore>(mut cursor: Cursor<'_, S>) -> Result<Records> {
         let mut records = vec![];
         while let Some(entry) = cursor.next().await? {
             records.push((entry.key().to_vec(), entry.value().await?));
@@ -195,7 +313,7 @@ mod tests {
 
     #[test]
     fn random_ranges_match_btreemap() {
-        for (seed, max_key, max_value) in [(1, 8, 8), (2, 12, 200), (3, 500, 524)] {
+        for (seed, max_key, max_value) in [(1, 8, 8), (2, 12, 200), (3, 500, 524), (4, 12, 3_000)] {
             let store = MemoryStore::new();
             let mut random = Random(seed);
             let mut model = BTreeMap::new();
@@ -206,6 +324,22 @@ mod tests {
                 model.insert(key, value);
             }
             run(txn.commit()).unwrap();
+
+            // Make changes that are not committed, to scan a mix of stored and
+            // changed nodes. Deleting neighbors leaves some leaves empty.
+            let committed = model.clone();
+            let mut txn = run(WriteTxn::begin(&store, MAIN_BRANCH)).unwrap();
+            for _ in 0..10 {
+                let (key, value) = (random.bytes(max_key), random.bytes(max_value));
+                run(txn.put(&key, &value)).unwrap();
+                model.insert(key, value);
+            }
+            let start = random.below(model.len() / 2);
+            let neighbors: Vec<_> = model.keys().skip(start).take(300).cloned().collect();
+            for key in neighbors {
+                assert!(run(txn.delete(&key)).unwrap());
+                model.remove(&key);
+            }
 
             for _ in 0..500 {
                 // Half of the bounds are existing keys, to test exact matches.
@@ -223,14 +357,28 @@ mod tests {
                 };
                 let range = (bound(), bound());
                 // `BTreeMap::range` panics on backwards ranges, so filter.
-                let expected: Records = model
-                    .iter()
-                    .filter(|(key, _)| range.contains(*key))
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect();
-                assert_eq!(run(collect(&store, range)).unwrap(), expected);
+                let expected = |model: &BTreeMap<Vec<u8>, Vec<u8>>| -> Records {
+                    let in_range = model.iter().filter(|(key, _)| range.contains(*key));
+                    in_range.map(|(k, v)| (k.clone(), v.clone())).collect()
+                };
+                let cursor = run(txn.scan(range.clone())).unwrap();
+                assert!(run(read_to_end(cursor)).unwrap() == expected(&model));
+                // Snapshots must not see the uncommitted changes.
+                assert!(run(collect(&store, range.clone())).unwrap() == expected(&committed));
             }
         }
+    }
+
+    #[test]
+    fn scan_in_a_transaction_without_changes() {
+        let store = MemoryStore::new();
+        let txn = run(WriteTxn::begin(&store, MAIN_BRANCH)).unwrap();
+        assert_eq!(run(read_to_end(run(txn.scan(..)).unwrap())).unwrap(), []);
+
+        let store = numbers();
+        let txn = run(WriteTxn::begin(&store, MAIN_BRANCH)).unwrap();
+        let records = run(read_to_end(run(txn.scan(..)).unwrap())).unwrap();
+        assert_eq!(records.len(), 10_000);
     }
 
     #[test]
@@ -286,5 +434,7 @@ mod tests {
         fn assert_send(_: impl Send) {}
         let store = MemoryStore::new();
         assert_send(collect(&store, ..));
+        let txn = run(WriteTxn::begin(&store, MAIN_BRANCH)).unwrap();
+        assert_send(txn.scan(..));
     }
 }

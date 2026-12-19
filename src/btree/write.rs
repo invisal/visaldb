@@ -1,4 +1,8 @@
+use std::ops::RangeBounds;
+
 use super::{
+    Cursor,
+    cursor::NodeRef,
     find, into_bytes, load,
     node::{
         CAPACITY, Child, InternalBuilder, LeafBuilder, MAX_KEY_SIZE, Node, OVERFLOW_CAPACITY,
@@ -27,7 +31,7 @@ pub struct WriteTxn<'a, S> {
 /// A node changed by this transaction. It may be larger than a page only
 /// during `insert`, which splits it before returning. It may be nearly or
 /// completely empty until `commit` merges it.
-enum MemNode {
+pub(super) enum MemNode {
     Leaf(Vec<(Vec<u8>, Value)>),
     Internal {
         level: u8,
@@ -35,7 +39,7 @@ enum MemNode {
     },
 }
 
-enum Link {
+pub(super) enum Link {
     Stored(Child),
     Changed(MemNode),
 }
@@ -66,6 +70,17 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
             Some(value) => Ok(Some(into_bytes(self.store, value).await?)),
             None => Ok(None),
         }
+    }
+
+    /// Starts reading the records whose keys are in `range`, in key order,
+    /// including changes made by this transaction. The transaction cannot be
+    /// changed until the cursor is dropped.
+    pub async fn scan(&self, range: impl RangeBounds<Vec<u8>>) -> Result<Cursor<'_, S>> {
+        let node = match &self.changed {
+            Some(root) => Some(NodeRef::Changed(root)),
+            None => self.base.page.map(NodeRef::Stored),
+        };
+        Cursor::open(self.store, self.base.clone(), node, range).await
     }
 
     /// Like `get`, but does not read overflow pages.
@@ -509,12 +524,15 @@ impl PageWriter {
 
 /// Returns `Ok` with the index of `key`, or `Err` with the index where it would
 /// be inserted.
-fn search(records: &[(Vec<u8>, Value)], key: &[u8]) -> std::result::Result<usize, usize> {
+pub(super) fn search(
+    records: &[(Vec<u8>, Value)],
+    key: &[u8],
+) -> std::result::Result<usize, usize> {
     records.binary_search_by(|(k, _)| k.as_slice().cmp(key))
 }
 
 /// Returns the index of the only child that can contain `key`.
-fn child_index(children: &[(Vec<u8>, Link)], key: &[u8]) -> usize {
+pub(super) fn child_index(children: &[(Vec<u8>, Link)], key: &[u8]) -> usize {
     // The first key is empty, so at least one key is always <= `key`.
     children.partition_point(|(k, _)| k.as_slice() <= key) - 1
 }
