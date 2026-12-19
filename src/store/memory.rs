@@ -123,21 +123,8 @@ impl PageStore for MemoryStore {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        pin::pin,
-        task::{Context, Poll, Waker},
-    };
-
     use super::*;
-    use crate::store::PAGE_SIZE;
-
-    /// `MemoryStore` never waits, so its futures finish on the first poll.
-    fn run<F: Future>(future: F) -> F::Output {
-        match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(output) => output,
-            Poll::Pending => panic!("MemoryStore should never wait"),
-        }
-    }
+    use crate::{store::PAGE_SIZE, test_util::run};
 
     fn page(fill: u8) -> Page {
         Page::new(Box::new([fill; PAGE_SIZE]))

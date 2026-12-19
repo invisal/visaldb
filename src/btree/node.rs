@@ -90,6 +90,13 @@ impl Node {
             _ => Node::Internal(Internal(page)),
         })
     }
+
+    pub fn level(&self) -> u8 {
+        match self {
+            Node::Leaf(_) => 0,
+            Node::Internal(node) => node.level(),
+        }
+    }
 }
 
 #[derive(Debug)]
