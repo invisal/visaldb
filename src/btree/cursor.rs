@@ -4,7 +4,7 @@ use super::{
     load, load_value,
     node::{Internal, Leaf, Node, ValueRef},
 };
-use crate::store::{PageId, PageStore, Result};
+use crate::store::{PageStore, PinnedRoot, Result};
 
 /// Reads the records in a key range one at a time, in key order.
 ///
@@ -12,6 +12,8 @@ use crate::store::{PageId, PageStore, Result};
 /// the cursor reaches it.
 pub struct Cursor<'a, S> {
     store: &'a S,
+    /// Keeps GC from freeing the pages, even if the snapshot is gone.
+    _root: PinnedRoot,
     end: Bound<Vec<u8>>,
     /// Internal nodes above the current leaf, from the root down, each with the
     /// index of the child to visit next.
@@ -43,17 +45,19 @@ impl<'a, S: PageStore> Cursor<'a, S> {
     /// Goes down to the first record in the range.
     pub(super) async fn open(
         store: &'a S,
-        root: Option<PageId>,
+        root: PinnedRoot,
         start: Bound<Vec<u8>>,
         end: Bound<Vec<u8>>,
     ) -> Result<Self> {
+        let first = root.page;
         let mut cursor = Self {
             store,
+            _root: root,
             end,
             path: Vec::new(),
             leaf: None,
         };
-        let Some(mut id) = root else {
+        let Some(mut id) = first else {
             return Ok(cursor);
         };
         let (key, skip_equal) = match &start {
@@ -147,46 +151,16 @@ fn is_past(end: &Bound<Vec<u8>>, key: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::BTreeMap,
-        ops::RangeBounds,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
+    use std::{collections::BTreeMap, ops::RangeBounds};
 
     use super::*;
     use crate::{
         btree::{Snapshot, WriteTxn},
-        store::{Commit, MAIN_BRANCH, MemoryStore, Page, Root},
-        test_util::{Random, run},
+        store::{MAIN_BRANCH, MemoryStore},
+        test_util::{CountingStore, Random, run},
     };
 
     type Records = Vec<(Vec<u8>, Vec<u8>)>;
-
-    /// Counts the pages read from a `MemoryStore`.
-    #[derive(Default)]
-    struct CountingStore {
-        inner: MemoryStore,
-        reads: AtomicUsize,
-    }
-
-    impl PageStore for CountingStore {
-        async fn root(&self, branch: &str) -> Result<Root> {
-            self.inner.root(branch).await
-        }
-        async fn create_branch(&self, name: &str, from: &str) -> Result<Root> {
-            self.inner.create_branch(name, from).await
-        }
-        async fn allocate(&self, count: u64) -> Result<PageId> {
-            self.inner.allocate(count).await
-        }
-        async fn read(&self, ids: &[PageId]) -> Result<Vec<Page>> {
-            self.reads.fetch_add(ids.len(), Ordering::Relaxed);
-            self.inner.read(ids).await
-        }
-        async fn commit(&self, branch: &str, commit: Commit) -> Result<Root> {
-            self.inner.commit(branch, commit).await
-        }
-    }
 
     async fn collect<S: PageStore>(store: &S, range: impl RangeBounds<Vec<u8>>) -> Result<Records> {
         let snapshot = Snapshot::open(store, MAIN_BRANCH).await?;
@@ -263,10 +237,10 @@ mod tests {
     fn scan_reads_only_the_pages_it_needs() {
         let store = numbers();
         let count_reads = |range: (Bound<Vec<u8>>, Bound<Vec<u8>>), expected: usize| {
-            store.reads.store(0, Ordering::Relaxed);
+            store.take_reads();
             let records = run(collect(&store, range)).unwrap();
             assert_eq!(records.len(), expected);
-            store.reads.load(Ordering::Relaxed)
+            store.take_reads()
         };
         let range = |from, to| (Bound::Included(key(from)), Bound::Excluded(key(to)));
 
@@ -280,13 +254,13 @@ mod tests {
     #[test]
     fn stopping_early_reads_no_further() {
         let store = numbers();
-        store.reads.store(0, Ordering::Relaxed);
+        store.take_reads();
         let snapshot = run(Snapshot::open(&store, MAIN_BRANCH)).unwrap();
         let mut cursor = run(snapshot.scan(..)).unwrap();
         for i in 0..10 {
             assert_eq!(run(cursor.next()).unwrap().unwrap().key(), key(i));
         }
-        assert_eq!(store.reads.load(Ordering::Relaxed), 3);
+        assert_eq!(store.take_reads(), 3);
     }
 
     #[test]
@@ -301,9 +275,9 @@ mod tests {
         let mut cursor = run(snapshot.scan(..)).unwrap();
         assert_eq!(run(cursor.next()).unwrap().unwrap().key(), b"a");
         let entry = run(cursor.next()).unwrap().unwrap();
-        assert_eq!(store.reads.load(Ordering::Relaxed), 1);
+        assert_eq!(store.take_reads(), 1);
         assert_eq!(run(entry.value()).unwrap(), [2; 10_000]);
-        assert_eq!(store.reads.load(Ordering::Relaxed), 1 + 3);
+        assert_eq!(store.take_reads(), 3);
     }
 
     /// Multi-threaded async runtimes can only run futures that are `Send`.

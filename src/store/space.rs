@@ -1,0 +1,286 @@
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    ops::Deref,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
+
+use super::{Commit, Error, PageId, Result, Root};
+
+/// Tracks which page IDs are in use, for stores in a single process.
+///
+/// This is only in memory. After a restart no page counts as free until GC has
+/// run again, which finds the same free pages as before.
+#[derive(Clone)]
+pub struct Space(Arc<Mutex<State>>);
+
+struct State {
+    first: u64,
+    /// No ID from here on was ever handed out.
+    next: u64,
+    /// Free IDs as runs: the first ID and how many follow it, including itself.
+    free: BTreeMap<u64, u64>,
+    /// IDs that were handed out, but that no commit has used yet.
+    uncommitted: HashSet<PageId>,
+    /// While GC runs, the IDs committed since it began. GC may not have seen
+    /// these pages, so it must not free them.
+    committed_during_gc: Option<HashSet<PageId>>,
+    /// Root pages in use by snapshots and transactions, with the number of uses.
+    pins: HashMap<PageId, usize>,
+}
+
+/// A root whose pages GC does not free while this, or a clone of it, exists.
+#[derive(Clone)]
+pub struct PinnedRoot {
+    root: Root,
+    _pin: Option<Arc<Pin>>,
+}
+
+impl Deref for PinnedRoot {
+    type Target = Root;
+
+    fn deref(&self) -> &Root {
+        &self.root
+    }
+}
+
+struct Pin {
+    space: Space,
+    page: PageId,
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        let mut state = self.space.lock();
+        if let Some(count) = state.pins.get_mut(&self.page) {
+            *count -= 1;
+            if *count == 0 {
+                state.pins.remove(&self.page);
+            }
+        }
+    }
+}
+
+/// A GC in progress. Dropping it cancels the GC, which frees nothing.
+pub struct Gc {
+    /// Root pages of every tree that must be kept.
+    pub roots: Vec<PageId>,
+    space: Space,
+}
+
+impl Drop for Gc {
+    fn drop(&mut self) {
+        self.space.lock().committed_during_gc = None;
+    }
+}
+
+impl Space {
+    /// IDs from `first` to `next` start out as in use.
+    pub fn new(first: u64, next: u64) -> Self {
+        Self(Arc::new(Mutex::new(State {
+            first,
+            next,
+            free: BTreeMap::new(),
+            uncommitted: HashSet::new(),
+            committed_during_gc: None,
+            pins: HashMap::new(),
+        })))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // No method can panic halfway through a change, so the state is valid.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn next(&self) -> u64 {
+        self.lock().next
+    }
+
+    /// See `PageStore::allocate`.
+    pub fn allocate(&self, runs: &[u64]) -> Vec<PageId> {
+        let mut state = self.lock();
+        runs.iter().map(|count| state.allocate(*count)).collect()
+    }
+
+    /// Checks that the commit only writes IDs reserved for it, and that its
+    /// root exists.
+    pub fn validate(&self, commit: &Commit) -> Result<()> {
+        let state = self.lock();
+        let mut new_ids = HashSet::new();
+        for (id, _) in &commit.pages {
+            if !state.uncommitted.contains(id) || !new_ids.insert(*id) {
+                return Err(Error::InvalidCommit("page ID is not reserved"));
+            }
+        }
+        match commit.root {
+            Some(id) if !new_ids.contains(&id) && !state.is_stored(id) => {
+                Err(Error::InvalidCommit("root page does not exist"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Records that a commit uses these IDs. This must be called after the new
+    /// root is visible, so that a GC beginning in between finds the pages.
+    pub fn committed(&self, ids: impl Iterator<Item = PageId>) {
+        let mut state = self.lock();
+        for id in ids {
+            state.uncommitted.remove(&id);
+            if let Some(committed) = &mut state.committed_during_gc {
+                committed.insert(id);
+            }
+        }
+    }
+
+    /// Takes back IDs of a commit that was rejected before it wrote anything.
+    pub fn release(&self, ids: impl Iterator<Item = PageId>) {
+        let mut state = self.lock();
+        for id in ids {
+            if state.uncommitted.remove(&id) {
+                state.free.insert(id.0, 1);
+            }
+        }
+    }
+
+    /// The caller must prevent `root` from changing until this returns.
+    pub fn pin(&self, root: Root) -> PinnedRoot {
+        let pin = root.page.map(|page| {
+            *self.lock().pins.entry(page).or_default() += 1;
+            let space = self.clone();
+            Arc::new(Pin { space, page })
+        });
+        PinnedRoot { root, _pin: pin }
+    }
+
+    /// Begins a GC that keeps pinned roots. The caller must add the roots of
+    /// branches, and prevent those from changing until it has.
+    pub fn begin_gc(&self) -> Result<Gc> {
+        let mut state = self.lock();
+        if state.committed_during_gc.is_some() {
+            return Err(Error::GcRunning);
+        }
+        state.committed_during_gc = Some(HashSet::new());
+        Ok(Gc {
+            roots: state.pins.keys().copied().collect(),
+            space: self.clone(),
+        })
+    }
+
+    /// Frees every page that is not in `live`, and returns how many that were.
+    pub fn finish_gc(&self, _gc: Gc, live: &HashSet<PageId>) -> u64 {
+        let mut state = self.lock();
+        let before: u64 = state.free.values().sum();
+        let mut free = BTreeMap::new();
+        let mut run_start = None;
+        for id in state.first..=state.next {
+            let is_free = id < state.next && !state.must_keep(PageId(id), live);
+            match (is_free, run_start) {
+                (true, None) => run_start = Some(id),
+                (false, Some(start)) => {
+                    free.insert(start, id - start);
+                    run_start = None;
+                }
+                _ => {}
+            }
+        }
+        state.free = free;
+        state.free.values().sum::<u64>() - before
+        // `state` is unlocked before `_gc` is dropped, which locks it again.
+    }
+
+    pub fn free_ids(&self) -> Vec<PageId> {
+        let state = self.lock();
+        let runs = state.free.iter();
+        runs.flat_map(|(start, count)| (*start..start + count).map(PageId))
+            .collect()
+    }
+}
+
+impl State {
+    /// Uses the first free run that is long enough, or else new IDs.
+    fn allocate(&mut self, count: u64) -> PageId {
+        let run = self.free.iter().find(|(_, length)| **length >= count);
+        let first = match run.map(|(start, length)| (*start, *length)) {
+            Some((start, length)) => {
+                self.free.remove(&start);
+                if length > count {
+                    self.free.insert(start + count, length - count);
+                }
+                start
+            }
+            None => {
+                self.next += count;
+                self.next - count
+            }
+        };
+        self.uncommitted.extend((first..first + count).map(PageId));
+        PageId(first)
+    }
+
+    /// Returns whether a commit has stored this page, and it is not free.
+    fn is_stored(&self, id: PageId) -> bool {
+        let run = self.free.range(..=id.0).next_back();
+        let is_free = run.is_some_and(|(start, count)| id.0 < start + count);
+        (self.first..self.next).contains(&id.0) && !is_free && !self.uncommitted.contains(&id)
+    }
+
+    fn must_keep(&self, id: PageId, live: &HashSet<PageId>) -> bool {
+        let committed = self.committed_during_gc.as_ref();
+        live.contains(&id)
+            || self.uncommitted.contains(&id)
+            || committed.is_some_and(|committed| committed.contains(&id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(ids: &[u64]) -> Vec<PageId> {
+        ids.iter().copied().map(PageId).collect()
+    }
+
+    fn gc(space: &Space, live: &[u64]) -> u64 {
+        let gc = space.begin_gc().unwrap();
+        space.finish_gc(gc, &ids(live).into_iter().collect())
+    }
+
+    #[test]
+    fn free_runs_are_reused_when_long_enough() {
+        let space = Space::new(2, 2);
+        assert_eq!(space.allocate(&[3, 1, 6]), ids(&[2, 5, 6]));
+        space.committed((2..12).map(PageId));
+
+        // Leaves 3-4 and 7-11 free.
+        assert_eq!(gc(&space, &[2, 5, 6]), 7);
+        assert_eq!(space.allocate(&[3]), ids(&[7]));
+        assert_eq!(space.allocate(&[1, 2, 1]), ids(&[3, 10, 4]));
+        assert_eq!(space.allocate(&[1]), ids(&[12]));
+    }
+
+    #[test]
+    fn gc_keeps_ids_reserved_for_a_commit() {
+        let space = Space::new(0, 0);
+        space.allocate(&[2]);
+        assert_eq!(gc(&space, &[]), 0);
+        space.committed([PageId(0)].into_iter());
+        assert_eq!(gc(&space, &[]), 1);
+        assert_eq!(space.allocate(&[1, 1]), ids(&[0, 2]));
+    }
+
+    #[test]
+    fn released_ids_are_reused_but_only_once() {
+        let space = Space::new(0, 0);
+        space.allocate(&[2]);
+        space.release([PageId(0), PageId(0)].into_iter());
+        assert_eq!(space.allocate(&[1, 1]), ids(&[0, 2]));
+    }
+
+    #[test]
+    fn only_one_gc_runs_at_a_time() {
+        let space = Space::new(0, 0);
+        let gc = space.begin_gc().unwrap();
+        assert!(matches!(space.begin_gc(), Err(Error::GcRunning)));
+        drop(gc);
+        assert!(space.begin_gc().is_ok());
+    }
+}

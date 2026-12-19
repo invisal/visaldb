@@ -3,12 +3,14 @@
 mod file;
 mod memory;
 mod page;
+mod space;
 
 pub use file::FileStore;
 pub use memory::MemoryStore;
 pub use page::{PAGE_SIZE, Page, PageId};
+pub use space::{Gc, PinnedRoot};
 
-use std::{fmt, future::Future, io};
+use std::{collections::HashSet, fmt, future::Future, io};
 
 /// The branch that exists in every new store.
 pub const MAIN_BRANCH: &str = "main";
@@ -38,17 +40,19 @@ pub struct Commit {
 }
 
 pub trait PageStore: Send + Sync {
-    /// Returns the latest committed root of `branch`.
-    fn root(&self, branch: &str) -> impl Future<Output = Result<Root>> + Send;
+    /// Returns the latest committed root of `branch`. GC keeps its pages until
+    /// the returned value is dropped.
+    fn root(&self, branch: &str) -> impl Future<Output = Result<PinnedRoot>> + Send;
 
     /// Creates branch `name` at the latest root of `from`. Copies no pages.
     fn create_branch(&self, name: &str, from: &str) -> impl Future<Output = Result<Root>> + Send;
 
-    /// Reserves `count` consecutive page IDs and returns the first.
+    /// Reserves page IDs. Each number in `runs` asks for that many consecutive
+    /// IDs, and the result has the first ID of each run.
     ///
-    /// IDs are unique across all branches and never handed out twice. IDs
-    /// reserved by a transaction that fails are simply wasted.
-    fn allocate(&self, count: u64) -> impl Future<Output = Result<PageId>> + Send;
+    /// IDs are unique across all branches. An ID is handed out again only after
+    /// GC has freed its page, or if the commit it was reserved for failed.
+    fn allocate(&self, runs: &[u64]) -> impl Future<Output = Result<Vec<PageId>>> + Send;
 
     /// Returns the pages in the same order as `ids`.
     fn read(&self, ids: &[PageId]) -> impl Future<Output = Result<Vec<Page>>> + Send;
@@ -59,6 +63,16 @@ pub trait PageStore: Send + Sync {
     /// Fails with [`Error::Conflict`], changing nothing, if the latest version
     /// of `branch` is no longer `commit.base`.
     fn commit(&self, branch: &str, commit: Commit) -> impl Future<Output = Result<Root>> + Send;
+
+    /// Begins a GC, and returns the roots of all trees that must be kept. The
+    /// store does not know what is in a page, so the caller has to find every
+    /// page reachable from them. Other operations can continue meanwhile.
+    fn begin_gc(&self) -> impl Future<Output = Result<Gc>> + Send;
+
+    /// Frees all pages that are not in `live`, except those written since the
+    /// GC began. Returns the number of pages freed.
+    fn finish_gc(&self, gc: Gc, live: &HashSet<PageId>)
+    -> impl Future<Output = Result<u64>> + Send;
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -79,6 +93,8 @@ pub enum Error {
     CorruptPage(&'static str),
     /// The key has this many bytes, more than the B-tree allows.
     KeyTooLarge(usize),
+    /// Only one GC can run at a time.
+    GcRunning,
     Io(io::Error),
 }
 
@@ -96,6 +112,7 @@ impl fmt::Display for Error {
             Error::InvalidCommit(reason) => write!(f, "invalid commit: {reason}"),
             Error::CorruptPage(reason) => write!(f, "corrupt page: {reason}"),
             Error::KeyTooLarge(size) => write!(f, "key of {size} bytes is too large"),
+            Error::GcRunning => f.write_str("GC is already running"),
             Error::BranchTableFull => f.write_str("no space for another branch"),
             Error::Io(error) => write!(f, "I/O error: {error}"),
         }

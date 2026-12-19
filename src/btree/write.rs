@@ -6,7 +6,7 @@ use super::{
         overflow_pages,
     },
 };
-use crate::store::{Commit, Error, Page, PageId, PageStore, Result, Root};
+use crate::store::{Commit, Error, Page, PageId, PageStore, PinnedRoot, Result, Root};
 
 /// A node smaller than this is merged with a neighbor if both fit in one page.
 const MERGE_BELOW: usize = CAPACITY / 4;
@@ -16,7 +16,8 @@ const MERGE_BELOW: usize = CAPACITY / 4;
 pub struct WriteTxn<'a, S> {
     store: &'a S,
     branch: String,
-    base: Root,
+    /// Also keeps GC from freeing the pages this transaction builds on.
+    base: PinnedRoot,
     /// Root of the changed tree, or `None` while nothing has changed.
     changed: Option<MemNode>,
     /// Something was deleted, so `commit` has to look for nodes to merge.
@@ -133,7 +134,7 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
     /// since `begin`. The whole transaction must then be run again.
     pub async fn commit(self) -> Result<Root> {
         let Some(mut root) = self.changed else {
-            return Ok(self.base);
+            return Ok(*self.base);
         };
         if self.deleted {
             merge_small_nodes(self.store, &mut root).await?;
@@ -144,9 +145,10 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
             None => None,
             Some(Link::Stored(child)) => Some(child.page),
             Some(Link::Changed(node)) => {
-                let first = self.store.allocate(node.count_changed()).await?;
+                let mut runs = Vec::new();
+                node.page_runs(&mut runs);
                 let mut writer = PageWriter {
-                    next_id: first.0,
+                    ids: self.store.allocate(&runs).await?.into_iter(),
                     pages,
                 };
                 let child = writer.write(&node);
@@ -320,26 +322,28 @@ impl MemNode {
         }
     }
 
-    /// Number of pages that writing this subtree takes.
-    fn count_changed(&self) -> u64 {
+    /// Collects the runs of page IDs that writing this subtree takes, in the
+    /// order `PageWriter` uses them.
+    fn page_runs(&self, runs: &mut Vec<u64>) {
         match self {
             MemNode::Leaf(records) => {
-                let overflow = records.iter().map(|(key, value)| match value {
-                    Value::Bytes(bytes) if needs_overflow(key, bytes) => {
-                        bytes.len().div_ceil(OVERFLOW_CAPACITY) as u64
+                for (key, value) in records {
+                    if let Value::Bytes(bytes) = value
+                        && needs_overflow(key, bytes)
+                    {
+                        runs.push(bytes.len().div_ceil(OVERFLOW_CAPACITY) as u64);
                     }
-                    _ => 0,
-                });
-                1 + overflow.sum::<u64>()
+                }
             }
             MemNode::Internal { children, .. } => {
-                let below = children.iter().map(|(_, link)| match link {
-                    Link::Stored(_) => 0,
-                    Link::Changed(node) => node.count_changed(),
-                });
-                1 + below.sum::<u64>()
+                for (_, link) in children {
+                    if let Link::Changed(node) = link {
+                        node.page_runs(runs);
+                    }
+                }
             }
         }
+        runs.push(1);
     }
 }
 
@@ -436,7 +440,8 @@ fn shrink(mut root: MemNode) -> Option<Link> {
 
 /// Turns changed nodes into pages, children before parents.
 struct PageWriter {
-    next_id: u64,
+    /// The first ID of each run from `MemNode::page_runs`.
+    ids: std::vec::IntoIter<PageId>,
     pages: Vec<(PageId, Page)>,
 }
 
@@ -489,17 +494,15 @@ impl PageWriter {
 
     fn write_overflow(&mut self, value: &[u8]) -> Overflow {
         let overflow = Overflow {
-            first: PageId(self.next_id),
+            first: self.next_id(),
             length: value.len() as u64,
         };
         self.pages.extend(overflow_pages(overflow.first, value));
-        self.next_id += overflow.page_count();
         overflow
     }
 
     fn next_id(&mut self) -> PageId {
-        self.next_id += 1;
-        PageId(self.next_id - 1)
+        self.ids.next().expect("page_runs counted every page")
     }
 }
 
@@ -770,16 +773,16 @@ mod tests {
         }
         run(txn.commit()).unwrap();
 
-        let before = run(store.allocate(0)).unwrap().0;
+        let before = store.page_count();
         let mut txn = begin(&store);
         run(txn.put(&123u64.to_be_bytes(), &[8; 100])).unwrap();
         run(txn.commit()).unwrap();
-        assert_eq!(run(store.allocate(0)).unwrap().0 - before, 3);
+        assert_eq!(store.page_count() - before, 3);
 
         let mut txn = begin(&store);
         run(txn.delete(&123u64.to_be_bytes())).unwrap();
         run(txn.commit()).unwrap();
-        assert_eq!(run(store.allocate(0)).unwrap().0 - before, 6);
+        assert_eq!(store.page_count() - before, 6);
     }
 
     #[test]
@@ -840,7 +843,7 @@ mod tests {
             run(txn.commit()).unwrap();
 
             assert!(get(&store, b"k") == Some(value), "size {size}");
-            assert_eq!(run(store.allocate(0)).unwrap().0, 1 + pages);
+            assert_eq!(store.page_count(), 1 + pages);
         }
     }
 
@@ -851,11 +854,11 @@ mod tests {
         run(txn.put(b"large", &[7; 1_000_000])).unwrap();
         run(txn.commit()).unwrap();
 
-        let before = run(store.allocate(0)).unwrap().0;
+        let before = store.page_count();
         let mut txn = begin(&store);
         run(txn.put(b"small", b"1")).unwrap();
         run(txn.commit()).unwrap();
-        assert_eq!(run(store.allocate(0)).unwrap().0 - before, 1);
+        assert_eq!(store.page_count() - before, 1);
         assert!(get(&store, b"large") == Some(vec![7; 1_000_000]));
     }
 

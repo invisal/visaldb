@@ -202,6 +202,14 @@ impl Leaf {
         (&record[LEAF_HEAD..key_end], value)
     }
 
+    /// Returns where the value at `index` is, if it is in overflow pages.
+    pub fn overflow(&self, index: usize) -> Option<Overflow> {
+        match self.get(index).1 {
+            ValueRef::Inline(_) => None,
+            ValueRef::Overflow(overflow) => Some(overflow),
+        }
+    }
+
     /// Returns `Ok` with the index of `key`, or `Err` with the index where it
     /// would be inserted.
     pub fn search(&self, key: &[u8]) -> std::result::Result<usize, usize> {

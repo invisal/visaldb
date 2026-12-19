@@ -3,17 +3,20 @@ use std::{
     sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
-use super::{Commit, Error, MAIN_BRANCH, Page, PageId, PageStore, Result, Root, Version};
+use super::{
+    Commit, Error, Gc, MAIN_BRANCH, Page, PageId, PageStore, PinnedRoot, Result, Root, Version,
+    space::Space,
+};
 
-/// Keeps everything in memory. Pages are never deleted, as there is no GC yet.
+/// Keeps everything in memory.
 pub struct MemoryStore {
+    space: Space,
     state: RwLock<State>,
 }
 
 struct State {
     branches: HashMap<String, Root>,
     pages: HashMap<PageId, Page>,
-    next_page_id: u64,
 }
 
 impl State {
@@ -32,12 +35,17 @@ impl MemoryStore {
             page: None,
         };
         Self {
+            space: Space::new(0, 0),
             state: RwLock::new(State {
                 branches: HashMap::from([(MAIN_BRANCH.to_owned(), empty)]),
                 pages: HashMap::new(),
-                next_page_id: 0,
             }),
         }
+    }
+
+    #[cfg(test)]
+    pub fn page_count(&self) -> usize {
+        self.state().pages.len()
     }
 
     fn state(&self) -> RwLockReadGuard<'_, State> {
@@ -56,8 +64,9 @@ impl Default for MemoryStore {
 }
 
 impl PageStore for MemoryStore {
-    async fn root(&self, branch: &str) -> Result<Root> {
-        self.state().root(branch)
+    async fn root(&self, branch: &str) -> Result<PinnedRoot> {
+        let state = self.state();
+        Ok(self.space.pin(state.root(branch)?))
     }
 
     async fn create_branch(&self, name: &str, from: &str) -> Result<Root> {
@@ -70,11 +79,8 @@ impl PageStore for MemoryStore {
         Ok(root)
     }
 
-    async fn allocate(&self, count: u64) -> Result<PageId> {
-        let mut state = self.state_mut();
-        let first = PageId(state.next_page_id);
-        state.next_page_id += count;
-        Ok(first)
+    async fn allocate(&self, runs: &[u64]) -> Result<Vec<PageId>> {
+        Ok(self.space.allocate(runs))
     }
 
     async fn read(&self, ids: &[PageId]) -> Result<Vec<Page>> {
@@ -89,27 +95,15 @@ impl PageStore for MemoryStore {
 
         // Check everything first, so a failed commit changes nothing.
         let current = state.root(branch)?;
+        let ids: Vec<_> = commit.pages.iter().map(|(id, _)| *id).collect();
         if current.version != commit.base {
+            self.space.release(ids.into_iter());
             return Err(Error::Conflict {
                 expected: commit.base,
                 actual: current.version,
             });
         }
-        let mut new_ids = HashSet::new();
-        for (id, _) in &commit.pages {
-            if id.0 >= state.next_page_id {
-                return Err(Error::InvalidCommit("page ID was never allocated"));
-            }
-            if state.pages.contains_key(id) || !new_ids.insert(*id) {
-                return Err(Error::InvalidCommit("page ID is already used"));
-            }
-        }
-        if let Some(id) = commit.root
-            && !new_ids.contains(&id)
-            && !state.pages.contains_key(&id)
-        {
-            return Err(Error::InvalidCommit("root page does not exist"));
-        }
+        self.space.validate(&commit)?;
 
         let root = Root {
             version: Version(commit.base.0 + 1),
@@ -117,7 +111,27 @@ impl PageStore for MemoryStore {
         };
         state.pages.extend(commit.pages);
         state.branches.insert(branch.to_owned(), root);
+        self.space.committed(ids.into_iter());
         Ok(root)
+    }
+
+    async fn begin_gc(&self) -> Result<Gc> {
+        let state = self.state();
+        let mut gc = self.space.begin_gc()?;
+        gc.roots
+            .extend(state.branches.values().filter_map(|root| root.page));
+        Ok(gc)
+    }
+
+    async fn finish_gc(&self, gc: Gc, live: &HashSet<PageId>) -> Result<u64> {
+        // Locked until the pages are gone, so that no commit can reuse an ID
+        // before that.
+        let mut state = self.state_mut();
+        let freed = self.space.finish_gc(gc, live);
+        for id in self.space.free_ids() {
+            state.pages.remove(&id);
+        }
+        Ok(freed)
     }
 }
 
@@ -132,7 +146,7 @@ mod tests {
 
     /// Commits a single new page as the root of `branch`.
     fn put(store: &MemoryStore, branch: &str, fill: u8) -> Root {
-        let id = run(store.allocate(1)).unwrap();
+        let id = run(store.allocate(&[1])).unwrap()[0];
         let base = run(store.root(branch)).unwrap().version;
         let commit = Commit {
             base,
@@ -160,7 +174,7 @@ mod tests {
         let v2 = put(&store, MAIN_BRANCH, 2);
 
         assert_eq!(v2.version, Version(2));
-        assert_eq!(run(store.root(MAIN_BRANCH)).unwrap(), v2);
+        assert_eq!(*run(store.root(MAIN_BRANCH)).unwrap(), v2);
         assert_eq!(read_root(&store, v1), page(1));
         assert_eq!(read_root(&store, v2), page(2));
     }
@@ -179,14 +193,6 @@ mod tests {
     }
 
     #[test]
-    fn allocated_ranges_do_not_overlap() {
-        let store = MemoryStore::new();
-        let first = run(store.allocate(10)).unwrap();
-        let second = run(store.allocate(1)).unwrap();
-        assert_eq!(second.0, first.0 + 10);
-    }
-
-    #[test]
     fn branches_share_pages_then_diverge() {
         let store = MemoryStore::new();
         let shared = put(&store, MAIN_BRANCH, 1);
@@ -196,7 +202,7 @@ mod tests {
         );
 
         let dev = put(&store, "dev", 2);
-        assert_eq!(run(store.root(MAIN_BRANCH)).unwrap(), shared);
+        assert_eq!(*run(store.root(MAIN_BRANCH)).unwrap(), shared);
 
         // Both branches commit from the same version without a conflict.
         let main = put(&store, MAIN_BRANCH, 3);
@@ -224,10 +230,10 @@ mod tests {
 
     /// Runs a commit that must fail, and checks that it changed nothing.
     fn assert_rejected(store: &MemoryStore, commit: Commit) -> Error {
-        let root = run(store.root(MAIN_BRANCH)).unwrap();
+        let root = *run(store.root(MAIN_BRANCH)).unwrap();
         let pages = store.state().pages.clone();
         let error = run(store.commit(MAIN_BRANCH, commit)).unwrap_err();
-        assert_eq!(run(store.root(MAIN_BRANCH)).unwrap(), root);
+        assert_eq!(*run(store.root(MAIN_BRANCH)).unwrap(), root);
         assert_eq!(store.state().pages, pages);
         error
     }
@@ -236,7 +242,7 @@ mod tests {
     fn stale_commit_conflicts_and_changes_nothing() {
         let store = MemoryStore::new();
         put(&store, MAIN_BRANCH, 1);
-        let id = run(store.allocate(1)).unwrap();
+        let id = run(store.allocate(&[1])).unwrap()[0];
         let error = assert_rejected(
             &store,
             Commit {
@@ -258,7 +264,7 @@ mod tests {
     fn invalid_commits_change_nothing() {
         let store = MemoryStore::new();
         let used = put(&store, MAIN_BRANCH, 1).page.unwrap();
-        let free = run(store.allocate(1)).unwrap();
+        let free = run(store.allocate(&[1])).unwrap()[0];
         let unallocated = PageId(free.0 + 1);
 
         // Each case includes a valid page first, to catch partial writes.

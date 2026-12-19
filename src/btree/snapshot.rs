@@ -1,12 +1,12 @@
 use std::ops::RangeBounds;
 
 use super::{Cursor, find, into_bytes};
-use crate::store::{PageStore, Result, Root};
+use crate::store::{PageStore, PinnedRoot, Result};
 
 /// A read-only view of a branch at one version. Later commits do not affect it.
 pub struct Snapshot<'a, S> {
     store: &'a S,
-    root: Root,
+    root: PinnedRoot,
 }
 
 impl<'a, S: PageStore> Snapshot<'a, S> {
@@ -30,7 +30,7 @@ impl<'a, S: PageStore> Snapshot<'a, S> {
     /// `..` for all of them.
     pub async fn scan(&self, range: impl RangeBounds<Vec<u8>>) -> Result<Cursor<'a, S>> {
         let (start, end) = (range.start_bound().cloned(), range.end_bound().cloned());
-        Cursor::open(self.store, self.root.page, start, end).await
+        Cursor::open(self.store, self.root.clone(), start, end).await
     }
 }
 
@@ -70,7 +70,7 @@ mod tests {
     /// Commits `pages` to main. Each page must be built with the ID it gets
     /// here, counting up from 0, and the last one becomes the root.
     fn commit(store: &MemoryStore, pages: Vec<Page>) {
-        let first = run(store.allocate(pages.len() as u64)).unwrap().0;
+        let first = run(store.allocate(&[pages.len() as u64])).unwrap()[0].0;
         let pages: Vec<_> = (first..).map(PageId).zip(pages).collect();
         let commit = Commit {
             base: run(store.root(MAIN_BRANCH)).unwrap().version,
