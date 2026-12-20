@@ -113,19 +113,23 @@ pub async fn plan_select(
     plan(reader, from, filter, parameters, outputs).await
 }
 
-/// Plans how to find the rows to delete. The result has their primary keys.
+/// Plans how to find the rows to delete. The result has what `rows::delete_all` needs.
 pub async fn plan_delete(
     reader: &impl Reader,
     delete: &Delete,
     parameters: &[Value],
 ) -> Result<SelectPlan> {
-    let outputs = |scope: &Scope<'_>| Ok(scope.table.map_or(Vec::new(), |t| key_outputs(t.0)));
+    let outputs = |scope: &Scope<'_>| {
+        let table = scope.table.map(|(table, _)| table);
+        let every = |table: &Table| (0..table.columns.len()).collect::<Vec<_>>();
+        Ok(table.map_or(Vec::new(), |table| old_row(table, &every(table))))
+    };
     let filter = delete.filter.as_ref();
     plan(reader, Some(&delete.table), filter, parameters, outputs).await
 }
 
-/// Plans how to find the rows to update. The result has their primary keys, followed
-/// by all columns of the new rows.
+/// Plans how to find the rows to update. The result has the old row, as far as
+/// `rows::update_all` needs it, followed by the new one.
 pub async fn plan_update(
     reader: &impl Reader,
     update: &Update,
@@ -135,11 +139,10 @@ pub async fn plan_update(
         let Some((table, _)) = scope.table else {
             return Ok(Vec::new());
         };
-        let names = update.assignments.iter().map(|(name, _)| name);
-        let assigned = table.positions(&names.collect::<Vec<_>>())?;
-        let mut outputs = key_outputs(table);
+        let assigned = assigned_columns(table, update)?;
+        let mut outputs = old_row(table, &assigned);
+        let new_row = outputs.len();
         outputs.extend((0..table.columns.len()).map(|column| column_output(table, column)));
-        let new_row = table.primary_key.len();
         for (column, (_, value)) in assigned.into_iter().zip(&update.assignments) {
             outputs[new_row + column].expression = scope.assigned(value, &table.columns[column])?;
         }
@@ -149,9 +152,23 @@ pub async fn plan_update(
     plan(reader, Some(&update.table), filter, parameters, outputs).await
 }
 
-fn key_outputs(table: &Table) -> Vec<Output> {
-    let key = table.primary_key.iter();
-    key.map(|column| column_output(table, *column)).collect()
+pub fn assigned_columns(table: &Table, update: &Update) -> Result<Vec<usize>> {
+    let names = update.assignments.iter().map(|(name, _)| name);
+    table.positions(&names.collect::<Vec<_>>())
+}
+
+/// Returns all columns, with NULL for those that are not needed. Returns nothing if
+/// none is needed.
+fn old_row(table: &Table, changed: &[usize]) -> Vec<Output> {
+    let needed = rows::old_columns(table, changed).unwrap_or_default();
+    let outputs = needed.iter().enumerate().map(|(column, is_needed)| {
+        let mut output = column_output(table, column);
+        if !is_needed {
+            output.expression = Expression::Constant(Value::Null);
+        }
+        output
+    });
+    outputs.collect()
 }
 
 fn column_output(table: &Table, column: usize) -> Output {

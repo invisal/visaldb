@@ -26,6 +26,9 @@ pub struct WriteTxn<'a, S> {
     /// The internal nodes from the root to the leaf that `load_path` went to,
     /// each with the index of the child it took.
     path: Vec<(usize, usize)>,
+    /// The leaf at the end of `path`, unless the tree has changed above it since.
+    /// The next key is often in the same leaf, which then needs no search.
+    last_leaf: Option<usize>,
     /// Something was deleted, so `commit` has to look for nodes to merge.
     deleted: bool,
     tracker: Option<Tracker>,
@@ -98,6 +101,7 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
             base,
             changes: Changes::default(),
             path: Vec::new(),
+            last_leaf: None,
             deleted: false,
             tracker: None,
         }
@@ -199,6 +203,11 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
         if let Some(tracker) = &self.tracker {
             tracker.read(key);
         }
+        if let Some(leaf) = self.same_leaf(key) {
+            let leaf = self.changes.nodes[leaf].leaf();
+            let found = leaf.search(key).ok();
+            return Ok(found.map(|index| Located::Changed(self.changes.value(leaf.get(index).1))));
+        }
         let Some(mut id) = self.root else {
             return Ok(None);
         };
@@ -240,12 +249,18 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
 
     /// Removes `key`. Returns false, changing nothing, if it does not exist.
     pub async fn delete(&mut self, key: &[u8]) -> Result<bool> {
-        // Look first, because `load_path` marks the whole path as changed.
-        if !self.contains(key).await? {
+        // Look first, because `load_path` marks the whole path as changed. This is not
+        // needed if it changed already.
+        if self.same_leaf(key).is_none() && !self.contains(key).await? {
             return Ok(false);
         }
         let (leaf, found) = self.prepare(key).await?;
-        let index = found.expect("key exists");
+        if let Some(tracker) = &self.tracker {
+            tracker.read(key);
+        }
+        let Ok(index) = found else {
+            return Ok(false);
+        };
         if let Some(tracker) = &mut self.tracker {
             tracker.wrote(key);
         }
@@ -266,6 +281,7 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
             return Ok(*self.base);
         }
         if self.deleted {
+            self.last_leaf = None;
             let root = self.root.and_then(changed_index);
             self.merge_small_nodes(root.expect("root was changed"))
                 .await?;
@@ -301,9 +317,33 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
         Ok((leaf, self.changes.nodes[leaf].leaf().search(key)))
     }
 
+    /// Returns the leaf that the last change went to, if `key` belongs there too.
+    fn same_leaf(&self, key: &[u8]) -> Option<usize> {
+        let leaf = self.last_leaf?;
+        // The closest separators on both sides are the limits of the leaf.
+        let path = || self.path.iter().rev();
+        let mut lower = path().filter(|(_, index)| *index > 0);
+        if let Some((node, index)) = lower.next()
+            && key < self.changes.internal(*node).get(*index).0
+        {
+            return None;
+        }
+        let mut upper = path().filter(|(node, index)| index + 1 < self.changes.nodes[*node].len());
+        if let Some((node, index)) = upper.next()
+            && key >= self.changes.internal(*node).get(index + 1).0
+        {
+            return None;
+        }
+        Some(leaf)
+    }
+
     /// Copies every stored node from the root to the leaf for `key` into memory.
     /// Remembers the path, and returns the leaf.
     async fn load_path(&mut self, key: &[u8]) -> Result<usize> {
+        if let Some(leaf) = self.same_leaf(key) {
+            return Ok(leaf);
+        }
+        self.last_leaf = None;
         self.path.clear();
         let mut id = match self.root {
             Some(id) => id,
@@ -328,6 +368,7 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
                 }
             };
             if self.changes.nodes[node].level() == 0 {
+                self.last_leaf = Some(node);
                 return Ok(node);
             }
             let internal = self.changes.nodes[node].internal();
@@ -380,6 +421,7 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
     /// Inserts a record that does not fit in the last node of the path, by
     /// splitting that node, and those above it as far as needed.
     fn split(&mut self, mut node: usize, mut index: usize, mut record: Vec<u8>) {
+        self.last_leaf = None;
         loop {
             let (separator, right) = self.changes.split_node(node, index, &record);
             let right = Child {

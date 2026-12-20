@@ -165,6 +165,8 @@ struct Reads {
     /// Ranges with more than one prefix, and keys that are shorter than one.
     others: Group,
     max_reads: usize,
+    /// The prefix of a group that is full, so that its keys can be skipped quickly.
+    full: Option<Prefix>,
     /// Cursors that did not report yet what they read.
     open_scans: usize,
 }
@@ -183,18 +185,26 @@ impl Reads {
             groups: HashMap::new(),
             others: Group::default(),
             max_reads,
+            full: None,
             open_scans: 0,
         }
     }
 
     fn add_key(&mut self, key: &[u8]) {
-        let group = match key.first_chunk() {
+        let prefix = key.first_chunk();
+        if self.full.is_some() && self.full.as_ref() == prefix {
+            return;
+        }
+        let group = match prefix {
             Some(prefix) => self.groups.entry(*prefix).or_default(),
             None => &mut self.others,
         };
         if !group.is_full {
             group.keys.push(key);
             group.limit(self.max_reads);
+        }
+        if group.is_full {
+            self.full = prefix.copied();
         }
     }
 

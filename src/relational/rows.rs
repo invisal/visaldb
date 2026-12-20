@@ -256,6 +256,145 @@ fn key_range(
     Ok((start, end))
 }
 
+/// A stored row, and what it becomes.
+pub struct Change {
+    /// Only needs the columns from `old_columns`, or nothing at all if that is `None`.
+    pub old: Vec<Value>,
+    pub new: Vec<Value>,
+}
+
+/// Returns which columns of the old rows `update_all` needs, if any. `changed` has the
+/// columns in which the rows can differ. `delete_all` needs the same as if all of them
+/// changed.
+pub fn old_columns(table: &Table, changed: &[usize]) -> Option<Vec<bool>> {
+    let indexes: Vec<_> = changed_indexes(table, changed).collect();
+    if indexes.is_empty() && !changes_key(table, changed) {
+        return None;
+    }
+    let mut needed = vec![false; table.columns.len()];
+    let columns = indexes.into_iter().flat_map(|index| &index.columns);
+    for column in columns.chain(&table.primary_key) {
+        needed[*column] = true;
+    }
+    Some(needed)
+}
+
+/// Returns the indexes whose entries can change.
+fn changed_indexes<'t>(table: &'t Table, changed: &[usize]) -> impl Iterator<Item = &'t Index> {
+    // Every entry has the primary key too.
+    let all = changes_key(table, changed);
+    let indexes = table.indexes.iter();
+    indexes.filter(move |index| all || index.columns.iter().any(|c| changed.contains(c)))
+}
+
+fn changes_key(table: &Table, changed: &[usize]) -> bool {
+    table.primary_key.iter().any(|c| changed.contains(c))
+}
+
+/// Updates many rows, which must be stored like this. This is faster than `update`,
+/// as it does not read them again. It also lets rows take over keys and unique values
+/// from each other, as only the result must not have duplicates.
+///
+/// If this fails, the transaction must not be committed.
+pub async fn update_all<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    table: &Table,
+    changed: &[usize],
+    changes: Vec<Change>,
+) -> Result<()> {
+    let changes_key = changes_key(table, changed);
+    let indexes: Vec<_> = changed_indexes(table, changed).collect();
+    let has_unique = indexes.iter().any(|index| index.unique);
+
+    let mut old_keys = Vec::new();
+    let mut new_records = Vec::new();
+    let mut new_rows = Vec::new();
+    let mut entries: Vec<_> = indexes.iter().map(|_| Entries::default()).collect();
+    for (position, Change { old, new }) in changes.into_iter().enumerate() {
+        let (key, value, new) = encode_record(table, new)?;
+        for (index, entries) in indexes.iter().zip(&mut entries) {
+            let (before, after) = (
+                index_key(table, index, &old)?,
+                index_key(table, index, &new)?,
+            );
+            if before != after {
+                entries.old.push(before);
+                entries.new.push((after, position));
+            }
+        }
+        if has_unique {
+            new_rows.push(new);
+        }
+        if changes_key {
+            let old = table.primary_key.iter().map(|column| &old[*column]);
+            old_keys.push(encode_key(table.id, old));
+            new_records.push((key, value));
+        } else {
+            txn.put(&key, &value).await?;
+        }
+    }
+
+    // First remove everything old, so that only new duplicates are found.
+    remove(txn, old_keys).await?;
+    for entries in &mut entries {
+        remove(txn, std::mem::take(&mut entries.old)).await?;
+    }
+    for (key, value) in &new_records {
+        if !txn.insert(key, value).await? {
+            return Err(Error::DuplicateKey(table.name.clone()));
+        }
+    }
+    for (index, mut entries) in indexes.into_iter().zip(entries) {
+        entries.new.sort_unstable();
+        for (key, position) in &entries.new {
+            if index.unique {
+                check_unique_index(txn, index, &new_rows[*position], None).await?;
+            }
+            txn.put(key, &[]).await?;
+        }
+    }
+    Ok(())
+}
+
+/// What changes in one index.
+#[derive(Default)]
+struct Entries {
+    old: Vec<Vec<u8>>,
+    /// Each with the position of its row in the list.
+    new: Vec<(Vec<u8>, usize)>,
+}
+
+/// Deletes many rows, which must be stored like this. Faster than `delete`.
+///
+/// If this fails, the transaction must not be committed.
+pub async fn delete_all<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    table: &Table,
+    rows: &[Vec<Value>],
+) -> Result<()> {
+    let keys = rows.iter().map(|row| {
+        let key = table.primary_key.iter().map(|column| &row[*column]);
+        encode_key(table.id, key)
+    });
+    remove(txn, keys.collect()).await?;
+    for index in &table.indexes {
+        let keys = rows.iter().map(|row| index_key(table, index, row));
+        remove(txn, keys.collect::<Result<_>>()?).await?;
+    }
+    Ok(())
+}
+
+/// Deletes keys in order, as neighbors are often in the same page.
+async fn remove<S: PageStore>(txn: &mut WriteTxn<'_, S>, mut keys: Vec<Vec<u8>>) -> Result<()> {
+    keys.sort_unstable();
+    for key in &keys {
+        if !txn.delete(key).await? {
+            return Err(Error::CorruptKey("a row or index entry is missing"));
+        }
+    }
+    Ok(())
+}
+
 /// Which columns a scan has to decode. The others are NULL in its rows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Columns {
@@ -505,29 +644,37 @@ struct Encoded {
 }
 
 fn encode(table: &Table, row: Vec<Value>) -> Result<Encoded> {
+    let (key, value, row) = encode_record(table, row)?;
+    Ok(Encoded {
+        index_keys: index_keys(table, &row)?,
+        row,
+        key,
+        value,
+    })
+}
+
+/// Checks a row. Returns its key and value, and the row as it is stored.
+fn encode_record(table: &Table, mut row: Vec<Value>) -> Result<(Vec<u8>, Vec<u8>, Vec<Value>)> {
     check_count(table.columns.len(), row.len())?;
-    let mut checked = Vec::with_capacity(row.len());
-    for (index, value) in row.into_iter().enumerate() {
-        let value = check_type(table, index, Cow::Owned(value))?.into_owned();
+    for (index, value) in row.iter_mut().enumerate() {
         let column = &table.columns[index];
-        if column.not_null && value == Value::Null {
-            return Err(Error::NullNotAllowed(column.name.clone()));
+        if value.value_type() != Some(column.column_type) {
+            let old = std::mem::replace(value, Value::Null);
+            *value = check_type(table, index, Cow::Owned(old))?.into_owned();
+            if column.not_null && *value == Value::Null {
+                return Err(Error::NullNotAllowed(column.name.clone()));
+            }
         }
-        checked.push(value);
     }
 
-    let key = encode_key(table.id, table.primary_key.iter().map(|i| &checked[*i]));
+    let key = encode_key(table.id, table.primary_key.iter().map(|i| &row[*i]));
     check_key_size(&key)?;
-    let others = checked.iter().enumerate();
+    let others = row.iter().enumerate();
     let others = others
         .filter(|(index, _)| !table.primary_key.contains(index))
         .map(|(_, value)| value);
-    Ok(Encoded {
-        value: encode_row(others),
-        index_keys: index_keys(table, &checked)?,
-        row: checked,
-        key,
-    })
+    let value = encode_row(others);
+    Ok((key, value, row))
 }
 
 fn index_keys(table: &Table, row: &[Value]) -> Result<Vec<Vec<u8>>> {
