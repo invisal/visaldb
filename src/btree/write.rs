@@ -1,4 +1,9 @@
-use std::{ops::RangeBounds, time::Instant, vec};
+use std::{
+    collections::HashMap,
+    ops::{Bound, RangeBounds},
+    time::Instant,
+    vec,
+};
 
 use super::{
     Cursor, KeyRange, Located, Order, count, find, load, load_value,
@@ -9,7 +14,10 @@ use super::{
     sample,
     track::{Keys, Tracked, Tracker},
 };
-use crate::store::{Commit, Error, Page, PageId, PageStore, PinnedRoot, Result, Root};
+use crate::{
+    numbers::Numbers,
+    store::{Commit, Error, Page, PageId, PageStore, PinnedRoot, Result, Root},
+};
 
 /// A node smaller than this is merged with a neighbor if both fit in one page.
 const MERGE_BELOW: usize = CAPACITY / 4;
@@ -33,6 +41,12 @@ pub struct WriteTxn<'a, S> {
     /// Something was deleted, so `commit` has to look for nodes to merge.
     deleted: bool,
     tracker: Option<Tracker>,
+    /// Keys changed by `put_highest`.
+    highest: Vec<Vec<u8>>,
+    /// Row numbers that others have taken, if there can be others.
+    shared_numbers: Option<&'a Numbers>,
+    /// The highest row number that this transaction knows of, by table.
+    own_numbers: HashMap<u32, i64>,
 }
 
 /// Everything a transaction has changed but not stored yet.
@@ -105,7 +119,14 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
             last_leaf: None,
             deleted: false,
             tracker: None,
+            highest: Vec::new(),
+            shared_numbers: None,
+            own_numbers: HashMap::new(),
         }
+    }
+
+    pub(crate) fn share_numbers(&mut self, numbers: &'a Numbers) {
+        self.shared_numbers = Some(numbers);
     }
 
     /// Like `begin`, but the transaction remembers what it reads and writes, and
@@ -147,6 +168,11 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
             match self.find(key).await? {
                 Some(found) => {
                     let value = load_value(self.store, found.value()).await?;
+                    if self.highest.iter().any(|highest| highest == key)
+                        && txn.get(key).await?.is_some_and(|latest| *latest >= *value)
+                    {
+                        continue;
+                    }
                     txn.put(key, &value).await?;
                 }
                 None => {
@@ -252,6 +278,90 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
         let (leaf, found) = self.prepare(key).await?;
         self.write(leaf, found, key, value);
         Ok(())
+    }
+
+    /// Like `put`, unless the key already has a value that is higher, comparing bytes.
+    /// This does not count as reading the key. If others do the same, the highest value
+    /// of all stays, and none of them gets a conflict.
+    pub(crate) async fn put_highest(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        let (leaf, found) = self.prepare(key).await?;
+        if let Ok(index) = found {
+            let stored = self
+                .changes
+                .value(self.changes.nodes[leaf].leaf().get(index).1);
+            if *load_value(self.store, stored).await? >= *value {
+                return Ok(());
+            }
+        }
+        self.write(leaf, found, key, value);
+        if !self.highest.iter().any(|highest| highest == key) {
+            self.highest.push(key.to_vec());
+        }
+        Ok(())
+    }
+
+    /// Like `get`, but does not count as reading the key.
+    pub(crate) async fn get_untracked(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let range = (Bound::Included(key.to_vec()), Bound::Included(key.to_vec()));
+        let mut cursor = self.open_untracked(range).await?;
+        match cursor.next().await? {
+            Some(entry) => Ok(Some(entry.value().await?.into_owned())),
+            None => Ok(None),
+        }
+    }
+
+    /// Returns the last key in the range. This does not count as reading it.
+    pub(crate) async fn last_key(&self, range: KeyRange) -> Result<Option<Vec<u8>>> {
+        let mut cursor = self.open_untracked(range).await?;
+        Ok(cursor.next().await?.map(|entry| entry.key().to_vec()))
+    }
+
+    /// Starts with the last record.
+    async fn open_untracked(&self, range: KeyRange) -> Result<Cursor<'_, S>> {
+        self.check_time()?;
+        let (root, changes) = (self.base.clone(), Some(&self.changes));
+        let order = Order::Descending;
+        Cursor::open(self.store, root, self.root, changes, None, range, order).await
+    }
+
+    /// Returns whether `take_number` can be called, as `skip_number` was called with the
+    /// highest number that is stored.
+    pub(crate) fn knows_numbers(&self, table: u32) -> bool {
+        self.own_numbers.contains_key(&table)
+    }
+
+    /// Returns a row number that is higher than all others, or `None` if there is none.
+    pub(crate) fn take_number(&mut self, table: u32) -> Option<i64> {
+        let own = self.own_numbers.entry(table).or_default();
+        *own = match self.shared_numbers {
+            Some(numbers) => numbers.take(&self.branch, table, *own)?,
+            None => own.checked_add(1)?,
+        };
+        Some(*own)
+    }
+
+    /// Makes sure that `number` is not given out. Only with `is_highest_stored` this
+    /// transaction then knows enough to take numbers.
+    pub(crate) fn skip_number(&mut self, table: u32, number: i64, is_highest_stored: bool) {
+        if let Some(numbers) = self.shared_numbers {
+            numbers.skip(&self.branch, table, number);
+        }
+        match self.own_numbers.get_mut(&table) {
+            Some(own) => *own = number.max(*own),
+            None if is_highest_stored => {
+                self.own_numbers.insert(table, number.max(0));
+            }
+            None => {}
+        }
+    }
+
+    /// Numbers of this new table start at 1. Its ID can be one that a transaction used
+    /// which was then discarded.
+    pub(crate) fn reset_numbers(&mut self, table: u32) {
+        self.own_numbers.remove(&table);
+        if let Some(numbers) = self.shared_numbers {
+            numbers.reset(&self.branch, table);
+        }
     }
 
     /// Inserts `key`. Returns false, changing nothing, if it already exists.

@@ -3,6 +3,7 @@
 //! ```text
 //! [0][name in lower case]  -> table definition
 //! [1]["next_id"]           -> ID for the next table or index
+//! [2][table ID]            -> highest row number that was used, if that row was deleted
 //! ```
 
 use std::sync::Arc;
@@ -10,8 +11,8 @@ use std::sync::Arc;
 use std::{borrow::Cow, collections::HashSet, ops::Bound};
 
 use super::{
-    Column, ForeignKey, Index, OnDelete, Row, Table, Value, encode_key, encode_row, prefix_range,
-    rows,
+    Column, ForeignKey, Index, Numbering, OnDelete, Row, Table, Type, Value, encode_key,
+    encode_row, prefix_range, rows,
 };
 use crate::{
     Error, Result,
@@ -21,6 +22,9 @@ use crate::{
 
 const CATALOG_ID: u32 = 0;
 const SETTINGS_ID: u32 = 1;
+/// Has the highest row number that was ever used in a table, by table ID. Only needed if
+/// that row was deleted.
+const NUMBERS_ID: u32 = 2;
 /// Lower IDs are reserved for the database itself.
 const FIRST_TABLE_ID: u32 = 100;
 
@@ -83,8 +87,8 @@ pub async fn list_tables(reader: &impl Reader) -> Result<Vec<Table>> {
     Ok(tables)
 }
 
-/// Creates an empty table. `primary_key` has the names of one or more columns,
-/// which then cannot be NULL.
+/// Creates an empty table. `primary_key` has the names of columns, which then cannot be
+/// NULL. If there are none, the table gets a hidden column with row numbers as its key.
 pub async fn create_table<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     name: &str,
@@ -105,6 +109,7 @@ pub async fn create_table<S: PageStore>(
         foreign_keys: Vec::new(),
         referenced_by: Vec::new(),
     };
+    txn.reset_numbers(table.id);
     txn.put(&key, &table.encode()).await?;
     Ok(table)
 }
@@ -156,6 +161,9 @@ pub async fn drop_tables<S: PageStore>(
         for index in &table.indexes {
             delete_all(txn, index.id).await?;
         }
+        if table.numbered_column().is_some() {
+            txn.delete(&numbers_key(table.id)).await?;
+        }
         txn.delete(&table_key(name)).await?;
     }
     Ok(())
@@ -200,6 +208,9 @@ pub async fn add_foreign_key<S: PageStore>(
     let parent = find_table(txn, new.parent).await?;
     let columns = find_columns(&table.columns, new.columns)?;
     let parent_columns = match new.parent_columns {
+        [] if parent.visible_columns().len() < parent.columns.len() => {
+            return invalid("must name the columns, as the other table has no primary key");
+        }
         [] => parent.primary_key.clone(),
         names => find_columns(&parent.columns, names)?,
     };
@@ -425,6 +436,11 @@ async fn delete_all<S: PageStore>(txn: &mut WriteTxn<'_, S>, id: u32) -> Result<
     }
 }
 
+/// The key of the highest row number, which is stored as 8 bytes in the order of numbers.
+pub(super) fn numbers_key(table: u32) -> Vec<u8> {
+    encode_key(NUMBERS_ID, &[Value::Integer(table.into())])
+}
+
 fn table_key(name: &str) -> Vec<u8> {
     encode_key(CATALOG_ID, &[Value::Text(name.to_ascii_lowercase())])
 }
@@ -451,7 +467,7 @@ async fn next_id<S: PageStore>(txn: &mut WriteTxn<'_, S>) -> Result<u32> {
 /// stored, and returns the indexes of the primary key columns.
 fn check_definition(
     name: &str,
-    columns: &mut [Column],
+    columns: &mut Vec<Column>,
     primary_key: &[&str],
 ) -> Result<Vec<usize>> {
     let invalid = |reason: String| Err(Error::InvalidTable(reason));
@@ -465,6 +481,20 @@ fn check_definition(
         }
         if !names.insert(column.name.to_ascii_lowercase()) {
             return invalid(format!("there are two columns called {:?}", column.name));
+        }
+        if column.numbering != Numbering::None {
+            if column.column_type != Type::Integer || column.default != Value::Null {
+                return invalid(format!(
+                    "column {:?} needs type INTEGER and no default to have numbers",
+                    column.name
+                ));
+            }
+            if !(primary_key.first()).is_some_and(|first| column.is_called(first)) {
+                return invalid(format!(
+                    "column {:?} must be the first of the primary key to have numbers",
+                    column.name
+                ));
+            }
         }
         let default = std::mem::replace(&mut column.default, Value::Null);
         match column.column_type.accept(Cow::Owned(default)) {
@@ -482,7 +512,11 @@ fn check_definition(
     }
 
     if primary_key.is_empty() {
-        return invalid("a primary key is required".into());
+        if columns.is_empty() {
+            return invalid("there are no columns".into());
+        }
+        columns.push(Column::hidden_key());
+        return Ok(vec![columns.len() - 1]);
     }
     let indexes = find_columns(columns, primary_key)?;
     for index in &indexes {
@@ -495,9 +529,7 @@ fn check_definition(
 pub(super) fn find_columns(columns: &[Column], names: &[&str]) -> Result<Vec<usize>> {
     let mut indexes = Vec::new();
     for name in names {
-        let found = columns
-            .iter()
-            .position(|column| column.name.eq_ignore_ascii_case(name));
+        let found = columns.iter().position(|column| column.is_called(name));
         let index = found.ok_or_else(|| Error::ColumnNotFound((*name).to_owned()))?;
         if indexes.contains(&index) {
             let reason = format!("column {name:?} is used twice");
@@ -523,6 +555,7 @@ mod tests {
             name: name.to_owned(),
             column_type,
             max_length: None,
+            numbering: Numbering::None,
             not_null: false,
             default: Value::Null,
         }
@@ -604,10 +637,9 @@ mod tests {
             default: Value::Text("x".into()),
             ..column("age", Type::Integer)
         };
-        let cases: [(&str, Vec<Column>, &[&str]); 8] = [
+        let cases: [(&str, Vec<Column>, &[&str]); 7] = [
             ("", vec![id()], &["id"]),
             ("t", vec![], &[]),
-            ("t", vec![id()], &[]),
             ("t", vec![id()], &["other"]),
             ("t", vec![id()], &["id", "ID"]),
             ("t", vec![id(), column("ID", Type::Text)], &["id"]),

@@ -1,6 +1,6 @@
 //! What a SQL statement says, before we know whether it makes sense.
 
-use crate::relational::{OnDelete, Type, Value};
+use crate::relational::{Numbering, OnDelete, Type, Value};
 
 /// Deepest expression. Builds without optimization need about 10 KB of stack for
 /// each level, and threads usually have 2 MB.
@@ -28,6 +28,7 @@ pub struct CreateTable {
     pub name: String,
     pub if_not_exists: bool,
     pub columns: Vec<ColumnDefinition>,
+    /// Empty if there is none.
     pub primary_key: Vec<String>,
     pub unique: Vec<Unique>,
     pub foreign_keys: Vec<ForeignKeyDefinition>,
@@ -50,6 +51,7 @@ pub struct ColumnDefinition {
     pub max_length: Option<u32>,
     pub not_null: bool,
     pub default: Option<Expression>,
+    pub numbering: Numbering,
 }
 
 #[derive(Debug, PartialEq)]
@@ -81,6 +83,8 @@ pub struct Insert {
     /// `None` means all columns, in the order of the table.
     pub columns: Option<Vec<String>>,
     pub rows: Vec<Vec<Expression>>,
+    /// What to return for each new row.
+    pub returning: Vec<SelectItem>,
 }
 
 #[derive(Debug, PartialEq)]

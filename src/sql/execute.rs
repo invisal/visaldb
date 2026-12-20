@@ -10,7 +10,7 @@ use super::{
     group::{Grouping, Groups},
     plan::{
         Part, SelectPlan, SortKey, Source, assigned_columns, insert_positions, plan_delete,
-        plan_select, plan_update,
+        plan_select, plan_update, returning,
     },
     prepared::Known,
     syntax::{CreateIndex, CreateTable, Delete, Direction, Insert, Select, Statement, Update},
@@ -451,22 +451,32 @@ async fn insert<S: PageStore>(
     let positions = insert_positions(&table, insert)?;
     let defaults = table.columns.iter().map(|column| column.default.clone());
     let defaults: Vec<_> = defaults.collect();
+    let outputs = returning(&table, insert, parameters)?;
     let mut inserted = Vec::new();
     for values in &insert.rows {
         let mut row = defaults.clone();
         for (position, value) in positions.iter().zip(values) {
             row[*position] = evaluate(value, parameters)?;
         }
-        if !table.foreign_keys.is_empty() {
-            inserted.push(row.clone());
+        let row = rows::insert(txn, &table, row).await?;
+        if !table.foreign_keys.is_empty() || !outputs.is_empty() {
+            inserted.push(row);
         }
-        rows::insert(txn, &table, row).await?;
     }
     // After all rows, as they can refer to each other.
     foreign::check_parents(txn, known, &table, None, &inserted).await?;
+    if outputs.is_empty() {
+        inserted.clear();
+    }
+    let returned = inserted.iter().map(|row| {
+        let values = outputs.iter().map(|output| output.expression.evaluate(row));
+        values.map(|value| Ok(value?.into_owned())).collect()
+    });
     Ok(QueryResult {
+        columns: outputs.iter().map(|output| output.name.clone()).collect(),
+        types: outputs.iter().map(|output| output.value_type).collect(),
+        rows: returned.collect::<Result<_>>()?,
         changes: insert.rows.len() as u64,
-        ..QueryResult::default()
     })
 }
 
@@ -540,6 +550,7 @@ async fn create_table<S: PageStore>(
             max_length: column.max_length,
             not_null: column.not_null,
             default,
+            numbering: column.numbering,
         })
     });
     let columns = columns.collect::<Result<_>>()?;

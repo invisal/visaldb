@@ -15,7 +15,7 @@ use std::{
 use rusqlite::{Connection, params};
 use visaldb::{
     btree::{Order, Snapshot, WriteTxn, collect_garbage},
-    relational::{Column, Table, Type, Value, create_index, create_table, rows},
+    relational::{Column, Numbering, Table, Type, Value, create_index, create_table, rows},
     store::{Cache, FileStore, MAIN_BRANCH},
 };
 
@@ -177,6 +177,7 @@ impl Ours {
             name: name.to_owned(),
             column_type,
             max_length: None,
+            numbering: Numbering::None,
             not_null: true,
             default: Value::Null,
         });

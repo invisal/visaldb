@@ -22,7 +22,7 @@ use super::syntax::{
 };
 use crate::{
     Error, Result,
-    relational::{OnDelete, Type, Value},
+    relational::{Numbering, OnDelete, Type, Value},
 };
 
 /// Most tokens in one part of a statement, where commas separate parts. Each could
@@ -53,7 +53,28 @@ fn tokenize(sql: &str) -> Result<Vec<TokenWithSpan>> {
     let tokens = Tokenizer::new(&SQLiteDialect {}, sql).tokenize_with_location();
     let tokens = tokens.map_err(|error| Error::Syntax(error.to_string()))?;
     check_length(&tokens)?;
-    Ok(tokens)
+    Ok(rename_auto_increment(tokens))
+}
+
+/// Writes AUTO_INCREMENT of MySQL like SQLite does, which is all that the parser knows in
+/// this dialect.
+fn rename_auto_increment(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    if !start(&tokens).starts_with("CREATE") {
+        return tokens;
+    }
+    let mut can_be_name = true;
+    for token in &mut tokens {
+        match &token.token {
+            Token::Whitespace(_) => continue,
+            token if is_keyword(token, Keyword::AUTO_INCREMENT) && !can_be_name => {}
+            other => {
+                can_be_name = matches!(other, Token::LParen | Token::Comma);
+                continue;
+            }
+        }
+        token.token = Token::make_keyword("AUTOINCREMENT");
+    }
+    tokens
 }
 
 fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<Vec<ast::Statement>> {
@@ -94,8 +115,13 @@ fn item_names(tokens: &[TokenWithSpan]) -> Vec<String> {
 
     let mut names = vec![String::new()];
     let mut depth = 0;
-    let is_select = |token: &&TokenWithSpan| is_keyword(&token.token, Keyword::SELECT);
-    for token in tokens.iter().skip_while(|token| !is_select(token)).skip(1) {
+    let is = |keyword| move |token: &TokenWithSpan| is_keyword(&token.token, keyword);
+    let start = tokens.iter().position(is(Keyword::SELECT));
+    let start = start.or_else(|| tokens.iter().rposition(is(Keyword::RETURNING)));
+    for token in tokens
+        .iter()
+        .skip(start.map_or(tokens.len(), |start| start + 1))
+    {
         let token = &token.token;
         match token {
             Token::LParen => depth += 1,
@@ -355,13 +381,21 @@ impl Converter {
         };
         for column in columns {
             let name = column.name.value;
-            let (column_type, max_length) = column_type(&column.data_type)?;
+            let is_serial = is_serial(&column.data_type);
+            let (column_type, max_length) = match is_serial {
+                true => (Type::Integer, None),
+                false => column_type(&column.data_type)?,
+            };
             let mut definition = ColumnDefinition {
                 name: name.clone(),
                 column_type,
                 max_length,
-                not_null: false,
+                not_null: is_serial,
                 default: None,
+                numbering: match is_serial {
+                    true => Numbering::IfMissing,
+                    false => Numbering::None,
+                },
             };
             for option in column.options {
                 match option.option {
@@ -369,6 +403,25 @@ impl Converter {
                     ast::ColumnOption::NotNull => definition.not_null = true,
                     ast::ColumnOption::Default(value) => {
                         definition.default = Some(self.expression(value)?);
+                    }
+                    ast::ColumnOption::DialectSpecific(tokens) if matches!(&tokens[..], [token] if is_keyword(token, Keyword::AUTOINCREMENT)) =>
+                    {
+                        definition.numbering = Numbering::IfMissing;
+                    }
+                    ast::ColumnOption::Generated {
+                        generated_as,
+                        sequence_options,
+                        generation_expr: None,
+                        generation_expr_mode: None,
+                        generated_keyword: true,
+                    } if sequence_options.as_ref().is_none_or(Vec::is_empty) => {
+                        definition.numbering = match generated_as {
+                            ast::GeneratedAs::Always => Numbering::Always,
+                            ast::GeneratedAs::ByDefault => Numbering::IfMissing,
+                            ast::GeneratedAs::ExpStored => {
+                                return unsupported("this generated column");
+                            }
+                        };
                     }
                     // Anything more than this would be in the text.
                     ref key @ ast::ColumnOption::PrimaryKey(_)
@@ -435,6 +488,7 @@ impl Converter {
         let table = std::mem::replace(&mut insert.table, ast::TableObject::TableName(no_name()));
         let columns = std::mem::take(&mut insert.columns);
         let source = insert.source.take();
+        let returning = insert.returning.take().unwrap_or_default();
         check_rest(&insert, &EMPTY.insert, "INSERT")?;
 
         let ast::TableObject::TableName(table) = table else {
@@ -458,6 +512,10 @@ impl Converter {
             table: single_name(table)?,
             columns: (!columns.is_empty()).then_some(columns),
             rows: rows.collect::<Result<_>>()?,
+            // After the rows, as this also numbers the parameters.
+            returning: (returning.into_iter())
+                .map(|item| self.select_item(item))
+                .collect::<Result<_>>()?,
         })
     }
 
@@ -1028,6 +1086,16 @@ fn single_name(name: ObjectName) -> Result<String> {
 const MAX_LENGTH: u64 = 10_485_760;
 
 /// Returns the type, and the most characters that a text can have.
+/// Returns whether this is the type that PostgreSQL has for columns with numbers.
+fn is_serial(data_type: &ast::DataType) -> bool {
+    let name = match data_type {
+        ast::DataType::Custom(name, arguments) if arguments.is_empty() => name.to_string(),
+        _ => return false,
+    };
+    let names = ["SERIAL", "BIGSERIAL", "SMALLSERIAL"];
+    names.iter().any(|serial| name.eq_ignore_ascii_case(serial))
+}
+
 fn column_type(data_type: &ast::DataType) -> Result<(Type, Option<u32>)> {
     use ast::{CharLengthUnits, CharacterLength, DataType, ExactNumberInfo};
 
@@ -1169,7 +1237,6 @@ mod tests {
             "REPLACE INTO t VALUES (1)",
             "INSERT INTO t SELECT 1",
             "INSERT INTO t DEFAULT VALUES",
-            "INSERT INTO t VALUES (1) RETURNING a",
             "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING",
             "INSERT INTO t VALUES (1) LIMIT 1",
             "INSERT INTO t AS x VALUES (1)",
@@ -1177,7 +1244,8 @@ mod tests {
             "CREATE TABLE t AS SELECT 1",
             "CREATE TABLE t (a INT) STRICT",
             "CREATE TABLE t (a INT) WITHOUT ROWID",
-            "CREATE TABLE t (a INT PRIMARY KEY AUTOINCREMENT)",
+            "CREATE TABLE t (a INT GENERATED ALWAYS AS (b + 1) STORED)",
+            "CREATE TABLE t (a INT GENERATED ALWAYS AS IDENTITY (START WITH 5))",
             "CREATE TABLE t (a INT PRIMARY KEY ON CONFLICT IGNORE)",
             "CREATE TABLE t (a INT CHECK (a > 1))",
             "CREATE TABLE t (a INT REFERENCES u (a) ON UPDATE SET NULL)",

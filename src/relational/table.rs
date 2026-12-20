@@ -12,8 +12,22 @@ pub enum Type {
     Blob,
 }
 
+/// Whether the database gives a column its values: 1, 2, 3 and so on. Some can be left
+/// out, but none is ever used again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Numbering {
+    #[default]
+    None,
+    /// For rows that have no value for the column.
+    IfMissing,
+    /// For all rows. They cannot have another value.
+    Always,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Column {
+    /// Empty for the hidden key of a table without a primary key. This is always the last
+    /// column.
     pub name: String,
     pub column_type: Type,
     /// The most characters that a text can have, if there is a limit.
@@ -21,6 +35,8 @@ pub struct Column {
     pub not_null: bool,
     /// Used when a row has no value for this column.
     pub default: Value,
+    /// Only the first column of the primary key can have numbers.
+    pub numbering: Numbering,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -135,7 +151,7 @@ impl Type {
 /// ```text
 /// Table:    ID | name | list of columns | list of primary key column numbers
 ///           | list of indexes | list of foreign keys | list of referencing tables
-/// Column:   name | type | not null | default | most characters, or NULL
+/// Column:   name | type | not null | default | most characters, or NULL | numbering
 /// Index:    ID | name | list of column numbers | unique | automatic
 /// Foreign:  name | list of column numbers | parent | list of its column numbers
 ///           | on delete
@@ -145,6 +161,20 @@ impl Table {
     pub fn positions<N: AsRef<str>>(&self, names: &[N]) -> Result<Vec<usize>> {
         let names: Vec<_> = names.iter().map(AsRef::as_ref).collect();
         super::catalog::find_columns(&self.columns, &names)
+    }
+
+    /// Returns the columns that users can see.
+    pub fn visible_columns(&self) -> &[Column] {
+        match self.columns.split_last() {
+            Some((last, others)) if last.is_hidden() => others,
+            _ => &self.columns,
+        }
+    }
+
+    /// Returns the column that gets numbers from the database, if there is one.
+    pub fn numbered_column(&self) -> Option<&Column> {
+        let first = &self.columns[*self.primary_key.first()?];
+        (first.numbering != Numbering::None).then_some(first)
     }
 
     /// Returns how to find rows by the values of these columns, in any order: the primary
@@ -284,6 +314,27 @@ impl Table {
 }
 
 impl Column {
+    /// The key of a table without a primary key.
+    pub(super) fn hidden_key() -> Self {
+        Self {
+            name: String::new(),
+            column_type: Type::Integer,
+            max_length: None,
+            not_null: true,
+            default: Value::Null,
+            numbering: Numbering::Always,
+        }
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        self.name.is_empty()
+    }
+
+    /// Returns whether users mean this column by `name`.
+    pub fn is_called(&self, name: &str) -> bool {
+        !self.is_hidden() && self.name.eq_ignore_ascii_case(name)
+    }
+
     /// Returns the type as in CREATE TABLE.
     pub fn type_name(&self) -> String {
         match self.max_length {
@@ -331,6 +382,11 @@ impl Column {
             self.default.clone(),
             self.max_length
                 .map_or(Value::Null, |max| Value::Integer(max.into())),
+            Value::Integer(match self.numbering {
+                Numbering::None => 0,
+                Numbering::IfMissing => 1,
+                Numbering::Always => 2,
+            }),
         ]))
     }
 
@@ -354,12 +410,19 @@ impl Column {
             },
             Some(_) => return Ok(None),
         };
+        let numbering = match row.get(5)? {
+            None | Some(Value::Integer(0)) => Numbering::None,
+            Some(Value::Integer(1)) => Numbering::IfMissing,
+            Some(Value::Integer(2)) => Numbering::Always,
+            Some(_) => return Ok(None),
+        };
         Ok(Type::from_code(code).map(|column_type| Self {
             name,
             column_type,
             max_length,
             not_null,
             default,
+            numbering,
         }))
     }
 }

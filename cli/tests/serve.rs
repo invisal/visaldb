@@ -446,3 +446,38 @@ fn statements_without_a_result_say_so() {
         }
     }
 }
+
+#[test]
+fn many_clients_get_different_numbers() {
+    let server = Server::start("numbers");
+    let mut client = server.connect();
+    let create =
+        "CREATE TABLE t (id SERIAL PRIMARY KEY, client INT); CREATE TABLE logs (client INT)";
+    client.batch_execute(create).unwrap();
+    let mut numbers: Vec<i64> = std::thread::scope(|scope| {
+        let threads = (0..8_i64).map(|id| {
+            let mut client = server.connect();
+            scope.spawn(move || {
+                let insert = client.prepare("INSERT INTO t (client) VALUES ($1) RETURNING id");
+                let insert = insert.unwrap();
+                let numbers = (0..50).map(|_| {
+                    let log = client.execute("INSERT INTO logs VALUES ($1)", &[&id]);
+                    assert_eq!(log.unwrap(), 1);
+                    client
+                        .query_one(&insert, &[&id])
+                        .unwrap()
+                        .get::<_, i64>("id")
+                });
+                numbers.collect::<Vec<_>>()
+            })
+        });
+        let threads: Vec<_> = threads.collect();
+        let numbers = threads
+            .into_iter()
+            .flat_map(|thread| thread.join().unwrap());
+        numbers.collect()
+    });
+    numbers.sort_unstable();
+    assert_eq!(numbers, (1..=400).collect::<Vec<_>>());
+    assert_eq!(query(&mut client, "SELECT COUNT(*) FROM logs"), "400 (1)");
+}

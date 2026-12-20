@@ -28,7 +28,7 @@ use crate::{
     Error, Result,
     btree::{Order, Reader},
     relational::{
-        Index, Table, Type, Value,
+        Index, Numbering, Table, Type, Value,
         rows::{self, Columns},
     },
 };
@@ -344,7 +344,36 @@ pub async fn plan_update(
 
 pub fn assigned_columns(table: &Table, update: &Update) -> Result<Vec<usize>> {
     let names = update.assignments.iter().map(|(name, _)| name);
-    table.positions(&names.collect::<Vec<_>>())
+    let positions = table.positions(&names.collect::<Vec<_>>())?;
+    check_numbers(table, &positions)?;
+    Ok(positions)
+}
+
+/// Checks that a statement sets no column that only the database can set.
+fn check_numbers(table: &Table, positions: &[usize]) -> Result<()> {
+    let mut columns = positions.iter().map(|position| &table.columns[*position]);
+    match columns.find(|column| column.numbering == Numbering::Always) {
+        Some(column) => Err(Error::InvalidQuery(format!(
+            "column {:?} always gets its number from the database",
+            column.name
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Returns what an INSERT returns for each new row.
+pub fn returning(table: &Table, insert: &Insert, parameters: &[Value]) -> Result<Vec<Output>> {
+    let tables = [ScopeTable {
+        table,
+        name: &table.name,
+        start: 0,
+    }];
+    let scope = Scope {
+        tables: &tables,
+        parameters: Parameters::Values(parameters),
+        aggregates: None,
+    };
+    scope.outputs(&insert.returning)
 }
 
 /// Returns all columns, with NULL for those that are not needed. Returns nothing if
@@ -473,6 +502,7 @@ pub async fn describe(
         }
         (Statement::Insert(insert), [table]) => {
             let positions = insert_positions(table, insert)?;
+            let returning = scope.outputs(&insert.returning)?;
             let scope = Scope {
                 tables: &[],
                 ..*scope
@@ -482,7 +512,7 @@ pub async fn describe(
                     scope.assigned(value, &table.columns[*column])?;
                 }
             }
-            Ok(Shape::unsorted(Vec::new()))
+            Ok(Shape::unsorted(returning))
         }
         _ => Ok(Shape::unsorted(Vec::new())),
     };
@@ -504,8 +534,9 @@ pub async fn describe(
 pub fn insert_positions(table: &Table, insert: &Insert) -> Result<Vec<usize>> {
     let positions = match &insert.columns {
         Some(names) => table.positions(names)?,
-        None => (0..table.columns.len()).collect(),
+        None => (0..table.visible_columns().len()).collect(),
     };
+    check_numbers(table, &positions)?;
     match insert.rows.iter().find(|row| row.len() != positions.len()) {
         Some(row) => Err(Error::WrongValueCount {
             expected: positions.len(),

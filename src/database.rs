@@ -8,6 +8,7 @@ use crate::{
     Error, Result,
     branches::{Branches, Registration, Turn},
     btree::{Snapshot, WriteTxn, collect_and_count_live},
+    numbers::Numbers,
     store::{PageStore, Root},
 };
 
@@ -35,6 +36,7 @@ const MIN_GC_PAGES: u64 = 256;
 pub struct Database<S> {
     store: S,
     branches: Branches,
+    numbers: Numbers,
     write_time_limit: Duration,
     /// Collect garbage once more pages than this are in use.
     gc_above: AtomicU64,
@@ -46,6 +48,7 @@ impl<S: PageStore> Database<S> {
         Self {
             store,
             branches: Branches::default(),
+            numbers: Numbers::default(),
             write_time_limit: WRITE_TIME_LIMIT,
             gc_above: AtomicU64::new(MIN_GC_PAGES),
             gc_running: AtomicBool::new(false),
@@ -57,6 +60,12 @@ impl<S: PageStore> Database<S> {
     pub fn with_write_time_limit(mut self, limit: Duration) -> Self {
         self.write_time_limit = limit;
         self
+    }
+
+    /// Does what opening the store again would do to the row numbers.
+    #[cfg(test)]
+    pub(crate) fn forget_numbers(&mut self) {
+        self.numbers = Numbers::default();
     }
 
     pub fn store(&self) -> &S {
@@ -82,7 +91,8 @@ impl<S: PageStore> Database<S> {
         let deadline = Instant::now() + self.write_time_limit;
         // First this, so that no commit is missed in between.
         let registration = self.branches.open(branch, deadline);
-        let txn = WriteTxn::begin_tracked(&self.store, branch, deadline).await?;
+        let mut txn = WriteTxn::begin_tracked(&self.store, branch, deadline).await?;
+        txn.share_numbers(&self.numbers);
         Ok(Writer {
             database: self,
             branch: branch.to_owned(),
@@ -165,13 +175,14 @@ impl<S: PageStore> Database<S> {
     ) -> Result<Writer<'_, S>> {
         let turn = self.branches.join(branch);
         turn.wait().await;
-        let txn = match time_limit {
+        let mut txn = match time_limit {
             Some(limit) => {
                 let deadline = Instant::now() + limit;
                 WriteTxn::begin_tracked(&self.store, branch, deadline).await?
             }
             None => WriteTxn::begin(&self.store, branch).await?,
         };
+        txn.share_numbers(&self.numbers);
         Ok(Writer {
             database: self,
             branch: branch.to_owned(),
@@ -592,7 +603,7 @@ mod tests {
     #[test]
     fn tables_and_unique_indexes_stay_correct() {
         use crate::relational::{
-            Column, Type, Value, create_index, create_table, find_table, rows,
+            Column, Numbering, Type, Value, create_index, create_table, find_table, rows,
         };
 
         let database = database();
@@ -600,6 +611,7 @@ mod tests {
             name: name.to_owned(),
             column_type,
             max_length: None,
+            numbering: Numbering::None,
             not_null: false,
             default: Value::Null,
         };

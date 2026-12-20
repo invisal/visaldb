@@ -532,6 +532,9 @@ async fn run_command(
         "SELECT" | "EXPLAIN" => Response::Query(rows(result, types, format, command)?),
         "BEGIN" => Response::TransactionStart(Tag::new(command)),
         "COMMIT" | "ROLLBACK" => Response::TransactionEnd(Tag::new(command)),
+        "INSERT" if !result.columns.is_empty() => {
+            Response::Query(rows(result, types, format, "INSERT 0")?)
+        }
         // The 0 was once the ID of the new row.
         "INSERT" => Response::Execution(changes.with_oid(0)),
         "UPDATE" | "DELETE" => Response::Execution(changes),
@@ -623,6 +626,7 @@ fn error_code(error: &Error) -> &'static str {
         Error::Calculation(_) => "22003",
         Error::WrongParameterCount { .. } => "08P01",
         Error::KeyTooLarge(_) => "54000",
+        Error::NoNumbersLeft(_) => "2200H",
         Error::Io(_) => "58030",
         Error::PageNotFound(_)
         | Error::CorruptPage(_)

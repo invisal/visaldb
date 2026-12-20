@@ -34,6 +34,8 @@ pub enum Error {
     KeyTooLarge(usize),
     /// Only one GC can run at a time.
     GcRunning,
+    /// The column with this name had the highest possible number.
+    NoNumbersLeft(String),
     /// A row with this primary key is already in the table with this name.
     DuplicateKey(String),
     /// Another row has the same values in the unique index with this name.
@@ -109,6 +111,7 @@ impl fmt::Display for Error {
             Error::CorruptRow(reason) => write!(f, "corrupt row: {reason}"),
             Error::CorruptKey(reason) => write!(f, "corrupt key: {reason}"),
             Error::KeyTooLarge(size) => write!(f, "key of {size} bytes is too large"),
+            Error::NoNumbersLeft(column) => write!(f, "no numbers left for column {column:?}"),
             Error::DeleteMainBranch => f.write_str("the main branch cannot be deleted"),
             Error::DuplicateKey(table) => {
                 write!(f, "table {table:?} already has a row with this primary key")

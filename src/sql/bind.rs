@@ -401,7 +401,7 @@ impl Scope<'_> {
         };
         let found = self.tables.iter().filter(is_meant).filter_map(|table| {
             let mut columns = table.table.columns.iter().enumerate();
-            let found = columns.find(|(_, column)| column.name.eq_ignore_ascii_case(name));
+            let found = columns.find(|(_, column)| column.is_called(name));
             found.map(|(index, column)| (table.start + index, column))
         });
         let mut found = found.fuse();
@@ -421,7 +421,7 @@ impl Scope<'_> {
 }
 
 fn all_columns<'a>(table: &'a ScopeTable<'_>) -> impl Iterator<Item = Output> + 'a {
-    let columns = table.table.columns.iter().enumerate();
+    let columns = table.table.visible_columns().iter().enumerate();
     columns.map(|(index, column)| Output {
         name: column.name.clone(),
         is_alias: false,

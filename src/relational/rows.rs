@@ -14,7 +14,9 @@
 use std::{borrow::Cow, ops::Bound};
 
 use super::{
-    Index, Table, Type, Value, decode_row, encode_key, encode_row,
+    Column, Index, Table, Type, Value,
+    catalog::numbers_key,
+    decode_row, encode_key, encode_row,
     key::{
         decode_value as decode_key_value, encode_value as encode_key_value, skip_value, split_key,
     },
@@ -29,11 +31,23 @@ use crate::{
 
 /// Adds a row. Fails if there already is one with the same primary key, or with
 /// the same values in a unique index.
+///
+/// If a column that gets numbers is NULL, this takes the next one. Returns the row as it
+/// is stored.
 pub async fn insert<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     table: &Table,
-    row: Vec<Value>,
-) -> Result<()> {
+    mut row: Vec<Value>,
+) -> Result<Vec<Value>> {
+    if table.numbered_column().is_some()
+        && let Some(value) = row.get_mut(table.primary_key[0])
+    {
+        match value {
+            Value::Null => *value = Value::Integer(next_number(txn, table).await?),
+            Value::Integer(number) => txn.skip_number(table.id, *number, false),
+            _ => {} // This is an error below.
+        }
+    }
     let new = encode(table, row)?;
     check_unique(txn, table, &new, None).await?;
     if !txn.insert(&new.key, &new.value).await? {
@@ -41,6 +55,66 @@ pub async fn insert<S: PageStore>(
     }
     for key in &new.index_keys {
         txn.put(key, &[]).await?;
+    }
+    Ok(new.row)
+}
+
+/// Returns a number for a new row that no row ever had.
+async fn next_number<S: PageStore>(txn: &mut WriteTxn<'_, S>, table: &Table) -> Result<i64> {
+    if !txn.knows_numbers(table.id) {
+        let mut highest = highest_number(txn, table).await?.unwrap_or(0);
+        let saved = txn.get_untracked(&numbers_key(table.id)).await?;
+        if let Some(saved) = saved {
+            let saved = <[u8; 8]>::try_from(&saved[..]);
+            let saved = saved.map_err(|_| Error::CorruptRow("damaged highest row number"))?;
+            highest = highest.max(i64::from_be_bytes(saved));
+        }
+        txn.skip_number(table.id, highest, true);
+    }
+    let name = || table.columns[table.primary_key[0]].name.clone();
+    (txn.take_number(table.id)).ok_or_else(|| Error::NoNumbersLeft(name()))
+}
+
+/// Returns the highest number in the first column of the primary key.
+async fn highest_number<S: PageStore>(txn: &WriteTxn<'_, S>, table: &Table) -> Result<Option<i64>> {
+    let range = prefix_range(encode_key(table.id, &[]));
+    let Some(key) = txn.last_key(range).await? else {
+        return Ok(None);
+    };
+    match decode_key_value(&mut split_key(&key)?.1)? {
+        Value::Integer(number) => Ok(Some(number)),
+        _ => Err(Error::CorruptKey("a row number is missing")),
+    }
+}
+
+/// Must be called after rows got other numbers or were deleted. `old` and `new` are the
+/// values of the first column of the primary key.
+///
+/// The highest row shows which numbers were used. Only if it goes away, its number has
+/// to be saved.
+async fn numbers_changed<'v, S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    table: &Table,
+    old: impl Iterator<Item = &'v Value>,
+    new: impl Iterator<Item = &'v Value>,
+) -> Result<()> {
+    if table.numbered_column().is_none_or(Column::is_hidden) {
+        return Ok(()); // Nobody can see when a hidden number is used again.
+    }
+    let number = |value: &Value| match value {
+        Value::Integer(number) => Some(*number),
+        _ => None,
+    };
+    if let Some(new) = new.filter_map(number).max() {
+        txn.skip_number(table.id, new, false);
+    }
+    if let Some(old) = old.filter_map(number).max().filter(|old| *old > 0)
+        && highest_number(txn, table)
+            .await?
+            .is_none_or(|highest| highest < old)
+    {
+        let key = numbers_key(table.id);
+        txn.put_highest(&key, &old.to_be_bytes()).await?;
     }
     Ok(())
 }
@@ -83,6 +157,10 @@ pub async fn update<S: PageStore>(
             txn.put(new, &[]).await?;
         }
     }
+    if new.key != old_key {
+        let new = new.row.get(table.primary_key[0]);
+        numbers_changed(txn, table, primary_key.first().into_iter(), new.into_iter()).await?;
+    }
     Ok(true)
 }
 
@@ -100,6 +178,7 @@ pub async fn delete<S: PageStore>(
     for key in &index_keys {
         txn.delete(key).await?;
     }
+    numbers_changed(txn, table, primary_key.first().into_iter(), [].iter()).await?;
     Ok(true)
 }
 
@@ -344,6 +423,7 @@ pub async fn update_all<S: PageStore>(
     let has_unique = indexes.iter().any(|index| index.unique);
 
     let mut old_keys = Vec::new();
+    let (mut old_numbers, mut new_numbers) = (Vec::new(), Vec::new());
     let mut new_records = Vec::new();
     let mut new_rows = Vec::new();
     let mut entries: Vec<_> = indexes.iter().map(|_| Entries::default()).collect();
@@ -358,6 +438,10 @@ pub async fn update_all<S: PageStore>(
                 entries.old.push(before);
                 entries.new.push((after, position));
             }
+        }
+        if changes_key {
+            old_numbers.push(old[table.primary_key[0]].clone());
+            new_numbers.push(new[table.primary_key[0]].clone());
         }
         if has_unique {
             new_rows.push(new);
@@ -390,7 +474,7 @@ pub async fn update_all<S: PageStore>(
             txn.put(key, &[]).await?;
         }
     }
-    Ok(())
+    numbers_changed(txn, table, old_numbers.iter(), new_numbers.iter()).await
 }
 
 /// What changes in one index.
@@ -418,7 +502,8 @@ pub async fn delete_all<S: PageStore>(
         let keys = rows.iter().map(|row| index_key(table, index, row));
         remove(txn, keys.collect::<Result<_>>()?).await?;
     }
-    Ok(())
+    let old = rows.iter().map(|row| &row[table.primary_key[0]]);
+    numbers_changed(txn, table, old, [].iter()).await
 }
 
 /// Deletes keys in order, as neighbors are often in the same page.
@@ -647,7 +732,7 @@ impl Table {
             let found = self
                 .columns
                 .iter()
-                .position(|column| column.name.eq_ignore_ascii_case(name));
+                .position(|column| column.is_called(name));
             let index = found.ok_or_else(|| Error::ColumnNotFound(name.to_owned()))?;
             row[index] = value;
         }
@@ -801,7 +886,7 @@ mod tests {
     use crate::{
         btree::Snapshot,
         relational::{
-            Column, Type, create_index, create_table, drop_index, drop_table, find_table,
+            Column, Numbering, Type, create_index, create_table, drop_index, drop_table, find_table,
         },
         store::{MAIN_BRANCH, MemoryStore},
         test_util::{Random, run},
@@ -826,6 +911,7 @@ mod tests {
             name: name.to_owned(),
             column_type,
             max_length: None,
+            numbering: Numbering::None,
             not_null,
             default,
         };
@@ -986,7 +1072,7 @@ mod tests {
                 vec![]
             };
             let result = match random.below(5) {
-                0..=2 => run(insert(&mut txn, &table, row)).map(|()| true),
+                0..=2 => run(insert(&mut txn, &table, row)).map(|_| true),
                 3 => run(update(&mut txn, &table, &old, row)),
                 _ => run(delete(&mut txn, &table, &old)),
             };
@@ -1213,6 +1299,7 @@ mod tests {
             name: "age".to_owned(),
             column_type: Type::Integer,
             max_length: None,
+            numbering: Numbering::None,
             not_null: true,
             default: integer(18),
         });
@@ -1289,6 +1376,7 @@ mod tests {
             name: "level".to_owned(),
             column_type: Type::Integer,
             max_length: None,
+            numbering: Numbering::None,
             not_null: false,
             default: integer(7),
         });
