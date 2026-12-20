@@ -16,8 +16,9 @@ use sqlparser::{
 };
 
 use super::syntax::{
-    Arithmetic, ColumnDefinition, Comparison, CreateIndex, CreateTable, Delete, Expression, Insert,
-    MAX_DEPTH, Select, SelectItem, Statement, TableReference, Unique, Update,
+    Arithmetic, ColumnDefinition, Comparison, CreateIndex, CreateTable, Delete, Direction,
+    Expression, Insert, MAX_DEPTH, OrderTerm, Select, SelectItem, Statement, TableReference,
+    Unique, Update,
 };
 use crate::{
     Error, Result,
@@ -37,6 +38,7 @@ pub fn parse(sql: &str) -> Result<(Statement, usize)> {
     let mut converter = Converter {
         item_names: item_names(&tokens).into_iter(),
         start: start(&tokens),
+        offset_first: is_offset_first(&tokens),
         ..Converter::default()
     };
     let mut statements = parse_tokens(tokens)?.into_iter();
@@ -69,8 +71,25 @@ fn start(tokens: &[TokenWithSpan]) -> String {
     words.take(2).collect::<Vec<_>>().join(" ")
 }
 
+fn is_offset_first(tokens: &[TokenWithSpan]) -> bool {
+    let last = |keyword| {
+        tokens
+            .iter()
+            .rposition(|token| is_keyword(&token.token, keyword))
+    };
+    last(Keyword::OFFSET) < last(Keyword::LIMIT)
+}
+
 /// Returns the text of everything that is selected, to name the result columns.
 fn item_names(tokens: &[TokenWithSpan]) -> Vec<String> {
+    /// What can come after the items.
+    const END: [Keyword; 4] = [
+        Keyword::FROM,
+        Keyword::WHERE,
+        Keyword::ORDER,
+        Keyword::LIMIT,
+    ];
+
     let mut names = vec![String::new()];
     let mut depth = 0;
     let is_select = |token: &&TokenWithSpan| is_keyword(&token.token, Keyword::SELECT);
@@ -84,11 +103,7 @@ fn item_names(tokens: &[TokenWithSpan]) -> Vec<String> {
                 continue;
             }
             Token::SemiColon | Token::EOF => break,
-            _ if depth == 0
-                && (is_keyword(token, Keyword::FROM) || is_keyword(token, Keyword::WHERE)) =>
-            {
-                break;
-            }
+            Token::Word(word) if depth == 0 && END.contains(&word.keyword) => break,
             _ => {}
         }
         if let Some(name) = names.last_mut() {
@@ -225,6 +240,8 @@ struct Converter {
     item_names: std::vec::IntoIter<String>,
     /// The first words of the statement.
     start: String,
+    /// OFFSET is before LIMIT in the text, which the syntax tree does not tell.
+    offset_first: bool,
     /// Number of parameters found so far.
     parameters: usize,
     /// Set by the first parameter: whether they have numbers.
@@ -434,13 +451,78 @@ impl Converter {
         })
     }
 
-    fn query(&mut self, query: ast::Query) -> Result<Select> {
+    fn query(&mut self, mut query: ast::Query) -> Result<Select> {
+        let (order, limit) = (query.order_by.take(), query.limit_clause.take());
         let select = match query_body(query)? {
             ast::SetExpr::Select(select) => *select,
             ast::SetExpr::SetOperation { op, .. } => return unsupported(op),
             _ => return unsupported("this kind of query"),
         };
-        self.select(select)
+        let mut select = self.select(select)?;
+        if let Some(order) = order {
+            select.order = self.order(order)?;
+        }
+        if let Some(limit) = limit {
+            (select.limit, select.offset) = self.limit(limit)?;
+        }
+        Ok(select)
+    }
+
+    fn order(&mut self, order: ast::OrderBy) -> Result<Vec<OrderTerm>> {
+        let ast::OrderBy {
+            kind: ast::OrderByKind::Expressions(terms),
+            interpolate: None,
+        } = order
+        else {
+            return unsupported("this kind of ORDER BY");
+        };
+        let terms = terms.into_iter().map(|term| {
+            let descending = match term.options.sort {
+                None | Some(ast::OrderBySort::Asc) => false,
+                Some(ast::OrderBySort::Desc) => true,
+                Some(ast::OrderBySort::Using(_)) => return unsupported("ORDER BY USING"),
+            };
+            if term.with_fill.is_some() {
+                return unsupported("ORDER BY WITH FILL");
+            }
+            let direction = Direction {
+                descending,
+                // NULL is the smallest value, unless the query says otherwise.
+                nulls_first: term.options.nulls_first.unwrap_or(!descending),
+            };
+            Ok(OrderTerm {
+                expression: self.expression(term.expr)?,
+                direction,
+            })
+        });
+        terms.collect()
+    }
+
+    /// Returns the limit and the offset.
+    fn limit(
+        &mut self,
+        clause: ast::LimitClause,
+    ) -> Result<(Option<Expression>, Option<Expression>)> {
+        let (limit, offset, offset_first) = match clause {
+            ast::LimitClause::LimitOffset {
+                limit,
+                offset,
+                limit_by,
+            } if limit_by.is_empty() => {
+                (limit, offset.map(|offset| offset.value), self.offset_first)
+            }
+            ast::LimitClause::OffsetCommaLimit { offset, limit } => {
+                (Some(limit), Some(offset), true)
+            }
+            _ => return unsupported("LIMIT BY"),
+        };
+        // In the order of the text, as this also numbers the parameters.
+        let mut convert = |part: Option<Expr>| part.map(|e| self.expression(e)).transpose();
+        if offset_first {
+            let offset = convert(offset)?;
+            return Ok((convert(limit)?, offset));
+        }
+        Ok((convert(limit)?, convert(offset)?))
     }
 
     fn select(&mut self, mut select: ast::Select) -> Result<Select> {
@@ -464,6 +546,9 @@ impl Converter {
             items: items.collect::<Result<_>>()?,
             from: single_table(from)?,
             filter: filter.map(|filter| self.expression(filter)).transpose()?,
+            order: Vec::new(),
+            limit: None,
+            offset: None,
         })
     }
 
@@ -657,16 +742,10 @@ fn combine(left: Expression, op: ast::BinaryOperator, right: Expression) -> Resu
     })
 }
 
-/// Returns the main part of a query that has nothing else, such as ORDER BY.
+/// Returns the main part of a query that has nothing else, such as WITH.
 fn query_body(mut query: ast::Query) -> Result<ast::SetExpr> {
-    for (is_used, name) in [
-        (query.with.is_some(), "WITH"),
-        (query.order_by.is_some(), "ORDER BY"),
-        (query.limit_clause.is_some(), "LIMIT"),
-    ] {
-        if is_used {
-            return unsupported(name);
-        }
+    if query.with.is_some() {
+        return unsupported("WITH");
     }
     let body = std::mem::replace(&mut *query.body, no_body());
     check_rest(&query, &EMPTY.query, "query")?;
@@ -811,8 +890,13 @@ mod tests {
     fn unknown_parts_are_never_ignored() {
         for sql in [
             "SELECT DISTINCT a FROM t",
-            "SELECT a FROM t ORDER BY a",
-            "SELECT a FROM t LIMIT 1",
+            "SELECT a FROM t ORDER BY a COLLATE nocase",
+            "SELECT a FROM t ORDER BY a USING <",
+            "SELECT a FROM t LIMIT 1 BY a",
+            "SELECT a FROM t LIMIT ALL BY a",
+            "SELECT a FROM t FETCH FIRST 1 ROW ONLY",
+            "VALUES (1) ORDER BY 1",
+            "INSERT INTO t VALUES (1) ORDER BY 1",
             "SELECT a FROM t GROUP BY a",
             "SELECT a FROM t HAVING a > 1",
             "SELECT a FROM t, u",
@@ -891,8 +975,8 @@ mod tests {
             assert!(is_rejected, "{sql}: {error}");
         }
         assert_eq!(
-            error("SELECT a FROM t ORDER BY a"),
-            "not supported: ORDER BY"
+            error("SELECT a FROM t GROUP BY a"),
+            "not supported: GROUP BY"
         );
     }
 
@@ -964,6 +1048,20 @@ mod tests {
         assert_eq!(parsed(sql), parsed(numbered));
         assert_eq!(parsed(sql).1, 4);
         assert_eq!(parse("INSERT INTO t VALUES (?2)").unwrap().1, 2);
+
+        let limits = |sql| match parse(sql).unwrap() {
+            (Statement::Select(select), 2) => (select.limit.unwrap(), select.offset.unwrap()),
+            other => panic!("{other:?}"),
+        };
+        let parameters = |a, b| (Expression::Parameter(a), Expression::Parameter(b));
+        for (sql, expected) in [
+            ("SELECT 1 LIMIT ? OFFSET ?", parameters(0, 1)),
+            ("SELECT 1 FROM t OFFSET ? LIMIT ?", parameters(1, 0)),
+            // This is what it means in SQLite and MySQL.
+            ("SELECT 1 LIMIT ?, ?", parameters(1, 0)),
+        ] {
+            assert_eq!(limits(sql), expected, "{sql}");
+        }
     }
 
     #[test]

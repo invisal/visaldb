@@ -494,3 +494,96 @@ fn updates_at_the_same_time_are_not_lost() {
     });
     assert_eq!(rows(&db, "SELECT n FROM counters"), "200, 200");
 }
+
+#[test]
+fn order_by_sorts_the_rows() {
+    let db = users();
+    for (order, expected) in [
+        ("name DESC", "4, 3, 2, 1"),
+        // NULL is smaller than everything else, unless the query says otherwise.
+        ("age, id", "3, 4, 2, 1"),
+        ("age DESC, id DESC", "1, 2, 4, 3"),
+        ("age NULLS LAST, id", "2, 1, 3, 4"),
+        ("age DESC NULLS FIRST, id", "3, 4, 1, 2"),
+        ("score - id", "2, 4, 1, 3"),
+        ("-id", "4, 3, 2, 1"),
+        ("id % 2, u.id DESC", "4, 2, 3, 1"),
+        ("id, id DESC", "1, 2, 3, 4"),
+        ("NULL, id", "1, 2, 3, 4"),
+    ] {
+        let sql = format!("SELECT id FROM users u ORDER BY {order}");
+        assert_eq!(rows(&db, &sql), expected, "{order}");
+    }
+    // Finds several rows by their key, which is not the order that is asked for.
+    let sql = "SELECT id FROM users WHERE id IN (1, 4, 2) ORDER BY name DESC";
+    assert_eq!(rows(&db, sql), "4, 2, 1");
+    // Names and numbers of columns in the result.
+    let sql = "SELECT name, -id AS age FROM users ORDER BY age LIMIT 2";
+    assert_eq!(rows(&db, sql), "dan|-4, cat|-3");
+    assert_eq!(
+        rows(&db, "SELECT name, id % 2 FROM users ORDER BY 2, 1 DESC"),
+        "dan|0, bob|0, cat|1, ann|1"
+    );
+    assert_eq!(
+        rows(&db, "SELECT * FROM users WHERE id < 3 ORDER BY 2 DESC"),
+        "2|bob|25|NULL, 1|ann|30|2.5"
+    );
+    let result = run(&db, "SELECT 1 + 1 ORDER BY 1 LIMIT 1").unwrap();
+    assert_eq!(
+        (result.columns, result.rows),
+        (vec!["1 + 1".into()], vec![vec![Value::Integer(2)]])
+    );
+    for (sql, expected) in [
+        (
+            "SELECT id FROM users ORDER BY 2",
+            "ORDER BY 2 is not a column of the result",
+        ),
+        (
+            "SELECT id FROM users ORDER BY 0",
+            "ORDER BY 0 is not a column of the result",
+        ),
+        (
+            "SELECT id FROM users ORDER BY missing",
+            "column \"missing\" not found",
+        ),
+    ] {
+        assert!(error(&db, sql).contains(expected), "{sql}");
+    }
+}
+
+#[test]
+fn limit_returns_some_of_the_rows() {
+    let db = users();
+    for (limit, expected) in [
+        ("LIMIT 2", "1, 2"),
+        ("LIMIT 2 OFFSET 1", "2, 3"),
+        ("OFFSET 3", "4"),
+        ("LIMIT 1 + 1", "1, 2"),
+        ("LIMIT 1, 2", "2, 3"),
+        ("LIMIT 0", ""),
+        ("LIMIT 9 OFFSET 9", ""),
+        ("LIMIT 9223372036854775807 OFFSET 2", "3, 4"),
+        ("ORDER BY id DESC LIMIT 2", "4, 3"),
+        ("ORDER BY id DESC LIMIT 2 OFFSET 3", "1"),
+        ("ORDER BY id DESC LIMIT 0", ""),
+    ] {
+        let sql = format!("SELECT id FROM users {limit}");
+        assert_eq!(rows(&db, &sql), expected, "{limit}");
+    }
+    for limit in [
+        "LIMIT -1",
+        "LIMIT 1.5",
+        "LIMIT 'a'",
+        "LIMIT NULL",
+        "LIMIT 1 OFFSET -1",
+    ] {
+        let error = error(&db, &format!("SELECT id FROM users {limit}"));
+        assert!(
+            error.contains("must be an integer that is not negative"),
+            "{limit}: {error}"
+        );
+    }
+    error(&db, "SELECT id FROM users LIMIT id");
+    // Nothing after the last row that is needed is read.
+    assert_eq!(rows(&db, "SELECT 1 / (id - 3) FROM users LIMIT 1"), "0");
+}

@@ -12,7 +12,7 @@ use std::{cmp::Ordering, collections::HashMap, ops::Bound};
 use super::{
     bind::{Output, Scope},
     expression::Expression,
-    syntax::{self, Comparison, Delete, Select, TableReference, Update},
+    syntax::{self, Comparison, Delete, Direction, Select, TableReference, Update},
 };
 use crate::{
     Result,
@@ -42,17 +42,73 @@ const MAX_PARTS: usize = 50;
 /// have as many.
 const COUNTED_RANGES: usize = 8;
 
+/// Cost of sorting one row, where 1 is the cost of reading it.
+const SORT_ROW_COST: u64 = 2;
+
+/// How many rows to expect for each that matches a condition about which the planner
+/// knows nothing.
+const UNKNOWN_SELECTIVITY: u64 = 10;
+
 /// How to run a SELECT.
 ///
 /// ```text
-/// outputs             calculates the columns of the result
-///   filter            keeps the rows where this is true
-///     source          reads rows of the table, or one empty row without a table
+/// limit               skips the first rows, and stops after enough of them
+///   sort              if the rows do not come in the right order already
+///     outputs         calculates the columns of the result
+///       filter        keeps the rows where this is true
+///         source      reads rows of the table, or one empty row without a table
 /// ```
 pub struct SelectPlan {
     pub source: Option<Source>,
     pub filter: Option<Expression>,
+    /// The columns of the result, followed by others that are only for sorting.
     pub outputs: Vec<Output>,
+    /// Number of columns in the result.
+    pub width: usize,
+    /// Empty if there is no need to sort.
+    pub sort: Vec<SortKey>,
+    pub limit: Limit,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SortKey {
+    /// Position in the outputs.
+    pub output: usize,
+    pub direction: Direction,
+}
+
+/// Which rows of the result to return.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Limit {
+    pub offset: usize,
+    /// `None` returns all of them.
+    pub count: Option<usize>,
+}
+
+impl Limit {
+    /// Returns how many rows are needed, with those that are skipped.
+    pub fn needed(self) -> Option<usize> {
+        self.count.map(|count| count.saturating_add(self.offset))
+    }
+}
+
+/// Outputs and everything that comes after them.
+struct Shape {
+    outputs: Vec<Output>,
+    width: usize,
+    sort: Vec<SortKey>,
+    limit: Limit,
+}
+
+impl Shape {
+    fn unsorted(outputs: Vec<Output>) -> Self {
+        Self {
+            width: outputs.len(),
+            outputs,
+            sort: Vec::new(),
+            limit: Limit::default(),
+        }
+    }
 }
 
 /// The rows of all parts together.
@@ -108,9 +164,44 @@ pub async fn plan_select(
     select: &Select,
     parameters: &[Value],
 ) -> Result<SelectPlan> {
-    let outputs = |scope: &Scope<'_>| scope.outputs(&select.items);
+    let shape = |scope: &Scope<'_>| {
+        let mut outputs = scope.outputs(&select.items)?;
+        let width = outputs.len();
+        let mut sort = Vec::new();
+        for term in &select.order {
+            let expression = scope.order_term(&term.expression, &outputs[..width])?;
+            let same = outputs
+                .iter()
+                .position(|each| each.expression == expression);
+            let output = same.unwrap_or(outputs.len());
+            if output == outputs.len() {
+                outputs.push(Output {
+                    name: String::new(),
+                    is_alias: false,
+                    expression,
+                });
+            }
+            sort.push(SortKey {
+                output,
+                direction: term.direction,
+            });
+        }
+        let count = |part: &Option<_>, what| {
+            let part = part.as_ref();
+            part.map(|part| scope.row_count(part, what)).transpose()
+        };
+        Ok(Shape {
+            outputs,
+            width,
+            sort,
+            limit: Limit {
+                count: count(&select.limit, "LIMIT")?,
+                offset: count(&select.offset, "OFFSET")?.unwrap_or(0),
+            },
+        })
+    };
     let (from, filter) = (select.from.as_ref(), select.filter.as_ref());
-    plan(reader, from, filter, parameters, outputs).await
+    plan(reader, from, filter, parameters, shape).await
 }
 
 /// Plans how to find the rows to delete. The result has what `rows::delete_all` needs.
@@ -122,7 +213,8 @@ pub async fn plan_delete(
     let outputs = |scope: &Scope<'_>| {
         let table = scope.table.map(|(table, _)| table);
         let every = |table: &Table| (0..table.columns.len()).collect::<Vec<_>>();
-        Ok(table.map_or(Vec::new(), |table| old_row(table, &every(table))))
+        let outputs = table.map_or(Vec::new(), |table| old_row(table, &every(table)));
+        Ok(Shape::unsorted(outputs))
     };
     let filter = delete.filter.as_ref();
     plan(reader, Some(&delete.table), filter, parameters, outputs).await
@@ -137,7 +229,7 @@ pub async fn plan_update(
 ) -> Result<SelectPlan> {
     let outputs = |scope: &Scope<'_>| {
         let Some((table, _)) = scope.table else {
-            return Ok(Vec::new());
+            return Ok(Shape::unsorted(Vec::new()));
         };
         let assigned = assigned_columns(table, update)?;
         let mut outputs = old_row(table, &assigned);
@@ -146,7 +238,7 @@ pub async fn plan_update(
         for (column, (_, value)) in assigned.into_iter().zip(&update.assignments) {
             outputs[new_row + column].expression = scope.assigned(value, &table.columns[column])?;
         }
-        Ok(outputs)
+        Ok(Shape::unsorted(outputs))
     };
     let filter = update.filter.as_ref();
     plan(reader, Some(&update.table), filter, parameters, outputs).await
@@ -174,6 +266,7 @@ fn old_row(table: &Table, changed: &[usize]) -> Vec<Output> {
 fn column_output(table: &Table, column: usize) -> Output {
     Output {
         name: table.columns[column].name.clone(),
+        is_alias: false,
         expression: Expression::Column(column),
     }
 }
@@ -183,7 +276,7 @@ async fn plan(
     from: Option<&TableReference>,
     filter: Option<&syntax::Expression>,
     parameters: &[Value],
-    outputs: impl FnOnce(&Scope<'_>) -> Result<Vec<Output>>,
+    shape: impl FnOnce(&Scope<'_>) -> Result<Shape>,
 ) -> Result<SelectPlan> {
     let table = match from {
         Some(from) => Some(find_table(reader, &from.name).await?),
@@ -194,12 +287,22 @@ async fn plan(
         table: table.as_ref().map(|table| (table, name)),
         parameters,
     };
-    let outputs = outputs(&scope)?;
+    let Shape {
+        outputs,
+        width,
+        mut sort,
+        limit,
+    } = shape(&scope)?;
     let filter = filter.map(|filter| scope.condition(filter)).transpose()?;
     let source = match table {
         Some(table) => {
             let needed = Needed::new(&table, filter.as_ref(), &outputs);
-            let parts = choose(reader, &table, filter.as_ref(), &needed).await?;
+            let goal = Goal::new(&sort, &outputs, limit);
+            let (parts, is_sorted) =
+                choose(reader, &table, filter.as_ref(), &needed, &goal).await?;
+            if is_sorted {
+                sort.clear();
+            }
             Some(Source { table, parts })
         }
         None => None,
@@ -208,7 +311,65 @@ async fn plan(
         source,
         filter,
         outputs,
+        width,
+        sort,
+        limit,
     })
+}
+
+/// What the result should be like.
+struct Goal {
+    /// The columns to sort by, or `None` if it is not only columns.
+    order: Option<Vec<(usize, Direction)>>,
+    /// Stop after so many rows.
+    rows: Option<u64>,
+}
+
+impl Goal {
+    fn new(sort: &[SortKey], outputs: &[Output], limit: Limit) -> Self {
+        let columns = sort.iter().map(|key| match outputs[key.output].expression {
+            Expression::Column(column) => Some((column, key.direction)),
+            _ => None,
+        });
+        Self {
+            order: columns.collect(),
+            rows: limit.needed().map(|rows| rows as u64),
+        }
+    }
+
+    fn has_order(&self) -> bool {
+        self.order.as_ref().is_none_or(|order| !order.is_empty())
+    }
+
+    /// Returns whether reading the rows this way gives them in the right order.
+    fn is_met(&self, way: &Access, limits: &Limits<'_>) -> bool {
+        if way.ranges.len() <= 1 && way.is_unique(limits.table) {
+            return true; // One row is always in order.
+        }
+        let Some(order) = &self.order else {
+            return false;
+        };
+        let key = &limits.table.primary_key;
+        let sorted_by = way.index(limits.table).map(|index| &index.columns);
+        // The entries of an index end with the primary key.
+        let mut sorted_by = sorted_by.into_iter().flatten().chain(key);
+        // A column that always has the same value changes nothing.
+        let is_fixed = |column: &usize| {
+            let values = &limits.columns[*column].values;
+            values.as_ref().is_some_and(|values| values.len() <= 1)
+        };
+        let mut seen = Vec::new();
+        order.iter().all(|(column, direction)| {
+            // After the whole primary key, there are no equal rows left to sort.
+            let is_known = |column: &usize| is_fixed(column) || seen.contains(column);
+            if is_known(column) || key.iter().all(is_known) {
+                return true;
+            }
+            seen.push(*column);
+            let mut others = sorted_by.by_ref().filter(|column| !is_fixed(column));
+            *direction == Direction::ASCENDING && others.next() == Some(column)
+        })
+    }
 }
 
 /// The columns that are needed, with one element for each column of the table.
@@ -231,53 +392,88 @@ impl Needed {
     }
 }
 
+/// Returns the cheapest way to read the rows, and whether they come in the right order.
 async fn choose(
     reader: &impl Reader,
     table: &Table,
     filter: Option<&Expression>,
     needed: &Needed,
-) -> Result<Vec<Part>> {
+    goal: &Goal,
+) -> Result<(Vec<Part>, bool)> {
     let mut limits = Limits::none(table);
     if let Some(filter) = filter {
         limits.add(filter);
     }
-    let (mut lowest, access) = cheapest(reader, &limits, needed).await?;
-    let mut best = vec![Part {
-        access,
-        condition: None,
-    }];
+    let mut best_split: Option<(u64, Vec<Part>)> = None;
+    let mut at_most = u64::MAX;
     for sides in filter.map(splits).unwrap_or_default() {
-        if let Some((cost, parts)) = split(reader, &limits, sides, needed, lowest).await? {
-            (lowest, best) = (cost, parts);
+        let (cost, parts) = split(reader, &limits, sides, needed, goal).await?;
+        at_most = at_most.min(parts.iter().map(|part| part.access.rows).sum());
+        if best_split.as_ref().is_none_or(|(lowest, _)| cost < *lowest) {
+            best_split = Some((cost, parts));
         }
     }
-    Ok(best)
+    let (cost, access) = cheapest(reader, &limits, needed, goal, at_most).await?;
+    if let Some((split_cost, parts)) = best_split
+        && split_cost < cost
+    {
+        return Ok((parts, !goal.has_order()));
+    }
+    let is_sorted = goal.is_met(&access, &limits);
+    let part = Part {
+        access,
+        condition: None,
+    };
+    Ok((vec![part], is_sorted))
 }
 
-/// Returns the cheapest single way to read the rows, and its cost.
+/// Returns the cheapest single way to read the rows, and its cost. No more than `at_most`
+/// rows match.
 async fn cheapest(
     reader: &impl Reader,
     limits: &Limits<'_>,
     needed: &Needed,
+    goal: &Goal,
+    at_most: u64,
 ) -> Result<(u64, Access)> {
-    let mut ways = ways(limits, needed);
+    let table = limits.table;
+    let mut ways = ways(limits, needed, goal);
     // At most one row, so nothing can be better.
-    let is_point = |way: &Access| way.ranges.len() <= 1 && way.is_unique(limits.table);
+    let is_point = |way: &Access| way.ranges.len() <= 1 && way.is_unique(table);
     if let Some(found) = ways.iter().position(is_point) {
         let mut way = ways.swap_remove(found);
         way.rows = way.ranges.len() as u64;
-        return Ok((way.cost(), way));
+        return Ok((way.cost(way.rows), way));
     }
 
-    let mut best: Option<(u64, Access)> = None;
-    for mut way in ways {
-        way.rows = way.count_rows(reader, limits.table).await?;
-        let cost = way.cost();
-        if best.as_ref().is_none_or(|(lowest, _)| cost < *lowest) {
-            best = Some((cost, way));
-        }
+    for way in &mut ways {
+        way.rows = way.count_rows(reader, table).await?;
     }
-    Ok(best.expect("the table can always be read"))
+    // No way finds fewer rows than match, so this is the best guess.
+    let matching = ways
+        .iter()
+        .map(|way| way.rows)
+        .min()
+        .unwrap_or(0)
+        .min(at_most);
+    let cost = |way: &Access| {
+        if !goal.is_met(way, limits) {
+            return way.cost(way.rows) + matching * SORT_ROW_COST;
+        }
+        let Some(wanted) = goal.rows else {
+            return way.cost(way.rows);
+        };
+        // It stops early. Matching rows are assumed to be spread evenly.
+        let mut read = wanted as u128 * way.rows as u128 / matching.max(1) as u128;
+        if !way.covers(needed, table) {
+            read *= UNKNOWN_SELECTIVITY as u128;
+        }
+        way.cost(read.min(way.rows as u128) as u64)
+    };
+    let costs = ways.iter().map(cost).collect::<Vec<_>>();
+    let best = costs.iter().enumerate().min_by_key(|(_, cost)| **cost);
+    let (position, cost) = best.expect("the table can always be read");
+    Ok((*cost, ways.swap_remove(position)))
 }
 
 /// Returns the sides of each OR that has to be true, and that could be split.
@@ -338,36 +534,40 @@ fn known_values(condition: &Expression) -> Option<(usize, &[Expression])> {
     values.iter().all(is_constant).then_some((column, values))
 }
 
-/// Reads the rows for each side of an OR on its own. Returns `None` if this does not
-/// cost less than `limit`.
+/// Reads the rows for each side of an OR on its own. Also returns the cost.
 async fn split(
     reader: &impl Reader,
     limits: &Limits<'_>,
     sides: Vec<Expression>,
     needed: &Needed,
-    limit: u64,
-) -> Result<Option<(u64, Vec<Part>)>> {
+    goal: &Goal,
+) -> Result<(u64, Vec<Part>)> {
+    // The parts are not in order together, so all rows are needed to sort them.
+    let part_goal = Goal {
+        order: Some(Vec::new()),
+        rows: goal.rows.filter(|_| !goal.has_order()),
+    };
     let mut parts = Vec::new();
     let mut total = 0;
     for side in sides {
         let mut limits = limits.clone();
         limits.add(&side);
-        let (cost, access) = cheapest(reader, &limits, needed).await?;
+        let (cost, access) = cheapest(reader, &limits, needed, &part_goal, u64::MAX).await?;
         total += cost;
-        if total >= limit {
-            return Ok(None);
+        if goal.has_order() {
+            total += access.rows * SORT_ROW_COST;
         }
         parts.push(Part {
             access,
             condition: Some(side),
         });
     }
-    Ok(Some((total, parts)))
+    Ok((total, parts))
 }
 
 /// Returns every useful way to read the rows within the limits, each without its
 /// number of rows. The first one reads the table itself.
-fn ways(limits: &Limits<'_>, needed: &Needed) -> Vec<Access> {
+fn ways(limits: &Limits<'_>, needed: &Needed, goal: &Goal) -> Vec<Access> {
     let table = limits.table;
     let (condition, output) = (&needed.condition, &needed.output);
     let of_rows = Columns::new(table, condition, output);
@@ -376,7 +576,7 @@ fn ways(limits: &Limits<'_>, needed: &Needed) -> Vec<Access> {
         let of_index = Columns::of_index(table, index, condition, output);
         let columns = of_index.unwrap_or_else(|| of_rows.clone());
         let way = limits.access(Some(position), &index.columns, columns);
-        if way.equal > 0 || way.has_limits {
+        if way.equal > 0 || way.has_limits || goal.has_order() && goal.is_met(&way, limits) {
             ways.push(way);
         }
     }
@@ -420,13 +620,27 @@ impl Access {
         Ok((rows * total as u64).div_ceil(count.max(1)))
     }
 
-    fn cost(&self) -> u64 {
+    /// Returns whether the condition is only about columns that this way looks for.
+    fn covers(&self, needed: &Needed, table: &Table) -> bool {
+        let columns = match self.index(table) {
+            Some(index) => &index.columns,
+            None => &table.primary_key,
+        };
+        let used = &columns[..self.equal + usize::from(self.has_limits)];
+        let condition = needed.condition.iter().enumerate();
+        condition
+            .filter(|(_, is_needed)| **is_needed)
+            .all(|(column, _)| used.contains(&column))
+    }
+
+    /// Returns the cost of reading this many of the rows.
+    fn cost(&self, rows: u64) -> u64 {
         let row_cost = match self.index {
             None => 1,
             Some(_) if self.columns.only_index() => 1,
             Some(_) => INDEX_ROW_COST,
         };
-        self.ranges.len() as u64 * RANGE_COST + self.rows * row_cost
+        self.ranges.len() as u64 * RANGE_COST + rows * row_cost
     }
 }
 
@@ -434,14 +648,14 @@ impl Access {
 #[derive(Clone)]
 struct Limits<'t> {
     table: &'t Table,
-    columns: Vec<Limit>,
+    columns: Vec<ColumnLimit>,
     /// The condition is never true.
     is_impossible: bool,
 }
 
 /// A column can only have these values. All of them fit the type of the column.
 #[derive(Clone)]
-struct Limit {
+struct ColumnLimit {
     /// Sorted, and without duplicates.
     values: Option<Vec<Value>>,
     start: Bound<Value>,
@@ -450,7 +664,7 @@ struct Limit {
 
 impl<'t> Limits<'t> {
     fn none(table: &'t Table) -> Self {
-        let limit = Limit {
+        let limit = ColumnLimit {
             values: None,
             start: Bound::Unbounded,
             end: Bound::Unbounded,
@@ -670,13 +884,25 @@ impl SelectPlan {
     /// Returns a line for each part of the plan, such as `search users by index by_age
     /// (age =), about 12 rows`. Shows no values, as they can be long.
     pub fn describe(&self) -> Vec<String> {
+        let mut lines = Vec::new();
         match &self.source {
             Some(Source { table, parts }) => {
                 let parts = parts.iter();
-                parts.map(|part| part.access.describe(table)).collect()
+                lines.extend(parts.map(|part| part.access.describe(table)));
             }
-            None => vec!["no table".to_owned()],
+            None => lines.push("no table".to_owned()),
         }
+        let keep = match self.limit.needed() {
+            Some(rows) => format!("the first {rows} rows"),
+            None => String::new(),
+        };
+        match (self.sort.is_empty(), keep.is_empty()) {
+            (true, true) => {}
+            (true, false) => lines.push(format!("stop after {keep}")),
+            (false, true) => lines.push("sort".to_owned()),
+            (false, false) => lines.push(format!("sort, and only keep {keep}")),
+        }
+        lines
     }
 }
 
@@ -687,7 +913,15 @@ impl Access {
         if self.ranges.is_empty() {
             return "nothing to read, the condition is never true".to_owned();
         }
+        let only = match self.columns.only_index() {
+            true => ", without reading the table",
+            false => "",
+        };
         let (by, columns) = match self.index(table) {
+            Some(index) if self.equal == 0 && !self.has_limits => {
+                let order = format!("in the order of index {}", index.name);
+                return format!("read all of {name} {order}{only}, about {rows} rows");
+            }
             Some(index) => (format!("index {}", index.name), &index.columns),
             None if self.equal == 0 && !self.has_limits => {
                 return format!("read all of {name}, about {rows} rows");
@@ -704,10 +938,6 @@ impl Access {
         let places = match self.ranges.len() {
             1 => String::new(),
             places => format!(" in {places} places"),
-        };
-        let only = match self.columns.only_index() {
-            true => ", without reading the table",
-            false => "",
         };
         format!("search {name} by {by} ({columns}){places}{only}, about {rows} rows")
     }
@@ -839,11 +1069,12 @@ mod tests {
             let table = plan.source.as_ref().unwrap().table.clone();
             let needed = Needed::new(&table, plan.filter.as_ref(), &plan.outputs);
             let mut limits = Limits::none(&table);
-            let read_all = ways(&limits, &needed);
+            let goal = Goal::new(&[], &plan.outputs, plan.limit);
+            let read_all = ways(&limits, &needed, &goal);
             limits.add(plan.filter.as_ref().unwrap());
 
             let mut choices = Vec::new();
-            for access in read_all.into_iter().chain(ways(&limits, &needed)) {
+            for access in read_all.into_iter().chain(ways(&limits, &needed, &goal)) {
                 used[access.index.map_or(0, |index| index + 1)] += 1;
                 only_index += usize::from(access.columns.only_index());
                 choices.push(vec![Part {
@@ -852,8 +1083,8 @@ mod tests {
                 }]);
             }
             for sides in splits(plan.filter.as_ref().unwrap()) {
-                let parts = run(split(&snapshot, &limits, sides, &needed, u64::MAX)).unwrap();
-                choices.push(parts.unwrap().1);
+                let parts = run(split(&snapshot, &limits, sides, &needed, &goal)).unwrap();
+                choices.push(parts.1);
                 split_count += 1;
             }
             for parts in choices {
@@ -873,6 +1104,125 @@ mod tests {
             "{only_index} {split_count}"
         );
         assert!(used.iter().all(|count| *count > 2_000), "{used:?}");
+    }
+
+    #[test]
+    fn every_way_to_sort_gives_the_same_rows() {
+        let db = Database::new(MemoryStore::new());
+        execute_all(
+            &db,
+            &[
+                "CREATE TABLE r (a INT, b INT, t TEXT, id INT, PRIMARY KEY (a, id))",
+                "CREATE INDEX by_b ON r (b)",
+                "CREATE INDEX by_tb ON r (t, b)",
+                "CREATE UNIQUE INDEX by_id ON r (id)",
+            ],
+        );
+        let mut random = Random(5);
+        let rows = (0..1_500).map(|id| {
+            let b = match random.below(6) {
+                0 => "NULL".into(),
+                _ => random.below(8).to_string(),
+            };
+            let id = id * 7 % 1_500;
+            format!("({}, {b}, {}, {id})", random.below(8), text(&mut random))
+        });
+        let rows = rows.collect::<Vec<_>>().join(", ");
+        execute_all(&db, &[&format!("INSERT INTO r VALUES {rows}")]);
+        let snapshot = run(db.read(MAIN_BRANCH)).unwrap();
+
+        let (mut without_sort, mut split_count) = (0, 0);
+        for _ in 0..3_000 {
+            let condition = match random.below(5) {
+                0 => "true".to_owned(),
+                1 => format!("a = {}", random.below(8)),
+                2 => format!("b IN ({}, {})", random.below(8), random.below(8)),
+                3 => format!("t = 'a' AND b < {}", random.below(8)),
+                _ => format!("b = {} OR t = 'ab'", random.below(8)),
+            };
+            // The last one makes the order complete, so that only one result is right.
+            let mut terms: Vec<_> = (0..random.below(3))
+                .map(|_| {
+                    let column = ["a", "b", "t", "b + a", "-id"][random.below(5)];
+                    let direction = ["", "", "", "ASC", "DESC", "NULLS LAST"][random.below(6)];
+                    format!("{column} {direction}")
+                })
+                .collect();
+            terms.push("id".into());
+            let mut sql = format!(
+                "SELECT a, t, b FROM r WHERE {condition} ORDER BY {}",
+                terms.join(", ")
+            );
+            let all = parsed(&sql);
+            let (count, offset) = (random.below(700), random.below(3) * random.below(40));
+            sql += &format!(" LIMIT {count} OFFSET {offset}");
+
+            // Reads everything, then sorts everything.
+            let mut plan = run(plan_select(&snapshot, &all, &[])).unwrap();
+            let table = plan.source.as_ref().unwrap().table.clone();
+            let needed = Needed::new(&table, plan.filter.as_ref(), &plan.outputs);
+            let mut limits = Limits::none(&table);
+            let nothing = Goal::new(&[], &[], Limit::default());
+            let one = |access| {
+                vec![Part {
+                    access,
+                    condition: None,
+                }]
+            };
+            let read_all = ways(&limits, &needed, &nothing).swap_remove(0);
+            plan.source.as_mut().unwrap().parts = one(read_all);
+            let unsorted = run(plan_select(&snapshot, &parsed(&sql), &[])).unwrap();
+            let expected_plan = run(plan_select(&snapshot, &all, &[])).unwrap();
+            plan.sort = sort_keys(&all, &expected_plan);
+            let rows = run(execute::run_select(&snapshot, &plan)).unwrap().rows;
+            let expected: Vec<_> = rows.into_iter().skip(offset).take(count).collect();
+
+            let chosen = run(execute::run_select(&snapshot, &unsorted)).unwrap().rows;
+            assert_eq!(chosen, expected, "{sql}\n{:?}", unsorted.describe());
+
+            let goal = Goal::new(&plan.sort, &plan.outputs, unsorted.limit);
+            if let Some(filter) = &plan.filter {
+                limits.add(filter);
+            }
+            let sort = plan.sort.clone();
+            plan.limit = unsorted.limit;
+            for access in ways(&limits, &needed, &goal) {
+                let is_met = goal.is_met(&access, &limits);
+                without_sort += usize::from(is_met);
+                plan.sort = if is_met { Vec::new() } else { sort.clone() };
+                plan.source.as_mut().unwrap().parts = one(access);
+                let rows = run(execute::run_select(&snapshot, &plan)).unwrap().rows;
+                assert_eq!(rows, expected, "{sql}\n{:?}", plan.describe());
+            }
+            plan.sort = sort;
+            for sides in splits(plan.filter.as_ref().unwrap()) {
+                let parts = split(&snapshot, &limits, sides, &needed, &goal);
+                plan.source.as_mut().unwrap().parts = run(parts).unwrap().1;
+                let rows = run(execute::run_select(&snapshot, &plan)).unwrap().rows;
+                assert_eq!(rows, expected, "{sql}\n{:?}", plan.describe());
+                split_count += 1;
+            }
+        }
+        assert!(without_sort > 300, "{without_sort}");
+        assert!(split_count > 300, "{split_count}");
+    }
+
+    /// Returns how to sort, also if the plan found that this is not needed.
+    fn sort_keys(select: &Select, plan: &SelectPlan) -> Vec<SortKey> {
+        let table = &plan.source.as_ref().unwrap().table;
+        let scope = Scope {
+            table: Some((table, "r")),
+            parameters: &[],
+        };
+        let keys = select.order.iter().map(|term| {
+            let key = scope.order_term(&term.expression, &plan.outputs).unwrap();
+            let mut outputs = plan.outputs.iter();
+            SortKey {
+                output: outputs.position(|output| output.expression == key).unwrap(),
+                direction: term.direction,
+            }
+        });
+        keys.collect()
     }
 
     fn explain(db: &Database<MemoryStore>, condition: &str) -> String {
@@ -1012,6 +1362,57 @@ mod tests {
         }
 
         for (select, expected) in [
+            ("* FROM p ORDER BY id", "read all of p, about 10000 rows"),
+            (
+                "* FROM p ORDER BY id, age DESC",
+                "read all of p, about 10000 rows",
+            ),
+            (
+                "* FROM p ORDER BY id DESC",
+                "read all of p, about 10000 rows; sort",
+            ),
+            (
+                "* FROM p LIMIT 5",
+                "read all of p, about 10000 rows; stop after the first 5 rows",
+            ),
+            (
+                "* FROM p ORDER BY age LIMIT 5 OFFSET 2",
+                "read all of p in the order of index by_age, about 10000 rows; stop after the first 7 rows",
+            ),
+            // Looking up every row is slower than sorting.
+            (
+                "* FROM p ORDER BY age",
+                "read all of p, about 10000 rows; sort",
+            ),
+            (
+                "id FROM p ORDER BY age",
+                "read all of p in the order of index by_age, without reading the table, about 10000 rows",
+            ),
+            (
+                "* FROM p ORDER BY age LIMIT 9000",
+                "read all of p, about 10000 rows; sort, and only keep the first 9000 rows",
+            ),
+            (
+                "* FROM p WHERE city = 3 ORDER BY age, id LIMIT 5",
+                "search p by index by_city_age (city =), about 1429 rows; stop after the first 5 rows",
+            ),
+            (
+                "* FROM p WHERE city = 3 ORDER BY city, age LIMIT 5",
+                "search p by index by_city_age (city =), about 1429 rows; stop after the first 5 rows",
+            ),
+            (
+                "* FROM p WHERE id = 3 ORDER BY age + 1",
+                "search p by primary key (id =), about 1 rows",
+            ),
+            // Only 100 rows match, so it is faster to find them all first.
+            (
+                "* FROM p WHERE age = 5 ORDER BY id + 1 LIMIT 1",
+                "search p by index by_age (age =), about 100 rows; sort, and only keep the first 1 rows",
+            ),
+            (
+                "* FROM p WHERE age = 5 OR id = 3 LIMIT 2",
+                "search p by index by_age (age =), about 100 rows; search p by primary key (id =), about 1 rows; stop after the first 2 rows",
+            ),
             (
                 "id, age FROM p WHERE age < 90",
                 "search p by index by_age (age in a range), without reading the table, about 9000 rows",

@@ -23,6 +23,7 @@ type Typed = (Expression, Option<Type>);
 /// A column of the result.
 pub struct Output {
     pub name: String,
+    pub is_alias: bool,
     pub expression: Expression,
 }
 
@@ -58,6 +59,7 @@ impl Scope<'_> {
                     let columns = table.columns.iter().enumerate();
                     outputs.extend(columns.map(|(index, column)| Output {
                         name: column.name.clone(),
+                        is_alias: false,
                         expression: Expression::Column(index),
                     }));
                 }
@@ -73,11 +75,56 @@ impl Scope<'_> {
                     {
                         name = table.columns[*index].name.clone();
                     }
-                    outputs.push(Output { name, expression });
+                    outputs.push(Output {
+                        name,
+                        is_alias: *has_alias,
+                        expression,
+                    });
                 }
             }
         }
         Ok(outputs)
+    }
+
+    /// Binds a term of ORDER BY, which can also be the number or the alias of a column of
+    /// the result.
+    pub fn order_term(
+        &self,
+        expression: &syntax::Expression,
+        outputs: &[Output],
+    ) -> Result<Expression> {
+        match expression {
+            syntax::Expression::Constant(Value::Integer(number)) => {
+                let index = usize::try_from(*number).ok().and_then(|n| n.checked_sub(1));
+                let output = index.and_then(|index| outputs.get(index));
+                let output = output.ok_or_else(|| {
+                    let reason = format!("ORDER BY {number} is not a column of the result");
+                    Error::InvalidQuery(reason)
+                })?;
+                return Ok(output.expression.clone());
+            }
+            syntax::Expression::Column { table: None, name } => {
+                let mut aliases = outputs.iter().filter(|output| output.is_alias);
+                if let Some(output) = aliases.find(|each| each.name.eq_ignore_ascii_case(name)) {
+                    return Ok(output.expression.clone());
+                }
+            }
+            _ => {}
+        }
+        self.expression(expression)
+    }
+
+    /// Returns the value of LIMIT or OFFSET.
+    pub fn row_count(&self, expression: &syntax::Expression, what: &str) -> Result<usize> {
+        let no_row = Scope {
+            table: None,
+            parameters: self.parameters,
+        };
+        match *no_row.expression(expression)?.evaluate(&[])? {
+            // More rows than fit in memory is as good as no limit.
+            Value::Integer(count @ 0..) => Ok(usize::try_from(count).unwrap_or(usize::MAX)),
+            _ => invalid(&format!("{what} must be an integer that is not negative")),
+        }
     }
 
     fn bind(&self, expression: &syntax::Expression, depth: usize) -> Result<Typed> {

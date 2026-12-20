@@ -80,6 +80,29 @@ pub struct Select {
     pub items: Vec<SelectItem>,
     pub from: Option<TableReference>,
     pub filter: Option<Expression>,
+    pub order: Vec<OrderTerm>,
+    pub limit: Option<Expression>,
+    pub offset: Option<Expression>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct OrderTerm {
+    pub expression: Expression,
+    pub direction: Direction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Direction {
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
+impl Direction {
+    /// The order of keys. NULL is smaller than everything else.
+    pub const ASCENDING: Self = Self {
+        descending: false,
+        nulls_first: true,
+    };
 }
 
 #[derive(Debug, PartialEq)]

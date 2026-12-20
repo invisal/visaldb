@@ -1,9 +1,13 @@
+use std::cmp::Ordering;
+
 use super::{
     QueryResult,
     bind::Scope,
     expression::Expression,
-    plan::{Part, SelectPlan, Source, assigned_columns, plan_delete, plan_select, plan_update},
-    syntax::{CreateIndex, CreateTable, Delete, Insert, Select, Statement, Update},
+    plan::{
+        Part, SelectPlan, SortKey, Source, assigned_columns, plan_delete, plan_select, plan_update,
+    },
+    syntax::{CreateIndex, CreateTable, Delete, Direction, Insert, Select, Statement, Update},
 };
 use crate::{
     Error, Result,
@@ -67,6 +71,20 @@ pub async fn explain(
 
 pub async fn run_select(reader: &impl Reader, plan: &SelectPlan) -> Result<QueryResult> {
     let mut output = Output::new(plan);
+    read(reader, plan, &mut output).await?;
+    let names = plan.outputs[..plan.width].iter();
+    Ok(QueryResult {
+        columns: names.map(|output| output.name.clone()).collect(),
+        rows: output.finish(),
+        changes: 0,
+    })
+}
+
+/// Passes all matching rows to `output`, until it has enough.
+async fn read(reader: &impl Reader, plan: &SelectPlan, output: &mut Output<'_>) -> Result<()> {
+    if output.is_done() {
+        return Ok(());
+    }
     match &plan.source {
         None => {
             if plan.matches(&[])? {
@@ -91,6 +109,9 @@ pub async fn run_select(reader: &impl Reader, plan: &SelectPlan) -> Result<Query
                             let mut cursor = rows::scan(reader, table, start, end).await?;
                             while cursor.next_match(columns, &mut row, matches).await? {
                                 output.add(&mut row)?;
+                                if output.is_done() {
+                                    return Ok(());
+                                }
                             }
                         }
                         Some(index) => {
@@ -99,6 +120,9 @@ pub async fn run_select(reader: &impl Reader, plan: &SelectPlan) -> Result<Query
                             let mut cursor = cursor.await?;
                             while cursor.next_match(columns, &mut row, matches).await? {
                                 output.add(&mut row)?;
+                                if output.is_done() {
+                                    return Ok(());
+                                }
                             }
                         }
                     }
@@ -106,12 +130,7 @@ pub async fn run_select(reader: &impl Reader, plan: &SelectPlan) -> Result<Query
             }
         }
     }
-    let names = plan.outputs.iter().map(|output| output.name.clone());
-    Ok(QueryResult {
-        columns: names.collect(),
-        rows: output.rows,
-        changes: 0,
-    })
+    Ok(())
 }
 
 fn is_in_any(parts: &[Part], row: &[Value]) -> Result<bool> {
@@ -143,6 +162,10 @@ struct Output<'p> {
     /// moved instead of copied, because nothing after it needs it.
     moved: Vec<Option<usize>>,
     rows: Vec<Vec<Value>>,
+    /// How many rows are needed, with those that are skipped.
+    needed: Option<usize>,
+    /// When sorting, rows from here on are not needed.
+    last: Option<Vec<Value>>,
 }
 
 impl<'p> Output<'p> {
@@ -163,6 +186,8 @@ impl<'p> Output<'p> {
             plan,
             moved,
             rows: Vec::new(),
+            needed: plan.limit.needed(),
+            last: None,
         }
     }
 
@@ -174,9 +199,81 @@ impl<'p> Output<'p> {
                 None => output.expression.evaluate(row)?.into_owned(),
             });
         }
+        if let Some(last) = &self.last
+            && compare_rows(&self.plan.sort, &values, last).is_ge()
+        {
+            return Ok(()); // There are enough rows before this one.
+        }
         self.rows.push(values);
+        if let Some(needed) = self.needed
+            && !self.plan.sort.is_empty()
+            && self.rows.len() >= needed.max(MIN_SORT).saturating_mul(2)
+        {
+            self.sort();
+            self.rows.truncate(needed);
+            self.last = self.rows.last().cloned();
+        }
         Ok(())
     }
+
+    /// Returns whether no more rows are needed.
+    fn is_done(&self) -> bool {
+        let limit = match self.plan.sort.is_empty() {
+            true => self.needed,
+            false => self.needed.filter(|needed| *needed == 0),
+        };
+        limit.is_some_and(|needed| self.rows.len() >= needed)
+    }
+
+    fn sort(&mut self) {
+        // Keeps the order of equal rows, so that earlier ones stay first.
+        self.rows
+            .sort_by(|left, right| compare_rows(&self.plan.sort, left, right));
+    }
+
+    fn finish(mut self) -> Vec<Vec<Value>> {
+        let plan = self.plan;
+        if !plan.sort.is_empty() {
+            self.sort();
+        }
+        self.rows.truncate(self.needed.unwrap_or(usize::MAX));
+        self.rows.drain(..plan.limit.offset.min(self.rows.len()));
+        if plan.width < plan.outputs.len() {
+            self.rows
+                .iter_mut()
+                .for_each(|row| row.truncate(plan.width));
+        }
+        self.rows
+    }
+}
+
+/// With a limit, rows that are too many are removed only when there are at least twice
+/// as many as this, so that sorting does not happen all the time.
+const MIN_SORT: usize = 500;
+
+fn compare_rows(keys: &[SortKey], left: &[Value], right: &[Value]) -> Ordering {
+    let compare = |key: &SortKey| {
+        let (left, right) = (&left[key.output], &right[key.output]);
+        let Direction {
+            descending,
+            nulls_first,
+        } = key.direction;
+        match (left == &Value::Null, right == &Value::Null) {
+            (true, true) => Ordering::Equal,
+            (true, false) if nulls_first => Ordering::Less,
+            (true, false) => Ordering::Greater,
+            (false, true) if nulls_first => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => {
+                let order = left.compare(right).unwrap_or(Ordering::Equal);
+                if descending { order.reverse() } else { order }
+            }
+        }
+    };
+    let mut orders = keys.iter().map(compare);
+    orders
+        .find(|order| order.is_ne())
+        .unwrap_or(Ordering::Equal)
 }
 
 async fn insert<S: PageStore>(
