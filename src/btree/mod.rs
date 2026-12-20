@@ -14,7 +14,8 @@ pub use gc::collect_garbage;
 pub use node::MAX_KEY_SIZE;
 pub use reader::{KeyRange, Reader};
 pub use snapshot::Snapshot;
-pub(crate) use track::Keys;
+pub(crate) use track::{Keys, Tracked};
+pub(crate) use write::KeyChange;
 pub use write::WriteTxn;
 
 use std::{borrow::Cow, ops::Bound};

@@ -1,13 +1,16 @@
 use std::{
     ops::{Deref, DerefMut},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use crate::{
     Error, Result,
-    branches::{Branches, Registration, Turn},
-    btree::{Snapshot, WriteTxn, collect_and_count_live},
+    branches::{Branches, Offer, Registration, Turn},
+    btree::{Keys, Snapshot, Tracked, WriteTxn, collect_and_count_live},
     numbers::Numbers,
     store::{PageStore, Root},
 };
@@ -21,6 +24,10 @@ const SHARED_ATTEMPTS: usize = 3;
 /// Least number of new pages before the next GC (1 MB), so that it does not run all
 /// the time in a small database.
 const MIN_GC_PAGES: u64 = 256;
+
+/// A transaction with larger changes than this is saved alone. They would have to be copied,
+/// and others would wait longer.
+const MAX_OFFER_BYTES: usize = 1 << 20;
 
 /// Gives out transactions, and makes those that run at the same time work
 /// together.
@@ -242,6 +249,9 @@ impl<S: PageStore> Writer<'_, S> {
     ///
     /// A transaction that changed nothing never fails with a conflict, because
     /// everything it read is from one version.
+    ///
+    /// Transactions that commit at the same time are saved together, and then get the same
+    /// version. If the future is dropped, the changes may be saved or not.
     pub async fn commit(self) -> Result<Root> {
         let database = self.database;
         let root = self.save().await?;
@@ -251,44 +261,112 @@ impl<S: PageStore> Writer<'_, S> {
         Ok(root)
     }
 
+    /// Only one transaction at a time is saved, which takes as long as the disk needs. All
+    /// that get ready meanwhile have to wait, and the first of them saves all of them
+    /// together.
     async fn save(mut self) -> Result<Root> {
-        let tracked = self.txn.finish_tracking()?;
+        let tracked = self.txn.finish_tracking()?.map(Arc::new);
         if !self.txn.is_changed() {
             return Ok(self.txn.base());
         }
-        let own_turn;
+        let mut own_turn;
         let turn = match &self.access {
             Access::Exclusive(turn) => turn,
             Access::Shared(_) => {
                 own_turn = self.database.branches.join(&self.branch);
-                own_turn.wait().await;
+                if !own_turn.is_first()
+                    && let Some(tracked) = &tracked
+                    && let Some(writes) = &tracked.writes
+                    && let Some(changes) = self.txn.changes(writes, MAX_OFFER_BYTES).await?
+                {
+                    own_turn.offer(Offer::new(self.txn.base(), tracked.clone(), changes));
+                }
+                if let Some(result) = own_turn.wait().await {
+                    return result;
+                }
                 &own_turn
             }
         };
 
-        let base = self.txn.base();
         let latest = self.database.store.root(&self.branch).await?;
+        let version = *latest;
+        check_conflict(turn, tracked.as_deref(), self.txn.base(), version, &[])?;
+        let writes = tracked.and_then(|tracked| tracked.writes.clone());
         let mut txn = self.txn;
-        if *latest != base {
-            let conflict = Error::Conflict {
-                expected: base.version,
-                actual: latest.version,
-            };
-            let (Some(tracked), Some(changes)) = (&tracked, turn.changes(base, *latest)) else {
-                return Err(conflict);
-            };
-            let Some(writes) = &tracked.writes else {
-                return Err(conflict);
-            };
-            if changes.iter().any(|keys| tracked.has_read_any(keys)) {
-                return Err(conflict);
-            }
+        if let Some(writes) = &writes
+            && version != txn.base()
+        {
             txn = txn.rebase(latest, writes).await?;
         }
+
+        // What a transaction without tracking changed is not known, so others cannot be
+        // checked against it.
+        let mut written = writes.map(|writes| vec![writes]);
+        let mut saved = Vec::new();
+        let offers = match written {
+            Some(_) => turn.offers(),
+            None => Vec::new(),
+        };
+        for offer in offers {
+            let (Some(written), Some(writes)) = (&mut written, &offer.tracked.writes) else {
+                break;
+            };
+            let check = check_conflict(turn, Some(&offer.tracked), offer.base, version, written);
+            if let Err(conflict) = check {
+                turn.finish([(offer, Err(conflict))]);
+                continue;
+            }
+            for change in &offer.changes {
+                if let Err(error) = txn.apply(change).await {
+                    // Only some of its changes are in `txn` now, so that is useless.
+                    turn.finish([(offer, Err(error))]);
+                    return Err(Error::Conflict {
+                        expected: version.version,
+                        actual: version.version,
+                    });
+                }
+            }
+            written.push(writes.clone());
+            saved.push(offer);
+        }
+
         let before = txn.base();
+        // If this fails, the others are still in the queue, and try it themselves.
         let after = txn.commit().await?;
-        turn.committed(before, after, tracked.and_then(|tracked| tracked.writes));
+        turn.committed(before, after, written);
+        turn.finish(saved.into_iter().map(|offer| (offer, Ok(after))));
         Ok(after)
+    }
+}
+
+/// Fails if the transaction read something that was changed since `base`: by commits up to
+/// `latest`, or by those that will be saved together with it.
+fn check_conflict(
+    turn: &Turn<'_>,
+    tracked: Option<&Tracked>,
+    base: Root,
+    latest: Root,
+    others: &[Arc<Keys>],
+) -> Result<()> {
+    let is_known = |tracked: &Tracked| {
+        let has_read =
+            |changes: &[Arc<Keys>]| changes.iter().any(|keys| tracked.has_read_any(keys));
+        let commits = match base == latest {
+            true => Some(Vec::new()),
+            // Its changes must be made again, so they must be known too.
+            false => turn
+                .changes(base, latest)
+                .filter(|_| tracked.writes.is_some()),
+        };
+        commits.is_some_and(|commits| !has_read(&commits) && !has_read(others))
+    };
+    match tracked {
+        None if base == latest => Ok(()),
+        Some(tracked) if is_known(tracked) => Ok(()),
+        _ => Err(Error::Conflict {
+            expected: base.version,
+            actual: latest.version,
+        }),
     }
 }
 
@@ -838,6 +916,150 @@ mod tests {
             commits > 1_000 && conflicts > 1_000,
             "{commits} {conflicts}"
         );
+    }
+
+    #[test]
+    fn waiting_transactions_are_saved_together() {
+        let database = database();
+        let begin = |read: &[u8], write: &[u8]| {
+            let mut txn = run(database.write(MAIN_BRANCH)).unwrap();
+            run(txn.get(read)).unwrap();
+            run(txn.put(write, write)).unwrap();
+            txn
+        };
+        let before = run(database.store().root(MAIN_BRANCH)).unwrap().version.0;
+        let first = database.branches.join(MAIN_BRANCH);
+        let mut commits: Vec<_> = [
+            begin(b"-", b"a"),
+            begin(b"-", b"b"),
+            begin(b"a", b"c"), // Conflicts with the first.
+            begin(b"c", b"d"), // Does not, because that one is not saved.
+            begin(b"-", b"e"),
+        ]
+        .into_iter()
+        .map(|txn| Box::pin(txn.commit()))
+        .collect();
+        assert!(commits.iter_mut().all(|commit| poll(commit).is_pending()));
+        drop(commits.pop()); // Gives up while it waits.
+        drop(first);
+
+        let results: Vec<_> = commits.iter_mut().map(poll).collect();
+        for (index, result) in results.into_iter().enumerate() {
+            match result {
+                Poll::Ready(Ok(root)) if index != 2 => assert_eq!(root.version.0, before + 1),
+                Poll::Ready(Err(Error::Conflict { .. })) if index == 2 => {}
+                _ => panic!("wrong result for {index}"),
+            }
+        }
+        drop(commits);
+        let snapshot = run(database.read(MAIN_BRANCH)).unwrap();
+        let keys: Vec<_> = run(read_all(&snapshot)).unwrap().into_keys().collect();
+        assert_eq!(keys, [b"a", b"b", b"d"]);
+        assert!(database.branches.is_empty());
+    }
+
+    #[test]
+    fn groups_of_random_transactions_are_serializable() {
+        let database = database();
+        let mut random = Random(2);
+        let mut model = BTreeMap::new();
+        let (mut commits, mut conflicts, mut versions) = (0, 0, 0);
+        for round in 0..4_000 {
+            let mut group = Vec::new();
+            for _ in 0..1 + random.below(5) {
+                group.push((run(database.write(MAIN_BRANCH)).unwrap(), Vec::new()));
+            }
+            for _ in 0..group.len() * 4 {
+                let index = random.below(group.len());
+                let (txn, steps) = &mut group[index];
+                steps.push(run(random_step(txn, &mut random)).unwrap());
+            }
+            // Sometimes the group is no longer based on the latest version.
+            if random.below(3) == 0 {
+                let (txn, steps) = group.pop().unwrap();
+                let has_changes = txn.is_changed();
+                run(txn.commit()).unwrap();
+                if has_changes {
+                    steps.into_iter().for_each(|step| replay(step, &mut model));
+                }
+            }
+
+            let before = run(database.store().root(MAIN_BRANCH)).unwrap().version.0;
+            let first = database.branches.join(MAIN_BRANCH);
+            let mut waiting = Vec::new();
+            for (txn, steps) in group {
+                if !txn.is_changed() {
+                    continue;
+                }
+                let mut commit = Box::pin(txn.commit());
+                assert!(poll(&mut commit).is_pending());
+                waiting.push((commit, steps));
+            }
+            drop(first);
+            for (mut commit, steps) in waiting {
+                match poll(&mut commit) {
+                    Poll::Ready(Ok(_)) => {
+                        commits += 1;
+                        steps.into_iter().for_each(|step| replay(step, &mut model));
+                    }
+                    Poll::Ready(Err(Error::Conflict { .. })) => conflicts += 1,
+                    _ => panic!("must be finished"),
+                }
+            }
+            let snapshot = run(database.read(MAIN_BRANCH)).unwrap();
+            assert!(run(read_all(&snapshot)).unwrap() == model);
+            versions += run(database.store().root(MAIN_BRANCH)).unwrap().version.0 - before;
+            if round % 7 == 0 {
+                drop(snapshot);
+                run(collect_garbage(database.store())).unwrap();
+            }
+        }
+        assert!(
+            commits > 1_000 && conflicts > 1_000,
+            "{commits} {conflicts}"
+        );
+        assert!(
+            versions * 5 < commits * 4,
+            "{versions} versions, {commits} commits"
+        );
+    }
+
+    #[test]
+    fn threads_that_commit_together_lose_nothing() {
+        let path = std::env::temp_dir().join(format!("visaldb-{}-group", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let database = Database::new(FileStore::open(&path).unwrap());
+        thread::scope(|scope| {
+            for writer in 0..8_u8 {
+                let database = &database;
+                scope.spawn(move || {
+                    for number in 0..100_u8 {
+                        // One key for all, and one for each.
+                        let change = async |txn: &mut Writer<'_, FileStore>| {
+                            let sum = txn
+                                .get(b"sum")
+                                .await?
+                                .map_or(0, |sum| u32::from_be_bytes(sum.try_into().unwrap()));
+                            if number % 10 == 0 {
+                                txn.put(b"sum", &(sum + 1).to_be_bytes()).await?;
+                            }
+                            txn.put(&[writer, number], b"").await
+                        };
+                        block_on(database.transaction(MAIN_BRANCH, change)).unwrap();
+                    }
+                });
+            }
+        });
+        assert!(database.branches.is_empty());
+        drop(database);
+        let database = Database::new(FileStore::open(&path).unwrap());
+        let snapshot = run(database.read(MAIN_BRANCH)).unwrap();
+        let records = run(read_all(&snapshot)).unwrap();
+        assert_eq!(records.len(), 801);
+        assert_eq!(records[&b"sum"[..]], 80_u32.to_be_bytes());
+        drop(snapshot);
+        drop(database);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

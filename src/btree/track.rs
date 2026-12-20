@@ -123,6 +123,14 @@ impl Keys {
         })
     }
 
+    /// Returns each key once, in order.
+    pub fn sorted(&self) -> Vec<&[u8]> {
+        let mut keys: Vec<_> = self.iter().collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+
     pub fn size(&self) -> usize {
         self.bytes.len() + self.ends.len() * size_of::<usize>()
     }

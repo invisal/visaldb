@@ -50,6 +50,21 @@ pub struct WriteTxn<'a, S> {
     started: SystemTime,
 }
 
+/// What a transaction did to one key.
+pub(crate) struct KeyChange {
+    key: Vec<u8>,
+    /// `None` if it was deleted.
+    value: Option<Vec<u8>>,
+    /// Changed by `put_highest`.
+    is_highest: bool,
+}
+
+impl KeyChange {
+    pub fn size(&self) -> usize {
+        self.key.len() + self.value.as_ref().map_or(0, Vec::len)
+    }
+}
+
 /// Everything a transaction has changed but not stored yet.
 ///
 /// Changed nodes and large values have no page ID yet. Where a stored one would
@@ -168,26 +183,56 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
     /// the keys that this transaction changed.
     pub(crate) async fn rebase(self, latest: PinnedRoot, writes: &Keys) -> Result<Self> {
         let mut txn = Self::begin_at(self.store, self.branch.clone(), latest);
-        let mut keys: Vec<_> = writes.iter().collect();
-        keys.sort_unstable();
-        keys.dedup();
-        for key in keys {
-            match self.find(key).await? {
-                Some(found) => {
-                    let value = load_value(self.store, found.value()).await?;
-                    if self.highest.iter().any(|highest| highest == key)
-                        && txn.get(key).await?.is_some_and(|latest| *latest >= *value)
-                    {
-                        continue;
-                    }
-                    txn.put(key, &value).await?;
-                }
-                None => {
-                    txn.delete(key).await?;
-                }
-            }
+        for key in writes.sorted() {
+            txn.apply(&self.change_of(key).await?).await?;
         }
         Ok(txn)
+    }
+
+    /// Returns all changes, for a transaction that only changed these keys. Returns `None`
+    /// if they have more bytes than this.
+    pub(crate) async fn changes(
+        &self,
+        writes: &Keys,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<KeyChange>>> {
+        let mut changes = Vec::new();
+        let mut bytes = 0;
+        for key in writes.sorted() {
+            let change = self.change_of(key).await?;
+            bytes += change.size();
+            if bytes > max_bytes {
+                return Ok(None);
+            }
+            changes.push(change);
+        }
+        Ok(Some(changes))
+    }
+
+    async fn change_of(&self, key: &[u8]) -> Result<KeyChange> {
+        let value = match self.find(key).await? {
+            Some(found) => Some(load_value(self.store, found.value()).await?.into_owned()),
+            None => None,
+        };
+        Ok(KeyChange {
+            key: key.to_vec(),
+            value,
+            is_highest: self.highest.iter().any(|highest| highest == key),
+        })
+    }
+
+    /// Makes a change of another transaction in this one.
+    pub(crate) async fn apply(&mut self, change: &KeyChange) -> Result<()> {
+        let Some(value) = &change.value else {
+            return self.delete(&change.key).await.map(|_| ());
+        };
+        if change.is_highest {
+            let latest = self.get(&change.key).await?;
+            if latest.is_some_and(|latest| latest >= *value) {
+                return Ok(());
+            }
+        }
+        self.put(&change.key, value).await
     }
 
     fn check_time(&self) -> Result<()> {
