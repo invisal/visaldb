@@ -3,7 +3,7 @@
 //! ```text
 //! header, padded with zeros to a multiple of PAGE_SIZE
 //!   magic, format version, length of the header without padding
-//!   database, sequence, time, next page ID, branches
+//!   database, sequence, writer, time, next page ID, branches
 //!   sections: kind, length, content
 //!   CRC-32 of all of the above
 //! page slots, PAGE_SIZE bytes each
@@ -39,6 +39,9 @@ const PAGE_IDS: u32 = 1;
 pub struct SegmentHeader {
     pub database: DatabaseId,
     pub sequence: u64,
+    /// Random, and different for each time the database is opened. A writer knows its own
+    /// segment by its bytes, so another writer must never make the same ones.
+    pub writer: u64,
     /// Milliseconds since 1970, when the flush began. Only for finding the segment of a time.
     pub time: u64,
     /// No page of any branch has this ID or a higher one.
@@ -58,6 +61,7 @@ impl SegmentHeader {
         writer.u32(0);
         writer.bytes(&self.database.0);
         writer.u64(self.sequence);
+        writer.u64(self.writer);
         writer.u64(self.time);
         writer.u64(self.next_page_id);
         writer.branches(&self.branches)?;
@@ -113,6 +117,7 @@ impl SegmentHeader {
         reader.bytes(PREFIX_LENGTH)?;
         let database = DatabaseId(reader.array()?);
         let sequence = reader.u64()?;
+        let writer = reader.u64()?;
         let time = reader.u64()?;
         let next_page_id = reader.u64()?;
         let branches = reader.branches()?;
@@ -136,6 +141,7 @@ impl SegmentHeader {
         Ok(Self {
             database,
             sequence,
+            writer,
             time,
             next_page_id,
             branches,
@@ -238,6 +244,7 @@ mod tests {
         SegmentHeader {
             database: DatabaseId([7; 16]),
             sequence: 42,
+            writer: 0x1234_5678_9abc_def0,
             time: 1_766_000_000_000,
             next_page_id: 1 << 40,
             branches: BTreeMap::from([

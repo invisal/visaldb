@@ -22,10 +22,10 @@ mod tests;
 mod turn;
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     hash::{BuildHasher, Hasher, RandomState},
     sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use checkpoint::{Checkpoint, Location, SegmentInfo};
@@ -58,8 +58,33 @@ fn now() -> u64 {
     time.map_or(0, |time| time.as_millis() as u64)
 }
 
+/// How the store keeps its segments tidy.
+#[derive(Clone, Debug)]
+pub struct S3Options {
+    /// A segment with fewer live pages than this, in bytes, is small. Small segments are
+    /// merged once they are old enough, and together at least this large.
+    pub small_segment_bytes: usize,
+    /// Pages that were written recently die soon, so waiting means copying only what stays.
+    pub small_segment_age: Duration,
+    /// Most bytes that one compaction moves.
+    pub compaction_bytes: usize,
+}
+
+impl Default for S3Options {
+    fn default() -> Self {
+        Self {
+            small_segment_bytes: 1 << 20,
+            small_segment_age: Duration::from_secs(60 * 60),
+            compaction_bytes: 16 << 20,
+        }
+    }
+}
+
 pub struct S3Store<O> {
     objects: O,
+    options: S3Options,
+    /// Put in every segment that this writes, so that its bytes are its own.
+    writer: u64,
     space: Space,
     /// Never locked while waiting for a request.
     state: RwLock<State>,
@@ -73,18 +98,30 @@ struct State {
     branches: BTreeMap<String, Root>,
     /// Where each page is. The newest record of an ID wins.
     pages: HashMap<PageId, Location>,
-    segments: BTreeMap<u64, SegmentInfo>,
+    segments: BTreeMap<u64, Segment>,
     /// The sequence of the newest checkpoint, or 0.
     checkpoint: u64,
     /// Only changed by who has the turn.
     unsure: Option<Unsure>,
     taken_over: bool,
+    /// How many pages compaction moved, for tests.
+    #[cfg(test)]
+    moved: usize,
+}
+
+/// A segment that is still in the objects.
+struct Segment {
+    info: SegmentInfo,
+    /// How many of its pages the page map has. Not saved, as the page map says it.
+    live: u32,
 }
 
 /// A change whose segment was sent, but which may not have arrived.
 struct Unsure {
     header: SegmentHeader,
     bytes: Vec<u8>,
+    /// Pages that compaction moved into it.
+    moved: HashSet<PageId>,
 }
 
 impl State {
@@ -95,26 +132,134 @@ impl State {
             .ok_or_else(|| Error::BranchNotFound(branch.to_owned()))
     }
 
-    /// Takes what a segment has, after the ones before it.
-    fn apply(&mut self, header: &SegmentHeader, header_length: usize) {
+    /// Takes what a segment has, after the ones before it. A page in `moved` that GC forgot
+    /// meanwhile stays forgotten.
+    fn apply(&mut self, header: &SegmentHeader, header_length: usize, moved: &HashSet<PageId>) {
+        let sequence = header.sequence;
+        let mut live = 0;
         for (slot, id) in header.pages.iter().enumerate() {
-            let segment = header.sequence;
+            if moved.contains(id) && !self.pages.contains_key(id) {
+                continue;
+            }
             let location = Location {
-                segment,
+                segment: sequence,
                 slot: slot as u32,
             };
-            self.pages.insert(*id, location);
+            if let Some(old) = self.pages.insert(*id, location) {
+                self.lose(old.segment, sequence);
+            }
+            live += 1;
+            #[cfg(test)]
+            if moved.contains(id) {
+                self.moved += 1;
+            }
         }
         let info = SegmentInfo {
-            sequence: header.sequence,
+            sequence,
             time: header.time,
             slots: header.pages.len() as u32,
             header_length: header_length as u32,
-            died_at: None,
+            // One without live pages, such as one that only changed branches, is dead at once.
+            died_at: (live == 0).then_some(sequence),
         };
-        self.segments.insert(header.sequence, info);
+        self.segments.insert(sequence, Segment { info, live });
         self.branches = header.branches.clone();
-        self.sequence = header.sequence;
+        self.sequence = sequence;
+    }
+
+    /// GC found these pages dead.
+    fn forget(&mut self, ids: &[PageId]) {
+        for id in ids {
+            if let Some(location) = self.pages.remove(id) {
+                self.lose(location.segment, self.sequence);
+            }
+        }
+    }
+
+    /// One page of `segment` is no longer live. If it was the last, the segment died at `at`.
+    fn lose(&mut self, segment: u64, at: u64) {
+        let segment = self
+            .segments
+            .get_mut(&segment)
+            .expect("a page is in a known segment");
+        segment.live -= 1;
+        if segment.live == 0 {
+            segment.info.died_at = Some(at);
+        }
+    }
+
+    /// The pages to compact, with where they are now: those of segments with less than half
+    /// of their pages live, and of small ones once there are enough of them.
+    fn to_compact(&self, now: u64, options: &S3Options) -> Vec<(PageId, Location)> {
+        let budget = (options.compaction_bytes / PAGE_SIZE) as u64;
+        let small_pages = (options.small_segment_bytes / PAGE_SIZE) as u64;
+        let age = options.small_segment_age.as_millis() as u64;
+        let (mut sparse, mut small) = (Vec::new(), Vec::new());
+        for (sequence, segment) in &self.segments {
+            let live = u64::from(segment.live);
+            // The newest is left alone, as what was just written changes soonest.
+            if live == 0 || *sequence == self.sequence {
+                continue;
+            }
+            if live * 2 < u64::from(segment.info.slots) {
+                // The emptiest first: the fewest pages to copy for each segment freed.
+                sparse.push((live * 1000 / u64::from(segment.info.slots), *sequence, live));
+            } else if live < small_pages && now.saturating_sub(segment.info.time) >= age {
+                small.push((*sequence, live));
+            }
+        }
+        sparse.sort_unstable();
+        let mut chosen = BTreeSet::new();
+        let mut left = budget;
+        for (_, sequence, live) in sparse {
+            if live <= left {
+                chosen.insert(sequence);
+                left -= live;
+            }
+        }
+        // Small ones only together, so that what they make is not small again.
+        if small.iter().map(|(_, live)| live).sum::<u64>() >= small_pages {
+            for (sequence, live) in small {
+                if live <= left {
+                    chosen.insert(sequence);
+                    left -= live;
+                }
+            }
+        }
+        if chosen.is_empty() {
+            return Vec::new();
+        }
+        let pages = self
+            .pages
+            .iter()
+            .filter(|(_, at)| chosen.contains(&at.segment));
+        let mut pages: Vec<_> = pages.map(|(id, at)| (*id, *at)).collect();
+        // So that pages next to each other are read together.
+        pages.sort_unstable_by_key(|(_, at)| (at.segment, at.slot));
+        pages
+    }
+
+    /// Checks that the counts of live pages and `died_at` agree with the page map.
+    #[cfg(test)]
+    fn check(&self) {
+        let mut live: HashMap<u64, u32> = HashMap::new();
+        for location in self.pages.values() {
+            let segment = &self.segments[&location.segment];
+            assert!(
+                location.slot < segment.info.slots,
+                "a page in a missing slot"
+            );
+            *live.entry(location.segment).or_default() += 1;
+        }
+        for (sequence, segment) in &self.segments {
+            let expected = live.get(sequence).copied().unwrap_or(0);
+            assert_eq!(segment.live, expected, "live pages of segment {sequence}");
+            assert_eq!(
+                segment.info.died_at.is_some(),
+                expected == 0,
+                "segment {sequence}"
+            );
+        }
     }
 }
 
@@ -138,23 +283,34 @@ impl From<Sent> for Error {
 struct Change {
     branches: BTreeMap<String, Root>,
     pages: Vec<(PageId, Page)>,
+    /// Those of `pages` that compaction moved, and which are not new.
+    moved: HashSet<PageId>,
+    /// Then no segment is sent.
+    nothing: bool,
 }
 
 impl<O: ObjectStore> S3Store<O> {
     /// Opens the database in `objects`, or creates it if there is nothing. Then no one else
     /// can change it any more: whoever opens it last has it.
-    pub async fn open(mut objects: O) -> Result<Self> {
+    pub async fn open(objects: O) -> Result<Self> {
+        Self::open_with(objects, S3Options::default()).await
+    }
+
+    pub async fn open_with(mut objects: O, options: S3Options) -> Result<Self> {
         // Someone else may create or open it at the same time, and then this starts again.
         for _ in 0..3 {
+            let writer = u64::from_le_bytes(random_bytes());
             let loaded = match load(&objects).await? {
                 Some(loaded) => loaded,
-                None => match create(&objects).await? {
+                None => match create(&objects, writer).await? {
                     Some(loaded) => loaded,
                     None => continue,
                 },
             };
             let store = Self {
                 objects,
+                options: options.clone(),
+                writer,
                 space: Space::without_reuse(loaded.next_page_id),
                 state: RwLock::new(loaded.state),
                 turns: Turns::default(),
@@ -184,6 +340,16 @@ impl<O: ObjectStore> S3Store<O> {
         self.state().sequence
     }
 
+    #[cfg(test)]
+    fn check(&self) {
+        self.state().check();
+    }
+
+    #[cfg(test)]
+    fn moved(&self) -> usize {
+        self.state().moved
+    }
+
     /// The segment of the unsure change, for tests.
     #[cfg(test)]
     fn unsure_sequence(&self) -> Option<u64> {
@@ -209,23 +375,32 @@ impl<O: ObjectStore> S3Store<O> {
     ) -> std::result::Result<T, Sent> {
         let _turn = self.turns.take().await;
         self.settle().await.map_err(Sent::No)?;
-        let (change, value) = decide(&self.state()).map_err(Sent::No)?;
+        let (mut change, value) = decide(&self.state()).map_err(Sent::No)?;
+        if change.nothing {
+            return Ok(value);
+        }
         let (mut ids, pages): (Vec<_>, Vec<_>) = {
-            let mut pages = change.pages;
+            let mut pages = std::mem::take(&mut change.pages);
             pages.sort_by_key(|(id, _)| *id);
             pages.into_iter().unzip()
         };
         let header = SegmentHeader {
             database: self.state().database,
             sequence: self.state().sequence + 1,
+            writer: self.writer,
             time: now(),
             next_page_id: self.space.next(),
-            branches: change.branches,
+            branches: std::mem::take(&mut change.branches),
             pages: std::mem::take(&mut ids),
         };
         let bytes = segment::encode(&header, &pages).map_err(Sent::No)?;
         // Before sending, so that if this future is dropped, the next change knows.
-        self.state_mut().unsure = Some(Unsure { header, bytes });
+        let moved = change.moved;
+        self.state_mut().unsure = Some(Unsure {
+            header,
+            bytes,
+            moved,
+        });
         match self.send().await {
             // Someone else's segment is where this one should be, so it was not saved.
             Err(Error::TakenOver) => Err(Sent::No(Error::TakenOver)),
@@ -270,7 +445,7 @@ impl<O: ObjectStore> S3Store<O> {
         let header = {
             let mut state = self.state_mut();
             let unsure = state.unsure.take().expect("a change to send");
-            state.apply(&unsure.header, length);
+            state.apply(&unsure.header, length, &unsure.moved);
             unsure.header
         };
         // Only after the pages can be found, so that a GC that begins now keeps them.
@@ -295,7 +470,11 @@ impl<O: ObjectStore> S3Store<O> {
                 time: now(),
                 next_page_id: self.space.next(),
                 branches: state.branches.clone(),
-                segments: state.segments.values().copied().collect(),
+                segments: state
+                    .segments
+                    .values()
+                    .map(|segment| segment.info)
+                    .collect(),
                 pages,
             }
         };
@@ -309,10 +488,45 @@ impl<O: ObjectStore> S3Store<O> {
     }
 }
 
+impl<O: ObjectStore> S3Store<O> {
+    /// Moves the live pages of sparse and small segments into a new one, so that reclaim can
+    /// delete them. Returns how many pages it moved.
+    async fn compact(&self) -> Result<usize> {
+        let chosen = self.state().to_compact(now(), &self.options);
+        if chosen.is_empty() {
+            return Ok(0);
+        }
+        self.move_pages(chosen).await
+    }
+
+    /// Writes these pages into a new segment, unless they moved or GC forgot them meanwhile.
+    async fn move_pages(&self, chosen: Vec<(PageId, Location)>) -> Result<usize> {
+        let ids: Vec<_> = chosen.iter().map(|(id, _)| *id).collect();
+        let pages = self.read(&ids).await?;
+        self.change(|state| {
+            // Only those that are still where they were: GC may have forgotten some since.
+            let mut change = unchanged(state);
+            for ((id, location), page) in chosen.into_iter().zip(pages) {
+                if state.pages.get(&id) == Some(&location) {
+                    change.moved.insert(id);
+                    change.pages.push((id, page));
+                }
+            }
+            let count = change.pages.len();
+            // All of them were forgotten or moved: there is nothing to save.
+            change.nothing = count == 0;
+            Ok((change, count))
+        })
+        .await
+    }
+}
+
 fn unchanged(state: &State) -> Change {
     Change {
         branches: state.branches.clone(),
         pages: Vec::new(),
+        moved: HashSet::new(),
+        nothing: false,
     }
 }
 
@@ -332,19 +546,31 @@ async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
             if *key != checkpoint_key(checkpoint.sequence) {
                 return Err(Error::CorruptObject("a checkpoint has the wrong name"));
             }
+            let pages: HashMap<_, _> = checkpoint.pages.into_iter().collect();
+            let mut live: HashMap<u64, u32> = HashMap::new();
+            for location in pages.values() {
+                *live.entry(location.segment).or_default() += 1;
+            }
+            let segment = |mut info: SegmentInfo| {
+                let live = live.get(&info.sequence).copied().unwrap_or(0);
+                // When it died is only known if it is in the checkpoint.
+                info.died_at = match live {
+                    0 => Some(info.died_at.unwrap_or(checkpoint.sequence)),
+                    _ => None,
+                };
+                (info.sequence, Segment { info, live })
+            };
             let state = State {
                 database: checkpoint.database,
                 sequence: checkpoint.sequence,
                 branches: checkpoint.branches,
-                pages: checkpoint.pages.into_iter().collect(),
-                segments: checkpoint
-                    .segments
-                    .into_iter()
-                    .map(|info| (info.sequence, info))
-                    .collect(),
+                pages,
+                segments: checkpoint.segments.into_iter().map(segment).collect(),
                 checkpoint: checkpoint.sequence,
                 unsure: None,
                 taken_over: false,
+                #[cfg(test)]
+                moved: 0,
             };
             (state, checkpoint.next_page_id, Some(checkpoint.database))
         }
@@ -358,6 +584,8 @@ async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
                 checkpoint: 0,
                 unsure: None,
                 taken_over: false,
+                #[cfg(test)]
+                moved: 0,
             };
             (state, FIRST_PAGE_ID, None)
         }
@@ -370,7 +598,7 @@ async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
             return Err(Error::CorruptObject("a segment is from another database"));
         }
         next_page_id = header.next_page_id;
-        state.apply(&header, length);
+        state.apply(&header, length, &HashSet::new());
     }
     // A segment after the last one found would be lost without this.
     let after = (state.sequence > 0).then(|| segment_key(state.sequence));
@@ -409,14 +637,15 @@ async fn read_header(
 }
 
 /// Creates a database with an empty main branch. Returns `None` if someone else was faster.
-async fn create(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
+async fn create(objects: &impl ObjectStore, writer: u64) -> Result<Option<Loaded>> {
     let empty = Root {
         version: Version(0),
         page: None,
     };
     let header = SegmentHeader {
-        database: new_database_id(),
+        database: DatabaseId(random_bytes()),
         sequence: 1,
+        writer,
         time: now(),
         next_page_id: FIRST_PAGE_ID,
         branches: BTreeMap::from([(MAIN_BRANCH.to_owned(), empty)]),
@@ -436,17 +665,20 @@ async fn create(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
         checkpoint: 0,
         unsure: None,
         taken_over: false,
+        #[cfg(test)]
+        moved: 0,
     };
-    state.apply(&header, length);
+    state.apply(&header, length, &HashSet::new());
     Ok(Some(Loaded {
         state,
         next_page_id: FIRST_PAGE_ID,
     }))
 }
 
-/// Random enough that two databases never get the same one.
-fn new_database_id() -> DatabaseId {
-    let mut bytes = [0; 16];
+/// Random enough that two databases, or writers, never get the same.
+fn random_bytes<const N: usize>() -> [u8; N] {
+    const { assert!(N.is_multiple_of(8)) };
+    let mut bytes = [0; N];
     for (index, half) in bytes.as_chunks_mut::<8>().0.iter_mut().enumerate() {
         // Each of these has keys of its own, from the randomness of the system.
         let mut hasher = RandomState::new().build_hasher();
@@ -460,7 +692,7 @@ fn new_database_id() -> DatabaseId {
         hasher.write_usize(index);
         *half = hasher.finish().to_le_bytes();
     }
-    DatabaseId(bytes)
+    bytes
 }
 
 impl<O: ObjectStore> PageStore for S3Store<O> {
@@ -504,7 +736,7 @@ impl<O: ObjectStore> PageStore for S3Store<O> {
             let state = self.state();
             let place = |id: &PageId| {
                 let location = *state.pages.get(id).ok_or(Error::PageNotFound(*id))?;
-                let header_length = state.segments[&location.segment].header_length;
+                let header_length = state.segments[&location.segment].info.header_length;
                 Ok((location, header_length as usize))
             };
             ids.iter().map(place).collect::<Result<Vec<_>>>()?
@@ -576,6 +808,8 @@ impl<O: ObjectStore> PageStore for S3Store<O> {
             let change = Change {
                 branches,
                 pages: commit.pages,
+                moved: HashSet::new(),
+                nothing: false,
             };
             Ok((change, root))
         })
@@ -595,11 +829,15 @@ impl<O: ObjectStore> PageStore for S3Store<O> {
     }
 
     async fn finish_gc(&self, gc: Gc, live: &HashSet<PageId>) -> Result<u64> {
-        let mut state = self.state_mut();
-        let dead = self.space.dead(gc, live, state.pages.keys().copied());
-        for id in &dead {
-            state.pages.remove(id);
-        }
-        Ok(dead.len() as u64)
+        let dead = {
+            let mut state = self.state_mut();
+            let dead = self.space.dead(gc, live, state.pages.keys().copied());
+            state.forget(&dead);
+            dead.len() as u64
+        };
+        // Pages were freed, so segments may be sparse now. Compaction only saves space, so if
+        // it fails, GC did not. If its segment may have arrived, the next change saves it.
+        let _ = self.compact().await;
+        Ok(dead)
     }
 }

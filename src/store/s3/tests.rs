@@ -1,12 +1,14 @@
 use std::{
     collections::HashSet,
-    pin::pin,
+    pin::{Pin, pin},
     task::{Context, Poll, Waker},
+    time::Duration,
 };
 
 use super::{
-    CHECKPOINT_EVERY, S3Store, segment_key,
+    CHECKPOINT_EVERY, S3Options, S3Store, now, segment_key,
     sim::{Hold, SimObjects, read_branches},
+    unchanged,
 };
 use crate::{
     btree::{Snapshot, WriteTxn, collect_garbage},
@@ -217,4 +219,170 @@ fn a_new_database_has_an_empty_main_branch() {
     let root = run(store.root(MAIN_BRANCH)).unwrap();
     assert_eq!(root.page, None);
     assert!(read_branches(&store)[MAIN_BRANCH].is_empty());
+}
+
+/// Writes two values of 30 pages in one segment, and then changes one of them, so that the
+/// segment has less than half of its pages live. Returns its sequence.
+fn sparse_segment<O: ObjectStore>(store: &S3Store<O>) -> u64 {
+    let mut txn = run(WriteTxn::begin(store, MAIN_BRANCH)).unwrap();
+    run(txn.put(b"x", &vec![1; 30 * PAGE_SIZE])).unwrap();
+    run(txn.put(b"y", &vec![2; 30 * PAGE_SIZE])).unwrap();
+    run(txn.commit()).unwrap();
+    let sequence = store.sequence();
+    put(store, MAIN_BRANCH, b"x", b"small").unwrap();
+    sequence
+}
+
+/// Compaction that never chooses anything by itself.
+fn without_compaction() -> S3Options {
+    S3Options {
+        compaction_bytes: 0,
+        ..S3Options::default()
+    }
+}
+
+fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+    future.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+#[test]
+fn gc_compacts_a_sparse_segment() {
+    let objects = MemoryObjects::new();
+    let store = run(S3Store::open(objects.clone())).unwrap();
+    let sparse = sparse_segment(&store);
+    run(collect_garbage(&store)).unwrap();
+    store.check();
+    assert!(store.moved() >= 30, "{}", store.moved());
+    assert!(store.state().segments[&sparse].info.died_at.is_some());
+    // Nothing is read from it any more.
+    run(objects.delete(&[segment_key(sparse)])).unwrap();
+    assert_eq!(
+        get(&store, MAIN_BRANCH, b"y"),
+        Some(vec![2; 30 * PAGE_SIZE])
+    );
+    assert_eq!(get(&store, MAIN_BRANCH, b"x"), Some(b"small".to_vec()));
+}
+
+#[test]
+fn small_segments_are_merged_once_they_are_enough() {
+    let options = S3Options {
+        small_segment_bytes: 8 * PAGE_SIZE,
+        small_segment_age: Duration::ZERO,
+        ..S3Options::default()
+    };
+    let store = run(S3Store::open_with(MemoryObjects::new(), options)).unwrap();
+    // A branch each, so that every segment keeps a few live pages.
+    for i in 0..12 {
+        let branch = format!("b{i}");
+        run(store.create_branch(&branch, MAIN_BRANCH)).unwrap();
+        put(&store, &branch, b"key", &[i; 100]).unwrap();
+    }
+    let live = |store: &S3Store<MemoryObjects>| {
+        let state = store.state();
+        state
+            .segments
+            .values()
+            .filter(|segment| segment.live > 0)
+            .count()
+    };
+    assert!(live(&store) >= 12);
+    run(collect_garbage(&store)).unwrap();
+    store.check();
+    // The new one, and the newest, which is left alone.
+    assert!(live(&store) <= 2, "{} segments", live(&store));
+    for i in 0..12 {
+        assert_eq!(get(&store, &format!("b{i}"), b"key"), Some(vec![i; 100]));
+    }
+}
+
+#[test]
+fn young_small_segments_wait() {
+    let store = run(S3Store::open(MemoryObjects::new())).unwrap();
+    for i in 0..12 {
+        let branch = format!("b{i}");
+        run(store.create_branch(&branch, MAIN_BRANCH)).unwrap();
+        put(&store, &branch, b"key", &[i; 100]).unwrap();
+    }
+    run(collect_garbage(&store)).unwrap();
+    assert_eq!(store.moved(), 0);
+}
+
+/// GC can forget a page after compaction chose it, before it has the turn.
+#[test]
+fn compaction_does_not_bring_back_what_gc_forgot_before_it_had_the_turn() {
+    let store = run(S3Store::open_with(
+        MemoryObjects::new(),
+        without_compaction(),
+    ))
+    .unwrap();
+    sparse_segment(&store);
+    run(collect_garbage(&store)).unwrap();
+    let chosen = store.state().to_compact(now(), &S3Options::default());
+    assert!(chosen.len() >= 30);
+    let turn = run(store.turns.take());
+    let mut moving = pin!(store.move_pages(chosen.clone()));
+    assert!(poll_once(moving.as_mut()).is_pending());
+    let (forgotten, _) = chosen[0];
+    store.state_mut().forget(&[forgotten]);
+    drop(turn);
+    assert_eq!(run(moving).unwrap(), chosen.len() - 1);
+    assert!(!store.state().pages.contains_key(&forgotten));
+    store.check();
+}
+
+/// Or while its segment is on the way.
+#[test]
+fn compaction_does_not_bring_back_what_gc_forgot_while_it_was_sent() {
+    let objects = SimObjects::default();
+    let store = run(S3Store::open_with(objects.clone(), without_compaction())).unwrap();
+    sparse_segment(&store);
+    run(collect_garbage(&store)).unwrap();
+    let chosen = store.state().to_compact(now(), &S3Options::default());
+    objects.hold_next_put(Hold::BeforeArriving);
+    let mut moving = pin!(store.move_pages(chosen.clone()));
+    assert!(poll_once(moving.as_mut()).is_pending());
+    let (forgotten, _) = chosen[0];
+    store.state_mut().forget(&[forgotten]);
+    run(moving).unwrap();
+    assert!(!store.state().pages.contains_key(&forgotten));
+    store.check();
+}
+
+#[test]
+fn live_counts_are_rebuilt_from_a_checkpoint() {
+    let objects = MemoryObjects::new();
+    {
+        let store = run(S3Store::open(objects.clone())).unwrap();
+        sparse_segment(&store);
+        for i in 0..CHECKPOINT_EVERY {
+            put(&store, MAIN_BRANCH, &i.to_be_bytes(), b"value").unwrap();
+        }
+        run(collect_garbage(&store)).unwrap();
+        for i in 0..CHECKPOINT_EVERY {
+            put(&store, MAIN_BRANCH, &i.to_be_bytes(), b"again").unwrap();
+        }
+    }
+    let store = run(S3Store::open(objects)).unwrap();
+    store.check();
+}
+
+/// A writer knows that a segment is its own by its bytes. A segment of another writer must never
+/// have the same, even when it changes the same, in the same millisecond.
+#[test]
+fn the_segment_of_another_writer_is_never_taken_for_ours() {
+    for _ in 0..20 {
+        let objects = SimObjects::default();
+        let old = run(S3Store::open(objects.clone())).unwrap();
+        objects.fail_next_put(Hold::BeforeArriving);
+        let result = run(old.change(|state| Ok((unchanged(state), ()))));
+        assert!(matches!(result, Err(Error::CommitUnknown)), "{result:?}");
+        // Its claim is where the lost segment would have been, and changes nothing either.
+        let new = run(S3Store::open(objects.clone())).unwrap();
+        assert_eq!(new.sequence(), old.unsure_sequence().unwrap());
+        assert!(matches!(
+            put(&old, MAIN_BRANCH, b"a", b"old"),
+            Err(Error::TakenOver)
+        ));
+        put(&new, MAIN_BRANCH, b"a", b"new").unwrap();
+    }
 }

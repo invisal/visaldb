@@ -15,7 +15,9 @@ use std::{
     task::Poll,
 };
 
-use super::S3Store;
+use std::time::Duration;
+
+use super::{S3Options, S3Store};
 use crate::{
     btree::{Snapshot, WriteTxn, collect_garbage},
     store::{
@@ -223,6 +225,17 @@ struct Counts {
     conflicts: usize,
     reopened: usize,
     taken_over: usize,
+    /// Pages that compaction moved into another segment.
+    moved: usize,
+}
+
+/// So that compaction happens often.
+fn options() -> S3Options {
+    S3Options {
+        small_segment_bytes: 8 * PAGE_SIZE,
+        small_segment_age: Duration::ZERO,
+        compaction_bytes: 64 * PAGE_SIZE,
+    }
 }
 
 /// Runs random changes, failures and takeovers on a store, and checks after each step that
@@ -243,8 +256,9 @@ fn simulate(seed: u64) -> Counts {
     let mut counts = Counts::default();
     for step in 0..150 {
         let Some(open) = &store else {
-            match run(S3Store::open(objects.clone())) {
+            match run(S3Store::open_with(objects.clone(), options())) {
                 Ok(opened) => {
+                    opened.check();
                     // What failed before may have arrived or not.
                     let found = objects.without_faults(|| read_branches(&opened));
                     model.settle_to(found, step);
@@ -283,7 +297,12 @@ fn simulate(seed: u64) -> Counts {
                 replacing = store.take();
                 continue;
             }
-            2 => (Step::Gc, run(collect_garbage(open)).map(|_| ())),
+            2 => {
+                let moved = open.moved();
+                let result = run(collect_garbage(open)).map(|_| ());
+                counts.moved += open.moved() - moved;
+                (Step::Gc, result)
+            }
             3 if names.len() < 4 => {
                 let new = format!("branch{step}");
                 let result = run(open.create_branch(&new, &name)).map(|_| ());
@@ -331,6 +350,15 @@ fn simulate(seed: u64) -> Counts {
                 );
                 model.done = next;
                 counts.changes += 1;
+                // Compaction after GC fails quietly, and may leave an unsure change behind.
+                let known = model.unsure.as_ref().map(|(sequence, _)| *sequence);
+                if let Some(sequence) = open.unsure_sequence()
+                    && Some(sequence) != known
+                {
+                    assert!(model.unsure.is_none(), "two unsure changes in step {step}");
+                    assert!(objects.take_happened(), "step {step}");
+                    model.unsure = Some((sequence, model.done.clone()));
+                }
             }
             // It read the content from before the settled change.
             Err(Error::Conflict { .. }) if touched && is_commit => counts.conflicts += 1,
@@ -353,6 +381,7 @@ fn simulate(seed: u64) -> Counts {
         // A change that failed is not visible until it is settled.
         let found = objects.without_faults(|| read_branches(open));
         assert!(found == model.done, "wrong content in step {step}");
+        open.check();
     }
     counts
 }
@@ -419,6 +448,7 @@ fn simulate_s3_with_random_faults() {
         total.conflicts += counts.conflicts;
         total.reopened += counts.reopened;
         total.taken_over += counts.taken_over;
+        total.moved += counts.moved;
     }
     eprintln!("{total:?}");
     // So that the test does not pass by doing nothing.
@@ -427,6 +457,7 @@ fn simulate_s3_with_random_faults() {
     assert!(total.conflicts > 10, "{total:?}");
     assert!(total.reopened > 500, "{total:?}");
     assert!(total.taken_over > 50, "{total:?}");
+    assert!(total.moved > 1_000, "{total:?}");
 }
 
 #[test]
