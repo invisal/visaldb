@@ -3,6 +3,7 @@
 mod cache;
 mod file;
 mod memory;
+mod object;
 mod page;
 #[cfg(test)]
 pub(crate) mod sim;
@@ -11,6 +12,7 @@ mod space;
 pub use cache::Cache;
 pub use file::FileStore;
 pub use memory::MemoryStore;
+pub use object::{MemoryObjects, ObjectStore, Put, Requests};
 pub use page::{PAGE_SIZE, Page, PageId};
 pub use space::{Gc, PinnedRoot};
 

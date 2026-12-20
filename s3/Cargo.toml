@@ -1,0 +1,13 @@
+[package]
+name = "visaldb-s3"
+version = "0.1.0"
+edition = "2024"
+
+# Separate from the database, so that its dependencies are only for those who use S3.
+[workspace]
+
+[dependencies]
+aws-config = { version = "1.15.0", default-features = false, features = ["behavior-version-latest", "rt-tokio", "default-https-client", "credentials-process", "sso"] }
+aws-sdk-s3 = { version = "1.166.0", default-features = false, features = ["rt-tokio", "default-https-client"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync", "time"] }
+visaldb = { path = ".." }
