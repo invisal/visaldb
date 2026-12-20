@@ -17,7 +17,7 @@ use sqlparser::{
 
 use super::syntax::{
     Arithmetic, ColumnDefinition, Comparison, CreateIndex, CreateTable, Delete, Direction,
-    Expression, Function, Insert, MAX_DEPTH, OrderTerm, Select, SelectItem, Statement,
+    Expression, FromTable, Function, Insert, MAX_DEPTH, OrderTerm, Select, SelectItem, Statement,
     TableReference, Unique, Update,
 };
 use crate::{
@@ -441,7 +441,7 @@ impl Converter {
         });
         Ok(Update {
             assignments: assignments.collect::<Result<_>>()?,
-            table: table_reference(table)?,
+            table: without_joins(table)?,
             filter: filter.map(|filter| self.expression(filter)).transpose()?,
         })
     }
@@ -555,7 +555,7 @@ impl Converter {
         Ok(Select {
             distinct,
             items: items.collect::<Result<_>>()?,
-            from: single_table(from)?,
+            from: self.from(from)?,
             filter: filter.map(|filter| self.expression(filter)).transpose()?,
             group: (group.into_iter())
                 .map(|key| self.expression(key))
@@ -564,6 +564,54 @@ impl Converter {
             order: Vec::new(),
             limit: None,
             offset: None,
+        })
+    }
+
+    fn from(&mut self, from: Vec<ast::TableWithJoins>) -> Result<Vec<FromTable>> {
+        let mut tables = Vec::new();
+        for first in from {
+            tables.push(FromTable {
+                table: table_reference(first.relation)?,
+                is_left: false,
+                on: None,
+            });
+            for join in first.joins {
+                tables.push(self.join(join)?);
+            }
+        }
+        Ok(tables)
+    }
+
+    fn join(&mut self, join: ast::Join) -> Result<FromTable> {
+        use ast::{JoinConstraint, JoinOperator};
+
+        let (is_left, constraint) = match join.join_operator {
+            JoinOperator::Join(on) | JoinOperator::Inner(on) | JoinOperator::CrossJoin(on) => {
+                (false, on)
+            }
+            JoinOperator::Left(on) | JoinOperator::LeftOuter(on) => (true, on),
+            JoinOperator::Right(_) | JoinOperator::RightOuter(_) => {
+                return unsupported("RIGHT JOIN");
+            }
+            JoinOperator::FullOuter(_) => return unsupported("FULL JOIN"),
+            _ => return unsupported("this kind of JOIN"),
+        };
+        if join.global {
+            return unsupported("GLOBAL JOIN");
+        }
+        let on = match constraint {
+            JoinConstraint::On(on) => Some(self.expression(on)?),
+            JoinConstraint::None if is_left => {
+                return Err(Error::Syntax("LEFT JOIN needs ON".into()));
+            }
+            JoinConstraint::None => None,
+            JoinConstraint::Natural => return unsupported("NATURAL JOIN"),
+            _ => return unsupported("JOIN with USING"),
+        };
+        Ok(FromTable {
+            table: table_reference(join.relation)?,
+            is_left,
+            on,
         })
     }
 
@@ -587,6 +635,13 @@ impl Converter {
             {
                 self.item_names.next();
                 SelectItem::All
+            }
+            ast::SelectItem::QualifiedWildcard(
+                ast::SelectItemQualifiedWildcardKind::ObjectName(name),
+                options,
+            ) if options == ast::WildcardAdditionalOptions::default() => {
+                self.item_names.next();
+                SelectItem::AllOf(single_name(name)?)
             }
             _ => return unsupported("this kind of SELECT item"),
         })
@@ -814,19 +869,23 @@ fn query_body(mut query: ast::Query) -> Result<ast::SetExpr> {
     Ok(body)
 }
 
+/// Returns the only table of a statement that cannot have several.
 fn single_table(mut from: Vec<ast::TableWithJoins>) -> Result<Option<TableReference>> {
     let table = from.pop();
     if !from.is_empty() {
-        return unsupported("JOIN");
+        return unsupported("JOIN in this statement");
     }
-    table.map(table_reference).transpose()
+    table.map(without_joins).transpose()
 }
 
-fn table_reference(table: ast::TableWithJoins) -> Result<TableReference> {
+fn without_joins(table: ast::TableWithJoins) -> Result<TableReference> {
     if !table.joins.is_empty() {
-        return unsupported("JOIN");
+        return unsupported("JOIN in this statement");
     }
-    let mut relation = table.relation;
+    table_reference(table.relation)
+}
+
+fn table_reference(mut relation: ast::TableFactor) -> Result<TableReference> {
     let ast::TableFactor::Table { name, alias, .. } = &mut relation else {
         return unsupported("FROM with something else than a table");
     };
@@ -973,14 +1032,20 @@ mod tests {
             "SELECT count(*) OVER () FROM t",
             "SELECT main.count(*) FROM t",
             "SELECT lower(a) FROM t",
-            "SELECT a FROM t, u",
-            "SELECT a FROM t JOIN u ON t.a = u.a",
+            "SELECT a FROM t RIGHT JOIN u ON t.a = u.a",
+            "SELECT a FROM t FULL JOIN u ON t.a = u.a",
+            "SELECT a FROM t NATURAL JOIN u",
+            "SELECT a FROM t JOIN u USING (a)",
+            "SELECT a FROM t LEFT JOIN u",
+            "SELECT a FROM t JOIN (u JOIN v ON u.a = v.a) ON t.a = u.a",
+            "SELECT a FROM t JOIN (SELECT 1) ON true",
+            "SELECT a FROM t JOIN u ON t.a = u.a AND EXISTS (SELECT 1)",
             "SELECT a FROM (SELECT 1)",
             "SELECT a FROM main.t",
             "SELECT a FROM t AS x (b)",
             "SELECT a FROM t INDEXED BY i",
             "SELECT a FROM t FOR UPDATE",
-            "SELECT t.* FROM t",
+            "SELECT main.t.* FROM t",
             "SELECT a FROM t UNION SELECT 1",
             "WITH x AS (SELECT 1) SELECT a FROM x",
             "VALUES (1)",

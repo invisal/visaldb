@@ -1,15 +1,19 @@
+mod join;
+
 use std::{cmp::Ordering, collections::HashSet};
 
 use super::{
     QueryResult,
     bind::evaluate,
     expression::Expression,
-    group::Groups,
+    group::{Grouping, Groups},
     plan::{
         Part, SelectPlan, SortKey, Source, assigned_columns, plan_delete, plan_select, plan_update,
     },
     syntax::{CreateIndex, CreateTable, Delete, Direction, Insert, Select, Statement, Update},
 };
+use join::read_joined;
+
 use crate::{
     Error, Result,
     btree::{Order, Reader, WriteTxn},
@@ -99,15 +103,27 @@ pub async fn run_select(reader: &impl Reader, plan: &SelectPlan) -> Result<Query
 }
 
 /// What to do with the rows that match the condition.
-trait Target {
+pub trait Target {
     /// May take values out of the row.
     fn add(&mut self, row: &mut [Value]) -> Result<()>;
 
     /// Returns whether no more rows are needed.
     fn is_done(&self) -> bool;
 
+    /// Returns whether `flush` has to be called before more rows are added.
+    fn is_full(&self) -> bool {
+        self.is_done()
+    }
+
+    /// Does what is left to do with the rows so far.
+    fn flush(&mut self) -> impl Future<Output = Result<()>> + Send {
+        std::future::ready(Ok(()))
+    }
+
     /// Adds rows of which only the number matters, if that is enough.
-    fn counter(&mut self) -> Option<impl FnOnce(usize)>;
+    fn counter(&mut self) -> Option<impl FnOnce(usize)> {
+        None::<fn(usize)>
+    }
 }
 
 impl Target for Groups<'_> {
@@ -133,10 +149,6 @@ impl Target for Output<'_> {
     fn is_done(&self) -> bool {
         self.is_done()
     }
-
-    fn counter(&mut self) -> Option<impl FnOnce(usize)> {
-        None::<fn(usize)>
-    }
 }
 
 /// Passes all matching rows to `output`, until it has enough.
@@ -145,75 +157,101 @@ async fn read(
     plan: &SelectPlan,
     output: &mut (impl Target + Send),
 ) -> Result<()> {
-    let mut skip = match plan.is_direct() {
+    if !plan.joins.is_empty() {
+        return read_joined(reader, plan, output).await;
+    }
+    let skip = match plan.is_direct() {
         true => plan.limit.offset,
         false => 0,
     };
+    let filter = plan.filter.as_ref();
     match &plan.source {
-        None => {
-            if skip == 0 && plan.matches(&[])? {
-                output.add(&mut [])?;
+        Some(source) => read_source(reader, source, filter, skip, output).await,
+        None if skip == 0 && matches(filter, &[])? => output.add(&mut []),
+        None => Ok(()),
+    }
+}
+
+/// Passes the matching rows of a table to `output`, without the first `skip` ones.
+async fn read_source(
+    reader: &impl Reader,
+    Source { table, parts }: &Source,
+    filter: Option<&Expression>,
+    mut skip: usize,
+    output: &mut (impl Target + Send),
+) -> Result<()> {
+    // Then all rows in the ranges match.
+    let is_exact = matches!(&parts[..], [part] if part.is_exact());
+    let mut row = vec![Value::Null; table.columns.len()];
+    for (position, part) in parts.iter().enumerate() {
+        // Each row is returned by the first part that it belongs to. The ranges of a part
+        // can have rows that belong only to other parts.
+        let is_only = parts.len() == 1 && part.condition.is_none();
+        let matches = |row: &[Value]| {
+            if is_only {
+                return matches(filter, row);
             }
-        }
-        Some(Source { table, parts }) => {
-            let mut row = vec![Value::Null; table.columns.len()];
-            for (position, part) in parts.iter().enumerate() {
-                // Each row is returned by the first part that it belongs to. The ranges
-                // of a part can have rows that belong only to other parts.
-                let is_only = parts.len() == 1 && part.condition.is_none();
-                let matches = |row: &[Value]| {
-                    if is_only {
-                        return plan.matches(row);
-                    }
-                    Ok(plan.matches(row)?
-                        && !is_in_any(&parts[..position], row)?
-                        && is_in_any(std::slice::from_ref(part), row)?)
+            Ok(matches(filter, row)?
+                && !is_in_any(&parts[..position], row)?
+                && is_in_any(std::slice::from_ref(part), row)?)
+        };
+        let access = &part.access;
+        let index = access.index.map(|index| &table.indexes[index]);
+        let count = access.ranges.len();
+        for position in 0..count {
+            let range = match access.order {
+                Order::Ascending => &access.ranges[position],
+                Order::Descending => &access.ranges[count - 1 - position],
+            };
+            let (start, end) = (range.start(), range.end());
+            let cursor = rows::scan(reader, table, index, start, end, access.order);
+            let mut cursor = cursor.await?;
+            if is_exact {
+                skip -= cursor.skip(skip).await?;
+                if let Some(add_rows) = output.counter() {
+                    add_rows(cursor.skip(usize::MAX).await?);
+                    continue;
+                }
+            }
+            if skip > 0 {
+                let count_down = |_: &mut [Value]| {
+                    skip -= 1;
+                    Ok(skip > 0)
                 };
-                let access = &part.access;
-                let index = access.index.map(|index| &table.indexes[index]);
-                let count = access.ranges.len();
-                for position in 0..count {
-                    let range = match access.order {
-                        Order::Ascending => &access.ranges[position],
-                        Order::Descending => &access.ranges[count - 1 - position],
-                    };
-                    let (start, end) = (range.start(), range.end());
-                    let cursor = rows::scan(reader, table, index, start, end, access.order);
-                    let mut cursor = cursor.await?;
-                    if plan.has_exact_ranges() {
-                        skip -= cursor.skip(skip).await?;
-                        if let Some(add_rows) = output.counter() {
-                            add_rows(cursor.skip(usize::MAX).await?);
-                            continue;
-                        }
-                    }
-                    if skip > 0 {
-                        let count_down = |_: &mut [Value]| {
-                            skip -= 1;
-                            Ok(skip > 0)
-                        };
-                        let columns = &access.skip_columns;
-                        let skipping =
-                            cursor.for_each_match(columns, &mut row, matches, count_down);
-                        skipping.await?;
-                    }
-                    if skip > 0 {
-                        continue;
-                    }
-                    let add = |row: &mut [Value]| {
-                        output.add(row)?;
-                        Ok(!output.is_done())
-                    };
-                    let reading = cursor.for_each_match(&access.columns, &mut row, matches, add);
-                    reading.await?;
-                    if output.is_done() {
-                        return Ok(());
-                    }
+                let columns = &access.skip_columns;
+                let skipping = cursor.for_each_match(columns, &mut row, matches, count_down);
+                skipping.await?;
+            }
+            if skip > 0 {
+                continue;
+            }
+            loop {
+                let mut is_full = false;
+                let add = |row: &mut [Value]| {
+                    output.add(row)?;
+                    is_full = output.is_full();
+                    Ok(!is_full)
+                };
+                let reading = cursor.for_each_match(&access.columns, &mut row, matches, add);
+                reading.await?;
+                if !is_full {
+                    break;
+                }
+                output.flush().await?;
+                if output.is_done() {
+                    return Ok(());
                 }
             }
         }
     }
     Ok(())
+}
+
+fn matches(filter: Option<&Expression>, row: &[Value]) -> Result<bool> {
+    match filter {
+        Some(filter) => Ok(filter.is_true(row)? == Some(true)),
+        None => Ok(true),
+    }
 }
 
 fn is_in_any(parts: &[Part], row: &[Value]) -> Result<bool> {
@@ -227,15 +265,6 @@ fn is_in_any(parts: &[Part], row: &[Value]) -> Result<bool> {
         }
     }
     Ok(false)
-}
-
-impl SelectPlan {
-    fn matches(&self, row: &[Value]) -> Result<bool> {
-        match &self.filter {
-            Some(filter) => Ok(filter.is_true(row)? == Some(true)),
-            None => Ok(true),
-        }
-    }
 }
 
 /// Collects the rows of the result.
@@ -255,12 +284,13 @@ struct Output<'p> {
 
 impl<'p> Output<'p> {
     fn new(plan: &'p SelectPlan) -> Self {
-        let width = match (&plan.group, &plan.source) {
-            (Some(group), _) => group.width(),
-            (None, Some(source)) => source.table.columns.len(),
-            (None, None) => 0,
-        };
+        let width = plan.group.as_ref().map_or(plan.row_width, Grouping::width);
         let mut used = vec![false; width];
+        if let (None, Some(last)) = (&plan.group, plan.joins.last()) {
+            // The rows of the other tables can have more matches.
+            used.fill(true);
+            used[last.start..][..last.source.table.columns.len()].fill(false);
+        }
         let from_last = plan.outputs.iter().rev().map(|output| {
             let moved = match output.expression {
                 Expression::Column(column) if !used[column] => Some(column),

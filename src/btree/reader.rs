@@ -29,6 +29,15 @@ pub trait Reader: Sync {
     /// transaction, this is the number before its own changes, and it does not count
     /// as reading them. So use it only to decide how to do something.
     fn estimate(&self, range: &KeyRange) -> impl Future<Output = Result<u64>> + Send;
+
+    /// Returns a key from about this part of the range: 0.5 is the middle. Can return
+    /// `None` at the edges. Like `estimate`, this does not see changes of a transaction
+    /// and does not count as reading.
+    fn sample(
+        &self,
+        range: &KeyRange,
+        part: f64,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>>> + Send;
 }
 
 impl<S: PageStore> Reader for Snapshot<'_, S> {
@@ -53,6 +62,10 @@ impl<S: PageStore> Reader for Snapshot<'_, S> {
     async fn estimate(&self, range: &KeyRange) -> Result<u64> {
         self.estimate(range).await
     }
+
+    async fn sample(&self, range: &KeyRange, part: f64) -> Result<Option<Vec<u8>>> {
+        self.sample(range, part).await
+    }
 }
 
 impl<S: PageStore> Reader for WriteTxn<'_, S> {
@@ -76,5 +89,9 @@ impl<S: PageStore> Reader for WriteTxn<'_, S> {
 
     async fn estimate(&self, range: &KeyRange) -> Result<u64> {
         self.estimate(range).await
+    }
+
+    async fn sample(&self, range: &KeyRange, part: f64) -> Result<Option<Vec<u8>>> {
+        self.sample(range, part).await
     }
 }

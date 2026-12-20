@@ -80,7 +80,7 @@ pub struct Select {
     /// Return equal rows only once.
     pub distinct: bool,
     pub items: Vec<SelectItem>,
-    pub from: Option<TableReference>,
+    pub from: Vec<FromTable>,
     pub filter: Option<Expression>,
     pub group: Vec<Expression>,
     /// Which groups to return.
@@ -88,6 +88,15 @@ pub struct Select {
     pub order: Vec<OrderTerm>,
     pub limit: Option<Expression>,
     pub offset: Option<Expression>,
+}
+
+/// A table in FROM. It is joined with all tables before it.
+#[derive(Debug, PartialEq)]
+pub struct FromTable {
+    pub table: TableReference,
+    /// LEFT JOIN: rows without a match are returned too, with NULL for this table.
+    pub is_left: bool,
+    pub on: Option<Expression>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -105,6 +114,8 @@ pub struct Direction {
 #[derive(Debug, PartialEq)]
 pub enum SelectItem {
     All,
+    /// All columns of the table with this name.
+    AllOf(String),
     Expression {
         expression: Expression,
         /// How the column is called in the result, unless it is just a column.
@@ -113,7 +124,7 @@ pub enum SelectItem {
     },
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TableReference {
     pub name: String,
     pub alias: Option<String>,

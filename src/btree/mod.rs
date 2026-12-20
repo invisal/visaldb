@@ -95,6 +95,51 @@ async fn count<S: PageStore>(store: &S, root: Option<PageId>, range: &KeyRange) 
     Ok(end.saturating_sub(start))
 }
 
+/// Returns a key from about this part of the range: 0.5 is the middle. This takes every
+/// child of a node to be equally large, so it only has to go down the tree once. Can
+/// return `None` at the edges of the range, even if there are keys.
+async fn sample<S: PageStore>(
+    store: &S,
+    root: Option<PageId>,
+    range: &KeyRange,
+    mut part: f64,
+) -> Result<Option<Vec<u8>>> {
+    let key = |bound| match bound {
+        Bound::Included(key) | Bound::Excluded(key) => Some(key),
+        Bound::Unbounded => None,
+    };
+    // The bounds, as long as they can be inside of the node.
+    let (mut start, mut end) = (key(range.0.as_ref()), key(range.1.as_ref()));
+    let Some(mut id) = root else {
+        return Ok(None);
+    };
+    let mut level = None;
+    loop {
+        match load(store, id, level).await? {
+            Node::Leaf(leaf) => {
+                let leaf = leaf.view();
+                let find = |key: &Vec<u8>| leaf.search(key).unwrap_or_else(|index| index);
+                let first = start.map_or(0, find);
+                let count = end.map_or(leaf.len(), find).saturating_sub(first);
+                let index = first + (count as f64 * part) as usize;
+                return Ok((count > 0).then(|| leaf.get(index).0.to_vec()));
+            }
+            Node::Internal(node) => {
+                let node = node.view();
+                let first = start.map_or(0, |key| node.search(key));
+                let last = end.map_or(node.len() - 1, |key| node.search(key));
+                let position = (last - first + 1) as f64 * part;
+                let index = first + position as usize;
+                part = position.fract();
+                start = start.filter(|_| index == first);
+                end = end.filter(|_| index == last);
+                level = Some(node.level() - 1);
+                id = node.page(index);
+            }
+        }
+    }
+}
+
 /// Returns the number of records before `key`, and also `key` itself if `with_key`.
 async fn count_before<S: PageStore>(
     store: &S,

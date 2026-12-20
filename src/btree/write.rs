@@ -6,6 +6,7 @@ use super::{
         CAPACITY, Child, InternalRef, MAX_KEY_SIZE, NodeBuf, OFFSET_SIZE, Overflow, Summary,
         ValueRef, internal_record, leaf_record, needs_overflow, overflow_pages,
     },
+    sample,
     track::{Keys, Tracked, Tracker},
 };
 use crate::store::{Commit, Error, Page, PageId, PageStore, PinnedRoot, Result, Root};
@@ -209,6 +210,12 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
     /// changed anything. Does not count as reading them.
     pub async fn estimate(&self, range: &KeyRange) -> Result<u64> {
         count(self.store, self.base.page, range).await
+    }
+
+    /// Returns a key from about this part of the range, before this transaction changed
+    /// anything. Can return `None` at the edges. Does not count as reading it.
+    pub async fn sample(&self, range: &KeyRange, part: f64) -> Result<Option<Vec<u8>>> {
+        sample(self.store, self.base.page, range, part).await
     }
 
     async fn find(&self, key: &[u8]) -> Result<Option<Located<'_>>> {

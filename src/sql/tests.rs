@@ -887,3 +887,218 @@ fn large_values_are_read_between_small_ones() {
         execute("BEGIN", &[]);
     }
 }
+
+/// Users 1 to 4 with orders, of which 3 has none. Order 14 has no user.
+fn shop() -> Db {
+    let db = Database::new(MemoryStore::new());
+    for sql in [
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, city INT)",
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INT, amount REAL)",
+        "CREATE TABLE cities (id INTEGER PRIMARY KEY, name TEXT)",
+        "INSERT INTO users VALUES (1, 'Ann', 1), (2, 'Bob', 2), (3, 'Cid', NULL), (4, 'Dan', 1)",
+        "INSERT INTO orders VALUES (10, 1, 5.0), (11, 2, 2.0), (12, 1, 1.0), (13, 4, 4.0),
+            (14, NULL, 3.0)",
+        "INSERT INTO cities VALUES (1, 'Rome'), (2, 'Oslo'), (3, 'Lima')",
+    ] {
+        run(&db, sql).unwrap();
+    }
+    db
+}
+
+#[test]
+fn join_combines_matching_rows() {
+    let db = shop();
+    let check = |db: &Db| {
+        let join = "SELECT name, o.id FROM users u JOIN orders AS o ON o.user_id = u.id";
+        let all = "Ann|10, Ann|12, Bob|11, Dan|13";
+        assert_eq!(rows(db, &format!("{join} ORDER BY o.user_id, o.id")), all);
+        assert_eq!(rows(db, &format!("{join} WHERE amount > 4.5")), "Ann|10");
+        assert_eq!(rows(db, &format!("{join} AND amount > 4.5")), "Ann|10");
+        assert_eq!(
+            rows(db, &format!("{join} ORDER BY amount LIMIT 2 OFFSET 1")),
+            "Bob|11, Dan|13"
+        );
+        // The same with other words.
+        for from in [
+            "users u INNER JOIN orders o ON u.id = o.user_id",
+            "users u, orders o WHERE u.id = o.user_id",
+            "orders o CROSS JOIN users u WHERE u.id = o.user_id",
+        ] {
+            let sql = format!("SELECT name, o.id FROM {from} ORDER BY 1, 2");
+            assert_eq!(rows(db, &sql), all);
+        }
+
+        let cities = "SELECT c.name, count(*), sum(amount) FROM orders o
+            JOIN users u ON u.id = o.user_id JOIN cities c ON u.city = c.id
+            GROUP BY c.name ORDER BY c.name";
+        assert_eq!(rows(db, cities), "Oslo|1|2.0, Rome|3|10.0");
+        // A table with itself.
+        let same = "SELECT a.name, b.name FROM users a JOIN users b ON a.city = b.city
+            WHERE a.id < b.id";
+        assert_eq!(rows(db, same), "Ann|Dan");
+        assert_eq!(rows(db, "SELECT count(*) FROM users, orders"), "20");
+        let largest = "SELECT max(o.id) FROM orders o JOIN users u ON u.id = o.user_id";
+        assert_eq!(rows(db, largest), "13");
+    };
+    check(&db);
+    run(&db, "CREATE INDEX by_user ON orders (user_id)").unwrap();
+    check(&db);
+}
+
+#[test]
+fn left_join_keeps_rows_without_a_match() {
+    let db = shop();
+    let check = |db: &Db| {
+        let join = "SELECT u.name, o.id FROM users u LEFT JOIN orders o ON o.user_id = u.id";
+        let order = "ORDER BY u.id, o.id";
+        assert_eq!(
+            rows(db, &format!("{join} {order}")),
+            "Ann|10, Ann|12, Bob|11, Cid|NULL, Dan|13"
+        );
+        // ON decides what matches, and WHERE what is in the result.
+        assert_eq!(
+            rows(db, &format!("{join} AND o.amount > 3 {order}")),
+            "Ann|10, Bob|NULL, Cid|NULL, Dan|13"
+        );
+        assert_eq!(
+            rows(db, &format!("{join} AND u.id = 1 {order}")),
+            "Ann|10, Ann|12, Bob|NULL, Cid|NULL, Dan|NULL"
+        );
+        assert_eq!(
+            rows(db, &format!("{join} WHERE o.amount > 3 {order}")),
+            "Ann|10, Dan|13"
+        );
+        assert_eq!(rows(db, &format!("{join} WHERE o.id IS NULL")), "Cid|NULL");
+        assert_eq!(
+            rows(db, &format!("{join} AND false WHERE u.id < 3 {order}")),
+            "Ann|NULL, Bob|NULL"
+        );
+
+        let counts = "SELECT u.name, count(o.id) FROM users u
+            LEFT OUTER JOIN orders o ON o.user_id = u.id GROUP BY u.name ORDER BY 1";
+        assert_eq!(rows(db, counts), "Ann|2, Bob|1, Cid|0, Dan|1");
+        // A column that only the ON of a later table uses.
+        let chain = "SELECT o.id, c.name FROM orders o LEFT JOIN users u ON u.id = o.user_id
+            LEFT JOIN cities c ON c.id = u.city AND o.amount < 5 ORDER BY o.id";
+        assert_eq!(
+            rows(db, chain),
+            "10|NULL, 11|Oslo, 12|Rome, 13|Rome, 14|NULL"
+        );
+    };
+    check(&db);
+    run(&db, "CREATE INDEX by_user ON orders (user_id)").unwrap();
+    check(&db);
+}
+
+#[test]
+fn join_returns_the_columns_of_all_tables() {
+    let db = shop();
+    let from = "FROM users u JOIN cities ON u.city = cities.id WHERE u.id = 2";
+    let result = run(&db, &format!("SELECT * {from}")).unwrap();
+    assert_eq!(result.columns, ["id", "name", "city", "id", "name"]);
+    assert_eq!(rows(&db, &format!("SELECT * {from}")), "2|Bob|2|2|Oslo");
+    assert_eq!(
+        rows(&db, &format!("SELECT cities.*, u.id {from}")),
+        "2|Oslo|2"
+    );
+    assert_eq!(rows(&db, "SELECT U.* FROM users u WHERE id = 2"), "2|Bob|2");
+
+    for (sql, expected) in [
+        (
+            "SELECT id FROM users JOIN cities ON city = cities.id",
+            "column id is in more than one table",
+        ),
+        (
+            "SELECT 1 FROM users JOIN users ON true",
+            "users is in FROM twice",
+        ),
+        ("SELECT users.id FROM users u", "ColumnNotFound"),
+        ("SELECT x.* FROM users u", "TableNotFound"),
+        // ON can only use the tables before it.
+        (
+            "SELECT 1 FROM users u JOIN orders o ON c.id = 1 JOIN cities c ON true",
+            "ColumnNotFound",
+        ),
+        ("SELECT 1 FROM users u JOIN orders o ON o.id", "a condition"),
+    ] {
+        let found = format!("{:?}", run(&db, sql).unwrap_err());
+        assert!(found.contains(expected), "{sql}: {found}");
+    }
+}
+
+#[test]
+fn join_compares_integers_with_reals() {
+    let db = Database::new(MemoryStore::new());
+    let large = i64::MAX;
+    for sql in [
+        "CREATE TABLE a (i INTEGER PRIMARY KEY, n INT)",
+        "CREATE TABLE b (r REAL PRIMARY KEY, n REAL)",
+        &format!("INSERT INTO a VALUES (0, 0), (2, 2), (3, NULL), ({large}, {large})"),
+        "INSERT INTO b VALUES (0.0, -0.0), (2.0, 2.0), (2.5, 2.5), (3.0, NULL),
+            (9223372036854775808.0, 9223372036854775808.0)",
+    ] {
+        run(&db, sql).unwrap();
+    }
+    for (on, expected) in [
+        ("a.i = b.r", "0|0.0, 2|2.0, 3|3.0"),
+        ("a.n = b.n", "0|0.0, 2|2.0"),
+        ("a.n = b.r", "0|0.0, 2|2.0"),
+        ("a.i = b.n", "0|0.0, 2|2.0"),
+    ] {
+        let sql = format!("SELECT i, r FROM a JOIN b ON {on} ORDER BY i");
+        assert_eq!(rows(&db, &sql), expected, "{on}");
+    }
+    // For one row, the other is looked up by its key.
+    for (key, expected) in [("2.0", "2|2.0"), ("2.5", ""), ("9223372036854775808.0", "")] {
+        let sql = format!("SELECT i, r FROM b JOIN a ON i = r WHERE r = {key}");
+        let plan = rows(&db, &format!("EXPLAIN {sql}"));
+        assert!(plan.contains("join: search a by primary key"), "{plan}");
+        assert_eq!(rows(&db, &sql), expected, "{key}");
+    }
+}
+
+#[test]
+fn join_uses_the_cheapest_way() {
+    let db = shop();
+    let values = |range: std::ops::Range<i64>, row: &dyn Fn(i64) -> String| {
+        range.map(row).collect::<Vec<_>>().join(", ")
+    };
+    let users = values(100..1100, &|id| format!("({id}, 'x', {})", id % 3));
+    run(&db, &format!("INSERT INTO users VALUES {users}")).unwrap();
+    let orders = values(100..5100, &|id| format!("({id}, {}, 1.0)", 100 + id % 1000));
+    run(&db, &format!("INSERT INTO orders VALUES {orders}")).unwrap();
+    let plan = |sql: &str| rows(&db, &format!("EXPLAIN {sql}"));
+
+    let one = "SELECT * FROM orders o JOIN users u ON u.id = o.user_id WHERE o.id = 200";
+    let by_key = "join: search users by primary key (id =), about 1 rows for each";
+    assert!(plan(one).contains(by_key), "{}", plan(one));
+    // Without an index, a hash table is better than reading all for each row.
+    let of_user = "SELECT o.id FROM users u JOIN orders o ON o.user_id = u.id WHERE u.id = 100";
+    assert!(plan(of_user).contains("hash table"), "{}", plan(of_user));
+    let all = "SELECT u.name, o.amount FROM orders o JOIN users u ON u.id = o.user_id";
+    assert!(plan(all).contains("hash table: read all of users"));
+    // The first rows in order need neither a hash table nor sorting.
+    let first = format!("{all} ORDER BY o.id DESC LIMIT 3");
+    assert!(plan(&first).contains(by_key), "{}", plan(&first));
+    assert!(!plan(&first).contains("sort"));
+
+    run(&db, "CREATE INDEX by_user ON orders (user_id)").unwrap();
+    let by_index = "join: search orders by index by_user (user_id =), without reading the \
+        table, about 5 rows for each";
+    assert!(plan(of_user).contains(by_index), "{}", plan(of_user));
+    assert_eq!(rows(&db, of_user), "1000, 2000, 3000, 4000, 5000");
+}
+
+#[test]
+fn join_sees_the_changes_of_the_transaction() {
+    let db = shop();
+    let mut connection = db.connect(MAIN_BRANCH);
+    let mut run = |sql: &str| wait(connection.execute(sql, &[])).unwrap();
+    run("BEGIN");
+    run("INSERT INTO orders VALUES (15, 3, 6.0)");
+    run("DELETE FROM orders WHERE user_id = 1");
+    let sql = "SELECT u.id, o.id FROM users u JOIN orders o ON o.user_id = u.id ORDER BY 2";
+    let found: Vec<_> = run(sql).rows.iter().map(|row| row[0].clone()).collect();
+    assert_eq!(found, [2, 4, 3].map(Value::Integer));
+    run("COMMIT");
+}

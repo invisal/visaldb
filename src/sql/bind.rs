@@ -14,12 +14,20 @@ use crate::{
 
 /// What an expression can refer to.
 pub struct Scope<'a> {
-    /// A table, and how it is called in the statement.
-    pub table: Option<(&'a Table, &'a str)>,
+    pub tables: &'a [ScopeTable<'a>],
     pub parameters: &'a [Value],
     /// The aggregates that were found, if they are allowed. In an expression, they are
     /// columns after those of the table, until `of_group` puts them in their place.
     pub aggregates: Option<&'a RefCell<Vec<Aggregate>>>,
+}
+
+#[derive(Clone, Copy)]
+pub struct ScopeTable<'a> {
+    pub table: &'a Table,
+    /// How it is called in the statement.
+    pub name: &'a str,
+    /// Where its columns start in a row that has those of all tables.
+    pub start: usize,
 }
 
 /// An expression with its type. `None` means that it is always NULL, which fits
@@ -34,9 +42,16 @@ pub struct Output {
 }
 
 impl Scope<'_> {
-    /// Returns the number of columns of the table.
+    /// Returns the number of columns of all tables.
     fn width(&self) -> usize {
-        self.table.map_or(0, |(table, _)| table.columns.len())
+        let last = self.tables.last();
+        last.map_or(0, |last| last.start + last.table.columns.len())
+    }
+
+    /// Returns the table that a column belongs to, and the column.
+    fn find(&self, index: usize) -> Option<(&ScopeTable<'_>, &Column)> {
+        let found = self.tables.iter().rfind(|table| table.start <= index)?;
+        Some((found, found.table.columns.get(index - found.start)?))
     }
 
     pub fn condition(&self, expression: &syntax::Expression) -> Result<Expression> {
@@ -63,16 +78,17 @@ impl Scope<'_> {
         let mut outputs = Vec::new();
         for item in items {
             match item {
+                SelectItem::All if self.tables.is_empty() => {
+                    return invalid("SELECT * needs a table");
+                }
                 SelectItem::All => {
-                    let Some((table, _)) = self.table else {
-                        return invalid("SELECT * needs a table");
-                    };
-                    let columns = table.columns.iter().enumerate();
-                    outputs.extend(columns.map(|(index, column)| Output {
-                        name: column.name.clone(),
-                        is_alias: false,
-                        expression: Expression::Column(index),
-                    }));
+                    outputs.extend(self.tables.iter().flat_map(all_columns));
+                }
+                SelectItem::AllOf(name) => {
+                    let mut tables = self.tables.iter();
+                    let table = tables.find(|table| table.name.eq_ignore_ascii_case(name));
+                    let table = table.ok_or_else(|| Error::TableNotFound(name.clone()))?;
+                    outputs.extend(all_columns(table));
                 }
                 SelectItem::Expression {
                     expression,
@@ -82,8 +98,7 @@ impl Scope<'_> {
                     let mut name = name.clone();
                     let expression = self.expression(expression)?;
                     if let (Expression::Column(index), false) = (&expression, has_alias)
-                        && let Some((table, _)) = self.table
-                        && let Some(column) = table.columns.get(*index)
+                        && let Some((_, column)) = self.find(*index)
                     {
                         name = column.name.clone();
                     }
@@ -151,8 +166,13 @@ impl Scope<'_> {
                 Ok(Expression::Column(keys.len() + column - self.width()))
             }
             Expression::Column(column) => {
-                let table = self.table.map(|(table, _)| table);
-                let name = table.map_or("", |table| &table.columns[column].name);
+                let name = match self.find(column) {
+                    Some((table, column)) if self.tables.len() > 1 => {
+                        format!("{}.{}", table.name, column.name)
+                    }
+                    Some((_, column)) => column.name.clone(),
+                    None => String::new(),
+                };
                 invalid(&format!(
                     "column {name} must be in GROUP BY, or inside COUNT, SUM and so on"
                 ))
@@ -311,12 +331,20 @@ impl Scope<'_> {
     }
 
     fn column(&self, table: Option<&str>, name: &str) -> Result<Typed> {
-        let found = self.table.and_then(|(definition, table_name)| {
-            let is_this_table = table.is_none_or(|table| table.eq_ignore_ascii_case(table_name));
-            let mut columns = definition.columns.iter().enumerate();
-            columns.find(|(_, column)| is_this_table && column.name.eq_ignore_ascii_case(name))
+        let is_meant = |each: &&ScopeTable<'_>| {
+            table.is_none_or(|table| table.eq_ignore_ascii_case(each.name))
+        };
+        let found = self.tables.iter().filter(is_meant).filter_map(|table| {
+            let mut columns = table.table.columns.iter().enumerate();
+            let found = columns.find(|(_, column)| column.name.eq_ignore_ascii_case(name));
+            found.map(|(index, column)| (table.start + index, column))
         });
-        match found {
+        let mut found = found.fuse();
+        let first = found.next();
+        if found.next().is_some() {
+            return invalid(&format!("column {name} is in more than one table"));
+        }
+        match first {
             Some((index, column)) => Ok((Expression::Column(index), Some(column.column_type))),
             None => {
                 let table = table.map(|table| format!("{table}."));
@@ -327,10 +355,19 @@ impl Scope<'_> {
     }
 }
 
+fn all_columns<'a>(table: &'a ScopeTable<'_>) -> impl Iterator<Item = Output> + 'a {
+    let columns = table.table.columns.iter().enumerate();
+    columns.map(|(index, column)| Output {
+        name: column.name.clone(),
+        is_alias: false,
+        expression: Expression::Column(table.start + index),
+    })
+}
+
 /// Calculates an expression that has no row to take columns from.
 pub fn evaluate(expression: &syntax::Expression, parameters: &[Value]) -> Result<Value> {
     let scope = Scope {
-        table: None,
+        tables: &[],
         parameters,
         aggregates: None,
     };

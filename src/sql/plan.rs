@@ -7,14 +7,21 @@
 //! Ranges may have rows that do not match, so the whole condition is still checked
 //! for each row. A wrong choice is slow, but the result is always correct.
 
+mod join;
+
 use std::{cell::RefCell, cmp::Ordering, collections::HashMap, ops::Bound};
 
 use super::{
-    bind::{Output, Scope},
+    bind::{Output, Scope, ScopeTable},
     expression::Expression,
     group::Grouping,
-    syntax::{self, Comparison, Delete, Direction, Function, Select, TableReference, Update},
+    syntax::{
+        self, Comparison, Delete, Direction, FromTable, Function, Select, TableReference, Update,
+    },
 };
+use join::{Input, plan_joins};
+pub use join::{Join, Method};
+
 use crate::{
     Error, Result,
     btree::{Order, Reader},
@@ -58,12 +65,18 @@ const UNKNOWN_SELECTIVITY: u64 = 10;
 ///     distinct        removes rows that are equal to an earlier one
 ///       outputs       calculates the columns of the result
 ///         group       makes one row of each group of rows
+///           joins     add the matching rows of other tables
 ///           filter    keeps the rows where this is true
 ///             source  reads rows of the table, or one empty row without a table
 /// ```
 pub struct SelectPlan {
     pub source: Option<Source>,
+    /// With joins, this is only for the first table.
     pub filter: Option<Expression>,
+    pub joins: Vec<Join>,
+    /// With joins, a row has the columns of all tables. Those of the first one start here.
+    pub start: usize,
+    pub row_width: usize,
     /// With this, the outputs use the rows of the groups.
     pub group: Option<Grouping>,
     pub distinct: bool,
@@ -165,6 +178,13 @@ pub struct Range {
     pub end: Bound<Vec<Value>>,
 }
 
+impl Part {
+    /// Returns whether all rows in the ranges match, and no others.
+    pub fn is_exact(&self) -> bool {
+        self.condition.is_none() && self.access.is_exact
+    }
+}
+
 impl Range {
     pub fn start(&self) -> Bound<&[Value]> {
         self.start.as_ref().map(Vec::as_slice)
@@ -181,8 +201,8 @@ pub async fn plan_select(
     parameters: &[Value],
 ) -> Result<SelectPlan> {
     let shape = |scope: &Scope<'_>| shape(select, scope);
-    let (from, filter) = (select.from.as_ref(), select.filter.as_ref());
-    plan(reader, from, filter, parameters, shape).await
+    let filter = select.filter.as_ref();
+    plan(reader, &select.from, filter, parameters, shape).await
 }
 
 fn shape(select: &Select, scope: &Scope<'_>) -> Result<Shape> {
@@ -266,13 +286,13 @@ pub async fn plan_delete(
     parameters: &[Value],
 ) -> Result<SelectPlan> {
     let outputs = |scope: &Scope<'_>| {
-        let table = scope.table.map(|(table, _)| table);
+        let table = scope.tables.first().map(|first| first.table);
         let every = |table: &Table| (0..table.columns.len()).collect::<Vec<_>>();
         let outputs = table.map_or(Vec::new(), |table| old_row(table, &every(table)));
         Ok(Shape::unsorted(outputs))
     };
     let filter = delete.filter.as_ref();
-    plan(reader, Some(&delete.table), filter, parameters, outputs).await
+    plan(reader, &[only(&delete.table)], filter, parameters, outputs).await
 }
 
 /// Plans how to find the rows to update. The result has the old row, as far as
@@ -283,7 +303,7 @@ pub async fn plan_update(
     parameters: &[Value],
 ) -> Result<SelectPlan> {
     let outputs = |scope: &Scope<'_>| {
-        let Some((table, _)) = scope.table else {
+        let Some(table) = scope.tables.first().map(|first| first.table) else {
             return Ok(Shape::unsorted(Vec::new()));
         };
         let assigned = assigned_columns(table, update)?;
@@ -296,7 +316,7 @@ pub async fn plan_update(
         Ok(Shape::unsorted(outputs))
     };
     let filter = update.filter.as_ref();
-    plan(reader, Some(&update.table), filter, parameters, outputs).await
+    plan(reader, &[only(&update.table)], filter, parameters, outputs).await
 }
 
 pub fn assigned_columns(table: &Table, update: &Update) -> Result<Vec<usize>> {
@@ -326,30 +346,68 @@ fn column_output(table: &Table, column: usize) -> Output {
     }
 }
 
+fn only(table: &TableReference) -> FromTable {
+    FromTable {
+        table: table.clone(),
+        is_left: false,
+        on: None,
+    }
+}
+
 async fn plan(
     reader: &impl Reader,
-    from: Option<&TableReference>,
+    from: &[FromTable],
     filter: Option<&syntax::Expression>,
     parameters: &[Value],
     shape: impl FnOnce(&Scope<'_>) -> Result<Shape>,
 ) -> Result<SelectPlan> {
-    let table = match from {
-        Some(from) => Some(find_table(reader, &from.name).await?),
-        None => None,
-    };
-    let name = from.map_or("", |from| from.alias.as_ref().unwrap_or(&from.name));
-    let (shape, filter) = {
-        let scope = Scope {
-            table: table.as_ref().map(|table| (table, name)),
+    let name = |from: &FromTable| from.table.alias.clone().unwrap_or(from.table.name.clone());
+    let mut tables: Vec<Table> = Vec::new();
+    for (position, each) in from.iter().enumerate() {
+        let is_same = |other: &FromTable| name(other).eq_ignore_ascii_case(&name(each));
+        if from[..position].iter().any(is_same) {
+            let name = name(each);
+            let reason =
+                format!("{name} is in FROM twice, and needs another name, such as {name} AS b");
+            return Err(Error::InvalidQuery(reason));
+        }
+        tables.push(find_table(reader, &each.table.name).await?);
+    }
+
+    let (shape, filter, on) = {
+        let names: Vec<_> = from.iter().map(name).collect();
+        let mut start = 0;
+        let all = tables.iter().zip(&names).map(|(table, name)| {
+            let first = start;
+            start += table.columns.len();
+            ScopeTable {
+                table,
+                name,
+                start: first,
+            }
+        });
+        let all: Vec<_> = all.collect();
+        let scope = |tables| Scope {
+            tables,
             parameters,
             aggregates: None,
         };
-        let filter = filter.map(|filter| scope.condition(filter));
-        (shape(&scope)?, filter.transpose()?)
+        let on = from.iter().enumerate().map(|(position, each)| {
+            let on = each.on.as_ref();
+            // This can only use the tables so far.
+            on.map(|on| scope(&all[..=position]).condition(on))
+                .transpose()
+        });
+        let on = on.collect::<Result<Vec<_>>>()?;
+        let filter = filter.map(|filter| scope(&all).condition(filter));
+        (shape(&scope(&all))?, filter.transpose()?, on)
     };
     let mut plan = SelectPlan {
         source: None,
         filter,
+        joins: Vec::new(),
+        start: 0,
+        row_width: 0,
         group: shape.group,
         distinct: shape.distinct,
         outputs: shape.outputs,
@@ -357,19 +415,33 @@ async fn plan(
         sort: shape.sort,
         limit: shape.limit,
     };
-    if let Some(table) = table {
+    if tables.len() > 1 {
+        let mut start = 0;
+        let inputs = tables
+            .into_iter()
+            .zip(from)
+            .zip(on)
+            .map(|((table, from), on)| {
+                let first = start;
+                start += table.columns.len();
+                Input {
+                    table,
+                    start: first,
+                    is_left: from.is_left,
+                    on,
+                }
+            });
+        return plan_joins(reader, inputs.collect(), plan).await;
+    }
+    if let Some(table) = tables.pop() {
+        plan.row_width = table.columns.len();
         let (needed, goal) = (plan.needed(&table), plan.goal());
-        let (parts, is_sorted) =
-            choose(reader, &table, plan.filter.as_ref(), &needed, &goal).await?;
-        match &mut plan.group {
-            Some(group) if group.keys.is_empty() => {
-                group.only_first = is_sorted && goal.has_order();
-            }
-            Some(group) => group.is_sorted = is_sorted,
-            None if is_sorted => plan.sort.clear(),
-            None => {}
-        }
-        plan.source = Some(Source { table, parts });
+        let choice = choose(reader, &table, plan.filter.as_ref(), &needed, &goal).await?;
+        plan.use_order(choice.is_sorted, &goal);
+        plan.source = Some(Source {
+            table,
+            parts: choice.parts,
+        });
     }
     Ok(plan)
 }
@@ -378,21 +450,42 @@ impl SelectPlan {
     /// Returns whether the rows that were read are the rows of the result. Then those
     /// for OFFSET need not be read.
     pub fn is_direct(&self) -> bool {
-        self.group.is_none() && !self.distinct && self.sort.is_empty()
+        self.joins.is_empty() && self.group.is_none() && !self.distinct && self.sort.is_empty()
+    }
+
+    /// Leaves out what is not needed if the rows come in the order of the goal.
+    fn use_order(&mut self, is_sorted: bool, goal: &Goal) {
+        match &mut self.group {
+            Some(group) if group.keys.is_empty() => {
+                group.only_first = is_sorted && goal.has_order();
+            }
+            Some(group) => group.is_sorted = is_sorted,
+            None if is_sorted => self.sort.clear(),
+            None => {}
+        }
     }
 
     fn needed(&self, table: &Table) -> Needed {
+        let mut needed = Needed::new(table, self.filter.as_ref(), []);
+        needed.output = self.output_columns(table.columns.len());
+        needed
+    }
+
+    /// Returns for each column of a row whether something after the joins uses it.
+    fn output_columns(&self, width: usize) -> Vec<bool> {
+        let mut used = vec![false; width];
         match &self.group {
             Some(group) => {
                 let arguments = group.aggregates.iter().flat_map(|each| &each.argument);
                 let parts = group.keys.iter().chain(arguments);
-                Needed::new(table, self.filter.as_ref(), parts)
+                parts.for_each(|part| part.find_columns(&mut used));
             }
             None => {
-                let parts = self.outputs.iter().map(|output| &output.expression);
-                Needed::new(table, self.filter.as_ref(), parts)
+                let outputs = self.outputs.iter();
+                outputs.for_each(|output| output.expression.find_columns(&mut used));
             }
         }
+        used
     }
 
     fn goal(&self) -> Goal {
@@ -549,14 +642,24 @@ impl Needed {
     }
 }
 
-/// Returns the cheapest way to read the rows, and whether they come in the right order.
+/// The cheapest way to read the rows of a table.
+struct Choice {
+    parts: Vec<Part>,
+    cost: u64,
+    /// At most about so many rows match.
+    matching: u64,
+    /// The rows come in the right order.
+    is_sorted: bool,
+}
+
+/// Returns the cheapest way to read the rows.
 async fn choose(
     reader: &impl Reader,
     table: &Table,
     filter: Option<&Expression>,
     needed: &Needed,
     goal: &Goal,
-) -> Result<(Vec<Part>, bool)> {
+) -> Result<Choice> {
     let mut limits = Limits::none(table);
     if let Some(filter) = filter {
         limits.add(filter);
@@ -570,29 +673,39 @@ async fn choose(
             best_split = Some((cost, parts));
         }
     }
-    let (cost, access) = cheapest(reader, &limits, needed, goal, at_most).await?;
+    let (cost, matching, access) = cheapest(reader, &limits, needed, goal, at_most).await?;
     if let Some((split_cost, parts)) = best_split
         && split_cost < cost
     {
-        return Ok((parts, !goal.has_order()));
+        return Ok(Choice {
+            parts,
+            cost: split_cost,
+            matching,
+            is_sorted: !goal.has_order(),
+        });
     }
     let is_sorted = goal.order_of(&access, &limits).is_some();
     let part = Part {
         access,
         condition: None,
     };
-    Ok((vec![part], is_sorted))
+    Ok(Choice {
+        parts: vec![part],
+        cost,
+        matching,
+        is_sorted,
+    })
 }
 
-/// Returns the cheapest single way to read the rows, and its cost. No more than `at_most`
-/// rows match.
+/// Returns the cheapest single way to read the rows, after its cost and about how many
+/// rows match. These are no more than `at_most`.
 async fn cheapest(
     reader: &impl Reader,
     limits: &Limits<'_>,
     needed: &Needed,
     goal: &Goal,
     at_most: u64,
-) -> Result<(u64, Access)> {
+) -> Result<(u64, u64, Access)> {
     let table = limits.table;
     let mut ways = ways(limits, needed, goal);
     // At most one row, so nothing can be better.
@@ -600,7 +713,7 @@ async fn cheapest(
     if let Some(found) = ways.iter().position(is_point) {
         let mut way = ways.swap_remove(found);
         way.rows = way.ranges.len() as u64;
-        return Ok((way.cost(way.rows, 0), way));
+        return Ok((way.cost(way.rows, 0), way.rows, way));
     }
 
     for way in &mut ways {
@@ -636,7 +749,7 @@ async fn cheapest(
     let (position, cost) = best.expect("the table can always be read");
     let mut way = ways.swap_remove(position);
     way.order = goal.order_of(&way, limits).unwrap_or(Order::Ascending);
-    Ok((*cost, way))
+    Ok((*cost, matching, way))
 }
 
 /// Returns the sides of each OR that has to be true, and that could be split.
@@ -718,7 +831,7 @@ async fn split(
     for side in sides {
         let mut limits = limits.clone();
         limits.add(&side);
-        let (cost, access) = cheapest(reader, &limits, needed, &part_goal, u64::MAX).await?;
+        let (cost, _, access) = cheapest(reader, &limits, needed, &part_goal, u64::MAX).await?;
         total += cost;
         if goal.has_order() && goal.can_sort {
             total += access.rows * SORT_ROW_COST;
@@ -1106,11 +1219,13 @@ fn is_tighter(new: &Bound<Value>, old: &Bound<Value>, tighter: Ordering) -> bool
 
 impl SelectPlan {
     /// Returns whether all rows in the ranges match, and no others.
-    pub fn has_exact_ranges(&self) -> bool {
+    fn has_exact_ranges(&self) -> bool {
         match &self.source {
             // With several parts, a row can be in more than one.
-            Some(source) => matches!(&source.parts[..], [part] if part.access.is_exact),
-            None => false,
+            Some(source) if self.joins.is_empty() => {
+                matches!(&source.parts[..], [part] if part.is_exact())
+            }
+            _ => false,
         }
     }
 
@@ -1125,6 +1240,7 @@ impl SelectPlan {
             }
             None => lines.push("no table".to_owned()),
         }
+        lines.extend(self.joins.iter().map(Join::describe));
         match &self.group {
             Some(group) if group.is_sorted => lines.push("group neighbors".to_owned()),
             Some(group) if !group.keys.is_empty() => lines.push("group".to_owned()),
@@ -1487,7 +1603,11 @@ mod tests {
     fn sort_keys(select: &Select, plan: &SelectPlan) -> Vec<SortKey> {
         let table = &plan.source.as_ref().unwrap().table;
         let scope = Scope {
-            table: Some((table, "r")),
+            tables: &[ScopeTable {
+                table,
+                name: "r",
+                start: 0,
+            }],
             parameters: &[],
             aggregates: None,
         };

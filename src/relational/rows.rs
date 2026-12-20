@@ -195,6 +195,52 @@ pub async fn scan<'r, R: Reader>(
     })
 }
 
+/// Returns about how many rows have the same values in the first `count` columns of the
+/// primary key or an index, from looking at a few of them.
+pub async fn rows_per_key(
+    reader: &impl Reader,
+    table: &Table,
+    index: Option<&Index>,
+    count: usize,
+) -> Result<f64> {
+    const SAMPLES: u32 = 4;
+
+    let id = index.map_or(table.id, |index| index.id);
+    let all = prefix_range(encode_key(id, &[]));
+    let (mut samples, mut keys) = (0.0, 0.0);
+    for sample in 0..SAMPLES {
+        let part = (f64::from(sample) + 0.5) / f64::from(SAMPLES);
+        let Some(key) = reader.sample(&all, part).await? else {
+            continue;
+        };
+        let (_, mut rest) = split_key(&key)?;
+        for _ in 0..count {
+            skip_value(&mut rest)?;
+        }
+        let prefix = key[..key.len() - rest.len()].to_vec();
+        let same = reader.estimate(&prefix_range(prefix)).await?;
+        // A key with more rows is found more often, so each row counts as a part of it.
+        samples += 1.0;
+        keys += 1.0 / same.max(1) as f64;
+    }
+    Ok(if samples > 0.0 { samples / keys } else { 1.0 })
+}
+
+/// Reads the row with this primary key into `row`, if it exists and `matches` returns
+/// true. Works like `RowCursor::for_each_match`.
+pub async fn find_match(
+    reader: &impl Reader,
+    table: &Table,
+    key: &[Value],
+    columns: &Columns,
+    row: &mut [Value],
+    mut matches: impl FnMut(&[Value]) -> Result<bool> + Send,
+) -> Result<bool> {
+    let key = encode_key(table.id, key);
+    let decode = |value: &[u8]| columns.decode(table, &key, value, row, &mut matches);
+    Ok(reader.read(&key, decode).await?.unwrap_or(false))
+}
+
 /// Returns about how many rows `scan` would find, without reading them all.
 pub async fn estimate(
     reader: &impl Reader,
