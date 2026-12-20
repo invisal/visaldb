@@ -1,24 +1,27 @@
 mod foreign;
 mod join;
+mod subquery;
 
-use std::{cmp::Ordering, collections::HashSet, sync::Arc};
+use std::{cmp::Ordering, collections::HashSet};
 
 use super::{
     QueryResult,
-    bind::{Found, FoundResult, Inputs, evaluate},
-    expression::{Expression, List},
+    bind::{Context, Inputs, OuterColumn, SubqueryInfo, evaluate},
+    expression::Expression,
     group::{Grouping, Groups},
     plan::{
-        Part, SelectPlan, SortKey, Source, assigned_columns, check_inserted, in_subquery,
-        insert_positions, plan_delete, plan_select, plan_update, returning, subquery_type,
+        Part, SelectPlan, SortKey, Source, analyze, assigned_columns, check_inserted, from_of,
+        insert_positions, plan_all_at_once, plan_delete, plan_select, plan_subquery, plan_update,
+        returning,
     },
     prepared::{Known, Prepared},
     syntax::{
         CreateIndex, CreateTable, Delete, Direction, Insert, InsertSource, Select, Statement,
-        Subquery, Update, Wanted,
+        Update,
     },
 };
 use join::read_joined;
+use subquery::run_subqueries;
 
 use crate::{
     Error, Result,
@@ -39,10 +42,14 @@ pub async fn run<S: PageStore>(
 ) -> Result<QueryResult> {
     let known = &prepared.known;
     // These are all read before the statement changes anything.
-    let subqueries = run_subqueries(txn, prepared, parameters).await?;
+    let infos = analyze_subqueries(txn, prepared, parameters).await?;
+    let context = context(prepared, &infos);
+    let subqueries = run_subqueries(txn, &context, parameters).await?;
     let inputs = Inputs {
         parameters,
         subqueries: &subqueries,
+        context: Some(&context),
+        ..Inputs::default()
     };
     match &prepared.parsed.statement {
         Statement::Select(_) | Statement::Explain(_) => read_statement(txn, prepared, inputs).await,
@@ -86,12 +93,35 @@ pub async fn run_read_only(
     prepared: &Prepared,
     parameters: &[Value],
 ) -> Result<QueryResult> {
-    let subqueries = run_subqueries(reader, prepared, parameters).await?;
+    let infos = analyze_subqueries(reader, prepared, parameters).await?;
+    let context = context(prepared, &infos);
+    let subqueries = run_subqueries(reader, &context, parameters).await?;
     let inputs = Inputs {
         parameters,
         subqueries: &subqueries,
+        context: Some(&context),
+        ..Inputs::default()
     };
     read_statement(reader, prepared, inputs).await
+}
+
+async fn analyze_subqueries(
+    reader: &impl Reader,
+    prepared: &Prepared,
+    parameters: &[Value],
+) -> Result<Vec<SubqueryInfo>> {
+    let (known, parsed) = (&prepared.known, &prepared.parsed);
+    let from = from_of(&parsed.statement);
+    let mut types: Vec<_> = parameters.iter().map(Value::value_type).collect();
+    analyze(reader, known, &from, &parsed.subqueries, &mut types).await
+}
+
+fn context<'a>(prepared: &'a Prepared, infos: &'a [SubqueryInfo]) -> Context<'a> {
+    Context {
+        known: &prepared.known,
+        subqueries: &prepared.parsed.subqueries,
+        infos,
+    }
 }
 
 async fn read_statement(
@@ -106,38 +136,6 @@ async fn read_statement(
     }
 }
 
-/// Runs the queries inside expressions. None of them depends on a row of the statement, so
-/// each has to run only once.
-async fn run_subqueries(
-    reader: &impl Reader,
-    prepared: &Prepared,
-    parameters: &[Value],
-) -> Result<Vec<Found>> {
-    let mut found = Vec::new();
-    for Subquery { select, wanted } in &prepared.parsed.subqueries {
-        let inputs = Inputs {
-            parameters,
-            subqueries: &found,
-        };
-        let plan = plan_select(reader, &prepared.known, select, inputs).await;
-        let plan = plan.map_err(in_subquery)?;
-        let columns = &plan.outputs[..plan.width];
-        let columns: Vec<_> = columns.iter().map(|output| output.value_type).collect();
-        let value_type = subquery_type(*wanted, &columns)?;
-        let rows = run_select(reader, &plan).await?.rows;
-        let count = rows.len();
-        let mut values = rows.into_iter().flatten();
-        let result = match wanted {
-            Wanted::Exists => FoundResult::Value(Value::Boolean(count > 0)),
-            Wanted::List => FoundResult::List(Arc::new(List::new(values.collect()))),
-            Wanted::Value if count > 1 => return Err(Error::TooManyRows),
-            Wanted::Value => FoundResult::Value(values.next().unwrap_or(Value::Null)),
-        };
-        found.push(Found { value_type, result });
-    }
-    Ok(found)
-}
-
 async fn select(
     reader: &impl Reader,
     select: &Select,
@@ -145,7 +143,7 @@ async fn select(
     known: &Known,
 ) -> Result<QueryResult> {
     let plan = plan_select(reader, known, select, inputs).await?;
-    run_select(reader, &plan).await
+    run_select(reader, &plan, inputs).await
 }
 
 /// Describes how the rows for a statement would be found, without running it. Only the
@@ -158,10 +156,8 @@ async fn explain(
 ) -> Result<QueryResult> {
     let known = &prepared.known;
     let mut lines = Vec::new();
-    for (position, subquery) in prepared.parsed.subqueries.iter().enumerate() {
-        let plan = plan_select(reader, known, &subquery.select, inputs).await?;
-        let plan = plan.describe().into_iter();
-        lines.extend(plan.map(|line| format!("subquery {}: {line}", position + 1)));
+    for position in 0..prepared.parsed.subqueries.len() {
+        lines.extend(explain_subquery(reader, position, inputs).await?);
     }
     let plan = match statement {
         Statement::Select(select) => plan_select(reader, known, select, inputs).await?,
@@ -180,13 +176,55 @@ async fn explain(
     })
 }
 
-pub async fn run_select(reader: &impl Reader, plan: &SelectPlan) -> Result<QueryResult> {
+async fn explain_subquery(
+    reader: &impl Reader,
+    position: usize,
+    inputs: Inputs<'_>,
+) -> Result<Vec<String>> {
+    let Some(context) = inputs.context else {
+        return Ok(Vec::new());
+    };
+    let subquery = &context.subqueries[position];
+    let outer = &context.infos[position].outer;
+    let number = position + 1;
+    // Any values will do, as the numbers of rows are not shown then.
+    let values: Vec<_> = outer.iter().map(OuterColumn::example).collect();
+    let inputs = Inputs {
+        outer,
+        values: Some(&values),
+        ..inputs
+    };
+    let plan = plan_subquery(reader, context.known, subquery, inputs).await?;
+    let plan = plan.describe().into_iter();
+    if outer.is_empty() {
+        let lines = plan.map(|line| format!("subquery {number}: {line}"));
+        return Ok(lines.collect());
+    }
+    let without_rows = |line: String| match line.split_once(", about ") {
+        Some((line, _)) => line.to_owned(),
+        None => line,
+    };
+    let lines = plan.map(|line| format!("subquery {number}, for one row: {}", without_rows(line)));
+    let mut lines: Vec<_> = lines.collect();
+    let all = plan_all_at_once(reader, context.known, subquery, inputs).await;
+    if let Ok(Some(all)) = all {
+        let all = all.plan.describe().into_iter();
+        lines.extend(all.map(|line| format!("subquery {number}, or for all rows: {line}")));
+    }
+    Ok(lines)
+}
+
+pub async fn run_select(
+    reader: &impl Reader,
+    plan: &SelectPlan,
+    inputs: Inputs<'_>,
+) -> Result<QueryResult> {
     let mut output = Output::new(plan);
     if output.is_done() {
         // LIMIT 0.
     } else if let Some(group) = &plan.group {
         let mut groups = Groups::new(group);
-        read(reader, plan, &mut groups).await?;
+        read(reader, plan, inputs, &mut groups).await?;
         for row in groups.finish() {
             let mut row = row?;
             let having = group.having.as_ref();
@@ -198,7 +236,7 @@ pub async fn run_select(reader: &impl Reader, plan: &SelectPlan) -> Result<Query
             }
         }
     } else {
-        read(reader, plan, &mut output).await?;
+        read(reader, plan, inputs, &mut output).await?;
     }
     let columns = &plan.outputs[..plan.width];
     Ok(QueryResult {
@@ -262,10 +300,11 @@ impl Target for Output<'_> {
 async fn read(
     reader: &impl Reader,
     plan: &SelectPlan,
+    inputs: Inputs<'_>,
     output: &mut (impl Target + Send),
 ) -> Result<()> {
-    if !plan.joins.is_empty() {
-        return read_joined(reader, plan, output).await;
+    if !plan.joins.is_empty() || !plan.applies.is_empty() {
+        return read_joined(reader, plan, inputs, output).await;
     }
     let skip = match plan.is_direct() {
         true => plan.limit.offset,
@@ -393,7 +432,8 @@ impl<'p> Output<'p> {
     fn new(plan: &'p SelectPlan) -> Self {
         let width = plan.group.as_ref().map_or(plan.row_width, Grouping::width);
         let mut used = vec![false; width];
-        if let (None, Some(last)) = (&plan.group, plan.joins.last()) {
+        if let (None, true, Some(last)) = (&plan.group, plan.applies.is_empty(), plan.joins.last())
+        {
             // The rows of the other tables can have more matches.
             used.fill(true);
             used[last.start..][..last.source.table.columns.len()].fill(false);
@@ -578,7 +618,7 @@ async fn update<S: PageStore>(
     let plan = plan_update(txn, known, update, inputs).await?;
     // All rows are found before the first one changes. Otherwise a row that moves in
     // an index could be found again.
-    let found = run_select(txn, &plan).await?.rows;
+    let found = run_select(txn, &plan, inputs).await?.rows;
     let Some(Source { table, .. }) = &plan.source else {
         return Ok(QueryResult::default());
     };
@@ -610,7 +650,7 @@ async fn delete<S: PageStore>(
     known: &Known,
 ) -> Result<QueryResult> {
     let plan = plan_delete(txn, known, delete, inputs).await?;
-    let found = run_select(txn, &plan).await?.rows;
+    let found = run_select(txn, &plan, inputs).await?.rows;
     let count = found.len() as u64;
     if let Some(Source { table, .. }) = &plan.source {
         rows::delete_all(txn, table, &found).await?;

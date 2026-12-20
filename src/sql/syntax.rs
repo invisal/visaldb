@@ -36,6 +36,8 @@ pub struct Parsed {
 pub struct Subquery {
     pub select: Select,
     pub wanted: Wanted,
+    /// The subquery around this one, if it is not directly in the statement.
+    pub parent: Option<usize>,
 }
 
 /// What a statement needs from a subquery.

@@ -5,6 +5,8 @@ use std::{cell::RefCell, sync::Arc};
 use super::{
     expression::{Case, Expression, List, can_cast},
     group::Aggregate,
+    plan::Applied,
+    prepared::Known,
     syntax::{self, Function, MAX_DEPTH, SelectItem},
 };
 use crate::{
@@ -19,6 +21,8 @@ pub struct Scope<'a> {
     /// The aggregates that were found, if they are allowed. In an expression, they are
     /// columns after those of the table, until `of_group` puts them in their place.
     pub aggregates: Option<&'a RefCell<Vec<Aggregate>>>,
+    /// The subqueries that have to run for each row, if they are allowed.
+    pub applied: Option<&'a RefCell<Vec<Applied>>>,
 }
 
 /// What is known about the parameters.
@@ -29,7 +33,9 @@ pub enum Parameters<'a> {
     /// that it finds out, such as that of the column that a parameter is compared with.
     Types {
         parameters: &'a RefCell<Vec<Option<Type>>>,
-        subqueries: &'a [Option<Type>],
+        subqueries: &'a [SubqueryInfo],
+        /// For a subquery.
+        outside: Option<Outside<'a>>,
     },
 }
 
@@ -39,16 +45,109 @@ pub struct Inputs<'a> {
     pub parameters: &'a [Value],
     /// What each subquery found.
     pub subqueries: &'a [Found],
+    /// What is needed to run subqueries later.
+    pub context: Option<&'a Context<'a>>,
+    /// In a subquery, the columns of the queries around it.
+    pub outer: &'a [OuterColumn],
+    /// Their values, or `None` to plan for all values at once.
+    pub values: Option<&'a [Value]>,
 }
 
+impl Inputs<'_> {
+    /// Returns a column of the queries around this one.
+    fn outer_column(&self, table: Option<&str>, name: &str) -> Option<Typed> {
+        let position = (self.outer.iter()).position(|column| column.is_called(table, name))?;
+        let expression = match self.values {
+            Some(values) => Expression::Constant(values[position].clone()),
+            None => Expression::Outer(position),
+        };
+        Some((expression, Some(self.outer[position].column_type)))
+    }
+
+    /// Returns the value of a column that a subquery of this one uses, but that is from
+    /// further out.
+    pub fn outer_value(&self, column: &OuterColumn) -> Result<Value> {
+        let position = self.outer.iter().position(|own| own.is_called_like(column));
+        let value = position.zip(self.values).map(|(own, values)| &values[own]);
+        value
+            .cloned()
+            .ok_or_else(|| Error::ColumnNotFound(column.name.clone()))
+    }
+}
+
+/// All about the subqueries of a statement.
+pub struct Context<'a> {
+    pub known: &'a Known,
+    pub subqueries: &'a [syntax::Subquery],
+    pub infos: &'a [SubqueryInfo],
+}
+
+/// What binding a subquery found out.
+pub struct SubqueryInfo {
+    pub value_type: Option<Type>,
+    /// The columns of the queries around it that it uses, also for others inside of it.
+    /// Without any, it has to run only once.
+    pub outer: Vec<OuterColumn>,
+}
+
+#[derive(Clone)]
+pub struct OuterColumn {
+    /// As in the statement.
+    table: Option<String>,
+    name: String,
+    /// Which query it belongs to: 0 is the one directly around the subquery.
+    pub level: usize,
+    /// The position in the row of that query.
+    column: usize,
+    column_type: Type,
+}
+
+impl OuterColumn {
+    /// Returns a value that the column could have.
+    pub fn example(&self) -> Value {
+        match self.column_type {
+            Type::Boolean => Value::Boolean(true),
+            Type::Integer => Value::Integer(0),
+            Type::Real => Value::Real(0.0),
+            Type::Text => Value::Text(String::new()),
+            Type::Blob => Value::Blob(Vec::new()),
+        }
+    }
+
+    pub fn is_called_like(&self, other: &Self) -> bool {
+        self.is_called(other.table.as_deref(), &other.name)
+    }
+
+    fn is_called(&self, table: Option<&str>, name: &str) -> bool {
+        let is_same_table = match (&self.table, table) {
+            (Some(own), Some(table)) => own.eq_ignore_ascii_case(table),
+            (own, table) => own.is_none() && table.is_none(),
+        };
+        is_same_table && self.name.eq_ignore_ascii_case(name)
+    }
+}
+
+/// The queries around a subquery.
+#[derive(Clone, Copy)]
+pub struct Outside<'a> {
+    /// Their tables. The query directly around it is the first.
+    pub around: &'a [Vec<ScopeTable<'a>>],
+    /// The columns that were found there.
+    pub used: &'a RefCell<Vec<OuterColumn>>,
+}
+
+#[derive(Clone)]
 pub struct Found {
     pub value_type: Option<Type>,
     pub result: FoundResult,
 }
 
+#[derive(Clone)]
 pub enum FoundResult {
     Value(Value),
     List(Arc<List>),
+    /// It depends on the row of the query around it.
+    ForEachRow,
 }
 
 #[derive(Clone, Copy)]
@@ -170,9 +269,9 @@ impl Scope<'_> {
     ) -> Result<Expression> {
         let key = match by_number(expression, outputs, "GROUP BY")? {
             Some(output) => output,
-            None => match (self.expression(expression), by_alias(expression, outputs)) {
-                (Err(Error::ColumnNotFound(_)), Some(output)) => output,
-                (result, _) => result?,
+            None => match by_alias(expression, outputs) {
+                Some(output) if !self.has_own(expression) => output,
+                _ => self.expression(expression)?,
             },
         };
         let mut used = vec![false; self.width() + self.aggregate_count()];
@@ -180,6 +279,16 @@ impl Scope<'_> {
         match used[self.width()..].contains(&true) {
             true => invalid("GROUP BY cannot use COUNT, SUM and so on"),
             false => Ok(key),
+        }
+    }
+
+    /// Returns whether this is a column of one of the tables.
+    fn has_own(&self, expression: &syntax::Expression) -> bool {
+        match expression {
+            syntax::Expression::Column { table, name } => {
+                !matches!(find_column(self.tables, table.as_deref(), name), Ok(None))
+            }
+            _ => false,
         }
     }
 
@@ -194,6 +303,26 @@ impl Scope<'_> {
             return Ok(Expression::Column(key));
         }
         match expression {
+            Expression::Subquery(position) => {
+                let applied = self.applied.map(RefCell::borrow);
+                if let Some(applied) = applied.as_ref().map(|all| &all[position]) {
+                    // All rows of a group must have the same result, so nothing else can
+                    // have an influence on it.
+                    for part in applied.arguments.iter().chain(&applied.value) {
+                        self.of_group(part.clone(), keys)?;
+                    }
+                }
+                let Some(aggregates) = self.aggregates else {
+                    return invalid("a subquery cannot be used here");
+                };
+                let mut aggregates = aggregates.borrow_mut();
+                aggregates.push(Aggregate {
+                    function: Function::Min,
+                    argument: Some(expression),
+                    distinct: false,
+                });
+                Ok(Expression::Column(keys.len() + aggregates.len() - 1))
+            }
             Expression::Column(column) if column >= self.width() => {
                 Ok(Expression::Column(keys.len() + column - self.width()))
             }
@@ -231,6 +360,7 @@ impl Scope<'_> {
         let scope = Scope {
             tables: &[],
             aggregates: None,
+            applied: None,
             ..*self
         };
         Ok(scope.expression(expression)?.evaluate(&[])?.into_owned())
@@ -298,16 +428,29 @@ impl Scope<'_> {
             Syntax::Subquery(index) => {
                 let (found, value_type) = self.subquery(*index);
                 let value = match found {
+                    Some(FoundResult::ForEachRow) => {
+                        return Ok((self.apply(*index, None)?, value_type));
+                    }
                     Some(FoundResult::Value(value)) => value.clone(),
                     _ => Value::Null,
                 };
                 (Expression::Constant(value), value_type)
             }
             Syntax::InSubquery(value, index) => {
-                let (bound, found) = bind(value)?;
                 let (result, value_type) = self.subquery(*index);
+                let is_applied = matches!(result, Some(FoundResult::ForEachRow));
+                let scope = Scope {
+                    // These are not known yet when a subquery runs for each row.
+                    aggregates: self.aggregates.filter(|_| !is_applied),
+                    ..*self
+                };
+                let (bound, found) = scope.bind(value, depth + 1)?;
                 self.learn(value, value_type);
                 expect_comparable(found, value_type)?;
+                if is_applied {
+                    let contains = self.apply(*index, Some(bound))?;
+                    return Ok((contains, Some(Type::Boolean)));
+                }
                 let list = match result {
                     Some(FoundResult::List(list)) => list.clone(),
                     _ => Arc::new(List::new(Vec::new())),
@@ -474,8 +617,36 @@ impl Scope<'_> {
                 let found = &inputs.subqueries[index];
                 (Some(&found.result), found.value_type)
             }
-            Parameters::Types { subqueries, .. } => (None, subqueries[index]),
+            Parameters::Types { subqueries, .. } => (None, subqueries[index].value_type),
         }
+    }
+
+    /// Adds a subquery to those that run for each row. `value` is what to look for in the
+    /// result.
+    fn apply(&self, subquery: usize, value: Option<Expression>) -> Result<Expression> {
+        let (Some(applied), Parameters::Values(inputs)) = (self.applied, self.parameters) else {
+            let reason = "a subquery that uses other tables in this place";
+            return Err(Error::Unsupported(reason.to_owned()));
+        };
+        let infos = inputs.context.map_or(&[][..], |context| context.infos);
+        let arguments = infos[subquery].outer.iter().map(|column| {
+            if column.level == 0 {
+                return Ok(Expression::Column(column.column));
+            }
+            let table = column.table.as_deref();
+            match inputs.outer_column(table, &column.name) {
+                Some((value, _)) => Ok(value),
+                None => Err(Error::ColumnNotFound(column.name.clone())),
+            }
+        });
+        let arguments = arguments.collect::<Result<_>>()?;
+        let mut applied = applied.borrow_mut();
+        applied.push(Applied {
+            subquery,
+            arguments,
+            value,
+        });
+        Ok(Expression::Subquery(applied.len() - 1))
     }
 
     /// Binds expressions of which one will be the result, so all must have one type.
@@ -566,28 +737,66 @@ impl Scope<'_> {
     }
 
     fn column(&self, table: Option<&str>, name: &str) -> Result<Typed> {
-        let is_meant = |each: &&ScopeTable<'_>| {
-            table.is_none_or(|table| table.eq_ignore_ascii_case(each.name))
-        };
-        let found = self.tables.iter().filter(is_meant).filter_map(|table| {
-            let mut columns = table.table.columns.iter().enumerate();
-            let found = columns.find(|(_, column)| column.is_called(name));
-            found.map(|(index, column)| (table.start + index, column))
-        });
-        let mut found = found.fuse();
-        let first = found.next();
-        if found.next().is_some() {
-            return invalid(&format!("column {name} is in more than one table"));
+        if let Some((index, column)) = find_column(self.tables, table, name)? {
+            return Ok((Expression::Column(index), Some(column.column_type)));
         }
-        match first {
-            Some((index, column)) => Ok((Expression::Column(index), Some(column.column_type))),
-            None => {
-                let table = table.map(|table| format!("{table}."));
-                let name = format!("{}{name}", table.unwrap_or_default());
-                Err(Error::ColumnNotFound(name))
+        let outer = match self.parameters {
+            Parameters::Values(inputs) => inputs.outer_column(table, name),
+            Parameters::Types { outside, .. } => {
+                let found = outside.map(|outside| outside.find(table, name));
+                let column_type = found.transpose()?.flatten();
+                column_type.map(|found| (Expression::Constant(Value::Null), Some(found)))
             }
-        }
+        };
+        outer.ok_or_else(|| {
+            let table = table.map(|table| format!("{table}."));
+            Error::ColumnNotFound(format!("{}{name}", table.unwrap_or_default()))
+        })
     }
+}
+
+impl Outside<'_> {
+    /// Returns the type of a column of the closest query that has it.
+    fn find(&self, table: Option<&str>, name: &str) -> Result<Option<Type>> {
+        for (level, tables) in self.around.iter().enumerate() {
+            let Some((index, column)) = find_column(tables, table, name)? else {
+                continue;
+            };
+            let mut used = self.used.borrow_mut();
+            if !used.iter().any(|known| known.is_called(table, name)) {
+                used.push(OuterColumn {
+                    table: table.map(str::to_owned),
+                    name: name.to_owned(),
+                    level,
+                    column: index,
+                    column_type: column.column_type,
+                });
+            }
+            return Ok(Some(column.column_type));
+        }
+        Ok(None)
+    }
+}
+
+/// Returns a column and its position in a row that has those of all tables.
+fn find_column<'a>(
+    tables: &[ScopeTable<'a>],
+    table: Option<&str>,
+    name: &str,
+) -> Result<Option<(usize, &'a Column)>> {
+    let is_meant =
+        |each: &&ScopeTable<'_>| table.is_none_or(|table| table.eq_ignore_ascii_case(each.name));
+    let found = tables.iter().filter(is_meant).filter_map(|table| {
+        let mut columns = table.table.columns.iter().enumerate();
+        let found = columns.find(|(_, column)| column.is_called(name));
+        found.map(|(index, column)| (table.start + index, column))
+    });
+    let mut found = found.fuse();
+    let first = found.next();
+    if found.next().is_some() {
+        return invalid(&format!("column {name} is in more than one table"));
+    }
+    Ok(first)
 }
 
 /// Checks that values of type `found` can be stored in the column.
@@ -615,6 +824,7 @@ pub fn evaluate(expression: &syntax::Expression, inputs: Inputs<'_>) -> Result<V
         tables: &[],
         parameters: Parameters::Values(inputs),
         aggregates: None,
+        applied: None,
     };
     scope.value(expression)
 }

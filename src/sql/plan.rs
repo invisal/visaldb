@@ -8,21 +8,24 @@
 //! for each row. A wrong choice is slow, but the result is always correct.
 
 mod join;
+mod subquery;
 
 use std::{borrow::Cow, cell::RefCell, cmp::Ordering, collections::HashMap, ops::Bound, sync::Arc};
 
 use super::{
-    bind::{Inputs, Output, Parameters, Scope, ScopeTable, expect_type_of},
+    bind::{Inputs, Output, Outside, Parameters, Scope, ScopeTable, SubqueryInfo, expect_type_of},
     expression::Expression,
     group::Grouping,
     prepared::Known,
     syntax::{
         self, Comparison, Delete, Direction, FromTable, Function, Insert, InsertSource, Select,
-        Statement, Subquery, TableReference, Update, Wanted,
+        Statement, Subquery, TableReference, Update,
     },
 };
 use join::{Input, plan_joins};
 pub use join::{Join, Method};
+use subquery::take_conditions;
+pub use subquery::{AllAtOnce, Applied, Apply, analyze, plan_all_at_once, plan_subquery};
 
 use crate::{
     Error, Result,
@@ -67,8 +70,9 @@ const UNKNOWN_SELECTIVITY: u64 = 10;
 ///     distinct        removes rows that are equal to an earlier one
 ///       outputs       calculates the columns of the result
 ///         group       makes one row of each group of rows
-///           joins     add the matching rows of other tables
-///           filter    keeps the rows where this is true
+///           applies   add the results of subqueries that depend on the row
+///             joins   add the matching rows of other tables
+///             filter  keeps the rows where this is true
 ///             source  reads rows of the table, or one empty row without a table
 /// ```
 pub struct SelectPlan {
@@ -78,6 +82,9 @@ pub struct SelectPlan {
     pub joins: Vec<Join>,
     /// With joins, a row has the columns of all tables. Those of the first one start here.
     pub start: usize,
+    /// The subqueries that have to run for each row. Each one adds a column after those of
+    /// the tables.
+    pub applies: Vec<Apply>,
     pub row_width: usize,
     /// With this, the outputs use the rows of the groups.
     pub group: Option<Grouping>,
@@ -372,6 +379,7 @@ pub fn returning(table: &Table, insert: &Insert, inputs: Inputs<'_>) -> Result<V
         tables: &tables,
         parameters: Parameters::Values(inputs),
         aggregates: None,
+        applied: None,
     };
     scope.outputs(&insert.returning)
 }
@@ -408,8 +416,8 @@ fn only(table: &TableReference) -> FromTable {
 }
 
 /// How a table is called in the statement.
-fn name(from: &FromTable) -> String {
-    from.table.alias.clone().unwrap_or(from.table.name.clone())
+fn name(from: &FromTable) -> &str {
+    from.table.alias.as_ref().unwrap_or(&from.table.name)
 }
 
 async fn find_tables(
@@ -419,7 +427,7 @@ async fn find_tables(
 ) -> Result<Vec<Arc<Table>>> {
     let mut tables: Vec<Arc<Table>> = Vec::new();
     for (position, each) in from.iter().enumerate() {
-        let is_same = |other: &FromTable| name(other).eq_ignore_ascii_case(&name(each));
+        let is_same = |other: &FromTable| name(other).eq_ignore_ascii_case(name(each));
         if from[..position].iter().any(is_same) {
             let name = name(each);
             let reason =
@@ -431,6 +439,21 @@ async fn find_tables(
     Ok(tables)
 }
 
+/// Returns the tables of a query as an expression can refer to them.
+fn scope_tables<'a>(from: &'a [FromTable], tables: &'a [Arc<Table>]) -> Vec<ScopeTable<'a>> {
+    let mut start = 0;
+    let all = tables.iter().zip(from).map(|(table, from)| {
+        let first = start;
+        start += table.columns.len();
+        ScopeTable {
+            table,
+            name: name(from),
+            start: first,
+        }
+    });
+    all.collect()
+}
+
 type BoundParts = (Shape, Option<Expression>, Vec<Option<Expression>>);
 
 /// Finds the columns for all expressions. Returns the filter, and the ON of each table.
@@ -439,24 +462,15 @@ fn bind(
     tables: &[Arc<Table>],
     filter: Option<&syntax::Expression>,
     parameters: Parameters<'_>,
+    applied: &RefCell<Vec<Applied>>,
     shape: impl FnOnce(&Scope<'_>) -> Result<Shape>,
 ) -> Result<BoundParts> {
-    let names: Vec<_> = from.iter().map(name).collect();
-    let mut start = 0;
-    let all = tables.iter().zip(&names).map(|(table, name)| {
-        let first = start;
-        start += table.columns.len();
-        ScopeTable {
-            table,
-            name,
-            start: first,
-        }
-    });
-    let all: Vec<_> = all.collect();
+    let all = scope_tables(from, tables);
     let scope = |tables| Scope {
         tables,
         parameters,
         aggregates: None,
+        applied: Some(applied),
     };
     let on = from.iter().enumerate().map(|(position, each)| {
         let on = each.on.as_ref();
@@ -477,17 +491,7 @@ pub async fn describe(
     subqueries: &[Subquery],
     types: &mut Vec<Option<Type>>,
 ) -> Result<Vec<Output>> {
-    let mut found = Vec::new();
-    for subquery in subqueries {
-        let select = &subquery.select;
-        let tables = find_tables(reader, known, &select.from).await?;
-        let outputs = |scope: &Scope<'_>| shape(select, scope);
-        let filter = select.filter.as_ref();
-        let outputs = infer_types(&select.from, &tables, filter, types, &found, outputs);
-        let outputs = outputs.map_err(in_subquery)?;
-        let columns: Vec<_> = outputs.iter().map(|output| output.value_type).collect();
-        found.push(subquery_type(subquery.wanted, &columns)?);
-    }
+    let found = analyze(reader, known, &from_of(statement), subqueries, types).await?;
     let table = |table: &TableReference| Cow::Owned(vec![only(table)]);
     let (from, filter) = match statement {
         Statement::Select(select) => (Cow::Borrowed(&select.from), select.filter.as_ref()),
@@ -509,7 +513,7 @@ pub async fn describe(
         let tables = find_tables(reader, known, &select.from).await?;
         let outputs = |scope: &Scope<'_>| shape(select, scope);
         let filter = select.filter.as_ref();
-        let outputs = infer_types(&select.from, &tables, filter, types, &found, outputs)?;
+        let outputs = infer_types(&select.from, &tables, filter, types, &found, None, outputs)?;
         let columns: Vec<_> = outputs.iter().map(|output| output.value_type).collect();
         check_inserted(table, &insert_positions(table, insert)?, &columns)?;
     }
@@ -540,28 +544,21 @@ pub async fn describe(
         }
         _ => Ok(Shape::unsorted(Vec::new())),
     };
-    infer_types(&from, &tables, filter, types, &found, outputs)
+    infer_types(&from, &tables, filter, types, &found, None, outputs)
 }
 
-/// Returns the type of what a subquery finds. `columns` are the types of its result.
-pub fn subquery_type(wanted: Wanted, columns: &[Option<Type>]) -> Result<Option<Type>> {
-    match (wanted, columns) {
-        (Wanted::Exists, _) => Ok(Some(Type::Boolean)),
-        (_, [column]) => Ok(*column),
-        _ => {
-            let reason = "a query inside an expression must have one column";
-            Err(Error::InvalidQuery(reason.to_owned()))
-        }
-    }
-}
-
-/// A missing column can be one of the query around the subquery.
-pub fn in_subquery(error: Error) -> Error {
-    match error {
-        Error::ColumnNotFound(name) => Error::Unsupported(format!(
-            "a subquery with column {name:?}, which its own tables do not have"
-        )),
-        error => error,
+/// Returns the tables that subqueries directly in a statement can refer to.
+pub fn from_of(statement: &Statement) -> Cow<'_, [FromTable]> {
+    match statement {
+        Statement::Explain(statement) => from_of(statement),
+        Statement::Select(select) => Cow::Borrowed(&select.from),
+        Statement::Update(update) => Cow::Owned(vec![only(&update.table)]),
+        Statement::Delete(delete) => Cow::Owned(vec![only(&delete.table)]),
+        Statement::Insert(Insert {
+            source: InsertSource::Query(select),
+            ..
+        }) => Cow::Borrowed(&select.from),
+        _ => Cow::Borrowed(&[]),
     }
 }
 
@@ -572,7 +569,8 @@ fn infer_types(
     tables: &[Arc<Table>],
     filter: Option<&syntax::Expression>,
     types: &mut Vec<Option<Type>>,
-    subqueries: &[Option<Type>],
+    subqueries: &[SubqueryInfo],
+    outside: Option<Outside<'_>>,
     outputs: impl Fn(&Scope<'_>) -> Result<Shape>,
 ) -> Result<Vec<Output>> {
     loop {
@@ -581,8 +579,10 @@ fn infer_types(
         let parameters = Parameters::Types {
             parameters: &found,
             subqueries,
+            outside,
         };
-        let bound = bind(from, tables, filter, parameters, &outputs);
+        let applied = RefCell::default();
+        let bound = bind(from, tables, filter, parameters, &applied, &outputs);
         *types = found.into_inner();
         let (mut shape, ..) = bound?;
         // A type can be what it takes to find out that of something before it.
@@ -632,10 +632,33 @@ async fn plan(
     inputs: Inputs<'_>,
     shape: impl FnOnce(&Scope<'_>) -> Result<Shape>,
 ) -> Result<SelectPlan> {
-    let mut tables = find_tables(reader, known, from).await?;
+    let tables = find_tables(reader, known, from).await?;
     let parameters = Parameters::Values(inputs);
-    let (shape, filter, on) = bind(from, &tables, filter, parameters, shape)?;
+    let applied = RefCell::default();
+    let bound = bind(from, &tables, filter, parameters, &applied, shape)?;
+    plan_bound(reader, known, from, tables, bound, applied.into_inner()).await
+}
+
+async fn plan_bound(
+    reader: &impl Reader,
+    known: &Known,
+    from: &[FromTable],
+    mut tables: Vec<Arc<Table>>,
+    (shape, mut filter, mut on): BoundParts,
+    applied: Vec<Applied>,
+) -> Result<SelectPlan> {
+    let mut conditions = Vec::new();
+    take_conditions(&mut filter, &mut conditions);
+    for (on, from) in on.iter_mut().zip(from) {
+        if !from.is_left {
+            take_conditions(on, &mut conditions);
+        } else if on.as_ref().is_some_and(Expression::has_subquery) {
+            let reason = "a subquery that uses other tables after ON of a LEFT JOIN";
+            return Err(Error::Unsupported(reason.to_owned()));
+        }
+    }
     let mut plan = SelectPlan {
+        applies: subquery::order(applied, conditions),
         source: None,
         filter,
         joins: Vec::new(),
@@ -664,7 +687,9 @@ async fn plan(
                     on,
                 }
             });
-        return plan_joins(reader, known, inputs.collect(), plan).await;
+        let mut plan = plan_joins(reader, known, inputs.collect(), plan).await?;
+        plan.place_subqueries();
+        return Ok(plan);
     }
     if let Some(table) = tables.pop() {
         plan.row_width = table.columns.len();
@@ -676,6 +701,7 @@ async fn plan(
             parts: choice.parts,
         });
     }
+    plan.place_subqueries();
     Ok(plan)
 }
 
@@ -683,7 +709,11 @@ impl SelectPlan {
     /// Returns whether the rows that were read are the rows of the result. Then those
     /// for OFFSET need not be read.
     pub fn is_direct(&self) -> bool {
-        self.joins.is_empty() && self.group.is_none() && !self.distinct && self.sort.is_empty()
+        self.joins.is_empty()
+            && self.applies.is_empty()
+            && self.group.is_none()
+            && !self.distinct
+            && self.sort.is_empty()
     }
 
     /// Leaves out what is not needed if the rows come in the order of the goal.
@@ -718,10 +748,25 @@ impl SelectPlan {
                 outputs.for_each(|output| output.expression.find_columns(&mut used));
             }
         }
+        for apply in &self.applies {
+            let parts = apply.arguments.iter().chain(&apply.value);
+            let parts = parts.chain(&apply.filter);
+            parts.for_each(|part| part.find_columns(&mut used));
+        }
         used
     }
 
     fn goal(&self) -> Goal {
+        let mut goal = self.goal_of_rows();
+        if self.applies.iter().any(|apply| apply.filter.is_some()) {
+            // Nobody knows how many rows are left after that.
+            (goal.rows, goal.skipped) = (None, 0);
+        }
+        goal.only_counts &= self.applies.is_empty();
+        goal
+    }
+
+    fn goal_of_rows(&self) -> Goal {
         let Some(group) = &self.group else {
             let mut goal = Goal::new(&self.sort, &self.outputs, self.limit);
             if self.distinct {
@@ -1472,7 +1517,7 @@ impl SelectPlan {
     fn has_exact_ranges(&self) -> bool {
         match &self.source {
             // With several parts, a row can be in more than one.
-            Some(source) if self.joins.is_empty() => {
+            Some(source) if self.joins.is_empty() && self.applies.is_empty() => {
                 matches!(&source.parts[..], [part] if part.is_exact())
             }
             _ => false,
@@ -1491,6 +1536,9 @@ impl SelectPlan {
             None => lines.push("no table".to_owned()),
         }
         lines.extend(self.joins.iter().map(Join::describe));
+        for apply in &self.applies {
+            lines.push(format!("find subquery {} for each row", apply.subquery + 1));
+        }
         match &self.group {
             Some(group) if group.is_sorted => lines.push("group neighbors".to_owned()),
             Some(group) if !group.keys.is_empty() => lines.push("group".to_owned()),
@@ -1668,7 +1716,9 @@ mod tests {
         let (mut with_rows, mut used) = (0, [0; 5]);
         let (mut only_index, mut split_count, mut exact) = (0, 0, 0);
         let read = |plan: &SelectPlan| {
-            let mut rows = run(execute::run_select(&snapshot, plan)).unwrap().rows;
+            let mut rows = run(execute::run_select(&snapshot, plan, Inputs::default()))
+                .unwrap()
+                .rows;
             let id = |row: &Vec<Value>| row.last().unwrap().clone();
             rows.sort_by(|left, right| id(left).compare(&id(right)).unwrap());
             rows
@@ -1720,7 +1770,7 @@ mod tests {
             ))
             .unwrap();
             let expected = vec![vec![Value::Integer(results[0].1.len() as i64)]];
-            let chosen = run(execute::run_select(&snapshot, &count)).unwrap();
+            let chosen = run(execute::run_select(&snapshot, &count, Inputs::default())).unwrap();
             assert_eq!(chosen.rows, expected, "{sql}\n{:?}", count.describe());
             for access in ways(&limits, &needed, &goal) {
                 exact += usize::from(access.is_exact && !results[0].1.is_empty());
@@ -1728,7 +1778,9 @@ mod tests {
                     access,
                     condition: None,
                 }];
-                let rows = run(execute::run_select(&snapshot, &count)).unwrap().rows;
+                let rows = run(execute::run_select(&snapshot, &count, Inputs::default()))
+                    .unwrap()
+                    .rows;
                 assert_eq!(rows, expected, "{sql}\n{:?}", count.describe());
             }
             for parts in choices {
@@ -1840,10 +1892,14 @@ mod tests {
             ))
             .unwrap();
             plan.sort = sort_keys(&all, &expected_plan);
-            let rows = run(execute::run_select(&snapshot, &plan)).unwrap().rows;
+            let rows = run(execute::run_select(&snapshot, &plan, Inputs::default()))
+                .unwrap()
+                .rows;
             let expected: Vec<_> = rows.into_iter().skip(offset).take(count).collect();
 
-            let chosen = run(execute::run_select(&snapshot, &unsorted)).unwrap().rows;
+            let chosen = run(execute::run_select(&snapshot, &unsorted, Inputs::default()))
+                .unwrap()
+                .rows;
             assert_eq!(chosen, expected, "{sql}\n{:?}", unsorted.describe());
 
             let goal = Goal::new(&plan.sort, &plan.outputs, unsorted.limit);
@@ -1862,14 +1918,18 @@ mod tests {
                     None => sort.clone(),
                 };
                 plan.source.as_mut().unwrap().parts = one(access);
-                let rows = run(execute::run_select(&snapshot, &plan)).unwrap().rows;
+                let rows = run(execute::run_select(&snapshot, &plan, Inputs::default()))
+                    .unwrap()
+                    .rows;
                 assert_eq!(rows, expected, "{sql}\n{:?}", plan.describe());
             }
             plan.sort = sort;
             for sides in splits(plan.filter.as_ref().unwrap()) {
                 let parts = split(&snapshot, &limits, sides, &needed, &goal);
                 plan.source.as_mut().unwrap().parts = run(parts).unwrap().1;
-                let rows = run(execute::run_select(&snapshot, &plan)).unwrap().rows;
+                let rows = run(execute::run_select(&snapshot, &plan, Inputs::default()))
+                    .unwrap()
+                    .rows;
                 assert_eq!(rows, expected, "{sql}\n{:?}", plan.describe());
                 split_count += 1;
             }
@@ -1890,6 +1950,7 @@ mod tests {
             }],
             parameters: Parameters::Values(Inputs::default()),
             aggregates: None,
+            applied: None,
         };
         let keys = select.order.iter().map(|term| {
             let key = scope.order_term(&term.expression, &plan.outputs).unwrap();

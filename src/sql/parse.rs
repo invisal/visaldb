@@ -632,18 +632,18 @@ impl Converter {
 
     /// Converts a query inside an expression, and returns its position in the list.
     fn subquery(&mut self, query: ast::Query, wanted: Wanted) -> Result<usize> {
-        let mut select = self.query(query)?;
-        // Reads no more rows than needed.
-        let rows = match wanted {
-            Wanted::Exists => Some(1),
-            Wanted::Value => Some(2),
-            Wanted::List => None,
-        };
-        if let (Some(rows), None) = (rows, &select.limit) {
-            select.limit = Some(Expression::Constant(Value::Integer(rows)));
+        let first = self.subqueries.len();
+        let select = self.query(query)?;
+        let position = self.subqueries.len();
+        for inner in &mut self.subqueries[first..] {
+            inner.parent.get_or_insert(position);
         }
-        self.subqueries.push(Subquery { select, wanted });
-        Ok(self.subqueries.len() - 1)
+        self.subqueries.push(Subquery {
+            select,
+            wanted,
+            parent: None,
+        });
+        Ok(position)
     }
 
     fn query_parts(&mut self, mut query: ast::Query) -> Result<Select> {

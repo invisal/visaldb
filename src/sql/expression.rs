@@ -14,6 +14,12 @@ pub enum Expression {
     Constant(Value),
     /// A column of the row, by its position.
     Column(usize),
+    /// The result of a subquery that has to run for each row. The planner replaces this with
+    /// a column.
+    Subquery(usize),
+    /// A column of the query around a subquery that is planned for all rows at once. The
+    /// planner takes these out.
+    Outer(usize),
     Not(Box<Expression>),
     Negate(Box<Expression>),
     IsNull(Box<Expression>),
@@ -50,7 +56,7 @@ impl List {
     }
 
     /// Returns whether the value is in the list, or `None` if a NULL makes this unknown.
-    fn contains(&self, value: &Value) -> Option<bool> {
+    pub fn contains(&self, value: &Value) -> Option<bool> {
         if self.values.is_empty() && !self.has_null {
             return Some(false); // Also for NULL.
         }
@@ -134,6 +140,10 @@ impl Expression {
 
     fn calculate(&self, row: &[Value]) -> Result<Value> {
         Ok(match self {
+            // The planner replaced all that can be used.
+            Expression::Subquery(_) | Expression::Outer(_) => {
+                return Err(Error::Unsupported("a subquery in this place".into()));
+            }
             Expression::Negate(value) => match &*value.evaluate(row)? {
                 Value::Integer(value) => Value::Integer(value.checked_neg().ok_or(TOO_LARGE)?),
                 Value::Real(value) => Value::Real(-value),
@@ -194,6 +204,8 @@ impl Expression {
             Expression::InList(value, list) => list.contains(&*value.evaluate(row)?),
             Expression::Constant(_)
             | Expression::Column(_)
+            | Expression::Subquery(_)
+            | Expression::Outer(_)
             | Expression::Negate(_)
             | Expression::Arithmetic(..)
             | Expression::Cast(..)
@@ -210,7 +222,10 @@ impl Expression {
     /// Calls `visit` for each part that this expression directly consists of.
     fn for_each_part<'e>(&'e self, visit: &mut impl FnMut(&'e Self)) {
         match self {
-            Expression::Constant(_) | Expression::Column(_) => {}
+            Expression::Constant(_)
+            | Expression::Column(_)
+            | Expression::Subquery(_)
+            | Expression::Outer(_) => {}
             Expression::Not(value)
             | Expression::Negate(value)
             | Expression::IsNull(value)
@@ -254,11 +269,56 @@ impl Expression {
         }
     }
 
+    /// Like `find_columns`, but for subqueries.
+    pub fn find_subqueries(&self, used: &mut [bool]) {
+        match self {
+            Expression::Subquery(position) => used[*position] = true,
+            _ => self.for_each_part(&mut |part| part.find_subqueries(used)),
+        }
+    }
+
+    pub fn has_subquery(&self) -> bool {
+        self.has(&|part| matches!(part, Expression::Subquery(_)))
+    }
+
+    pub fn has_outer(&self) -> bool {
+        self.has(&|part| matches!(part, Expression::Outer(_)))
+    }
+
+    pub fn has_columns(&self) -> bool {
+        self.has(&|part| matches!(part, Expression::Column(_)))
+    }
+
+    fn has(&self, is_wanted: &impl Fn(&Self) -> bool) -> bool {
+        let mut has = is_wanted(self);
+        self.for_each_part(&mut |part| has = has || part.has(is_wanted));
+        has
+    }
+
+    /// Replaces the parts that have no parts themselves.
+    pub fn replace_leaves(self, replace: &mut impl FnMut(Self) -> Self) -> Self {
+        self.try_replace_leaves(replace)
+            .expect("replacing has no errors")
+    }
+
+    fn try_replace_leaves(self, replace: &mut impl FnMut(Self) -> Self) -> Result<Self> {
+        match self {
+            Expression::Constant(_)
+            | Expression::Column(_)
+            | Expression::Subquery(_)
+            | Expression::Outer(_) => Ok(replace(self)),
+            other => other.map_parts(&mut |part| part.try_replace_leaves(replace)),
+        }
+    }
+
     /// Replaces the parts that this expression directly consists of.
     pub fn map_parts(self, replace: &mut impl FnMut(Self) -> Result<Self>) -> Result<Self> {
         let mut one = |part: Box<Self>| replace(*part).map(Box::new);
         Ok(match self {
-            Expression::Constant(_) | Expression::Column(_) => self,
+            Expression::Constant(_)
+            | Expression::Column(_)
+            | Expression::Subquery(_)
+            | Expression::Outer(_) => self,
             Expression::Not(value) => Expression::Not(one(value)?),
             Expression::Negate(value) => Expression::Negate(one(value)?),
             Expression::IsNull(value) => Expression::IsNull(one(value)?),
@@ -306,7 +366,13 @@ impl Expression {
     /// Replaces an expression that only has constants with its value. If it has none,
     /// as in `1 / 0`, the error should only happen when a row needs it.
     pub fn fold(self) -> Self {
-        let mut can_fold = !matches!(self, Expression::Constant(_) | Expression::Column(_));
+        let mut can_fold = !matches!(
+            self,
+            Expression::Constant(_)
+                | Expression::Column(_)
+                | Expression::Subquery(_)
+                | Expression::Outer(_)
+        );
         self.for_each_part(&mut |part| can_fold &= matches!(part, Expression::Constant(_)));
         let value = match can_fold {
             true => self.evaluate(&[]).ok().map(Cow::into_owned),

@@ -6,7 +6,7 @@
 
 use std::{collections::HashMap, pin::Pin};
 
-use super::{Target, matches, read_source};
+use super::{Target, matches, read_source, subquery::ApplyStage};
 use crate::{
     Result,
     btree::{Order, Reader},
@@ -15,6 +15,7 @@ use crate::{
         rows::{self, find_match},
     },
     sql::{
+        bind::Inputs,
         expression::Expression,
         plan::{Join, Method, SelectPlan},
     },
@@ -26,6 +27,7 @@ const MAX_BATCH: usize = 256;
 pub async fn read_joined(
     reader: &impl Reader,
     plan: &SelectPlan,
+    inputs: Inputs<'_>,
     output: &mut (impl Target + Send),
 ) -> Result<()> {
     let Some(source) = &plan.source else {
@@ -44,7 +46,10 @@ pub async fn read_joined(
                 Some(table)
             }
         };
-        stages.push(Stage { join, table });
+        stages.push(Stage::Join(join, table));
+    }
+    for apply in &plan.applies {
+        stages.push(Stage::Apply(ApplyStage::new(apply, inputs)?));
     }
     let mut batches = Batches {
         reader,
@@ -71,10 +76,10 @@ impl SelectPlan {
     }
 }
 
-struct Stage<'p> {
-    join: &'p Join,
-    /// `None` if the matches are looked up.
-    table: Option<HashTable<'p>>,
+enum Stage<'p> {
+    /// There is no hash table if the matches are looked up.
+    Join(&'p Join, Option<HashTable<'p>>),
+    Apply(ApplyStage<'p>),
 }
 
 /// Collects the rows of the first table.
@@ -136,8 +141,6 @@ fn join<'a, R: Reader, T: Target + Send>(
         let [stage, rest @ ..] = stages else {
             return Ok(());
         };
-        let join = stage.join;
-        let table = &join.source.table;
         let mut next = Next {
             reader,
             stages: rest,
@@ -147,11 +150,30 @@ fn join<'a, R: Reader, T: Target + Send>(
             width,
             output,
         };
+        let (join, hash_table) = match stage {
+            Stage::Join(join, hash_table) => (join, hash_table),
+            Stage::Apply(stage) => {
+                stage.run(reader, rows, width).await?;
+                for row in rows.chunks_exact_mut(width) {
+                    if matches(stage.apply.filter.as_ref(), row)? {
+                        next.add(row)?;
+                    }
+                    if next.is_full() {
+                        next.flush().await?;
+                        if next.output.is_done() {
+                            return Ok(());
+                        }
+                    }
+                }
+                return next.flush().await;
+            }
+        };
+        let table = &join.source.table;
         let mut found = vec![Value::Null; table.columns.len()];
         let mut key = Vec::new();
         for row in rows.chunks_exact_mut(width) {
             let mut has_match = false;
-            match (&join.method, &stage.table) {
+            match (&join.method, hash_table) {
                 (Method::Lookup(lookup), _) => {
                     let is_match = |row: &[Value]| matches(join.filter.as_ref(), row);
                     match lookup.key(row)? {
@@ -375,7 +397,7 @@ impl Target for HashTable<'_> {
 
 /// Encodes values so that equal ones have the same bytes. Returns false if one is NULL,
 /// as that is equal to nothing.
-fn encode_keys(keys: &[Expression], row: &[Value], encoded: &mut Vec<u8>) -> Result<bool> {
+pub fn encode_keys(keys: &[Expression], row: &[Value], encoded: &mut Vec<u8>) -> Result<bool> {
     encoded.clear();
     for key in keys {
         match &*key.evaluate(row)? {
