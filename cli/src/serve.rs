@@ -628,6 +628,7 @@ fn error_code(error: &Error) -> &'static str {
         Error::KeyTooLarge(_) => "54000",
         Error::NoNumbersLeft(_) => "2200H",
         Error::InvalidText { .. } => "22P02",
+        Error::TooManyRows => "21000",
         Error::Io(_) => "58030",
         Error::PageNotFound(_)
         | Error::CorruptPage(_)

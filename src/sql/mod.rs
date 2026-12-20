@@ -61,22 +61,15 @@ impl<S: PageStore> Database<S> {
         parameters: &[Value],
     ) -> Result<QueryResult> {
         prepared.check(parameters)?;
-        let Prepared {
-            statement, known, ..
-        } = prepared;
-        match statement {
-            Statement::Select(select) => {
+        match prepared.parsed.statement {
+            Statement::Select(_) | Statement::Explain(_) => {
                 let snapshot = self.read(branch).await?;
-                execute::select(&snapshot, select, parameters, known).await
-            }
-            Statement::Explain(statement) => {
-                let snapshot = self.read(branch).await?;
-                execute::explain(&snapshot, statement, parameters, known).await
+                execute::run_read_only(&snapshot, prepared, parameters).await
             }
             Statement::CreateIndex(_) | Statement::DropTable(_) | Statement::DropIndex(_) => {
                 // These can take long, and change a lot.
                 let mut txn = self.write_exclusive(branch).await?;
-                let result = execute::run(&mut txn, statement, parameters, known).await?;
+                let result = execute::run(&mut txn, prepared, parameters).await?;
                 txn.commit().await?;
                 Ok(result)
             }
@@ -84,7 +77,7 @@ impl<S: PageStore> Database<S> {
                 let mut attempt = 0;
                 loop {
                     let mut txn = self.begin_attempt(branch, attempt).await?;
-                    let result = execute::run(&mut txn, statement, parameters, known).await?;
+                    let result = execute::run(&mut txn, prepared, parameters).await?;
                     match txn.commit().await {
                         Ok(_) => return Ok(result),
                         Err(error) => self.check_retry(error, &mut attempt)?,

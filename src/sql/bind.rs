@@ -1,9 +1,9 @@
 //! Finds the columns that a statement refers to, and checks all types.
 
-use std::cell::RefCell;
+use std::{cell::RefCell, sync::Arc};
 
 use super::{
-    expression::{Case, Expression, can_cast},
+    expression::{Case, Expression, List, can_cast},
     group::Aggregate,
     syntax::{self, Function, MAX_DEPTH, SelectItem},
 };
@@ -24,10 +24,31 @@ pub struct Scope<'a> {
 /// What is known about the parameters.
 #[derive(Clone, Copy)]
 pub enum Parameters<'a> {
-    Values(&'a [Value]),
+    Values(Inputs<'a>),
     /// Before there are values: the types, as far as they are known. Binding adds those
     /// that it finds out, such as that of the column that a parameter is compared with.
-    Types(&'a RefCell<Vec<Option<Type>>>),
+    Types {
+        parameters: &'a RefCell<Vec<Option<Type>>>,
+        subqueries: &'a [Option<Type>],
+    },
+}
+
+/// The values that a statement gets before it is planned.
+#[derive(Clone, Copy, Default)]
+pub struct Inputs<'a> {
+    pub parameters: &'a [Value],
+    /// What each subquery found.
+    pub subqueries: &'a [Found],
+}
+
+pub struct Found {
+    pub value_type: Option<Type>,
+    pub result: FoundResult,
+}
+
+pub enum FoundResult {
+    Value(Value),
+    List(Arc<List>),
 }
 
 #[derive(Clone, Copy)]
@@ -194,7 +215,7 @@ impl Scope<'_> {
 
     /// Returns the value of LIMIT or OFFSET.
     pub fn row_count(&self, expression: &syntax::Expression, what: &str) -> Result<usize> {
-        if let Parameters::Types(_) = self.parameters {
+        if let Parameters::Types { .. } = self.parameters {
             self.learn(expression, Some(Type::Integer));
             return Ok(0);
         }
@@ -219,12 +240,13 @@ impl Scope<'_> {
     fn learn(&self, expression: &syntax::Expression, expected: Option<Type>) {
         use syntax::Expression as Syntax;
 
-        let (Parameters::Types(types), Some(expected)) = (self.parameters, expected) else {
+        let (Parameters::Types { parameters, .. }, Some(expected)) = (self.parameters, expected)
+        else {
             return;
         };
         match expression {
             Syntax::Parameter(index) => {
-                types.borrow_mut()[*index].get_or_insert(expected);
+                parameters.borrow_mut()[*index].get_or_insert(expected);
             }
             Syntax::Plus(value) | Syntax::Negate(value) => self.learn(value, Some(expected)),
             Syntax::Arithmetic(_, left, right) => {
@@ -267,11 +289,32 @@ impl Scope<'_> {
             Syntax::Constant(value) => constant(value),
             // The caller checked how many there are.
             Syntax::Parameter(index) => match self.parameters {
-                Parameters::Values(values) => constant(&values[*index]),
-                Parameters::Types(types) => {
-                    (Expression::Constant(Value::Null), types.borrow()[*index])
-                }
+                Parameters::Values(inputs) => constant(&inputs.parameters[*index]),
+                Parameters::Types { parameters, .. } => (
+                    Expression::Constant(Value::Null),
+                    parameters.borrow()[*index],
+                ),
             },
+            Syntax::Subquery(index) => {
+                let (found, value_type) = self.subquery(*index);
+                let value = match found {
+                    Some(FoundResult::Value(value)) => value.clone(),
+                    _ => Value::Null,
+                };
+                (Expression::Constant(value), value_type)
+            }
+            Syntax::InSubquery(value, index) => {
+                let (bound, found) = bind(value)?;
+                let (result, value_type) = self.subquery(*index);
+                self.learn(value, value_type);
+                expect_comparable(found, value_type)?;
+                let list = match result {
+                    Some(FoundResult::List(list)) => list.clone(),
+                    _ => Arc::new(List::new(Vec::new())),
+                };
+                let contains = Expression::InList(Box::new(bound), list);
+                (contains, Some(Type::Boolean))
+            }
             Syntax::Column { table, name } => self.column(table.as_deref(), name)?,
             Syntax::Not(value) => {
                 let (bound, found) = bind(value)?;
@@ -424,6 +467,17 @@ impl Scope<'_> {
         })
     }
 
+    /// Returns what a subquery found, if it ran already, and the type of its values.
+    fn subquery(&self, index: usize) -> (Option<&FoundResult>, Option<Type>) {
+        match self.parameters {
+            Parameters::Values(inputs) => {
+                let found = &inputs.subqueries[index];
+                (Some(&found.result), found.value_type)
+            }
+            Parameters::Types { subqueries, .. } => (None, subqueries[index]),
+        }
+    }
+
     /// Binds expressions of which one will be the result, so all must have one type.
     /// Integers become reals if there are both.
     fn with_one_type<'e>(
@@ -556,10 +610,10 @@ fn all_columns<'a>(table: &'a ScopeTable<'_>) -> impl Iterator<Item = Output> + 
 }
 
 /// Calculates an expression that has no row to take columns from.
-pub fn evaluate(expression: &syntax::Expression, parameters: &[Value]) -> Result<Value> {
+pub fn evaluate(expression: &syntax::Expression, inputs: Inputs<'_>) -> Result<Value> {
     let scope = Scope {
         tables: &[],
-        parameters: Parameters::Values(parameters),
+        parameters: Parameters::Values(inputs),
         aggregates: None,
     };
     scope.value(expression)

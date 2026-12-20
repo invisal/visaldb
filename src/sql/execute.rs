@@ -1,21 +1,21 @@
 mod foreign;
 mod join;
 
-use std::{cmp::Ordering, collections::HashSet};
+use std::{cmp::Ordering, collections::HashSet, sync::Arc};
 
 use super::{
     QueryResult,
-    bind::evaluate,
-    expression::Expression,
+    bind::{Found, FoundResult, Inputs, evaluate},
+    expression::{Expression, List},
     group::{Grouping, Groups},
     plan::{
-        Part, SelectPlan, SortKey, Source, assigned_columns, check_inserted, insert_positions,
-        plan_delete, plan_select, plan_update, returning,
+        Part, SelectPlan, SortKey, Source, assigned_columns, check_inserted, in_subquery,
+        insert_positions, plan_delete, plan_select, plan_update, returning, subquery_type,
     },
-    prepared::Known,
+    prepared::{Known, Prepared},
     syntax::{
         CreateIndex, CreateTable, Delete, Direction, Insert, InsertSource, Select, Statement,
-        Update,
+        Subquery, Update, Wanted,
     },
 };
 use join::read_joined;
@@ -34,17 +34,22 @@ use crate::{
 /// already, so the transaction must not be committed.
 pub async fn run<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
-    statement: &Statement,
+    prepared: &Prepared,
     parameters: &[Value],
-    known: &Known,
 ) -> Result<QueryResult> {
-    match statement {
-        Statement::Select(query) => select(txn, query, parameters, known).await,
-        Statement::Explain(statement) => explain(txn, statement, parameters, known).await,
-        Statement::Insert(statement) => insert(txn, statement, parameters, known).await,
-        Statement::Update(statement) => update(txn, statement, parameters, known).await,
-        Statement::Delete(statement) => delete(txn, statement, parameters, known).await,
-        Statement::CreateTable(statement) => create_table(txn, statement, parameters).await,
+    let known = &prepared.known;
+    // These are all read before the statement changes anything.
+    let subqueries = run_subqueries(txn, prepared, parameters).await?;
+    let inputs = Inputs {
+        parameters,
+        subqueries: &subqueries,
+    };
+    match &prepared.parsed.statement {
+        Statement::Select(_) | Statement::Explain(_) => read_statement(txn, prepared, inputs).await,
+        Statement::Insert(statement) => insert(txn, statement, inputs, known).await,
+        Statement::Update(statement) => update(txn, statement, inputs, known).await,
+        Statement::Delete(statement) => delete(txn, statement, inputs, known).await,
+        Statement::CreateTable(statement) => create_table(txn, statement, inputs).await,
         Statement::CreateIndex(statement) => create_index(txn, statement).await,
         Statement::DropTable(drop) => {
             let mut tables = Vec::new();
@@ -75,34 +80,102 @@ pub async fn run<S: PageStore>(
     }
 }
 
-pub async fn select(
+/// Runs a statement that only reads: SELECT or EXPLAIN.
+pub async fn run_read_only(
+    reader: &impl Reader,
+    prepared: &Prepared,
+    parameters: &[Value],
+) -> Result<QueryResult> {
+    let subqueries = run_subqueries(reader, prepared, parameters).await?;
+    let inputs = Inputs {
+        parameters,
+        subqueries: &subqueries,
+    };
+    read_statement(reader, prepared, inputs).await
+}
+
+async fn read_statement(
+    reader: &impl Reader,
+    prepared: &Prepared,
+    inputs: Inputs<'_>,
+) -> Result<QueryResult> {
+    match &prepared.parsed.statement {
+        Statement::Select(query) => select(reader, query, inputs, &prepared.known).await,
+        Statement::Explain(statement) => explain(reader, statement, prepared, inputs).await,
+        _ => Err(Error::Unsupported("this statement without changes".into())),
+    }
+}
+
+/// Runs the queries inside expressions. None of them depends on a row of the statement, so
+/// each has to run only once.
+async fn run_subqueries(
+    reader: &impl Reader,
+    prepared: &Prepared,
+    parameters: &[Value],
+) -> Result<Vec<Found>> {
+    let mut found = Vec::new();
+    for Subquery { select, wanted } in &prepared.parsed.subqueries {
+        let inputs = Inputs {
+            parameters,
+            subqueries: &found,
+        };
+        let plan = plan_select(reader, &prepared.known, select, inputs).await;
+        let plan = plan.map_err(in_subquery)?;
+        let columns = &plan.outputs[..plan.width];
+        let columns: Vec<_> = columns.iter().map(|output| output.value_type).collect();
+        let value_type = subquery_type(*wanted, &columns)?;
+        let rows = run_select(reader, &plan).await?.rows;
+        let count = rows.len();
+        let mut values = rows.into_iter().flatten();
+        let result = match wanted {
+            Wanted::Exists => FoundResult::Value(Value::Boolean(count > 0)),
+            Wanted::List => FoundResult::List(Arc::new(List::new(values.collect()))),
+            Wanted::Value if count > 1 => return Err(Error::TooManyRows),
+            Wanted::Value => FoundResult::Value(values.next().unwrap_or(Value::Null)),
+        };
+        found.push(Found { value_type, result });
+    }
+    Ok(found)
+}
+
+async fn select(
     reader: &impl Reader,
     select: &Select,
-    parameters: &[Value],
+    inputs: Inputs<'_>,
     known: &Known,
 ) -> Result<QueryResult> {
-    let plan = plan_select(reader, known, select, parameters).await?;
+    let plan = plan_select(reader, known, select, inputs).await?;
     run_select(reader, &plan).await
 }
 
-/// Describes how the rows for a statement would be found, without running it.
-pub async fn explain(
+/// Describes how the rows for a statement would be found, without running it. Only the
+/// subqueries have run, as this can depend on what they found.
+async fn explain(
     reader: &impl Reader,
     statement: &Statement,
-    parameters: &[Value],
-    known: &Known,
+    prepared: &Prepared,
+    inputs: Inputs<'_>,
 ) -> Result<QueryResult> {
+    let known = &prepared.known;
+    let mut lines = Vec::new();
+    for (position, subquery) in prepared.parsed.subqueries.iter().enumerate() {
+        let plan = plan_select(reader, known, &subquery.select, inputs).await?;
+        let plan = plan.describe().into_iter();
+        lines.extend(plan.map(|line| format!("subquery {}: {line}", position + 1)));
+    }
     let plan = match statement {
-        Statement::Select(select) => plan_select(reader, known, select, parameters).await?,
-        Statement::Update(update) => plan_update(reader, known, update, parameters).await?,
-        Statement::Delete(delete) => plan_delete(reader, known, delete, parameters).await?,
+        Statement::Select(select) => plan_select(reader, known, select, inputs).await?,
+        Statement::Update(update) => plan_update(reader, known, update, inputs).await?,
+        Statement::Delete(delete) => plan_delete(reader, known, delete, inputs).await?,
         _ => return Err(Error::Unsupported("EXPLAIN for this statement".into())),
     };
-    let lines = plan.describe().into_iter();
+    lines.extend(plan.describe());
     Ok(QueryResult {
         columns: vec!["plan".to_owned()],
         types: vec![Some(Type::Text)],
-        rows: lines.map(|line| vec![Value::Text(line)]).collect(),
+        rows: (lines.into_iter())
+            .map(|line| vec![Value::Text(line)])
+            .collect(),
         changes: 0,
     })
 }
@@ -447,27 +520,23 @@ fn compare_rows(keys: &[SortKey], left: &[Value], right: &[Value]) -> Ordering {
 async fn insert<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     insert: &Insert,
-    parameters: &[Value],
+    inputs: Inputs<'_>,
     known: &Known,
 ) -> Result<QueryResult> {
     let table = known.table(txn, &insert.table).await?;
     let positions = insert_positions(&table, insert)?;
     let defaults = table.columns.iter().map(|column| column.default.clone());
     let defaults: Vec<_> = defaults.collect();
-    let outputs = returning(&table, insert, parameters)?;
+    let outputs = returning(&table, insert, inputs)?;
     let mut inserted = Vec::new();
     // All rows are read before the first one is added, as they can be from the same table.
     let new_rows: Vec<Vec<Value>> = match &insert.source {
         InsertSource::Values(rows) => {
-            let values = |row: &Vec<_>| {
-                row.iter()
-                    .map(|value| evaluate(value, parameters))
-                    .collect()
-            };
+            let values = |row: &Vec<_>| row.iter().map(|value| evaluate(value, inputs)).collect();
             rows.iter().map(values).collect::<Result<_>>()?
         }
         InsertSource::Query(query) => {
-            let result = select(txn, query, parameters, known).await?;
+            let result = select(txn, query, inputs, known).await?;
             check_inserted(&table, &positions, &result.types)?;
             result.rows
         }
@@ -503,10 +572,10 @@ async fn insert<S: PageStore>(
 async fn update<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     update: &Update,
-    parameters: &[Value],
+    inputs: Inputs<'_>,
     known: &Known,
 ) -> Result<QueryResult> {
-    let plan = plan_update(txn, known, update, parameters).await?;
+    let plan = plan_update(txn, known, update, inputs).await?;
     // All rows are found before the first one changes. Otherwise a row that moves in
     // an index could be found again.
     let found = run_select(txn, &plan).await?.rows;
@@ -537,10 +606,10 @@ async fn update<S: PageStore>(
 async fn delete<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     delete: &Delete,
-    parameters: &[Value],
+    inputs: Inputs<'_>,
     known: &Known,
 ) -> Result<QueryResult> {
-    let plan = plan_delete(txn, known, delete, parameters).await?;
+    let plan = plan_delete(txn, known, delete, inputs).await?;
     let found = run_select(txn, &plan).await?.rows;
     let count = found.len() as u64;
     if let Some(Source { table, .. }) = &plan.source {
@@ -557,11 +626,11 @@ async fn delete<S: PageStore>(
 async fn create_table<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     create: &CreateTable,
-    parameters: &[Value],
+    inputs: Inputs<'_>,
 ) -> Result<QueryResult> {
     let columns = create.columns.iter().map(|column| {
         let default = match &column.default {
-            Some(default) => evaluate(default, parameters)?,
+            Some(default) => evaluate(default, inputs)?,
             None => Value::Null,
         };
         Ok(Column {

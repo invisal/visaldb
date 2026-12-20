@@ -1,6 +1,6 @@
 //! Expressions that are ready to be calculated for a row.
 
-use std::{borrow::Cow, cmp::Ordering};
+use std::{borrow::Cow, cmp::Ordering, sync::Arc};
 
 use super::syntax::{Arithmetic, Comparison};
 use crate::{
@@ -23,11 +23,47 @@ pub enum Expression {
     Arithmetic(Arithmetic, Box<Expression>, Box<Expression>),
     Between(Box<Expression>, Box<Expression>, Box<Expression>),
     In(Box<Expression>, Vec<Expression>),
+    InList(Box<Expression>, Arc<List>),
     Cast(Box<Expression>, Type, Option<u32>),
     Case(Box<Case>),
     Coalesce(Vec<Expression>),
     NullIf(Box<Expression>, Box<Expression>),
     Absolute(Box<Expression>),
+}
+
+/// The values that a subquery found.
+#[derive(Debug, PartialEq)]
+pub struct List {
+    /// Sorted, and without duplicates and NULL. All have the same type.
+    pub values: Vec<Value>,
+    pub has_null: bool,
+}
+
+impl List {
+    pub fn new(mut values: Vec<Value>) -> Self {
+        let count = values.len();
+        values.retain(|value| *value != Value::Null);
+        let has_null = values.len() < count;
+        values.sort_unstable_by(|a, b| a.compare(b).unwrap_or(Ordering::Equal));
+        values.dedup_by(|a, b| a.compare(b) == Some(Ordering::Equal));
+        Self { values, has_null }
+    }
+
+    /// Returns whether the value is in the list, or `None` if a NULL makes this unknown.
+    fn contains(&self, value: &Value) -> Option<bool> {
+        if self.values.is_empty() && !self.has_null {
+            return Some(false); // Also for NULL.
+        }
+        if *value == Value::Null {
+            return None;
+        }
+        let compare = |each: &Value| each.compare(value).unwrap_or(Ordering::Less);
+        match self.values.binary_search_by(compare) {
+            Ok(_) => Some(true),
+            Err(_) if self.has_null => None,
+            Err(_) => Some(false),
+        }
+    }
 }
 
 /// See `syntax::Expression::Case`.
@@ -155,6 +191,7 @@ impl Expression {
                 }
                 result
             }
+            Expression::InList(value, list) => list.contains(&*value.evaluate(row)?),
             Expression::Constant(_)
             | Expression::Column(_)
             | Expression::Negate(_)
@@ -177,6 +214,7 @@ impl Expression {
             Expression::Not(value)
             | Expression::Negate(value)
             | Expression::IsNull(value)
+            | Expression::InList(value, _)
             | Expression::Cast(value, ..)
             | Expression::Absolute(value) => visit(value),
             Expression::And(all) | Expression::Or(all) | Expression::Coalesce(all) => {
@@ -243,6 +281,7 @@ impl Expression {
                 let value = one(value)?;
                 Expression::In(value, list.into_iter().map(replace).collect::<Result<_>>()?)
             }
+            Expression::InList(value, list) => Expression::InList(one(value)?, list),
             Expression::Cast(value, to, max_length) => {
                 Expression::Cast(one(value)?, to, max_length)
             }

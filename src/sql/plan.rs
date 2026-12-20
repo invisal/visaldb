@@ -12,13 +12,13 @@ mod join;
 use std::{borrow::Cow, cell::RefCell, cmp::Ordering, collections::HashMap, ops::Bound, sync::Arc};
 
 use super::{
-    bind::{Output, Parameters, Scope, ScopeTable, expect_type_of},
+    bind::{Inputs, Output, Parameters, Scope, ScopeTable, expect_type_of},
     expression::Expression,
     group::Grouping,
     prepared::Known,
     syntax::{
         self, Comparison, Delete, Direction, FromTable, Function, Insert, InsertSource, Select,
-        Statement, TableReference, Update,
+        Statement, Subquery, TableReference, Update, Wanted,
     },
 };
 use join::{Input, plan_joins};
@@ -43,7 +43,7 @@ const INDEX_ROW_COST: u64 = 5;
 const RANGE_COST: u64 = 5;
 
 /// Most ranges to read, as with `a IN (...) AND b IN (...)` each combination is one.
-const MAX_RANGES: usize = 1_000;
+const MAX_RANGES: usize = 10_000;
 
 /// Most parts to split an OR into. Each one has to be planned.
 const MAX_PARTS: usize = 50;
@@ -201,11 +201,11 @@ pub async fn plan_select(
     reader: &impl Reader,
     known: &Known,
     select: &Select,
-    parameters: &[Value],
+    inputs: Inputs<'_>,
 ) -> Result<SelectPlan> {
     let shape = |scope: &Scope<'_>| shape(select, scope);
     let filter = select.filter.as_ref();
-    plan(reader, known, &select.from, filter, parameters, shape).await
+    plan(reader, known, &select.from, filter, inputs, shape).await
 }
 
 fn shape(select: &Select, scope: &Scope<'_>) -> Result<Shape> {
@@ -289,7 +289,7 @@ pub async fn plan_delete(
     reader: &impl Reader,
     known: &Known,
     delete: &Delete,
-    parameters: &[Value],
+    inputs: Inputs<'_>,
 ) -> Result<SelectPlan> {
     let outputs = |scope: &Scope<'_>| {
         let table = scope.tables.first().map(|first| first.table);
@@ -303,7 +303,7 @@ pub async fn plan_delete(
         known,
         &[only(&delete.table)],
         filter,
-        parameters,
+        inputs,
         outputs,
     )
     .await
@@ -315,7 +315,7 @@ pub async fn plan_update(
     reader: &impl Reader,
     known: &Known,
     update: &Update,
-    parameters: &[Value],
+    inputs: Inputs<'_>,
 ) -> Result<SelectPlan> {
     let outputs = |scope: &Scope<'_>| {
         let Some(table) = scope.tables.first().map(|first| first.table) else {
@@ -336,7 +336,7 @@ pub async fn plan_update(
         known,
         &[only(&update.table)],
         filter,
-        parameters,
+        inputs,
         outputs,
     )
     .await
@@ -362,7 +362,7 @@ fn check_numbers(table: &Table, positions: &[usize]) -> Result<()> {
 }
 
 /// Returns what an INSERT returns for each new row.
-pub fn returning(table: &Table, insert: &Insert, parameters: &[Value]) -> Result<Vec<Output>> {
+pub fn returning(table: &Table, insert: &Insert, inputs: Inputs<'_>) -> Result<Vec<Output>> {
     let tables = [ScopeTable {
         table,
         name: &table.name,
@@ -370,7 +370,7 @@ pub fn returning(table: &Table, insert: &Insert, parameters: &[Value]) -> Result
     }];
     let scope = Scope {
         tables: &tables,
-        parameters: Parameters::Values(parameters),
+        parameters: Parameters::Values(inputs),
         aggregates: None,
     };
     scope.outputs(&insert.returning)
@@ -474,8 +474,20 @@ pub async fn describe(
     reader: &impl Reader,
     known: &Known,
     statement: &Statement,
+    subqueries: &[Subquery],
     types: &mut Vec<Option<Type>>,
 ) -> Result<Vec<Output>> {
+    let mut found = Vec::new();
+    for subquery in subqueries {
+        let select = &subquery.select;
+        let tables = find_tables(reader, known, &select.from).await?;
+        let outputs = |scope: &Scope<'_>| shape(select, scope);
+        let filter = select.filter.as_ref();
+        let outputs = infer_types(&select.from, &tables, filter, types, &found, outputs);
+        let outputs = outputs.map_err(in_subquery)?;
+        let columns: Vec<_> = outputs.iter().map(|output| output.value_type).collect();
+        found.push(subquery_type(subquery.wanted, &columns)?);
+    }
     let table = |table: &TableReference| Cow::Owned(vec![only(table)]);
     let (from, filter) = match statement {
         Statement::Select(select) => (Cow::Borrowed(&select.from), select.filter.as_ref()),
@@ -497,9 +509,9 @@ pub async fn describe(
         let tables = find_tables(reader, known, &select.from).await?;
         let outputs = |scope: &Scope<'_>| shape(select, scope);
         let filter = select.filter.as_ref();
-        let outputs = infer_types(&select.from, &tables, filter, types, outputs)?;
-        let found: Vec<_> = outputs.iter().map(|output| output.value_type).collect();
-        check_inserted(table, &insert_positions(table, insert)?, &found)?;
+        let outputs = infer_types(&select.from, &tables, filter, types, &found, outputs)?;
+        let columns: Vec<_> = outputs.iter().map(|output| output.value_type).collect();
+        check_inserted(table, &insert_positions(table, insert)?, &columns)?;
     }
     let outputs = |scope: &Scope<'_>| match (statement, &tables[..]) {
         (Statement::Select(select), _) => shape(select, scope),
@@ -528,7 +540,29 @@ pub async fn describe(
         }
         _ => Ok(Shape::unsorted(Vec::new())),
     };
-    infer_types(&from, &tables, filter, types, outputs)
+    infer_types(&from, &tables, filter, types, &found, outputs)
+}
+
+/// Returns the type of what a subquery finds. `columns` are the types of its result.
+pub fn subquery_type(wanted: Wanted, columns: &[Option<Type>]) -> Result<Option<Type>> {
+    match (wanted, columns) {
+        (Wanted::Exists, _) => Ok(Some(Type::Boolean)),
+        (_, [column]) => Ok(*column),
+        _ => {
+            let reason = "a query inside an expression must have one column";
+            Err(Error::InvalidQuery(reason.to_owned()))
+        }
+    }
+}
+
+/// A missing column can be one of the query around the subquery.
+pub fn in_subquery(error: Error) -> Error {
+    match error {
+        Error::ColumnNotFound(name) => Error::Unsupported(format!(
+            "a subquery with column {name:?}, which its own tables do not have"
+        )),
+        error => error,
+    }
 }
 
 /// Binds a statement until no more types of parameters are found. Returns the columns of
@@ -538,12 +572,17 @@ fn infer_types(
     tables: &[Arc<Table>],
     filter: Option<&syntax::Expression>,
     types: &mut Vec<Option<Type>>,
+    subqueries: &[Option<Type>],
     outputs: impl Fn(&Scope<'_>) -> Result<Shape>,
 ) -> Result<Vec<Output>> {
     loop {
         let before = types.iter().flatten().count();
         let found = RefCell::new(std::mem::take(types));
-        let bound = bind(from, tables, filter, Parameters::Types(&found), &outputs);
+        let parameters = Parameters::Types {
+            parameters: &found,
+            subqueries,
+        };
+        let bound = bind(from, tables, filter, parameters, &outputs);
         *types = found.into_inner();
         let (mut shape, ..) = bound?;
         // A type can be what it takes to find out that of something before it.
@@ -590,11 +629,11 @@ async fn plan(
     known: &Known,
     from: &[FromTable],
     filter: Option<&syntax::Expression>,
-    parameters: &[Value],
+    inputs: Inputs<'_>,
     shape: impl FnOnce(&Scope<'_>) -> Result<Shape>,
 ) -> Result<SelectPlan> {
     let mut tables = find_tables(reader, known, from).await?;
-    let parameters = Parameters::Values(parameters);
+    let parameters = Parameters::Values(inputs);
     let (shape, filter, on) = bind(from, &tables, filter, parameters, shape)?;
     let mut plan = SelectPlan {
         source: None,
@@ -1220,6 +1259,13 @@ impl<'t> Limits<'t> {
                     self.is_exact = false;
                 }
             }
+            E::InList(value, list) => match **value {
+                // With too many, they could not be used anyway.
+                E::Column(column) if list.values.len() <= MAX_RANGES => {
+                    self.one_of(column, list.values.iter().collect());
+                }
+                _ => self.is_exact = false,
+            },
             E::Or(all) => {
                 if let [only] = &merge_sides(all)[..] {
                     self.add(only);
@@ -1529,7 +1575,7 @@ mod tests {
     }
 
     fn parsed(sql: &str) -> Select {
-        match parse::parse(sql).unwrap().0 {
+        match parse::parse(sql).unwrap().statement {
             Statement::Select(select) => select,
             other => panic!("{other:?}"),
         }
@@ -1637,7 +1683,7 @@ mod tests {
                 &snapshot,
                 &Known::default(),
                 &parsed(&sql),
-                &[],
+                Inputs::default(),
             ))
             .unwrap();
             let mut results = vec![(String::new(), read(&plan))];
@@ -1666,7 +1712,13 @@ mod tests {
             }
             // Counting does not look at rows that have to match anyway.
             let count = parsed(&sql.replace(&format!("SELECT {outputs}"), "SELECT count(*)"));
-            let mut count = run(plan_select(&snapshot, &Known::default(), &count, &[])).unwrap();
+            let mut count = run(plan_select(
+                &snapshot,
+                &Known::default(),
+                &count,
+                Inputs::default(),
+            ))
+            .unwrap();
             let expected = vec![vec![Value::Integer(results[0].1.len() as i64)]];
             let chosen = run(execute::run_select(&snapshot, &count)).unwrap();
             assert_eq!(chosen.rows, expected, "{sql}\n{:?}", count.describe());
@@ -1752,7 +1804,13 @@ mod tests {
             sql += &format!(" LIMIT {count} OFFSET {offset}");
 
             // Reads everything, then sorts everything.
-            let mut plan = run(plan_select(&snapshot, &Known::default(), &all, &[])).unwrap();
+            let mut plan = run(plan_select(
+                &snapshot,
+                &Known::default(),
+                &all,
+                Inputs::default(),
+            ))
+            .unwrap();
             let table = plan.source.as_ref().unwrap().table.clone();
             let needed = plan.needed(&table);
             let mut limits = Limits::none(&table);
@@ -1771,10 +1829,16 @@ mod tests {
                 &snapshot,
                 &Known::default(),
                 &parsed(&sql),
-                &[],
+                Inputs::default(),
             ))
             .unwrap();
-            let expected_plan = run(plan_select(&snapshot, &Known::default(), &all, &[])).unwrap();
+            let expected_plan = run(plan_select(
+                &snapshot,
+                &Known::default(),
+                &all,
+                Inputs::default(),
+            ))
+            .unwrap();
             plan.sort = sort_keys(&all, &expected_plan);
             let rows = run(execute::run_select(&snapshot, &plan)).unwrap().rows;
             let expected: Vec<_> = rows.into_iter().skip(offset).take(count).collect();
@@ -1824,7 +1888,7 @@ mod tests {
                 name: "r",
                 start: 0,
             }],
-            parameters: Parameters::Values(&[]),
+            parameters: Parameters::Values(Inputs::default()),
             aggregates: None,
         };
         let keys = select.order.iter().map(|term| {

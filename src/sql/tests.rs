@@ -2079,3 +2079,241 @@ fn parameters_get_the_types_that_case_and_cast_need() {
         assert_eq!(description.parameters, expected, "{sql}");
     }
 }
+
+/// Adds a table with the IDs of some users, one of them NULL.
+fn users_and_visits() -> Db {
+    let db = users();
+    run(&db, "CREATE TABLE visits (who INT, day INT)").unwrap();
+    run(
+        &db,
+        "INSERT INTO visits VALUES (1, 10), (3, 11), (3, 12), (NULL, 13)",
+    )
+    .unwrap();
+    db
+}
+
+#[test]
+fn queries_can_be_inside_expressions() {
+    let db = users_and_visits();
+    for (sql, expected) in [
+        (
+            "SELECT name FROM users WHERE id IN (SELECT who FROM visits)",
+            "ann, cat",
+        ),
+        // As one is NULL, nobody knows whether the others are in the list.
+        (
+            "SELECT name FROM users WHERE id NOT IN (SELECT who FROM visits)",
+            "",
+        ),
+        (
+            "SELECT name FROM users WHERE id NOT IN (SELECT who FROM visits WHERE who > 0)",
+            "bob, dan",
+        ),
+        (
+            "SELECT name FROM users WHERE age NOT IN (SELECT who FROM visits WHERE who > 9)",
+            "ann, bob, cat, dan",
+        ),
+        (
+            "SELECT NULL IN (SELECT who FROM visits), 2 IN (SELECT who FROM visits), 1.0 IN (SELECT who FROM visits)",
+            "NULL|NULL|true",
+        ),
+        (
+            "SELECT name FROM users WHERE age = (SELECT MAX(age) FROM users)",
+            "ann",
+        ),
+        (
+            "SELECT name FROM users WHERE id > (SELECT AVG(id) FROM users)",
+            "cat, dan",
+        ),
+        (
+            "SELECT (SELECT day FROM visits WHERE who = 1) + 1, (SELECT day FROM visits WHERE who = 9)",
+            "11|NULL",
+        ),
+        (
+            "SELECT COUNT(*) FROM users WHERE EXISTS (SELECT * FROM visits WHERE day > 12)",
+            "4",
+        ),
+        (
+            "SELECT COUNT(*) FROM users WHERE NOT EXISTS (SELECT 1 FROM visits WHERE day > 12)",
+            "0",
+        ),
+        // In each other, and everywhere in a query.
+        (
+            "SELECT name FROM users WHERE id IN (SELECT who FROM visits WHERE day = (SELECT MAX(day) - 1 FROM visits))",
+            "cat",
+        ),
+        (
+            "SELECT u.name, v.day FROM users u JOIN visits v ON v.who = u.id AND v.day > (SELECT MIN(day) FROM visits)",
+            "cat|11, cat|12",
+        ),
+        (
+            "SELECT who, COUNT(*) FROM visits GROUP BY who HAVING COUNT(*) > (SELECT 1)",
+            "3|2",
+        ),
+        (
+            "SELECT id FROM users ORDER BY id = (SELECT 3) DESC, id LIMIT (SELECT 2)",
+            "3, 1",
+        ),
+        (
+            "SELECT CASE WHEN EXISTS (SELECT 1) THEN (SELECT 'yes') END, COALESCE((SELECT NULL), 5)",
+            "yes|5",
+        ),
+        (
+            "SELECT name FROM users WHERE id IN (SELECT who FROM visits) OR id = (SELECT 4)",
+            "ann, cat, dan",
+        ),
+        (
+            "SELECT name FROM users WHERE id IN (SELECT who FROM visits ORDER BY day DESC LIMIT 2)",
+            "cat",
+        ),
+    ] {
+        assert_eq!(rows(&db, sql), expected, "{sql}");
+    }
+    for (sql, expected) in [
+        ("SELECT (SELECT id FROM users)", "more than one row"),
+        (
+            "SELECT (SELECT id, name FROM users WHERE id = 1)",
+            "must have one column",
+        ),
+        ("SELECT 1 IN (SELECT * FROM users)", "must have one column"),
+        (
+            "SELECT name IN (SELECT id FROM users) FROM users",
+            "cannot compare",
+        ),
+        (
+            "SELECT 1 + (SELECT name FROM users WHERE id = 1)",
+            "cannot calculate",
+        ),
+        ("SELECT id FROM users WHERE (SELECT 1)", "must be BOOLEAN"),
+        ("SELECT (SELECT COUNT(*) FROM nowhere)", "\"nowhere\""),
+        (
+            "SELECT name FROM users WHERE EXISTS (SELECT 1 FROM visits WHERE who = users.id)",
+            "a subquery with column \"users.id\"",
+        ),
+    ] {
+        let error = error(&db, sql);
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
+}
+
+#[test]
+fn changes_can_use_queries() {
+    let db = users_and_visits();
+    for (sql, expected) in [
+        (
+            "INSERT INTO users (id, name) VALUES ((SELECT MAX(id) + 1 FROM users), 'eve'), ((SELECT MAX(id) + 2 FROM users), 'fay') RETURNING id, name",
+            "5|eve, 6|fay",
+        ),
+        (
+            "INSERT INTO visits SELECT id, (SELECT MAX(day) FROM visits) FROM users WHERE id > (SELECT 5) RETURNING *",
+            "6|13",
+        ),
+        (
+            "UPDATE users SET age = (SELECT COUNT(*) FROM visits), score = 0 WHERE id IN (SELECT who FROM visits)",
+            "",
+        ),
+        ("SELECT id, age FROM users WHERE score = 0", "1|5, 3|5, 6|5"),
+        // All rows are compared with the number from before.
+        (
+            "DELETE FROM users WHERE id > (SELECT COUNT(*) FROM users) - 2",
+            "",
+        ),
+        ("SELECT id FROM users", "1, 2, 3, 4"),
+        (
+            "DELETE FROM users WHERE id NOT IN (SELECT id FROM users ORDER BY id LIMIT 1)",
+            "",
+        ),
+        ("SELECT id FROM users", "1"),
+    ] {
+        assert_eq!(rows(&db, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn queries_in_expressions_find_rows_by_index() {
+    let db = Database::new(MemoryStore::new());
+    run(&db, "CREATE TABLE big (id SERIAL PRIMARY KEY, a INT)").unwrap();
+    run(
+        &db,
+        "INSERT INTO big (a) VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)",
+    )
+    .unwrap();
+    for _ in 0..3 {
+        run(
+            &db,
+            "INSERT INTO big (a) SELECT x.a * 10 + y.a FROM big x, big y",
+        )
+        .unwrap();
+        run(&db, "DELETE FROM big WHERE id > 3000").unwrap();
+    }
+    let explain = |sql: &str| rows(&db, &format!("EXPLAIN {sql}"));
+    let found = explain("SELECT * FROM big WHERE id = (SELECT MAX(id) FROM big)");
+    assert!(found.starts_with("subquery 1: "), "{found}");
+    assert!(
+        found.ends_with("search big by primary key (id =), about 1 rows"),
+        "{found}"
+    );
+    let found = explain("SELECT * FROM big WHERE id IN (SELECT a FROM big WHERE id < 5)");
+    assert!(
+        found.ends_with("search big by primary key (id =) in 4 places, about 4 rows"),
+        "{found}"
+    );
+    let found = explain("SELECT * FROM big WHERE EXISTS (SELECT 1 FROM big WHERE id < 0)");
+    assert!(found.ends_with("the condition is never true"), "{found}");
+}
+
+#[test]
+fn parameters_can_be_in_every_query() {
+    let db = users_and_visits();
+    let sql = "SELECT ? AS x, name FROM users WHERE id IN (SELECT who FROM visits WHERE day > ? ORDER BY day LIMIT ? OFFSET ?)
+               AND name < ? ORDER BY id OFFSET ? LIMIT ?";
+    let prepared = db.prepare(sql).unwrap();
+    let types = [
+        None,
+        Some(Type::Integer),
+        Some(Type::Integer),
+        Some(Type::Integer),
+        Some(Type::Text),
+        Some(Type::Integer),
+        Some(Type::Integer),
+    ];
+    let description = wait(db.connect(MAIN_BRANCH).describe(&prepared, &[])).unwrap();
+    assert_eq!(description.parameters, types);
+    assert_eq!(description.columns, ["x", "name"]);
+    let integers = |values: [i64; 3]| values.map(Value::Integer);
+    let [day, limit, offset] = integers([9, 2, 0]);
+    let parameters = [
+        Value::Integer(7),
+        day,
+        limit,
+        offset,
+        Value::Text("z".into()),
+        Value::Integer(1),
+        Value::Integer(5),
+    ];
+    let result = wait(db.run(MAIN_BRANCH, &prepared, &parameters)).unwrap();
+    assert_eq!(
+        result.rows,
+        [[Value::Integer(7), Value::Text("cat".into())]]
+    );
+
+    let sql = "SELECT (SELECT day+1 FROM visits WHERE who = ?) AS a, (SELECT 'x, y'), id+1 FROM users LIMIT 1";
+    let result = run_with(&db, sql, &[Value::Integer(1)]).unwrap();
+    assert_eq!(result.columns[0], "a");
+    assert_eq!(result.columns[2], "id+1");
+    assert_eq!(result.rows[0][0], Value::Integer(11));
+    let sql = "INSERT INTO visits VALUES ((SELECT 1), 2) RETURNING day, who + 1";
+    assert_eq!(run(&db, sql).unwrap().columns, ["day", "who + 1"]);
+    let description = wait(
+        db.connect(MAIN_BRANCH).describe(
+            &db.prepare(
+                "SELECT (SELECT name FROM users WHERE id = ?), ? IN (SELECT who FROM visits)",
+            )
+            .unwrap(),
+            &[],
+        ),
+    );
+    let description = description.unwrap();
+    assert_eq!(description.parameters, [Some(Type::Integer); 2]);
+    assert_eq!(description.types, [Some(Type::Text), Some(Type::Boolean)]);
+}

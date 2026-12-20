@@ -24,6 +24,32 @@ pub enum Statement {
 }
 
 #[derive(Debug, PartialEq)]
+pub struct Parsed {
+    pub statement: Statement,
+    /// All queries inside expressions. Each one comes after those inside of it.
+    pub subqueries: Vec<Subquery>,
+    /// The number of parameters.
+    pub parameters: usize,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Subquery {
+    pub select: Select,
+    pub wanted: Wanted,
+}
+
+/// What a statement needs from a subquery.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Wanted {
+    /// The value of the only row, or NULL without one.
+    Value,
+    /// All values of the only column.
+    List,
+    /// Whether there is a row.
+    Exists,
+}
+
+#[derive(Debug, PartialEq)]
 pub struct CreateTable {
     pub name: String,
     pub if_not_exists: bool,
@@ -200,6 +226,10 @@ pub enum Expression {
     /// The first one, or NULL if both are equal.
     NullIf(Box<Expression>, Box<Expression>),
     Absolute(Box<Expression>),
+    /// The result of a subquery, by its position in `Parsed::subqueries`.
+    Subquery(usize),
+    /// Whether the value is in the result of a subquery.
+    InSubquery(Box<Expression>, usize),
     /// Calculated from all rows of a group.
     Aggregate {
         function: Function,

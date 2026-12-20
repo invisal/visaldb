@@ -35,6 +35,8 @@ pub enum Error {
     KeyTooLarge(usize),
     /// Only one GC can run at a time.
     GcRunning,
+    /// A subquery that stands for one value returned more than one row.
+    TooManyRows,
     /// A text that should be converted is not a value of the type.
     InvalidText {
         text: String,
@@ -117,6 +119,9 @@ impl fmt::Display for Error {
             Error::CorruptRow(reason) => write!(f, "corrupt row: {reason}"),
             Error::CorruptKey(reason) => write!(f, "corrupt key: {reason}"),
             Error::KeyTooLarge(size) => write!(f, "key of {size} bytes is too large"),
+            Error::TooManyRows => {
+                f.write_str("a subquery that is used as a value returned more than one row")
+            }
             Error::InvalidText { text, expected } => {
                 write!(f, "{text:?} is not a valid {expected}")
             }

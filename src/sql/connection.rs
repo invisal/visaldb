@@ -68,7 +68,9 @@ impl<'a, S: PageStore> Connection<'a, S> {
         prepared: &Prepared,
         types: &[Option<Type>],
     ) -> Result<Description> {
-        if let Statement::Begin | Statement::Commit | Statement::Rollback = prepared.statement {
+        if let Statement::Begin | Statement::Commit | Statement::Rollback =
+            prepared.parsed.statement
+        {
             return Ok(Description::default());
         }
         match self.take() {
@@ -108,10 +110,7 @@ impl<'a, S: PageStore> Connection<'a, S> {
         parameters: &[Value],
     ) -> Result<QueryResult> {
         prepared.check(parameters)?;
-        let Prepared {
-            statement, known, ..
-        } = prepared;
-        match (transaction, statement) {
+        match (transaction, &prepared.parsed.statement) {
             (Transaction::None, Statement::Begin) => {
                 let txn = self.database.write(&self.branch).await?;
                 self.transaction = Transaction::Open(Box::new(txn));
@@ -129,7 +128,7 @@ impl<'a, S: PageStore> Connection<'a, S> {
                 txn.commit().await?;
             }
             (Transaction::Open(mut txn), statement) if *statement != Statement::Rollback => {
-                let result = execute::run(&mut txn, statement, parameters, known).await?;
+                let result = execute::run(&mut txn, prepared, parameters).await?;
                 self.transaction = Transaction::Open(txn);
                 return Ok(result);
             }

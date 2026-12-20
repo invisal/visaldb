@@ -18,7 +18,8 @@ use sqlparser::{
 use super::syntax::{
     Arithmetic, ColumnDefinition, Comparison, CreateIndex, CreateTable, Delete, Direction, Drop,
     Expression, ForeignKeyDefinition, FromTable, Function, Insert, InsertSource, MAX_DEPTH,
-    OrderTerm, Select, SelectItem, Statement, TableReference, Unique, Update,
+    OrderTerm, Parsed, Select, SelectItem, Statement, Subquery, TableReference, Unique, Update,
+    Wanted,
 };
 use crate::{
     Error, Result,
@@ -29,16 +30,16 @@ use crate::{
 /// make the tree one level deeper, and a very deep one would overflow the stack.
 const MAX_TOKENS: usize = 4_000;
 
-/// Parses one statement, and returns it with the number of its parameters.
+/// Parses one statement.
 ///
 /// Never turn an expression of the crate back into text, for example for an error.
 /// This needs so much stack for each level that it can overflow.
-pub fn parse(sql: &str) -> Result<(Statement, usize)> {
+pub fn parse(sql: &str) -> Result<Parsed> {
     let tokens = tokenize(sql)?;
     let mut converter = Converter {
-        item_names: item_names(&tokens).into_iter(),
+        item_names: returned_names(&tokens).into_iter(),
+        queries: query_texts(&tokens).into_iter(),
         start: start(&tokens),
-        offset_first: is_offset_first(&tokens),
         ..Converter::default()
     };
     let mut statements = parse_tokens(tokens)?.into_iter();
@@ -46,7 +47,14 @@ pub fn parse(sql: &str) -> Result<(Statement, usize)> {
         return Err(Error::Syntax("expected exactly one statement".into()));
     };
     let statement = converter.statement(statement)?;
-    Ok((statement, converter.parameters))
+    if let (Statement::CreateTable(_), [_, ..]) = (&statement, &converter.subqueries[..]) {
+        return unsupported("a query inside CREATE TABLE");
+    }
+    Ok(Parsed {
+        statement,
+        subqueries: converter.subqueries,
+        parameters: converter.parameters,
+    })
 }
 
 /// The parser counts more than one level for each expression in parentheses. It gets more
@@ -97,28 +105,63 @@ fn start(tokens: &[TokenWithSpan]) -> String {
     words.take(2).collect::<Vec<_>>().join(" ")
 }
 
-fn is_offset_first(tokens: &[TokenWithSpan]) -> bool {
-    let last = |keyword| {
-        tokens
-            .iter()
-            .rposition(|token| is_keyword(&token.token, keyword))
-    };
-    last(Keyword::OFFSET) < last(Keyword::LIMIT)
+/// What the syntax tree does not tell about a query.
+#[derive(Default)]
+struct QueryText {
+    /// The text of everything that is selected, to name the result columns.
+    item_names: Vec<String>,
+    offset_first: bool,
 }
 
-/// Returns the text of everything that is selected, to name the result columns.
-fn item_names(tokens: &[TokenWithSpan]) -> Vec<String> {
-    let is = |keyword| move |token: &TokenWithSpan| is_keyword(&token.token, keyword);
-    let mut names = Vec::new();
-    if let Some(select) = tokens.iter().position(is(Keyword::SELECT)) {
-        names = item_names_after(tokens, select);
+/// Returns this for each SELECT, in the order of the text.
+fn query_texts(tokens: &[TokenWithSpan]) -> Vec<QueryText> {
+    let mut queries = Vec::new();
+    // The query that each open parenthesis belongs to, and where its LIMIT and OFFSET are.
+    let mut open: Vec<Option<usize>> = vec![None];
+    let mut limits = Vec::new();
+    for (position, token) in tokens.iter().enumerate() {
+        let token = &token.token;
+        match token {
+            Token::LParen => open.push(None),
+            Token::RParen => {
+                open.pop();
+            }
+            _ if is_keyword(token, Keyword::SELECT) => {
+                open.pop();
+                open.push(Some(queries.len()));
+                queries.push(QueryText {
+                    item_names: item_names_after(tokens, position),
+                    offset_first: false,
+                });
+                limits.push((None, None));
+            }
+            _ => {
+                if let Some(Some(query)) = open.last() {
+                    let (offset, limit) = &mut limits[*query];
+                    if is_keyword(token, Keyword::OFFSET) {
+                        *offset = Some(position);
+                    } else if is_keyword(token, Keyword::LIMIT) {
+                        *limit = Some(position);
+                    }
+                }
+            }
+        }
     }
-    if start(tokens).starts_with("INSERT")
-        && let Some(returning) = tokens.iter().rposition(is(Keyword::RETURNING))
-    {
-        names.extend(item_names_after(tokens, returning));
+    for (query, (offset, limit)) in queries.iter_mut().zip(limits) {
+        query.offset_first = offset < limit;
     }
-    names
+    queries
+}
+
+/// Returns the text of everything that an INSERT returns.
+fn returned_names(tokens: &[TokenWithSpan]) -> Vec<String> {
+    let is_returning = |token: &TokenWithSpan| is_keyword(&token.token, Keyword::RETURNING);
+    match tokens.iter().rposition(is_returning) {
+        Some(returning) if start(tokens).starts_with("INSERT") => {
+            item_names_after(tokens, returning)
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// Returns the names of the items that follow the word at `start`.
@@ -140,6 +183,7 @@ fn item_names_after(tokens: &[TokenWithSpan], start: usize) -> Vec<String> {
         let token = &token.token;
         match token {
             Token::LParen => depth += 1,
+            Token::RParen if depth == 0 => break, // The end of a subquery.
             Token::RParen => depth -= 1,
             Token::Comma if depth == 0 => {
                 names.push(String::new());
@@ -289,8 +333,11 @@ struct Converter {
     item_names: std::vec::IntoIter<String>,
     /// The first words of the statement.
     start: String,
-    /// OFFSET is before LIMIT in the text, which the syntax tree does not tell.
+    /// What is left of `query_texts`.
+    queries: std::vec::IntoIter<QueryText>,
+    /// OFFSET is before LIMIT in the text of the current query.
     offset_first: bool,
+    subqueries: Vec<Subquery>,
     /// Number of parameters found so far.
     parameters: usize,
     /// Set by the first parameter: whether they have numbers.
@@ -572,7 +619,34 @@ impl Converter {
         })
     }
 
-    fn query(&mut self, mut query: ast::Query) -> Result<Select> {
+    fn query(&mut self, query: ast::Query) -> Result<Select> {
+        // Queries are converted in the order of the text too.
+        let text = self.queries.next().unwrap_or_default();
+        let outer_names = std::mem::replace(&mut self.item_names, text.item_names.into_iter());
+        let outer_offset = std::mem::replace(&mut self.offset_first, text.offset_first);
+        let result = self.query_parts(query);
+        self.item_names = outer_names;
+        self.offset_first = outer_offset;
+        result
+    }
+
+    /// Converts a query inside an expression, and returns its position in the list.
+    fn subquery(&mut self, query: ast::Query, wanted: Wanted) -> Result<usize> {
+        let mut select = self.query(query)?;
+        // Reads no more rows than needed.
+        let rows = match wanted {
+            Wanted::Exists => Some(1),
+            Wanted::Value => Some(2),
+            Wanted::List => None,
+        };
+        if let (Some(rows), None) = (rows, &select.limit) {
+            select.limit = Some(Expression::Constant(Value::Integer(rows)));
+        }
+        self.subqueries.push(Subquery { select, wanted });
+        Ok(self.subqueries.len() - 1)
+    }
+
+    fn query_parts(&mut self, mut query: ast::Query) -> Result<Select> {
         let (order, limit) = (query.order_by.take(), query.limit_clause.take());
         // Without a lock, COMMIT fails if someone else has changed the rows that a
         // transaction read. So what FOR UPDATE asks for is always so.
@@ -868,9 +942,22 @@ impl Converter {
             Expr::Cast { .. } => return unsupported("this kind of CAST"),
             Expr::Collate { .. } => return unsupported("COLLATE"),
             Expr::Function(function) => self.function(function)?,
-            Expr::Subquery(_) | Expr::Exists { .. } | Expr::In { .. } => {
-                return unsupported("a query inside an expression");
+            Expr::In {
+                expr,
+                target: ast::InTarget::Subquery(query),
+                negated,
+                global: false,
+            } => {
+                let value = boxed(self, expr)?;
+                let subquery = self.subquery(*query, Wanted::List)?;
+                not(Expression::InSubquery(value, subquery), negated)
             }
+            Expr::Subquery(query) => Expression::Subquery(self.subquery(*query, Wanted::Value)?),
+            Expr::Exists { subquery, negated } => {
+                let subquery = self.subquery(*subquery, Wanted::Exists)?;
+                not(Expression::Subquery(subquery), negated)
+            }
+            Expr::In { .. } => return unsupported("this kind of IN"),
             _ => return unsupported("this kind of expression"),
         })
     }
@@ -1265,13 +1352,13 @@ mod tests {
 
     fn error(sql: &str) -> String {
         match parse(sql) {
-            Ok((statement, _)) => panic!("{sql} became {statement:?}"),
+            Ok(parsed) => panic!("{sql} became {:?}", parsed.statement),
             Err(error) => error.to_string(),
         }
     }
 
     fn filter(condition: &str) -> Expression {
-        let (statement, _) = parse(&format!("SELECT 1 WHERE {condition}")).unwrap();
+        let Parsed { statement, .. } = parse(&format!("SELECT 1 WHERE {condition}")).unwrap();
         match statement {
             Statement::Select(select) => select.filter.unwrap(),
             other => panic!("{other:?}"),
@@ -1310,7 +1397,6 @@ mod tests {
             "SELECT a FROM t LEFT JOIN u",
             "SELECT a FROM t JOIN (u JOIN v ON u.a = v.a) ON t.a = u.a",
             "SELECT a FROM t JOIN (SELECT 1) ON true",
-            "SELECT a FROM t JOIN u ON t.a = u.a AND EXISTS (SELECT 1)",
             "SELECT a FROM (SELECT 1)",
             "SELECT a FROM main.t",
             "SELECT a FROM t AS x (b)",
@@ -1323,10 +1409,12 @@ mod tests {
             "WITH x AS (SELECT 1) SELECT a FROM x",
             "VALUES (1)",
             "SELECT a WHERE a LIKE 'x'",
-            "SELECT a WHERE a IN (SELECT 1)",
-            "SELECT a WHERE EXISTS (SELECT 1)",
             "SELECT a || b",
             "SELECT TRY_CAST(a AS INT)",
+            "SELECT a WHERE a IN t",
+            "SELECT a WHERE a = ANY (SELECT 1)",
+            "SELECT a WHERE a IN (SELECT 1 UNION SELECT 2)",
+            "CREATE TABLE t (a INT PRIMARY KEY DEFAULT (SELECT 1))",
             "SELECT CAST(a AS DECIMAL(5, 2))",
             "SELECT COALESCE(DISTINCT a)",
             "SELECT a COLLATE nocase",
@@ -1461,15 +1549,23 @@ mod tests {
         let sql = "SELECT ?, a FROM t WHERE a BETWEEN ? AND ? OR a IN (?)";
         let numbered = "SELECT ?1, a FROM t WHERE a BETWEEN ?2 AND ?3 OR a IN ($4)";
         let parsed = |sql| match parse(sql).unwrap() {
-            (Statement::Select(select), count) => (select.filter, count),
+            Parsed {
+                statement: Statement::Select(select),
+                parameters,
+                ..
+            } => (select.filter, parameters),
             other => panic!("{other:?}"),
         };
         assert_eq!(parsed(sql), parsed(numbered));
         assert_eq!(parsed(sql).1, 4);
-        assert_eq!(parse("INSERT INTO t VALUES (?2)").unwrap().1, 2);
+        assert_eq!(parse("INSERT INTO t VALUES (?2)").unwrap().parameters, 2);
 
         let limits = |sql| match parse(sql).unwrap() {
-            (Statement::Select(select), 2) => (select.limit.unwrap(), select.offset.unwrap()),
+            Parsed {
+                statement: Statement::Select(select),
+                parameters: 2,
+                ..
+            } => (select.limit.unwrap(), select.offset.unwrap()),
             other => panic!("{other:?}"),
         };
         let parameters = |a, b| (Expression::Parameter(a), Expression::Parameter(b));
@@ -1486,7 +1582,7 @@ mod tests {
     #[test]
     fn long_and_deep_statements_do_not_overflow_the_stack() {
         let rows = vec!["(1, 'a')"; 100_000].join(", ");
-        let (statement, _) = parse(&format!("INSERT INTO t VALUES {rows}")).unwrap();
+        let Parsed { statement, .. } = parse(&format!("INSERT INTO t VALUES {rows}")).unwrap();
         assert!(
             matches!(statement, Statement::Insert(Insert { source: InsertSource::Values(rows), .. }) if rows.len() == 100_000)
         );

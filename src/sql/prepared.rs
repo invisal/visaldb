@@ -3,7 +3,10 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use super::{parse, plan, syntax::Statement};
+use super::{
+    parse, plan,
+    syntax::{Parsed, Statement},
+};
 use crate::{
     Database, Error, Result,
     btree::Reader,
@@ -17,8 +20,7 @@ use crate::{
 /// It stays valid if its tables change, as each run looks up what they are like now. How
 /// to find the rows is also chosen for each run, as that can depend on the parameters.
 pub struct Prepared {
-    pub(super) statement: Statement,
-    parameters: usize,
+    pub(super) parsed: Parsed,
     pub(super) known: Known,
 }
 
@@ -33,17 +35,15 @@ impl<S: PageStore> Database<S> {
 
 impl Prepared {
     pub(super) fn new(sql: &str) -> Result<Self> {
-        let (statement, parameters) = parse::parse(sql)?;
         Ok(Self {
-            statement,
-            parameters,
+            parsed: parse::parse(sql)?,
             known: Known::default(),
         })
     }
 
     /// Returns what kind of statement it is, such as `SELECT` or `CREATE TABLE`.
     pub fn command(&self) -> &'static str {
-        match self.statement {
+        match self.parsed.statement {
             Statement::Select(_) => "SELECT",
             Statement::Explain(_) => "EXPLAIN",
             Statement::Insert(_) => "INSERT",
@@ -66,19 +66,21 @@ impl Prepared {
         reader: &impl Reader,
         types: &[Option<Type>],
     ) -> Result<Description> {
-        if types.len() > self.parameters {
+        if types.len() > self.parsed.parameters {
             return Err(Error::WrongParameterCount {
-                expected: self.parameters,
+                expected: self.parsed.parameters,
                 found: types.len(),
             });
         }
         let mut parameters = types.to_vec();
-        parameters.resize(self.parameters, None);
-        let (statement, is_explain) = match &self.statement {
+        parameters.resize(self.parsed.parameters, None);
+        let (statement, is_explain) = match &self.parsed.statement {
             Statement::Explain(statement) => (&**statement, true),
             statement => (statement, false),
         };
-        let outputs = plan::describe(reader, &self.known, statement, &mut parameters).await?;
+        let subqueries = &self.parsed.subqueries;
+        let described = plan::describe(reader, &self.known, statement, subqueries, &mut parameters);
+        let outputs = described.await?;
         let (columns, types) = match is_explain {
             true => (vec!["plan".to_owned()], vec![Some(Type::Text)]),
             false => outputs
@@ -95,9 +97,9 @@ impl Prepared {
 
     /// Checks that there is a value for each parameter.
     pub(super) fn check(&self, parameters: &[Value]) -> Result<()> {
-        if parameters.len() != self.parameters {
+        if parameters.len() != self.parsed.parameters {
             return Err(Error::WrongParameterCount {
-                expected: self.parameters,
+                expected: self.parsed.parameters,
                 found: parameters.len(),
             });
         }
