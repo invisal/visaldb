@@ -1,6 +1,6 @@
 //! What a SQL statement says, before we know whether it makes sense.
 
-use crate::relational::{Type, Value};
+use crate::relational::{OnDelete, Type, Value};
 
 /// Deepest expression. Builds without optimization need about 10 KB of stack for
 /// each level, and threads usually have 2 MB.
@@ -30,6 +30,17 @@ pub struct CreateTable {
     pub columns: Vec<ColumnDefinition>,
     pub primary_key: Vec<String>,
     pub unique: Vec<Unique>,
+    pub foreign_keys: Vec<ForeignKeyDefinition>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ForeignKeyDefinition {
+    pub name: Option<String>,
+    pub columns: Vec<String>,
+    pub parent: String,
+    /// Empty for the primary key.
+    pub parent_columns: Vec<String>,
+    pub on_delete: OnDelete,
 }
 
 #[derive(Debug, PartialEq)]
@@ -60,6 +71,8 @@ pub struct CreateIndex {
 pub struct Drop {
     pub names: Vec<String>,
     pub if_exists: bool,
+    /// Also drop the foreign keys of other tables that need this.
+    pub cascade: bool,
 }
 
 #[derive(Debug, PartialEq)]

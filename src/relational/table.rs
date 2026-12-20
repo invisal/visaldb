@@ -32,6 +32,36 @@ pub struct Table {
     /// Indexes into `columns`, in the order they have in the key.
     pub primary_key: Vec<usize>,
     pub indexes: Vec<Index>,
+    pub foreign_keys: Vec<ForeignKey>,
+    /// Names of the tables with a foreign key to this one, each only once.
+    pub referenced_by: Vec<String>,
+}
+
+/// Says that there must be a row in another table, the parent, with the same values.
+/// Rows with a NULL in one of the columns do not need a parent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForeignKey {
+    pub name: String,
+    /// Indexes into the columns of the table.
+    pub columns: Vec<usize>,
+    /// Name of the other table, which can be the same one.
+    pub parent: String,
+    /// The column of the parent for each column. They are its primary key or have a
+    /// unique index, maybe in another order.
+    pub parent_columns: Vec<usize>,
+    pub on_delete: OnDelete,
+}
+
+/// What to do with the rows that need a deleted row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OnDelete {
+    /// It is an error if there still are some at the end of the statement.
+    #[default]
+    NoAction,
+    /// Delete them too.
+    Cascade,
+    /// Set the columns of the foreign key to NULL.
+    SetNull,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -43,6 +73,8 @@ pub struct Index {
     pub columns: Vec<usize>,
     /// No two rows can have the same values, unless one of them is NULL.
     pub unique: bool,
+    /// Created for a foreign key, as no other index could find its rows.
+    pub is_automatic: bool,
 }
 
 impl fmt::Display for Type {
@@ -102,9 +134,11 @@ impl Type {
 ///
 /// ```text
 /// Table:    ID | name | list of columns | list of primary key column numbers
-///           | list of indexes
+///           | list of indexes | list of foreign keys | list of referencing tables
 /// Column:   name | type | not null | default | most characters, or NULL
-/// Index:    ID | name | list of column numbers | unique
+/// Index:    ID | name | list of column numbers | unique | automatic
+/// Foreign:  name | list of column numbers | parent | list of its column numbers
+///           | on delete
 /// ```
 impl Table {
     /// Returns the positions of columns by name. Each can be used only once.
@@ -113,15 +147,44 @@ impl Table {
         super::catalog::find_columns(&self.columns, &names)
     }
 
+    /// Returns how to find rows by the values of these columns, in any order: the primary
+    /// key (`None`) or an index that starts with them.
+    pub fn access_by(&self, columns: &[usize]) -> Option<Option<&Index>> {
+        let is_start = |key: &[usize]| {
+            let start = key.get(..columns.len());
+            start.is_some_and(|start| columns.iter().all(|column| start.contains(column)))
+        };
+        if is_start(&self.primary_key) {
+            return Some(None);
+        }
+        let mut indexes = self.indexes.iter();
+        indexes.find(|index| is_start(&index.columns)).map(Some)
+    }
+
+    /// Returns whether no two rows can have the same values in these columns.
+    pub fn is_unique(&self, columns: &[usize]) -> bool {
+        let is_same = |key: &[usize]| {
+            key.len() == columns.len() && columns.iter().all(|column| key.contains(column))
+        };
+        let mut indexes = self.indexes.iter();
+        is_same(&self.primary_key) || indexes.any(|index| index.unique && is_same(&index.columns))
+    }
+
     pub(super) fn encode(&self) -> Vec<u8> {
         let columns: Vec<_> = self.columns.iter().map(Column::encode).collect();
         let indexes: Vec<_> = self.indexes.iter().map(Index::encode).collect();
+        let foreign_keys = self.foreign_keys.iter().map(ForeignKey::encode);
+        let foreign_keys: Vec<_> = foreign_keys.collect();
+        let referenced_by = self.referenced_by.iter().cloned().map(Value::Text);
+        let referenced_by: Vec<_> = referenced_by.collect();
         encode_row(&[
             Value::Integer(self.id.into()),
             Value::Text(self.name.clone()),
             Value::Blob(encode_row(&columns)),
             encode_numbers(&self.primary_key),
             Value::Blob(encode_row(&indexes)),
+            Value::Blob(encode_row(&foreign_keys)),
+            Value::Blob(encode_row(&referenced_by)),
         ])
     }
 
@@ -178,12 +241,44 @@ impl Table {
             };
             indexes.push(index);
         }
+
+        // Tables from before there were foreign keys do not have these fields.
+        let (mut foreign_keys, mut referenced_by) = (Vec::new(), Vec::new());
+        if let Some(list) = row.get(5)? {
+            let Value::Blob(list) = list else {
+                return Ok(None);
+            };
+            let list = Row::open(&list)?;
+            for index in 0..list.len() {
+                let Some(Value::Blob(foreign_key)) = list.get(index)? else {
+                    return Ok(None);
+                };
+                let Some(foreign_key) = ForeignKey::try_decode(&foreign_key, columns.len())? else {
+                    return Ok(None);
+                };
+                foreign_keys.push(foreign_key);
+            }
+        }
+        if let Some(list) = row.get(6)? {
+            let Value::Blob(list) = list else {
+                return Ok(None);
+            };
+            let list = Row::open(&list)?;
+            for index in 0..list.len() {
+                let Some(Value::Text(name)) = list.get(index)? else {
+                    return Ok(None);
+                };
+                referenced_by.push(name);
+            }
+        }
         Ok(Some(Self {
             id,
             name,
             columns,
             primary_key,
             indexes,
+            foreign_keys,
+            referenced_by,
         }))
     }
 }
@@ -195,6 +290,15 @@ impl Column {
             Some(max) => format!("VARCHAR({max})"),
             None => self.column_type.to_string(),
         }
+    }
+
+    /// Returns the value as the column stores it.
+    pub(crate) fn stored(&self, value: Value) -> Result<Value> {
+        let accepted = self.column_type.accept(Cow::Owned(value));
+        let accepted = accepted.ok_or_else(|| Error::WrongType(self.name.clone()))?;
+        let mut value = accepted.into_owned();
+        self.limit_length(&mut value)?;
+        Ok(value)
     }
 
     /// Checks the length of a text. As the SQL standard says, spaces at the end that are
@@ -267,6 +371,7 @@ impl Index {
             Value::Text(self.name.clone()),
             encode_numbers(&self.columns),
             Value::Boolean(self.unique),
+            Value::Boolean(self.is_automatic),
         ]))
     }
 
@@ -285,11 +390,78 @@ impl Index {
         let (Ok(id), Some(columns)) = (u32::try_from(id), columns) else {
             return Ok(None);
         };
+        let is_automatic = match row.get(4)? {
+            None => false,
+            Some(Value::Boolean(is_automatic)) => is_automatic,
+            Some(_) => return Ok(None),
+        };
         Ok(Some(Self {
             id,
             name,
             columns,
             unique,
+            is_automatic,
+        }))
+    }
+}
+
+impl ForeignKey {
+    /// Returns whether this is a foreign key to the table.
+    pub fn is_to(&self, table: &Table) -> bool {
+        self.parent.eq_ignore_ascii_case(&table.name)
+    }
+
+    fn encode(&self) -> Value {
+        Value::Blob(encode_row(&[
+            Value::Text(self.name.clone()),
+            encode_numbers(&self.columns),
+            Value::Text(self.parent.clone()),
+            encode_numbers(&self.parent_columns),
+            Value::Integer(match self.on_delete {
+                OnDelete::NoAction => 0,
+                OnDelete::Cascade => 1,
+                OnDelete::SetNull => 2,
+            }),
+        ]))
+    }
+
+    fn try_decode(bytes: &[u8], column_count: usize) -> Result<Option<Self>> {
+        let row = Row::open(bytes)?;
+        let (
+            Some(Value::Text(name)),
+            Some(Value::Blob(columns)),
+            Some(Value::Text(parent)),
+            Some(Value::Blob(parent_columns)),
+            Some(Value::Integer(on_delete)),
+        ) = (
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+        )
+        else {
+            return Ok(None);
+        };
+        // Who uses it checks it against the parent.
+        let parent_columns = decode_numbers(&parent_columns, usize::from(u16::MAX))?;
+        let (Some(columns), Some(parent_columns)) =
+            (decode_numbers(&columns, column_count)?, parent_columns)
+        else {
+            return Ok(None);
+        };
+        let on_delete = match on_delete {
+            0 => OnDelete::NoAction,
+            1 => OnDelete::Cascade,
+            2 => OnDelete::SetNull,
+            _ => return Ok(None),
+        };
+        Ok(Some(Self {
+            name,
+            columns,
+            parent,
+            parent_columns,
+            on_delete,
         }))
     }
 }

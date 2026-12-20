@@ -8,13 +8,14 @@ use std::{
 use rustyline::{DefaultEditor, error::ReadlineError};
 use visaldb::{
     Database,
+    relational::Table,
     sql::{Connection, statement_end},
     store::{Cache, FileStore, MAIN_BRANCH},
 };
 
 use crate::{
     Failure, HELP, block_on, is_empty, open,
-    output::{print_rows, show_schema, write},
+    output::{parents_first, print_rows, show_schema, write},
 };
 
 const SHELL_HELP: &str = "\
@@ -192,13 +193,15 @@ impl Session<'_> {
             self.database.prepare(&sql).is_ok()
         };
         match block_on(self.connection.tables()) {
-            Ok(mut tables) => {
-                tables
-                    .retain(|table| name.is_none_or(|name| table.name.eq_ignore_ascii_case(name)));
-                if tables.is_empty() && name.is_some() {
+            Ok(tables) => {
+                let is_shown =
+                    |table: &&Table| name.is_none_or(|name| table.name.eq_ignore_ascii_case(name));
+                let all = parents_first(tables);
+                let shown: Vec<_> = all.iter().filter(is_shown).collect();
+                if shown.is_empty() && name.is_some() {
                     eprintln!("error: no such table");
                 }
-                let all = tables.iter().map(|table| show_schema(table, &is_name));
+                let all = shown.iter().map(|table| show_schema(table, &all, &is_name));
                 write(&all.collect::<String>())?;
             }
             Err(error) => eprintln!("error: {error}"),

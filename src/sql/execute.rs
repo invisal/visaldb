@@ -1,3 +1,4 @@
+mod foreign;
 mod join;
 
 use std::{cmp::Ordering, collections::HashSet};
@@ -20,7 +21,7 @@ use crate::{
     Error, Result,
     btree::{Order, Reader, WriteTxn},
     relational::{
-        self, Column, Type, Value, encode_value,
+        self, Column, NewForeignKey, Type, Value, encode_value,
         rows::{self, Change},
     },
     store::PageStore,
@@ -43,12 +44,17 @@ pub async fn run<S: PageStore>(
         Statement::CreateTable(statement) => create_table(txn, statement, parameters).await,
         Statement::CreateIndex(statement) => create_index(txn, statement).await,
         Statement::DropTable(drop) => {
-            for name in &drop.names {
-                match relational::drop_table(txn, name).await {
+            let mut tables = Vec::new();
+            for name in names(&drop.names) {
+                match relational::find_table(txn, name).await {
                     Err(Error::TableNotFound(_)) if drop.if_exists => {}
-                    result => result?,
+                    result => {
+                        result?;
+                        tables.push(name);
+                    }
                 }
             }
+            relational::drop_tables(txn, &tables, drop.cascade).await?;
             Ok(QueryResult::default())
         }
         Statement::DropIndex(drop) => {
@@ -445,13 +451,19 @@ async fn insert<S: PageStore>(
     let positions = insert_positions(&table, insert)?;
     let defaults = table.columns.iter().map(|column| column.default.clone());
     let defaults: Vec<_> = defaults.collect();
+    let mut inserted = Vec::new();
     for values in &insert.rows {
         let mut row = defaults.clone();
         for (position, value) in positions.iter().zip(values) {
             row[*position] = evaluate(value, parameters)?;
         }
+        if !table.foreign_keys.is_empty() {
+            inserted.push(row.clone());
+        }
         rows::insert(txn, &table, row).await?;
     }
+    // After all rows, as they can refer to each other.
+    foreign::check_parents(txn, known, &table, None, &inserted).await?;
     Ok(QueryResult {
         changes: insert.rows.len() as u64,
         ..QueryResult::default()
@@ -477,7 +489,15 @@ async fn update<S: PageStore>(
         Change { old, new }
     });
     let assigned = assigned_columns(table, update)?;
-    rows::update_all(txn, table, &assigned, changes.collect()).await?;
+    let changes: Vec<_> = changes.collect();
+    let new_rows = match table.foreign_keys.is_empty() {
+        true => Vec::new(),
+        false => changes.iter().map(|change| change.new.clone()).collect(),
+    };
+    let updated = foreign::before_update(txn, known, table, &assigned, &changes).await?;
+    rows::update_all(txn, table, &assigned, changes).await?;
+    foreign::check_parents(txn, known, table, Some(&assigned), &new_rows).await?;
+    foreign::after_update(txn, updated).await?;
     Ok(QueryResult {
         changes: count,
         ..QueryResult::default()
@@ -492,11 +512,14 @@ async fn delete<S: PageStore>(
 ) -> Result<QueryResult> {
     let plan = plan_delete(txn, known, delete, parameters).await?;
     let found = run_select(txn, &plan).await?.rows;
+    let count = found.len() as u64;
     if let Some(Source { table, .. }) = &plan.source {
         rows::delete_all(txn, table, &found).await?;
+        foreign::after_delete(txn, known, table, found).await?;
     }
     Ok(QueryResult {
-        changes: found.len() as u64,
+        // Without those that were deleted since they needed one of these.
+        changes: count,
         ..QueryResult::default()
     })
 }
@@ -528,6 +551,17 @@ async fn create_table<S: PageStore>(
         let default_name = || format!("{}_{}_key", create.name, unique.columns.join("_"));
         let name = unique.name.clone().unwrap_or_else(default_name);
         relational::create_index(txn, &name, &create.name, &names(&unique.columns), true).await?;
+    }
+    for foreign_key in &create.foreign_keys {
+        let default_name = || format!("{}_{}_fkey", create.name, foreign_key.columns.join("_"));
+        let new = NewForeignKey {
+            name: &foreign_key.name.clone().unwrap_or_else(default_name),
+            columns: &names(&foreign_key.columns),
+            parent: &foreign_key.parent,
+            parent_columns: &names(&foreign_key.parent_columns),
+            on_delete: foreign_key.on_delete,
+        };
+        relational::add_foreign_key(txn, &create.name, new).await?;
     }
     Ok(QueryResult::default())
 }

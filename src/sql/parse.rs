@@ -17,12 +17,12 @@ use sqlparser::{
 
 use super::syntax::{
     Arithmetic, ColumnDefinition, Comparison, CreateIndex, CreateTable, Delete, Direction, Drop,
-    Expression, FromTable, Function, Insert, MAX_DEPTH, OrderTerm, Select, SelectItem, Statement,
-    TableReference, Unique, Update,
+    Expression, ForeignKeyDefinition, FromTable, Function, Insert, MAX_DEPTH, OrderTerm, Select,
+    SelectItem, Statement, TableReference, Unique, Update,
 };
 use crate::{
     Error, Result,
-    relational::{Type, Value},
+    relational::{OnDelete, Type, Value},
 };
 
 /// Most tokens in one part of a statement, where commas separate parts. Each could
@@ -269,9 +269,8 @@ impl Converter {
                 object_type,
                 if_exists,
                 names,
-                // Nothing can depend on a table yet, so these change nothing.
-                cascade: _,
-                restrict: _,
+                cascade,
+                restrict: _, // The same as without it.
                 purge: false,
                 temporary: false,
                 table: None,
@@ -280,10 +279,11 @@ impl Converter {
                 let drop = Drop {
                     names: names.collect::<Result<_>>()?,
                     if_exists,
+                    cascade,
                 };
                 match object_type {
                     ast::ObjectType::Table => Statement::DropTable(drop),
-                    ast::ObjectType::Index => Statement::DropIndex(drop),
+                    ast::ObjectType::Index if !cascade => Statement::DropIndex(drop),
                     _ => return unsupported(&self.start),
                 }
             }
@@ -342,6 +342,7 @@ impl Converter {
             columns: Vec::new(),
             primary_key: Vec::new(),
             unique: Vec::new(),
+            foreign_keys: Vec::new(),
         };
         let mut has_primary_key = false;
         let mut set_primary_key = |table: &mut CreateTable, columns| {
@@ -381,6 +382,12 @@ impl Converter {
                             columns: vec![name.clone()],
                         });
                     }
+                    ast::ColumnOption::ForeignKey(mut key) if key.columns.is_empty() => {
+                        key.name = key.name.or(option.name);
+                        let mut key = foreign_key(key)?;
+                        key.columns = vec![name.clone()];
+                        table.foreign_keys.push(key);
+                    }
                     _ => return unsupported(format!("an option of column {name:?}")),
                 }
             }
@@ -414,6 +421,9 @@ impl Converter {
                         name: name.map(|name| name.value),
                         columns: index_columns(columns)?,
                     });
+                }
+                ast::TableConstraint::ForeignKey(key) => {
+                    table.foreign_keys.push(foreign_key(key)?);
                 }
                 _ => return unsupported("this table constraint"),
             }
@@ -951,6 +961,42 @@ fn create_index(mut create: ast::CreateIndex) -> Result<CreateIndex> {
     })
 }
 
+fn foreign_key(key: ast::ForeignKeyConstraint) -> Result<ForeignKeyDefinition> {
+    use ast::{ConstraintReferenceMatchKind::Simple, ReferentialAction};
+
+    let ast::ForeignKeyConstraint {
+        name,
+        index_name: None,
+        columns,
+        foreign_table,
+        referred_columns,
+        on_delete,
+        on_update: None | Some(ReferentialAction::NoAction | ReferentialAction::Restrict),
+        match_kind: None | Some(Simple),
+        characteristics: None,
+    } = key
+    else {
+        return unsupported("this kind of foreign key");
+    };
+    let names = |names: Vec<ast::Ident>| names.into_iter().map(|name| name.value).collect();
+    Ok(ForeignKeyDefinition {
+        name: name.map(|name| name.value),
+        columns: names(columns),
+        parent: single_name(foreign_table)?,
+        parent_columns: names(referred_columns),
+        on_delete: match on_delete {
+            // RESTRICT should check before the end of the statement. This can only matter
+            // if the same statement also deletes the rows that need the deleted one.
+            None | Some(ReferentialAction::NoAction | ReferentialAction::Restrict) => {
+                OnDelete::NoAction
+            }
+            Some(ReferentialAction::Cascade) => OnDelete::Cascade,
+            Some(ReferentialAction::SetNull) => OnDelete::SetNull,
+            Some(ReferentialAction::SetDefault) => return unsupported("ON DELETE SET DEFAULT"),
+        },
+    })
+}
+
 fn index_columns(columns: Vec<ast::IndexColumn>) -> Result<Vec<String>> {
     let names = columns.into_iter().map(|column| match column {
         ast::IndexColumn {
@@ -1134,10 +1180,14 @@ mod tests {
             "CREATE TABLE t (a INT PRIMARY KEY AUTOINCREMENT)",
             "CREATE TABLE t (a INT PRIMARY KEY ON CONFLICT IGNORE)",
             "CREATE TABLE t (a INT CHECK (a > 1))",
-            "CREATE TABLE t (a INT REFERENCES u (a))",
+            "CREATE TABLE t (a INT REFERENCES u (a) ON UPDATE SET NULL)",
             "CREATE TABLE t (a INT UNIQUE DEFERRABLE)",
             "CREATE TABLE t (a INT, CHECK (a > 1))",
-            "CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES u (a))",
+            "CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES u (a) ON UPDATE CASCADE)",
+            "CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES u (a) ON DELETE SET DEFAULT)",
+            "CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES u (a) MATCH FULL)",
+            "CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES u (a) DEFERRABLE)",
+            "DROP INDEX i CASCADE",
             "CREATE TABLE t (a INT, PRIMARY KEY (a DESC))",
             "CREATE TABLE t (a TEXT COLLATE nocase)",
             "CREATE TABLE t (a VARCHAR(10 OCTETS))",

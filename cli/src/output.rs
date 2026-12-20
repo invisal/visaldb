@@ -7,7 +7,7 @@ use std::{
 
 use unicode_width::UnicodeWidthStr;
 use visaldb::{
-    relational::{Table, Value},
+    relational::{OnDelete, Table, Value},
     sql::QueryResult,
 };
 
@@ -127,9 +127,27 @@ fn show(value: &Value) -> String {
     }
 }
 
+/// Puts tables after those that they have foreign keys to, and otherwise keeps the order.
+pub fn parents_first(mut tables: Vec<Table>) -> Vec<Table> {
+    let mut sorted: Vec<Table> = Vec::new();
+    while !tables.is_empty() {
+        let is_ready = |table: &Table| {
+            let waits_for = |other: &Table| {
+                other.id != table.id && table.foreign_keys.iter().any(|key| key.is_to(other))
+            };
+            !tables.iter().any(waits_for)
+        };
+        // There always is one, as a table can only refer to those before it.
+        let next = tables.iter().position(is_ready).unwrap_or(0);
+        sorted.push(tables.remove(next));
+    }
+    sorted
+}
+
 /// Returns the statements that create the table. `is_name` says whether a word can be a
 /// name without quotes.
-pub fn show_schema(table: &Table, is_name: &impl Fn(&str) -> bool) -> String {
+/// `parents` has the tables that it has foreign keys to.
+pub fn show_schema(table: &Table, parents: &[Table], is_name: &impl Fn(&str) -> bool) -> String {
     let quote = |name: &str| {
         let is_simple = |c: char| c.is_ascii_alphanumeric() || c == '_';
         match name.chars().all(is_simple) && is_name(name) {
@@ -137,12 +155,13 @@ pub fn show_schema(table: &Table, is_name: &impl Fn(&str) -> bool) -> String {
             false => format!("\"{}\"", name.replace('"', "\"\"")),
         }
     };
-    let list = |columns: &[usize]| {
+    let list_of = |table: &Table, columns: &[usize]| {
         let names = columns
             .iter()
             .map(|column| quote(&table.columns[*column].name));
         names.collect::<Vec<_>>().join(", ")
     };
+    let list = |columns: &[usize]| list_of(table, columns);
     let mut text = format!("CREATE TABLE {} (\n", quote(&table.name));
     for (position, column) in table.columns.iter().enumerate() {
         let _ = write!(text, "    {} {}", quote(&column.name), column.type_name());
@@ -161,8 +180,28 @@ pub fn show_schema(table: &Table, is_name: &impl Fn(&str) -> bool) -> String {
         }
         text.push_str(",\n");
     }
-    let _ = writeln!(text, "    PRIMARY KEY ({})\n);", list(&table.primary_key));
-    for index in &table.indexes {
+    let _ = write!(text, "    PRIMARY KEY ({})", list(&table.primary_key));
+    for key in &table.foreign_keys {
+        let Some(parent) = parents.iter().find(|parent| key.is_to(parent)) else {
+            continue;
+        };
+        let _ = write!(
+            text,
+            ",\n    CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}){}",
+            quote(&key.name),
+            list(&key.columns),
+            quote(&parent.name),
+            list_of(parent, &key.parent_columns),
+            match key.on_delete {
+                OnDelete::NoAction => "",
+                OnDelete::Cascade => " ON DELETE CASCADE",
+                OnDelete::SetNull => " ON DELETE SET NULL",
+            }
+        );
+    }
+    text.push_str("\n);\n");
+    // The foreign keys create the automatic ones.
+    for index in table.indexes.iter().filter(|index| !index.is_automatic) {
         let unique = if index.unique { "UNIQUE " } else { "" };
         let _ = writeln!(
             text,
@@ -198,9 +237,17 @@ mod tests {
         let index = r#"CREATE UNIQUE INDEX "by c" ON "odd ""name" (c, "ü")"#;
         let schema = |database: &Database<_>| {
             let tables = block_on(database.connect(MAIN_BRANCH).tables()).unwrap();
-            (show_schema(&tables[0], &is_name), tables)
+            let tables = parents_first(tables);
+            let text = tables
+                .iter()
+                .map(|table| show_schema(table, &tables, &is_name));
+            (text.collect::<String>(), tables)
         };
-        for sql in [create, index] {
+        let child = r#"CREATE TABLE child (id INT PRIMARY KEY, up INT CONSTRAINT "my up" REFERENCES child,
+            b TEXT, s INT, FOREIGN KEY (s, b) REFERENCES "odd ""name" ("select", b) ON DELETE CASCADE)"#;
+        let grandchild = "CREATE TABLE a (id INT PRIMARY KEY REFERENCES child ON DELETE SET NULL, c INT REFERENCES child)";
+        let own = "CREATE INDEX own ON a (c)";
+        for sql in [create, index, child, grandchild, own] {
             block_on(original.execute(MAIN_BRANCH, sql, &[])).unwrap();
         }
         let (text, tables) = schema(&original);

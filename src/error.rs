@@ -38,6 +38,21 @@ pub enum Error {
     DuplicateKey(String),
     /// Another row has the same values in the unique index with this name.
     DuplicateValue(String),
+    /// A row needs a parent that does not exist.
+    MissingParent {
+        foreign_key: String,
+        parent: String,
+    },
+    /// Rows of the other table need a row that was deleted or changed.
+    StillReferenced {
+        foreign_key: String,
+        child: String,
+    },
+    /// A table or index cannot be dropped, as this foreign key needs it.
+    StillNeeded {
+        name: String,
+        foreign_key: String,
+    },
     ColumnNotFound(String),
     /// The value does not fit the type of the column with this name.
     WrongType(String),
@@ -103,6 +118,20 @@ impl fmt::Display for Error {
                     f,
                     "another row has the same value in unique index {index:?}"
                 )
+            }
+            Error::MissingParent {
+                foreign_key,
+                parent,
+            } => write!(
+                f,
+                "foreign key {foreign_key:?}: table {parent:?} has no row with these values"
+            ),
+            Error::StillReferenced { foreign_key, child } => write!(
+                f,
+                "foreign key {foreign_key:?}: rows of table {child:?} still need this row"
+            ),
+            Error::StillNeeded { name, foreign_key } => {
+                write!(f, "{name:?} is still needed by foreign key {foreign_key:?}")
             }
             Error::ColumnNotFound(name) => write!(f, "column {name:?} not found"),
             Error::WrongType(column) => write!(f, "wrong type for column {column:?}"),

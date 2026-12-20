@@ -9,7 +9,10 @@ use std::sync::Arc;
 
 use std::{borrow::Cow, collections::HashSet, ops::Bound};
 
-use super::{Column, Index, Row, Table, Value, encode_key, encode_row, prefix_range, rows};
+use super::{
+    Column, ForeignKey, Index, OnDelete, Row, Table, Value, encode_key, encode_row, prefix_range,
+    rows,
+};
 use crate::{
     Error, Result,
     btree::{Order, Reader, WriteTxn},
@@ -99,6 +102,8 @@ pub async fn create_table<S: PageStore>(
         columns,
         primary_key,
         indexes: Vec::new(),
+        foreign_keys: Vec::new(),
+        referenced_by: Vec::new(),
     };
     txn.put(&key, &table.encode()).await?;
     Ok(table)
@@ -107,12 +112,175 @@ pub async fn create_table<S: PageStore>(
 /// Deletes a table with its rows and indexes. If this fails, the transaction may
 /// have deleted only some of them, and must not be committed.
 pub async fn drop_table<S: PageStore>(txn: &mut WriteTxn<'_, S>, name: &str) -> Result<()> {
-    let table = find_table(txn, name).await?;
-    delete_all(txn, table.id).await?;
-    for index in &table.indexes {
-        delete_all(txn, index.id).await?;
+    drop_tables(txn, &[name], false).await
+}
+
+/// Like `drop_table`, for tables that can have foreign keys to each other. If others have
+/// foreign keys to them, this is an error, or with `cascade` those foreign keys are
+/// dropped too.
+pub async fn drop_tables<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    names: &[&str],
+    cascade: bool,
+) -> Result<()> {
+    let is_dropped = |name: &str| names.iter().any(|each| each.eq_ignore_ascii_case(name));
+    for name in names {
+        let table = find_table(txn, name).await?;
+        for child in table
+            .referenced_by
+            .iter()
+            .filter(|child| !is_dropped(child))
+        {
+            let mut child = find_table(txn, child).await?;
+            if let Some(foreign_key) = child.foreign_keys.iter().find(|key| key.is_to(&table))
+                && !cascade
+            {
+                return Err(Error::StillNeeded {
+                    name: table.name,
+                    foreign_key: foreign_key.name.clone(),
+                });
+            }
+            child.foreign_keys.retain(|key| !key.is_to(&table));
+            adjust_indexes(txn, &mut child).await?;
+            store(txn, &child).await?;
+        }
+        for foreign_key in &table.foreign_keys {
+            // A parent can be dropped already.
+            if !is_dropped(&foreign_key.parent) {
+                let mut parent = find_table(txn, &foreign_key.parent).await?;
+                parent.referenced_by.retain(|child| *child != table.name);
+                store(txn, &parent).await?;
+            }
+        }
+        delete_all(txn, table.id).await?;
+        for index in &table.indexes {
+            delete_all(txn, index.id).await?;
+        }
+        txn.delete(&table_key(name)).await?;
     }
-    txn.delete(&table_key(name)).await?;
+    Ok(())
+}
+
+/// The definition of a foreign key.
+pub struct NewForeignKey<'a> {
+    pub name: &'a str,
+    pub columns: &'a [&'a str],
+    pub parent: &'a str,
+    /// If there are none, this is the primary key.
+    pub parent_columns: &'a [&'a str],
+    pub on_delete: OnDelete,
+}
+
+/// Adds a foreign key to a table that has no rows yet. If no index can find the rows by
+/// its columns, this also creates one. Returns the new table definition.
+///
+/// If this fails, the transaction must not be committed.
+pub async fn add_foreign_key<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    table_name: &str,
+    new: NewForeignKey<'_>,
+) -> Result<Table> {
+    let invalid = |reason| {
+        let name = new.name;
+        Err(Error::InvalidTable(format!(
+            "foreign key {name:?} {reason}"
+        )))
+    };
+    let mut table = find_table(txn, table_name).await?;
+    let mut rows = txn.scan(prefix_range(encode_key(table.id, &[]))).await?;
+    if rows.next().await?.is_some() {
+        return invalid("needs a table without rows");
+    }
+    drop(rows);
+    let same_name = |each: &ForeignKey| each.name.eq_ignore_ascii_case(new.name);
+    if new.name.is_empty() || table.foreign_keys.iter().any(same_name) {
+        return invalid("needs a name that the table does not have yet");
+    }
+
+    let parent = find_table(txn, new.parent).await?;
+    let columns = find_columns(&table.columns, new.columns)?;
+    let parent_columns = match new.parent_columns {
+        [] => parent.primary_key.clone(),
+        names => find_columns(&parent.columns, names)?,
+    };
+    if columns.is_empty() || columns.len() != parent_columns.len() {
+        return invalid("must have as many columns as it refers to");
+    }
+    if !parent.is_unique(&parent_columns) {
+        return invalid("must refer to the primary key or to all columns of a unique index");
+    }
+    let mut pairs = columns.iter().zip(&parent_columns);
+    if pairs.any(|(a, b)| table.columns[*a].column_type != parent.columns[*b].column_type) {
+        return invalid("must have the types of the columns that it refers to");
+    }
+    table.foreign_keys.push(ForeignKey {
+        name: new.name.to_owned(),
+        columns,
+        parent: parent.name.clone(),
+        parent_columns,
+        on_delete: new.on_delete,
+    });
+    adjust_indexes(txn, &mut table).await?;
+    if parent.id == table.id {
+        // The same definition has both sides.
+        if !table.referenced_by.contains(&table.name) {
+            table.referenced_by.push(table.name.clone());
+        }
+    } else if !parent.referenced_by.contains(&table.name) {
+        let mut parent = parent;
+        parent.referenced_by.push(table.name.clone());
+        store(txn, &parent).await?;
+    }
+    store(txn, &table).await?;
+    Ok(table)
+}
+
+async fn store<S: PageStore>(txn: &mut WriteTxn<'_, S>, table: &Table) -> Result<()> {
+    txn.put(&table_key(&table.name), &table.encode()).await
+}
+
+/// Makes sure that the rows for each foreign key can be found quickly. Otherwise, deleting
+/// one parent would have to read all rows of the table. Removes automatic indexes that are
+/// not needed any more, for example since the user created a better one.
+async fn adjust_indexes<S: PageStore>(txn: &mut WriteTxn<'_, S>, table: &mut Table) -> Result<()> {
+    let mut position = 0;
+    while position < table.indexes.len() {
+        if table.indexes[position].is_automatic {
+            let index = table.indexes.remove(position);
+            let mut keys = table.foreign_keys.iter();
+            if keys.all(|key| table.access_by(&key.columns).is_some()) {
+                delete_all(txn, index.id).await?;
+                continue;
+            }
+            table.indexes.insert(position, index);
+        }
+        position += 1;
+    }
+    for key in 0..table.foreign_keys.len() {
+        let ForeignKey { name, columns, .. } = &table.foreign_keys[key];
+        if table.access_by(columns).is_some() {
+            continue;
+        }
+        let (columns, mut free_name, mut number) = (columns.clone(), name.clone(), 1);
+        while find_index(txn, &free_name).await?.is_some()
+            || table
+                .indexes
+                .iter()
+                .any(|index| index.name.eq_ignore_ascii_case(&free_name))
+        {
+            number += 1;
+            free_name = format!("{}_{number}", table.foreign_keys[key].name);
+        }
+        let index = Index {
+            id: next_id(txn).await?,
+            name: free_name,
+            columns,
+            unique: false,
+            is_automatic: true,
+        };
+        fill_index(txn, table, &index).await?;
+        table.indexes.push(index);
+    }
     Ok(())
 }
 
@@ -137,16 +305,34 @@ pub async fn create_index<S: PageStore>(
         return Err(Error::InvalidTable("an index needs a column".into()));
     }
     let columns = find_columns(&table.columns, columns)?;
-    if find_index(txn, name).await?.is_some() {
-        return Err(Error::IndexExists(name.to_owned()));
+    if let Some((other, position)) = find_index(txn, name).await? {
+        // The user does not know about automatic ones. If this index replaces it, the name
+        // is free.
+        let old = &other.indexes[position];
+        if !(old.is_automatic && other.id == table.id && columns.starts_with(&old.columns)) {
+            return Err(Error::IndexExists(name.to_owned()));
+        }
     }
     let index = Index {
         id: next_id(txn).await?,
         name: name.to_owned(),
         columns,
         unique,
+        is_automatic: false,
     };
+    fill_index(txn, &table, &index).await?;
+    table.indexes.push(index);
+    adjust_indexes(txn, &mut table).await?;
+    store(txn, &table).await?;
+    Ok(table)
+}
 
+/// Adds all existing rows to a new index.
+async fn fill_index<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    table: &Table,
+    index: &Index,
+) -> Result<()> {
     let mut last_key: Option<Vec<Value>> = None;
     loop {
         let start = last_key
@@ -154,7 +340,7 @@ pub async fn create_index<S: PageStore>(
             .map_or(Bound::Unbounded, Bound::Excluded);
         let mut batch = Vec::new();
         let mut cursor =
-            rows::scan(txn, &table, None, start, Bound::Unbounded, Order::Ascending).await?;
+            rows::scan(txn, table, None, start, Bound::Unbounded, Order::Ascending).await?;
         while batch.len() < BATCH
             && let Some(row) = cursor.next().await?
         {
@@ -166,23 +352,47 @@ pub async fn create_index<S: PageStore>(
         };
         last_key = Some(table.key_of(last));
         for row in &batch {
-            rows::add_to_index(txn, &table, &index, row).await?;
+            rows::add_to_index(txn, table, index, row).await?;
         }
     }
-
-    table.indexes.push(index);
-    txn.put(&table_key(table_name), &table.encode()).await?;
-    Ok(table)
+    Ok(())
 }
 
-/// Deletes an index. If this fails, the transaction must not be committed.
+/// Deletes an index. Fails if a foreign key needs it, but if the index was only faster for
+/// it, an automatic one takes its place. If this fails, the transaction must not be
+/// committed.
 pub async fn drop_index<S: PageStore>(txn: &mut WriteTxn<'_, S>, name: &str) -> Result<()> {
     let Some((mut table, position)) = find_index(txn, name).await? else {
         return Err(Error::IndexNotFound(name.to_owned()));
     };
     let index = table.indexes.remove(position);
+    let still_needed = |foreign_key: &ForeignKey| {
+        Err(Error::StillNeeded {
+            name: index.name.clone(),
+            foreign_key: foreign_key.name.clone(),
+        })
+    };
+    if index.is_automatic {
+        let mut keys = table.foreign_keys.iter();
+        if let Some(key) = keys.find(|key| table.access_by(&key.columns).is_none()) {
+            return still_needed(key);
+        }
+    }
+    if index.unique {
+        for child in &table.referenced_by {
+            let child = match *child == table.name {
+                true => table.clone(),
+                false => find_table(txn, child).await?,
+            };
+            let mut keys = child.foreign_keys.iter().filter(|key| key.is_to(&table));
+            if let Some(key) = keys.find(|key| !table.is_unique(&key.parent_columns)) {
+                return still_needed(key);
+            }
+        }
+    }
     delete_all(txn, index.id).await?;
-    txn.put(&table_key(&table.name), &table.encode()).await
+    adjust_indexes(txn, &mut table).await?;
+    store(txn, &table).await
 }
 
 /// Returns the table with this index, and the position of the index in it.

@@ -607,6 +607,8 @@ fn error_code(error: &Error) -> &'static str {
         Error::NoTransaction => "25P01",
         Error::DuplicateKey(_) | Error::DuplicateValue(_) => "23505",
         Error::NullNotAllowed(_) => "23502",
+        Error::MissingParent { .. } | Error::StillReferenced { .. } => "23503",
+        Error::StillNeeded { .. } => "2BP01",
         Error::TextTooLong { .. } => "22001",
         Error::Syntax(_) | Error::WrongValueCount { .. } => "42601",
         Error::Unsupported(_) => "0A000",

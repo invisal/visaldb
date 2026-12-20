@@ -1332,3 +1332,262 @@ fn the_length_of_text_can_have_a_limit() {
         error(&db, sql);
     }
 }
+
+/// Parents with two children, of which one has a child too.
+fn families() -> Db {
+    let db = Database::new(MemoryStore::new());
+    for sql in [
+        "CREATE TABLE parents (id INT PRIMARY KEY, code VARCHAR(1) UNIQUE, n REAL)",
+        "CREATE TABLE children (id INT PRIMARY KEY, parent INT REFERENCES parents)",
+        "CREATE TABLE pets (
+             id INT PRIMARY KEY, child INT, code TEXT,
+             FOREIGN KEY (child) REFERENCES children (id) ON DELETE CASCADE,
+             CONSTRAINT by_code FOREIGN KEY (code) REFERENCES parents (code) ON DELETE SET NULL
+         )",
+        "INSERT INTO parents VALUES (1, 'a', 1), (2, 'b', 2), (3, 'c', 3)",
+        "INSERT INTO children VALUES (10, 1), (11, 1), (20, 2), (30, NULL)",
+        "INSERT INTO pets VALUES (100, 10, 'c'), (101, 10, NULL), (200, 20, 'a')",
+    ] {
+        run(&db, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    db
+}
+
+fn indexes(db: &Db, table: &str) -> Vec<String> {
+    let snapshot = wait(db.read(MAIN_BRANCH)).unwrap();
+    let table = wait(find_table(&snapshot, table)).unwrap();
+    let names = table.indexes.into_iter().map(|index| index.name);
+    names.collect()
+}
+
+#[test]
+fn rows_need_their_parents() {
+    let db = families();
+    let missing =
+        "foreign key \"children_parent_fkey\": table \"parents\" has no row with these values";
+    for sql in [
+        "INSERT INTO children VALUES (40, 4)",
+        "INSERT INTO children VALUES (40, 1), (41, 4)",
+        "UPDATE children SET parent = 4 WHERE id = 10",
+        "UPDATE children SET parent = id",
+    ] {
+        assert_eq!(error(&db, sql), missing, "{sql}");
+    }
+    assert_eq!(rows(&db, "SELECT count(*) FROM children"), "4");
+    run(&db, "UPDATE children SET parent = 3 WHERE id = 30").unwrap();
+    run(
+        &db,
+        "UPDATE children SET parent = NULL, id = 31 WHERE id = 30",
+    )
+    .unwrap();
+    // As it would be stored.
+    run(&db, "UPDATE parents SET code = 'c    ' WHERE id = 3").unwrap();
+
+    let needed =
+        "foreign key \"children_parent_fkey\": rows of table \"children\" still need this row";
+    for sql in [
+        "DELETE FROM parents WHERE id = 1",
+        "DELETE FROM parents",
+        "UPDATE parents SET id = 9 WHERE id = 1",
+        "UPDATE parents SET id = id + 1",
+    ] {
+        assert_eq!(error(&db, sql), needed, "{sql}");
+    }
+    // Another row takes over the key that is needed.
+    run(&db, "UPDATE parents SET id = 3 - id WHERE id < 3").unwrap();
+    run(&db, "UPDATE parents SET n = 5, id = id").unwrap();
+    run(&db, "UPDATE parents SET id = 9 WHERE id = 3").unwrap();
+    assert_eq!(rows(&db, "SELECT id, code FROM parents"), "1|b, 2|a, 9|c");
+}
+
+#[test]
+fn deleting_a_row_can_delete_or_change_those_that_need_it() {
+    let db = families();
+    let deleted = run(&db, "DELETE FROM children WHERE id = 10").unwrap();
+    assert_eq!(deleted.changes, 1);
+    assert_eq!(rows(&db, "SELECT * FROM pets"), "200|20|a");
+    run(&db, "DELETE FROM children").unwrap();
+    assert_eq!(rows(&db, "SELECT * FROM pets"), "");
+
+    let db = families();
+    run(&db, "DELETE FROM parents WHERE code = 'c'").unwrap();
+    assert_eq!(
+        rows(&db, "SELECT * FROM pets"),
+        "100|10|NULL, 101|10|NULL, 200|20|a"
+    );
+    assert_eq!(
+        rows(&db, "SELECT id FROM pets WHERE code IS NULL"),
+        "100, 101"
+    );
+    // NOT NULL is still true.
+    run(&db, "CREATE TABLE strict (id INT PRIMARY KEY, p INT NOT NULL REFERENCES pets ON DELETE SET NULL)").unwrap();
+    run(&db, "INSERT INTO strict VALUES (1, 200)").unwrap();
+    assert_eq!(
+        error(&db, "DELETE FROM children WHERE id = 20"),
+        "column \"p\" cannot be NULL"
+    );
+    assert_eq!(rows(&db, "SELECT count(*) FROM pets"), "3");
+}
+
+#[test]
+fn rows_can_refer_to_their_own_table() {
+    let db = Database::new(MemoryStore::new());
+    run(
+        &db,
+        "CREATE TABLE t (id INT PRIMARY KEY, up INT REFERENCES t (id) ON DELETE CASCADE)",
+    )
+    .unwrap();
+    run(
+        &db,
+        "INSERT INTO t VALUES (3, 2), (2, 1), (1, 1), (5, 6), (6, 5), (7, NULL)",
+    )
+    .unwrap();
+    error(&db, "INSERT INTO t VALUES (8, 9)");
+    run(&db, "DELETE FROM t WHERE id = 1").unwrap();
+    assert_eq!(rows(&db, "SELECT id FROM t"), "5, 6, 7");
+    run(&db, "DELETE FROM t WHERE id = 6").unwrap();
+    assert_eq!(rows(&db, "SELECT id FROM t"), "7");
+    run(&db, "DROP TABLE t").unwrap();
+
+    // Without CASCADE, all of them can go at the same time.
+    run(
+        &db,
+        "CREATE TABLE t (id INT PRIMARY KEY, up INT REFERENCES t)",
+    )
+    .unwrap();
+    run(&db, "INSERT INTO t VALUES (1, 2), (2, 1)").unwrap();
+    error(&db, "DELETE FROM t WHERE id = 1");
+    run(&db, "DELETE FROM t").unwrap();
+}
+
+#[test]
+fn foreign_keys_can_have_several_columns() {
+    let db = Database::new(MemoryStore::new());
+    for sql in [
+        "CREATE TABLE p (a INT, b TEXT, c INT, PRIMARY KEY (a, b))",
+        // In another order than the key, which the index of the child has too.
+        "CREATE TABLE c (x TEXT, y INT, z INT, PRIMARY KEY (y, x, z),
+         FOREIGN KEY (x, y) REFERENCES p (b, a) ON DELETE CASCADE)",
+        "INSERT INTO p VALUES (1, 'x', 0), (1, 'y', 0), (2, 'x', 0)",
+        "INSERT INTO c VALUES ('x', 1, 1), ('x', 1, 2), ('y', 1, 1), ('x', 2, 1)",
+        "DELETE FROM p WHERE a = 1 AND b = 'x'",
+    ] {
+        run(&db, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    assert_eq!(rows(&db, "SELECT * FROM c"), "y|1|1, x|2|1");
+    error(&db, "INSERT INTO c VALUES ('y', 2, 1)");
+    // The primary key can find them.
+    assert!(indexes(&db, "c").is_empty());
+}
+
+#[test]
+fn automatic_indexes_make_room_for_those_of_the_user() {
+    let db = families();
+    assert_eq!(indexes(&db, "children"), ["children_parent_fkey"]);
+    let needed = "\"children_parent_fkey\" is still needed by foreign key \"children_parent_fkey\"";
+    assert_eq!(error(&db, "DROP INDEX children_parent_fkey"), needed);
+
+    run(&db, "CREATE INDEX mine ON children (parent)").unwrap();
+    assert_eq!(indexes(&db, "children"), ["mine"]);
+    error(&db, "DELETE FROM parents WHERE id = 1");
+    // It comes back, with all rows.
+    run(&db, "DROP INDEX mine").unwrap();
+    assert_eq!(indexes(&db, "children"), ["children_parent_fkey"]);
+    error(&db, "DELETE FROM parents WHERE id = 1");
+
+    // Also if it has more columns, or the same name.
+    run(
+        &db,
+        "CREATE INDEX children_parent_fkey ON children (parent, id)",
+    )
+    .unwrap();
+    assert_eq!(indexes(&db, "children"), ["children_parent_fkey"]);
+    error(&db, "DELETE FROM parents WHERE id = 1");
+    run(&db, "CREATE INDEX second ON children (parent)").unwrap();
+    assert_eq!(indexes(&db, "children"), ["children_parent_fkey", "second"]);
+    run(&db, "DROP INDEX children_parent_fkey").unwrap();
+    assert_eq!(indexes(&db, "children"), ["second"]);
+    // This one cannot find rows by parent.
+    run(&db, "CREATE INDEX other ON children (id, parent)").unwrap();
+    run(&db, "DROP INDEX second").unwrap();
+    assert_eq!(indexes(&db, "children"), ["other", "children_parent_fkey"]);
+
+    // A unique index that others refer to has to stay, unless there is another one.
+    let found = error(&db, "DROP INDEX parents_code_key");
+    assert!(found.contains("by_code"), "{found}");
+    run(&db, "CREATE UNIQUE INDEX code ON parents (code)").unwrap();
+    run(&db, "DROP INDEX parents_code_key").unwrap();
+}
+
+#[test]
+fn tables_that_others_need_are_not_dropped() {
+    let db = families();
+    let found = error(&db, "DROP TABLE parents");
+    assert_eq!(
+        found,
+        "\"parents\" is still needed by foreign key \"children_parent_fkey\""
+    );
+    run(&db, "DROP TABLE parents CASCADE").unwrap();
+    // Only the foreign keys are gone.
+    run(&db, "INSERT INTO children VALUES (40, 4)").unwrap();
+    assert!(indexes(&db, "children").is_empty());
+    assert_eq!(indexes(&db, "pets"), ["pets_child_fkey"]);
+    run(&db, "DROP TABLE pets").unwrap();
+    run(&db, "DELETE FROM children").unwrap();
+    run(&db, "DROP TABLE children").unwrap();
+
+    let db = families();
+    run(&db, "DROP TABLE parents, pets, children").unwrap();
+}
+
+#[test]
+fn wrong_foreign_keys_are_rejected() {
+    let db = families();
+    for foreign_key in [
+        "a INT REFERENCES missing",
+        "a INT REFERENCES parents (missing)",
+        "a INT REFERENCES parents (n)",
+        "a TEXT REFERENCES parents",
+        "a INT, FOREIGN KEY (a, id) REFERENCES parents",
+        "a INT, FOREIGN KEY (b) REFERENCES parents",
+        "a INT CONSTRAINT x REFERENCES parents, CONSTRAINT x FOREIGN KEY (a) REFERENCES children",
+    ] {
+        error(
+            &db,
+            &format!("CREATE TABLE t (id INT PRIMARY KEY, {foreign_key})"),
+        );
+        error(&db, "SELECT * FROM t");
+    }
+}
+
+#[test]
+fn a_parent_cannot_disappear_while_a_row_is_added() {
+    for (first, second) in [
+        (
+            "DELETE FROM parents WHERE id = 3",
+            "INSERT INTO children VALUES (40, 3)",
+        ),
+        (
+            "INSERT INTO children VALUES (40, 3)",
+            "DELETE FROM parents WHERE id = 3",
+        ),
+        (
+            "DROP TABLE pets, children",
+            "DELETE FROM parents WHERE id = 3",
+        ),
+        (
+            "CREATE TABLE more (id INT PRIMARY KEY REFERENCES parents)",
+            "DELETE FROM parents WHERE id = 3",
+        ),
+    ] {
+        let db = families();
+        let (mut a, mut b) = (db.connect(MAIN_BRANCH), db.connect(MAIN_BRANCH));
+        for (connection, sql) in [(&mut a, first), (&mut b, second)] {
+            wait(connection.execute("BEGIN", &[])).unwrap();
+            wait(connection.execute(sql, &[])).unwrap();
+        }
+        wait(a.execute("COMMIT", &[])).unwrap();
+        let result = wait(b.execute("COMMIT", &[]));
+        assert!(matches!(result, Err(Error::Conflict { .. })), "{first}");
+    }
+}

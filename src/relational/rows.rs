@@ -8,6 +8,8 @@
 //! A row is a list with one value for each column, in table order. Functions
 //! that change rows check everything first, so after an error about the row
 //! itself, such as a duplicate key, the transaction is unchanged.
+//!
+//! They do not check foreign keys, as that is only possible at the end of a statement.
 
 use std::{borrow::Cow, ops::Bound};
 
