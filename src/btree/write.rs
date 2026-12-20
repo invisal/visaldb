@@ -1,7 +1,7 @@
 use std::{ops::RangeBounds, time::Instant, vec};
 
 use super::{
-    Cursor, KeyRange, Located, count, find, load, load_value,
+    Cursor, KeyRange, Located, Order, count, find, load, load_value,
     node::{
         CAPACITY, Child, InternalRef, MAX_KEY_SIZE, NodeBuf, OFFSET_SIZE, Overflow, Summary,
         ValueRef, internal_record, leaf_record, needs_overflow, overflow_pages,
@@ -186,10 +186,23 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
     /// including changes made by this transaction. The transaction cannot be
     /// changed until the cursor is dropped.
     pub async fn scan(&self, range: impl RangeBounds<Vec<u8>>) -> Result<Cursor<'_, S>> {
+        self.open_cursor(range, Order::Ascending).await
+    }
+
+    /// Like `scan`, but starts with the last record and goes backwards.
+    pub async fn scan_back(&self, range: impl RangeBounds<Vec<u8>>) -> Result<Cursor<'_, S>> {
+        self.open_cursor(range, Order::Descending).await
+    }
+
+    pub(super) async fn open_cursor(
+        &self,
+        range: impl RangeBounds<Vec<u8>>,
+        order: Order,
+    ) -> Result<Cursor<'_, S>> {
         self.check_time()?;
         let (changes, tracker) = (Some(&self.changes), self.tracker.as_ref());
         let root = self.base.clone();
-        Cursor::open(self.store, root, self.root, changes, tracker, range).await
+        Cursor::open(self.store, root, self.root, changes, tracker, range, order).await
     }
 
     /// Returns the number of records that were in `range` before this transaction

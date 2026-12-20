@@ -1,6 +1,6 @@
 use std::ops::RangeBounds;
 
-use super::{Cursor, KeyRange, count, find, load_value};
+use super::{Cursor, KeyRange, Order, count, find, load_value};
 use crate::store::{PageStore, PinnedRoot, Result};
 
 /// A read-only view of a branch at one version. Later commits do not affect it.
@@ -43,15 +43,21 @@ impl<'a, S: PageStore> Snapshot<'a, S> {
     /// Starts reading the records whose keys are in `range`, in key order. Use
     /// `..` for all of them.
     pub async fn scan(&self, range: impl RangeBounds<Vec<u8>>) -> Result<Cursor<'a, S>> {
-        Cursor::open(
-            self.store,
-            self.root.clone(),
-            self.root.page,
-            None,
-            None,
-            range,
-        )
-        .await
+        self.open_cursor(range, Order::Ascending).await
+    }
+
+    /// Like `scan`, but starts with the last record and goes backwards.
+    pub async fn scan_back(&self, range: impl RangeBounds<Vec<u8>>) -> Result<Cursor<'a, S>> {
+        self.open_cursor(range, Order::Descending).await
+    }
+
+    pub(super) async fn open_cursor(
+        &self,
+        range: impl RangeBounds<Vec<u8>>,
+        order: Order,
+    ) -> Result<Cursor<'a, S>> {
+        let (root, top) = (self.root.clone(), self.root.page);
+        Cursor::open(self.store, root, top, None, None, range, order).await
     }
 }
 

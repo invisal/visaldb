@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    btree::{Reader, WriteTxn},
+    btree::{Order, Reader, WriteTxn},
     relational::{
         self, Column, Value, find_table,
         rows::{self, Change},
@@ -85,9 +85,14 @@ async fn read(reader: &impl Reader, plan: &SelectPlan, output: &mut Output<'_>) 
     if output.is_done() {
         return Ok(());
     }
+    // Sorting needs to see them all.
+    let mut skip = match plan.sort.is_empty() {
+        true => plan.limit.offset,
+        false => 0,
+    };
     match &plan.source {
         None => {
-            if plan.matches(&[])? {
+            if skip == 0 && plan.matches(&[])? {
                 output.add(&mut [])?;
             }
         }
@@ -101,29 +106,34 @@ async fn read(reader: &impl Reader, plan: &SelectPlan, output: &mut Output<'_>) 
                         && !is_in_any(&parts[..position], row)?
                         && is_in_any(std::slice::from_ref(part), row)?)
                 };
-                let columns = &part.access.columns;
-                for range in &part.access.ranges {
+                let access = &part.access;
+                let index = access.index.map(|index| &table.indexes[index]);
+                let count = access.ranges.len();
+                for position in 0..count {
+                    let range = match access.order {
+                        Order::Ascending => &access.ranges[position],
+                        Order::Descending => &access.ranges[count - 1 - position],
+                    };
                     let (start, end) = (range.start(), range.end());
-                    match part.access.index {
-                        None => {
-                            let mut cursor = rows::scan(reader, table, start, end).await?;
-                            while cursor.next_match(columns, &mut row, matches).await? {
-                                output.add(&mut row)?;
-                                if output.is_done() {
-                                    return Ok(());
-                                }
-                            }
-                        }
-                        Some(index) => {
-                            let index = &table.indexes[index];
-                            let cursor = rows::scan_index(reader, table, index, start, end);
-                            let mut cursor = cursor.await?;
-                            while cursor.next_match(columns, &mut row, matches).await? {
-                                output.add(&mut row)?;
-                                if output.is_done() {
-                                    return Ok(());
-                                }
-                            }
+                    let cursor = rows::scan(reader, table, index, start, end, access.order);
+                    let mut cursor = cursor.await?;
+                    if plan.filter.is_none() {
+                        skip -= cursor.skip(skip).await?;
+                    }
+                    let skipped = &access.skip_columns;
+                    while skip > 0 && cursor.next_match(skipped, &mut row, matches).await? {
+                        skip -= 1;
+                    }
+                    if skip > 0 {
+                        continue;
+                    }
+                    while cursor
+                        .next_match(&access.columns, &mut row, matches)
+                        .await?
+                    {
+                        output.add(&mut row)?;
+                        if output.is_done() {
+                            return Ok(());
                         }
                     }
                 }
@@ -162,7 +172,7 @@ struct Output<'p> {
     /// moved instead of copied, because nothing after it needs it.
     moved: Vec<Option<usize>>,
     rows: Vec<Vec<Value>>,
-    /// How many rows are needed, with those that are skipped.
+    /// How many rows are needed. When sorting, this includes those that are skipped.
     needed: Option<usize>,
     /// When sorting, rows from here on are not needed.
     last: Option<Vec<Value>>,
@@ -186,7 +196,10 @@ impl<'p> Output<'p> {
             plan,
             moved,
             rows: Vec::new(),
-            needed: plan.limit.needed(),
+            needed: match plan.sort.is_empty() {
+                true => plan.limit.count,
+                false => plan.limit.needed(),
+            },
             last: None,
         }
     }
@@ -235,9 +248,9 @@ impl<'p> Output<'p> {
         let plan = self.plan;
         if !plan.sort.is_empty() {
             self.sort();
+            self.rows.truncate(self.needed.unwrap_or(usize::MAX));
+            self.rows.drain(..plan.limit.offset.min(self.rows.len()));
         }
-        self.rows.truncate(self.needed.unwrap_or(usize::MAX));
-        self.rows.drain(..plan.limit.offset.min(self.rows.len()));
         if plan.width < plan.outputs.len() {
             self.rows
                 .iter_mut()

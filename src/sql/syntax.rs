@@ -97,14 +97,6 @@ pub struct Direction {
     pub nulls_first: bool,
 }
 
-impl Direction {
-    /// The order of keys. NULL is smaller than everything else.
-    pub const ASCENDING: Self = Self {
-        descending: false,
-        nulls_first: true,
-    };
-}
-
 #[derive(Debug, PartialEq)]
 pub enum SelectItem {
     All,

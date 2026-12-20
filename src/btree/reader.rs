@@ -1,6 +1,6 @@
 use std::ops::Bound;
 
-use super::{Cursor, Snapshot, WriteTxn};
+use super::{Cursor, Order, Snapshot, WriteTxn};
 use crate::store::{PageStore, Result};
 
 /// The start and the end of a range of keys.
@@ -19,8 +19,11 @@ pub trait Reader: Sync {
         decode: impl FnOnce(&[u8]) -> Result<T> + Send,
     ) -> impl Future<Output = Result<Option<T>>> + Send;
 
-    fn scan(&self, range: KeyRange)
-    -> impl Future<Output = Result<Cursor<'_, Self::Store>>> + Send;
+    fn scan(
+        &self,
+        range: KeyRange,
+        order: Order,
+    ) -> impl Future<Output = Result<Cursor<'_, Self::Store>>> + Send;
 
     /// Returns about how many records are in `range`, without reading them all. In a
     /// transaction, this is the number before its own changes, and it does not count
@@ -43,8 +46,8 @@ impl<S: PageStore> Reader for Snapshot<'_, S> {
         self.read(key, decode).await
     }
 
-    async fn scan(&self, range: KeyRange) -> Result<Cursor<'_, S>> {
-        self.scan(range).await
+    async fn scan(&self, range: KeyRange, order: Order) -> Result<Cursor<'_, S>> {
+        self.open_cursor(range, order).await
     }
 
     async fn estimate(&self, range: &KeyRange) -> Result<u64> {
@@ -67,8 +70,8 @@ impl<S: PageStore> Reader for WriteTxn<'_, S> {
         self.read(key, decode).await
     }
 
-    async fn scan(&self, range: KeyRange) -> Result<Cursor<'_, S>> {
-        self.scan(range).await
+    async fn scan(&self, range: KeyRange, order: Order) -> Result<Cursor<'_, S>> {
+        self.open_cursor(range, order).await
     }
 
     async fn estimate(&self, range: &KeyRange) -> Result<u64> {

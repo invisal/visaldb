@@ -11,7 +11,14 @@ use super::{
 };
 use crate::store::{PageId, PageStore, PinnedRoot, Result};
 
-/// Reads the records in a key range one at a time, in key order.
+/// The order in which to read records.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Order {
+    Ascending,
+    Descending,
+}
+
+/// Reads the records in a key range one at a time, in key order or backwards.
 ///
 /// Only the path to the current leaf is in memory, and a page is read only when
 /// the cursor reaches it.
@@ -21,9 +28,12 @@ pub struct Cursor<'a, S> {
     _root: PinnedRoot,
     /// What the transaction that this cursor belongs to has changed.
     changes: Option<&'a Changes>,
+    start: Bound<Vec<u8>>,
     end: Bound<Vec<u8>>,
-    /// Internal nodes above the current leaf, from the root down, each with the
-    /// index of the child to visit next.
+    order: Order,
+    /// Internal nodes above the current leaf, from the root down, each with how many
+    /// children are before the next one to visit. When going backwards, this is the
+    /// number of children that are left.
     path: Vec<(Children<'a>, usize)>,
     leaf: Option<Position<'a>>,
     /// Where to report what was read.
@@ -40,15 +50,19 @@ struct Scan<'a> {
 /// The current leaf.
 struct Position<'a> {
     records: Records<'a>,
-    /// The record to return next.
-    index: usize,
-    /// Where the range ends in this leaf, or the number of records.
+    /// The records from here to before `end` are in the range, and not returned yet.
+    start: usize,
     end: usize,
 }
 
 impl<'a> Position<'a> {
-    fn new(records: Records<'a>, index: usize, end: &Bound<Vec<u8>>) -> Self {
+    fn new(records: Records<'a>, start: &Bound<Vec<u8>>, end: &Bound<Vec<u8>>) -> Self {
         let leaf = records.view();
+        let start = match start {
+            Bound::Included(key) => leaf.search(key).unwrap_or_else(|i| i),
+            Bound::Excluded(key) => leaf.search(key).map_or_else(|i| i, |i| i + 1),
+            Bound::Unbounded => 0,
+        };
         let end = match end {
             Bound::Included(key) => leaf.search(key).map_or_else(|i| i, |i| i + 1),
             Bound::Excluded(key) => leaf.search(key).unwrap_or_else(|i| i),
@@ -56,8 +70,28 @@ impl<'a> Position<'a> {
         };
         Self {
             records,
-            index,
+            start,
             end,
+        }
+    }
+
+    /// Returns how many records are left.
+    fn left(&self) -> usize {
+        // A backwards range can end before it starts.
+        self.end.saturating_sub(self.start)
+    }
+
+    /// Passes some of the records that are left, and returns the last one of them.
+    fn advance(&mut self, order: Order, count: usize) -> usize {
+        match order {
+            Order::Ascending => {
+                self.start += count;
+                self.start - 1
+            }
+            Order::Descending => {
+                self.end -= count;
+                self.end
+            }
         }
     }
 }
@@ -136,7 +170,7 @@ impl<'c, S: PageStore> Entry<'c, S> {
 }
 
 impl<'a, S: PageStore> Cursor<'a, S> {
-    /// Goes down to the first record in the range. `top` is the top of the tree,
+    /// Goes down to the first record to return. `top` is the top of the tree,
     /// or `None` if it is empty, and `root` keeps its stored pages alive.
     pub(super) async fn open(
         store: &'a S,
@@ -145,12 +179,15 @@ impl<'a, S: PageStore> Cursor<'a, S> {
         changes: Option<&'a Changes>,
         tracker: Option<&'a Tracker>,
         range: impl RangeBounds<Vec<u8>>,
+        order: Order,
     ) -> Result<Self> {
         let mut cursor = Self {
             store,
             _root: root,
             changes,
+            start: range.start_bound().cloned(),
             end: range.end_bound().cloned(),
+            order,
             path: Vec::new(),
             leaf: None,
             scan: tracker.map(|tracker| {
@@ -166,27 +203,30 @@ impl<'a, S: PageStore> Cursor<'a, S> {
         let Some(mut id) = top else {
             return Ok(cursor);
         };
-        let (key, skip_equal) = match range.start_bound() {
-            Bound::Included(key) => (key.as_slice(), false),
-            Bound::Excluded(key) => (key.as_slice(), true),
-            Bound::Unbounded => (&[][..], false),
+        let first = match order {
+            Order::Ascending => range.start_bound(),
+            Order::Descending => range.end_bound(),
         };
         let mut level = None;
         loop {
             match open_node(store, changes, id, level).await? {
                 Opened::Internal(children) => {
                     let node = children.view();
-                    let index = node.search(key);
+                    let index = match (first, order) {
+                        (Bound::Included(key) | Bound::Excluded(key), _) => node.search(key),
+                        (Bound::Unbounded, Order::Ascending) => 0,
+                        (Bound::Unbounded, Order::Descending) => node.len() - 1,
+                    };
                     id = node.page(index);
                     level = Some(node.level() - 1);
-                    cursor.path.push((children, index + 1));
+                    let next = match order {
+                        Order::Ascending => index + 1,
+                        Order::Descending => index,
+                    };
+                    cursor.path.push((children, next));
                 }
                 Opened::Leaf(leaf) => {
-                    let index = match leaf.view().search(key) {
-                        Ok(index) => index + usize::from(skip_equal),
-                        Err(index) => index,
-                    };
-                    cursor.leaf = Some(Position::new(leaf, index, &cursor.end));
+                    cursor.leaf = Some(Position::new(leaf, &cursor.start, &cursor.end));
                     return Ok(cursor);
                 }
             }
@@ -196,22 +236,40 @@ impl<'a, S: PageStore> Cursor<'a, S> {
     /// Returns the next record, or `None` at the end of the range.
     pub async fn next(&mut self) -> Result<Option<Entry<'_, S>>> {
         // Most calls stay in the same leaf.
-        if !self.leaf.as_ref().is_some_and(|leaf| leaf.index < leaf.end) {
+        if self.leaf.as_ref().is_none_or(|leaf| leaf.left() == 0) {
             self.find_leaf().await?;
         }
         let Some(leaf) = &mut self.leaf else {
             return Ok(None);
         };
-        let (key, mut value) = leaf.records.view().get(leaf.index);
+        let index = leaf.advance(self.order, 1);
+        let (key, mut value) = leaf.records.view().get(index);
         if let Some(changes) = self.changes {
             value = changes.value(value);
         }
-        leaf.index += 1;
         Ok(Some(Entry {
             store: self.store,
             key,
             value,
         }))
+    }
+
+    /// Skips up to `count` records, without looking at them. Returns how many, which is
+    /// less only at the end of the range.
+    pub async fn skip(&mut self, count: usize) -> Result<usize> {
+        let mut skipped = 0;
+        while skipped < count {
+            if self.leaf.as_ref().is_none_or(|leaf| leaf.left() == 0) {
+                self.find_leaf().await?;
+            }
+            let Some(leaf) = &mut self.leaf else {
+                break;
+            };
+            let step = leaf.left().min(count - skipped);
+            leaf.advance(self.order, step);
+            skipped += step;
+        }
+        Ok(skipped)
     }
 
     /// Moves to the next leaf if the current one has no records left. After the
@@ -222,12 +280,8 @@ impl<'a, S: PageStore> Cursor<'a, S> {
         }
         loop {
             if let Some(leaf) = &self.leaf {
-                if leaf.index < leaf.end {
+                if leaf.left() > 0 {
                     return Ok(());
-                }
-                if leaf.end < leaf.records.view().len() {
-                    // The range ends in this leaf.
-                    self.path.clear();
                 }
                 self.leaf = None;
             }
@@ -236,23 +290,50 @@ impl<'a, S: PageStore> Cursor<'a, S> {
                 return Ok(());
             };
             let children = node.view();
-            if *index == children.len() {
-                self.path.pop();
-                continue;
-            }
-            let (lower_bound, child) = children.get(*index);
-            if is_past(&self.end, lower_bound) {
+            let (next, is_outside) = match self.order {
+                Order::Ascending if *index == children.len() => {
+                    self.path.pop();
+                    continue;
+                }
+                Order::Ascending => (*index, is_past(&self.end, children.get(*index).0)),
+                Order::Descending if *index == 0 => {
+                    self.path.pop();
+                    continue;
+                }
+                Order::Descending => {
+                    // All keys in the next child are smaller than the first in this one.
+                    let is_outside =
+                        *index < children.len() && is_before(&self.start, children.get(*index).0);
+                    (*index - 1, is_outside)
+                }
+            };
+            if is_outside {
                 // Nothing from here on can be in the range.
                 self.path.clear();
                 return Ok(());
             }
+            let page = children.page(next);
             let level = Some(children.level() - 1);
-            let opened = open_node(self.store, self.changes, child.page, level).await?;
-            // Only move on once the page is loaded, so an error skips nothing.
-            *index += 1;
+            let opened = open_node(self.store, self.changes, page, level).await?;
+            // Only move on once the page is loaded, so an error skips nothing. The leaf
+            // is inside the range on the side from which the cursor comes.
+            let everything = Bound::Unbounded;
+            let (first, start, end) = match self.order {
+                Order::Ascending => {
+                    *index += 1;
+                    (0, &everything, &self.end)
+                }
+                Order::Descending => {
+                    *index -= 1;
+                    (usize::MAX, &self.start, &everything)
+                }
+            };
             match opened {
-                Opened::Internal(children) => self.path.push((children, 0)),
-                Opened::Leaf(leaf) => self.leaf = Some(Position::new(leaf, 0, &self.end)),
+                Opened::Internal(children) => {
+                    let first = first.min(children.view().len());
+                    self.path.push((children, first));
+                }
+                Opened::Leaf(leaf) => self.leaf = Some(Position::new(leaf, start, end)),
             }
         }
     }
@@ -263,14 +344,29 @@ impl<S> Drop for Cursor<'_, S> {
         let Some(scan) = self.scan.take() else {
             return;
         };
+        let (mut start, mut end) = (scan.start, scan.end);
         // If the cursor stopped early, what comes after it was not read.
-        let end = match &self.leaf {
-            Some(leaf) if leaf.index > 0 => {
-                Some(next_key(leaf.records.view().get(leaf.index - 1).0))
+        if let Some(leaf) = &self.leaf {
+            let records = leaf.records.view();
+            match self.order {
+                Order::Ascending if leaf.start > 0 => {
+                    end = Some(next_key(records.get(leaf.start - 1).0));
+                }
+                Order::Descending if leaf.end < records.len() => {
+                    start = records.get(leaf.end).0.to_vec();
+                }
+                _ => {}
             }
-            _ => scan.end,
-        };
-        scan.tracker.scanned(scan.start, end);
+        }
+        scan.tracker.scanned(start, end);
+    }
+}
+
+/// Returns whether all keys smaller than `key` come before the start of the range.
+fn is_before(start: &Bound<Vec<u8>>, key: &[u8]) -> bool {
+    match start {
+        Bound::Included(start) | Bound::Excluded(start) => key <= start.as_slice(),
+        Bound::Unbounded => false,
     }
 }
 
@@ -382,6 +478,25 @@ mod tests {
                 };
                 let cursor = run(txn.scan(range.clone())).unwrap();
                 assert!(run(read_to_end(cursor)).unwrap() == expected(&model));
+                let mut backwards = expected(&model);
+                backwards.reverse();
+                let cursor = run(txn.scan_back(range.clone())).unwrap();
+                assert!(run(read_to_end(cursor)).unwrap() == backwards);
+
+                // Skip some, after reading a few.
+                let (few, count) = (random.below(3), random.below(400));
+                for (mut records, is_back) in [(expected(&model), false), (backwards, true)] {
+                    let mut cursor = match is_back {
+                        false => run(txn.scan(range.clone())).unwrap(),
+                        true => run(txn.scan_back(range.clone())).unwrap(),
+                    };
+                    for record in records.drain(..few.min(records.len())) {
+                        assert!(run(cursor.next()).unwrap().unwrap().key() == record.0);
+                    }
+                    let skipped = count.min(records.len());
+                    assert_eq!(run(cursor.skip(count)).unwrap(), skipped);
+                    assert!(run(read_to_end(cursor)).unwrap() == records[skipped..]);
+                }
                 // Snapshots must not see the uncommitted changes.
                 assert!(run(collect(&store, range.clone())).unwrap() == expected(&committed));
             }
@@ -428,6 +543,18 @@ mod tests {
             assert_eq!(run(cursor.next()).unwrap().unwrap().key(), key(i));
         }
         assert_eq!(store.take_reads(), 3);
+
+        let mut cursor = run(snapshot.scan_back(..)).unwrap();
+        for i in 0..10 {
+            assert_eq!(run(cursor.next()).unwrap().unwrap().key(), key(9_999 - i));
+        }
+        assert_eq!(store.take_reads(), 3);
+        // Stops at the start of the range, also if that is where a leaf starts.
+        for (from, expected) in [(36, 3), (35, 3), (34, 4)] {
+            let mut cursor = run(snapshot.scan_back(key(from)..key(40))).unwrap();
+            assert_eq!(run(cursor.skip(100)).unwrap() as u64, 40 - from);
+            assert_eq!(store.take_reads(), expected, "{from}");
+        }
     }
 
     #[test]

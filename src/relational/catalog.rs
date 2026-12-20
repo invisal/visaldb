@@ -10,7 +10,7 @@ use std::{borrow::Cow, collections::HashSet, ops::Bound};
 use super::{Column, Index, Row, Table, Value, encode_key, encode_row, prefix_range, rows};
 use crate::{
     Error, Result,
-    btree::{Reader, WriteTxn},
+    btree::{Order, Reader, WriteTxn},
     store::PageStore,
 };
 
@@ -33,7 +33,7 @@ pub async fn find_table(reader: &impl Reader, name: &str) -> Result<Table> {
 /// Returns all tables, sorted by name.
 pub async fn list_tables(reader: &impl Reader) -> Result<Vec<Table>> {
     let mut cursor = reader
-        .scan(prefix_range(encode_key(CATALOG_ID, &[])))
+        .scan(prefix_range(encode_key(CATALOG_ID, &[])), Order::Ascending)
         .await?;
     let mut tables = Vec::new();
     while let Some(entry) = cursor.next().await? {
@@ -115,7 +115,8 @@ pub async fn create_index<S: PageStore>(
             .as_deref()
             .map_or(Bound::Unbounded, Bound::Excluded);
         let mut batch = Vec::new();
-        let mut cursor = rows::scan(txn, &table, start, Bound::Unbounded).await?;
+        let mut cursor =
+            rows::scan(txn, &table, None, start, Bound::Unbounded, Order::Ascending).await?;
         while batch.len() < BATCH
             && let Some(row) = cursor.next().await?
         {

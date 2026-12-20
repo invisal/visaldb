@@ -561,6 +561,12 @@ fn limit_returns_some_of_the_rows() {
         ("LIMIT 1 + 1", "1, 2"),
         ("LIMIT 1, 2", "2, 3"),
         ("LIMIT 0", ""),
+        ("WHERE id > 1 LIMIT 2 OFFSET 1", "3, 4"),
+        (
+            "WHERE id IN (1, 3, 4) ORDER BY id DESC LIMIT 1 OFFSET 1",
+            "3",
+        ),
+        ("WHERE id IN (1, 3, 4) ORDER BY id DESC OFFSET 2", "1"),
         ("LIMIT 9 OFFSET 9", ""),
         ("LIMIT 9223372036854775807 OFFSET 2", "3, 4"),
         ("ORDER BY id DESC LIMIT 2", "4, 3"),
@@ -584,6 +590,7 @@ fn limit_returns_some_of_the_rows() {
         );
     }
     error(&db, "SELECT id FROM users LIMIT id");
+    assert_eq!(rows(&db, "SELECT 1 LIMIT 1 OFFSET 1"), "");
     // Nothing after the last row that is needed is read.
     assert_eq!(rows(&db, "SELECT 1 / (id - 3) FROM users LIMIT 1"), "0");
 }

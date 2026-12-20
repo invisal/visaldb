@@ -8,7 +8,7 @@ mod snapshot;
 mod track;
 mod write;
 
-pub use cursor::{Cursor, Entry};
+pub use cursor::{Cursor, Entry, Order};
 pub(crate) use gc::collect_and_count_live;
 pub use gc::collect_garbage;
 pub use node::MAX_KEY_SIZE;

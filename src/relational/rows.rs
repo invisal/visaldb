@@ -21,7 +21,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    btree::{Cursor, KeyRange, MAX_KEY_SIZE, Reader, WriteTxn},
+    btree::{Cursor, KeyRange, MAX_KEY_SIZE, Order, Reader, WriteTxn},
     store::PageStore,
 };
 
@@ -166,47 +166,36 @@ async fn check_unique_index<S: PageStore>(
     Ok(())
 }
 
-/// Starts reading rows in primary key order.
+/// Starts reading rows in the order of the primary key, or of an index of the table.
+/// The bounds are values of those columns.
 ///
-/// A bound can have fewer values than the primary key has columns. It then
-/// stands for all rows that start with those values: in a table with the key
-/// `(year, month)`, the range from including 2020 to excluding 2022 has all
-/// months of 2020 and 2021.
+/// A bound can have fewer values than there are columns. It then stands for all rows
+/// that start with those values: in a table with the key `(year, month)`, the range
+/// from including 2020 to excluding 2022 has all months of 2020 and 2021.
+///
+/// NULL sorts before all other values, so a range without a start has the rows with
+/// NULL too.
 pub async fn scan<'r, R: Reader>(
     reader: &'r R,
     table: &'r Table,
+    index: Option<&'r Index>,
     start: Bound<&[Value]>,
     end: Bound<&[Value]>,
-) -> Result<RowCursor<'r, R::Store>> {
-    let range = key_range(table, table.id, &table.primary_key, start, end)?;
-    let cursor = reader.scan(range).await?;
-    Ok(RowCursor { cursor, table })
-}
-
-/// Starts reading rows in the order of an index of the table. The bounds are
-/// values of the indexed columns, and otherwise work as for `scan`.
-///
-/// NULL sorts before all other values, so a range without a start has the rows
-/// with NULL too.
-pub async fn scan_index<'r, R: Reader>(
-    reader: &'r R,
-    table: &'r Table,
-    index: &'r Index,
-    start: Bound<&[Value]>,
-    end: Bound<&[Value]>,
-) -> Result<IndexCursor<'r, R>> {
-    let range = key_range(table, index.id, &index.columns, start, end)?;
-    let cursor = reader.scan(range).await?;
-    Ok(IndexCursor {
-        cursor,
+    order: Order,
+) -> Result<RowCursor<'r, R>> {
+    let range = match index {
+        Some(index) => key_range(table, index.id, &index.columns, start, end)?,
+        None => key_range(table, table.id, &table.primary_key, start, end)?,
+    };
+    Ok(RowCursor {
+        cursor: reader.scan(range, order).await?,
         reader,
         table,
         index,
     })
 }
 
-/// Returns about how many rows `scan` would find between these bounds, or
-/// `scan_index` if there is an index, without reading them all.
+/// Returns about how many rows `scan` would find, without reading them all.
 pub async fn estimate(
     reader: &impl Reader,
     table: &Table,
@@ -515,21 +504,28 @@ impl Projection {
 }
 
 /// Reads rows one at a time.
-pub struct RowCursor<'r, S> {
-    cursor: Cursor<'r, S>,
+pub struct RowCursor<'r, R: Reader> {
+    cursor: Cursor<'r, R::Store>,
+    reader: &'r R,
     table: &'r Table,
+    /// The cursor reads the entries of this index. Without one, it reads the rows.
+    index: Option<&'r Index>,
 }
 
-impl<S: PageStore> RowCursor<'_, S> {
+impl<R: Reader> RowCursor<'_, R> {
     /// Returns the next row, or `None` at the end of the range.
     pub async fn next(&mut self) -> Result<Option<Vec<Value>>> {
-        match self.cursor.next().await? {
-            Some(entry) => {
-                let value = entry.value().await?;
-                Ok(Some(decode(self.table, entry.key(), &value)?))
-            }
-            None => Ok(None),
-        }
+        let Some(entry) = self.cursor.next().await? else {
+            return Ok(None);
+        };
+        let Some(index) = self.index else {
+            let value = entry.value().await?;
+            return Ok(Some(decode(self.table, entry.key(), &value)?));
+        };
+        let key = row_key(self.table, index, entry.key())?;
+        let decode = |value: &[u8]| decode(self.table, &key, value);
+        let row = self.reader.read(&key, decode).await?;
+        row.map(Some).ok_or(NO_ROW)
     }
 
     /// Goes to the next row for which `matches` returns true, and puts its `columns`
@@ -539,63 +535,36 @@ impl<S: PageStore> RowCursor<'_, S> {
         &mut self,
         columns: &Columns,
         row: &mut [Value],
-        mut matches: impl FnMut(&[Value]) -> Result<bool>,
+        mut matches: impl FnMut(&[Value]) -> Result<bool> + Send,
     ) -> Result<bool> {
         let needs_value = columns.needs_value();
         while let Some(entry) = self.cursor.next().await? {
-            let value = match needs_value {
-                true => entry.value().await?,
-                false => Cow::Borrowed(&[][..]),
-            };
-            if columns.decode(self.table, entry.key(), &value, row, &mut matches)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-}
-
-/// Reads rows one at a time, in the order of an index.
-pub struct IndexCursor<'r, R: Reader> {
-    cursor: Cursor<'r, R::Store>,
-    reader: &'r R,
-    table: &'r Table,
-    index: &'r Index,
-}
-
-impl<R: Reader> IndexCursor<'_, R> {
-    /// Returns the next row, or `None` at the end of the range.
-    pub async fn next(&mut self) -> Result<Option<Vec<Value>>> {
-        let Some(entry) = self.cursor.next().await? else {
-            return Ok(None);
-        };
-        let key = row_key(self.table, self.index, entry.key())?;
-        let decode = |value: &[u8]| decode(self.table, &key, value);
-        let row = self.reader.read(&key, decode).await?;
-        row.map(Some).ok_or(NO_ROW)
-    }
-
-    /// Does the same as `RowCursor::next_match`.
-    pub async fn next_match(
-        &mut self,
-        columns: &Columns,
-        row: &mut [Value],
-        mut matches: impl FnMut(&[Value]) -> Result<bool> + Send,
-    ) -> Result<bool> {
-        while let Some(entry) = self.cursor.next().await? {
-            let is_match = if columns.only_index {
-                columns.decode(self.table, entry.key(), &[], row, &mut matches)?
-            } else {
-                let key = row_key(self.table, self.index, entry.key())?;
-                let decode =
-                    |value: &[u8]| columns.decode(self.table, &key, value, row, &mut matches);
-                self.reader.read(&key, decode).await?.ok_or(NO_ROW)?
+            let is_match = match self.index {
+                Some(index) if !columns.only_index => {
+                    let key = row_key(self.table, index, entry.key())?;
+                    let decode =
+                        |value: &[u8]| columns.decode(self.table, &key, value, row, &mut matches);
+                    self.reader.read(&key, decode).await?.ok_or(NO_ROW)?
+                }
+                _ => {
+                    let value = match needs_value {
+                        true => entry.value().await?,
+                        false => Cow::Borrowed(&[][..]),
+                    };
+                    columns.decode(self.table, entry.key(), &value, row, &mut matches)?
+                }
             };
             if is_match {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// Skips up to `count` rows without reading them. Returns how many, which is less
+    /// only at the end of the range.
+    pub async fn skip(&mut self, count: usize) -> Result<usize> {
+        self.cursor.skip(count).await
     }
 }
 
@@ -819,7 +788,7 @@ mod tests {
         start: Bound<&[Value]>,
         end: Bound<&[Value]>,
     ) -> Vec<Vec<Value>> {
-        let mut cursor = run(scan(reader, table, start, end)).unwrap();
+        let mut cursor = run(scan(reader, table, None, start, end, Order::Ascending)).unwrap();
         let mut rows = vec![];
         while let Some(row) = run(cursor.next()).unwrap() {
             rows.push(row);
@@ -909,12 +878,20 @@ mod tests {
             let key = |row: &Vec<Value>| index_key(table, index, row).unwrap();
             let mut expected = rows.clone();
             expected.sort_by_key(key);
-            let cursor = run(scan_index(reader, table, index, Unbounded, Unbounded)).unwrap();
+            let cursor = run(scan(
+                reader,
+                table,
+                Some(index),
+                Unbounded,
+                Unbounded,
+                Order::Ascending,
+            ))
+            .unwrap();
             assert!(read_index(cursor) == expected);
         }
     }
 
-    fn read_index(mut cursor: IndexCursor<impl Reader>) -> Vec<Vec<Value>> {
+    fn read_index(mut cursor: RowCursor<impl Reader>) -> Vec<Vec<Value>> {
         let mut rows = vec![];
         while let Some(row) = run(cursor.next()).unwrap() {
             rows.push(row);
@@ -1024,7 +1001,15 @@ mod tests {
             run(insert(&mut txn, &table, user("asia", id as i64, name))).unwrap();
         }
         let ids = |start, end| -> Vec<Value> {
-            let cursor = run(scan_index(&txn, &table, &table.indexes[0], start, end)).unwrap();
+            let cursor = run(scan(
+                &txn,
+                &table,
+                Some(&table.indexes[0]),
+                start,
+                end,
+                Order::Ascending,
+            ))
+            .unwrap();
             let rows = read_index(cursor).into_iter();
             rows.map(|row| row[1].clone()).collect()
         };
@@ -1219,7 +1204,15 @@ mod tests {
         assert_send(update(&mut txn, &table, &[], vec![]));
         assert_send(delete(&mut txn, &table, &[]));
         assert_send(get(&txn, &table, &[]));
-        let mut cursor = run(scan(&txn, &table, Bound::Unbounded, Bound::Unbounded)).unwrap();
+        let mut cursor = run(scan(
+            &txn,
+            &table,
+            None,
+            Bound::Unbounded,
+            Bound::Unbounded,
+            Order::Ascending,
+        ))
+        .unwrap();
         assert_send(cursor.next());
         assert_send(drop_index(&mut begin(&store), "x"));
         assert_send(create_index(&mut begin(&store), "x", "t", &[], false));
@@ -1240,7 +1233,7 @@ mod tests {
         let none = [false; 5];
         let columns = Columns::new(&table, &none, &[false, true, false, false, true]);
         let all = Bound::Unbounded;
-        let mut cursor = run(scan(&txn, &table, all, all)).unwrap();
+        let mut cursor = run(scan(&txn, &table, None, all, all, Order::Ascending)).unwrap();
         let mut row = vec![Value::Null; 5];
         assert!(run(cursor.next_match(&columns, &mut row, |_| Ok(true))).unwrap());
         let expected = [

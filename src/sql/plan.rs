@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     Result,
-    btree::Reader,
+    btree::{Order, Reader},
     relational::{
         Index, Table, Type, Value, find_table,
         rows::{self, Columns},
@@ -134,6 +134,10 @@ pub struct Access {
     /// condition can never be true.
     pub ranges: Vec<Range>,
     pub columns: Columns,
+    /// The columns for rows that are only skipped.
+    pub skip_columns: Columns,
+    /// Also goes through the ranges in this order.
+    pub order: Order,
     /// Number of the first columns with known values.
     equal: usize,
     /// The column after them is limited too.
@@ -323,6 +327,8 @@ struct Goal {
     order: Option<Vec<(usize, Direction)>>,
     /// Stop after so many rows.
     rows: Option<u64>,
+    /// How many of those are only skipped.
+    skipped: u64,
 }
 
 impl Goal {
@@ -334,6 +340,7 @@ impl Goal {
         Self {
             order: columns.collect(),
             rows: limit.needed().map(|rows| rows as u64),
+            skipped: limit.offset as u64,
         }
     }
 
@@ -341,14 +348,13 @@ impl Goal {
         self.order.as_ref().is_none_or(|order| !order.is_empty())
     }
 
-    /// Returns whether reading the rows this way gives them in the right order.
-    fn is_met(&self, way: &Access, limits: &Limits<'_>) -> bool {
+    /// Returns how to go through the rows to get them in the right order without sorting,
+    /// if that is possible.
+    fn order_of(&self, way: &Access, limits: &Limits<'_>) -> Option<Order> {
         if way.ranges.len() <= 1 && way.is_unique(limits.table) {
-            return true; // One row is always in order.
+            return Some(Order::Ascending); // One row is always in order.
         }
-        let Some(order) = &self.order else {
-            return false;
-        };
+        let order = self.order.as_ref()?;
         let key = &limits.table.primary_key;
         let sorted_by = way.index(limits.table).map(|index| &index.columns);
         // The entries of an index end with the primary key.
@@ -359,7 +365,8 @@ impl Goal {
             values.as_ref().is_some_and(|values| values.len() <= 1)
         };
         let mut seen = Vec::new();
-        order.iter().all(|(column, direction)| {
+        let mut found = None;
+        let is_met = order.iter().all(|(column, direction)| {
             // After the whole primary key, there are no equal rows left to sort.
             let is_known = |column: &usize| is_fixed(column) || seen.contains(column);
             if is_known(column) || key.iter().all(is_known) {
@@ -367,8 +374,16 @@ impl Goal {
             }
             seen.push(*column);
             let mut others = sorted_by.by_ref().filter(|column| !is_fixed(column));
-            *direction == Direction::ASCENDING && others.next() == Some(column)
-        })
+            let order = match direction.descending {
+                false => Order::Ascending,
+                true => Order::Descending,
+            };
+            // Keys have NULL first, and so it is last when going backwards.
+            let has_nulls = !limits.table.columns[*column].not_null && !key.contains(column);
+            let nulls_fit = direction.nulls_first != direction.descending || !has_nulls;
+            nulls_fit && *found.get_or_insert(order) == order && others.next() == Some(column)
+        });
+        is_met.then(|| found.unwrap_or(Order::Ascending))
     }
 }
 
@@ -419,7 +434,7 @@ async fn choose(
     {
         return Ok((parts, !goal.has_order()));
     }
-    let is_sorted = goal.is_met(&access, &limits);
+    let is_sorted = goal.order_of(&access, &limits).is_some();
     let part = Part {
         access,
         condition: None,
@@ -443,7 +458,7 @@ async fn cheapest(
     if let Some(found) = ways.iter().position(is_point) {
         let mut way = ways.swap_remove(found);
         way.rows = way.ranges.len() as u64;
-        return Ok((way.cost(way.rows), way));
+        return Ok((way.cost(way.rows, 0), way));
     }
 
     for way in &mut ways {
@@ -457,23 +472,25 @@ async fn cheapest(
         .unwrap_or(0)
         .min(at_most);
     let cost = |way: &Access| {
-        if !goal.is_met(way, limits) {
-            return way.cost(way.rows) + matching * SORT_ROW_COST;
+        if goal.order_of(way, limits).is_none() {
+            return way.cost(way.rows, 0) + matching * SORT_ROW_COST;
         }
-        let Some(wanted) = goal.rows else {
-            return way.cost(way.rows);
+        // How many to read for so many that match, which are assumed to be spread evenly.
+        let read = |wanted: u64| {
+            let mut read = wanted as u128 * way.rows as u128 / matching.max(1) as u128;
+            if !way.covers(needed, table) {
+                read *= UNKNOWN_SELECTIVITY as u128;
+            }
+            read.min(way.rows as u128) as u64
         };
-        // It stops early. Matching rows are assumed to be spread evenly.
-        let mut read = wanted as u128 * way.rows as u128 / matching.max(1) as u128;
-        if !way.covers(needed, table) {
-            read *= UNKNOWN_SELECTIVITY as u128;
-        }
-        way.cost(read.min(way.rows as u128) as u64)
+        way.cost(goal.rows.map_or(way.rows, read), read(goal.skipped))
     };
     let costs = ways.iter().map(cost).collect::<Vec<_>>();
     let best = costs.iter().enumerate().min_by_key(|(_, cost)| **cost);
     let (position, cost) = best.expect("the table can always be read");
-    Ok((*cost, ways.swap_remove(position)))
+    let mut way = ways.swap_remove(position);
+    way.order = goal.order_of(&way, limits).unwrap_or(Order::Ascending);
+    Ok((*cost, way))
 }
 
 /// Returns the sides of each OR that has to be true, and that could be split.
@@ -546,6 +563,7 @@ async fn split(
     let part_goal = Goal {
         order: Some(Vec::new()),
         rows: goal.rows.filter(|_| !goal.has_order()),
+        skipped: 0,
     };
     let mut parts = Vec::new();
     let mut total = 0;
@@ -570,13 +588,22 @@ async fn split(
 fn ways(limits: &Limits<'_>, needed: &Needed, goal: &Goal) -> Vec<Access> {
     let table = limits.table;
     let (condition, output) = (&needed.condition, &needed.output);
-    let of_rows = Columns::new(table, condition, output);
-    let mut ways = vec![limits.access(None, &table.primary_key, of_rows.clone())];
+    let nothing = vec![false; output.len()];
+    // Skipped rows only need the condition.
+    let of_rows = |output| Columns::new(table, condition, output);
+    let key = &table.primary_key;
+    let mut ways = vec![limits.access(None, key, of_rows(output), of_rows(&nothing))];
     for (position, index) in table.indexes.iter().enumerate() {
-        let of_index = Columns::of_index(table, index, condition, output);
-        let columns = of_index.unwrap_or_else(|| of_rows.clone());
-        let way = limits.access(Some(position), &index.columns, columns);
-        if way.equal > 0 || way.has_limits || goal.has_order() && goal.is_met(&way, limits) {
+        let columns = |output| {
+            let of_index = Columns::of_index(table, index, condition, output);
+            of_index.unwrap_or_else(|| of_rows(output))
+        };
+        let (read, skip) = (columns(output), columns(&nothing));
+        let way = limits.access(Some(position), &index.columns, read, skip);
+        if way.equal > 0
+            || way.has_limits
+            || goal.has_order() && goal.order_of(&way, limits).is_some()
+        {
             ways.push(way);
         }
     }
@@ -633,14 +660,16 @@ impl Access {
             .all(|(column, _)| used.contains(&column))
     }
 
-    /// Returns the cost of reading this many of the rows.
-    fn cost(&self, rows: u64) -> u64 {
-        let row_cost = match self.index {
-            None => 1,
-            Some(_) if self.columns.only_index() => 1,
-            Some(_) => INDEX_ROW_COST,
+    /// Returns the cost of reading this many of the rows, of which some are only skipped.
+    fn cost(&self, rows: u64, skipped: u64) -> u64 {
+        let row_cost = |columns: &Columns| match self.index {
+            Some(_) if !columns.only_index() => INDEX_ROW_COST,
+            _ => 1,
         };
-        self.ranges.len() as u64 * RANGE_COST + rows * row_cost
+        let skipped = skipped.min(rows);
+        self.ranges.len() as u64 * RANGE_COST
+            + skipped * row_cost(&self.skip_columns)
+            + (rows - skipped) * row_cost(&self.columns)
     }
 }
 
@@ -778,11 +807,19 @@ impl<'t> Limits<'t> {
     }
 
     /// Returns the ranges to read from something that is sorted by some columns.
-    fn access(&self, index: Option<usize>, sorted_by: &[usize], columns: Columns) -> Access {
+    fn access(
+        &self,
+        index: Option<usize>,
+        sorted_by: &[usize],
+        columns: Columns,
+        skip_columns: Columns,
+    ) -> Access {
         let mut access = Access {
             index,
             ranges: Vec::new(),
             columns,
+            skip_columns,
+            order: Order::Ascending,
             equal: 0,
             has_limits: false,
             rows: 0,
@@ -913,18 +950,21 @@ impl Access {
         if self.ranges.is_empty() {
             return "nothing to read, the condition is never true".to_owned();
         }
-        let only = match self.columns.only_index() {
-            true => ", without reading the table",
-            false => "",
-        };
+        let mut how = String::new();
+        if self.columns.only_index() {
+            how += ", without reading the table";
+        }
+        if self.order == Order::Descending {
+            how += ", backwards";
+        }
         let (by, columns) = match self.index(table) {
             Some(index) if self.equal == 0 && !self.has_limits => {
                 let order = format!("in the order of index {}", index.name);
-                return format!("read all of {name} {order}{only}, about {rows} rows");
+                return format!("read all of {name} {order}{how}, about {rows} rows");
             }
             Some(index) => (format!("index {}", index.name), &index.columns),
             None if self.equal == 0 && !self.has_limits => {
-                return format!("read all of {name}, about {rows} rows");
+                return format!("read all of {name}{how}, about {rows} rows");
             }
             None => ("primary key".to_owned(), &table.primary_key),
         };
@@ -939,7 +979,7 @@ impl Access {
             1 => String::new(),
             places => format!(" in {places} places"),
         };
-        format!("search {name} by {by} ({columns}){places}{only}, about {rows} rows")
+        format!("search {name} by {by} ({columns}){places}{how}, about {rows} rows")
     }
 }
 
@@ -1131,7 +1171,7 @@ mod tests {
         execute_all(&db, &[&format!("INSERT INTO r VALUES {rows}")]);
         let snapshot = run(db.read(MAIN_BRANCH)).unwrap();
 
-        let (mut without_sort, mut split_count) = (0, 0);
+        let (mut without_sort, mut backwards, mut split_count) = (0, 0, 0);
         for _ in 0..3_000 {
             let condition = match random.below(5) {
                 0 => "true".to_owned(),
@@ -1148,7 +1188,8 @@ mod tests {
                     format!("{column} {direction}")
                 })
                 .collect();
-            terms.push("id".into());
+            let last = ["id", "id", "id DESC"][random.below(3)];
+            terms.push(last.into());
             let mut sql = format!(
                 "SELECT a, t, b FROM r WHERE {condition} ORDER BY {}",
                 terms.join(", ")
@@ -1186,10 +1227,15 @@ mod tests {
             }
             let sort = plan.sort.clone();
             plan.limit = unsorted.limit;
-            for access in ways(&limits, &needed, &goal) {
-                let is_met = goal.is_met(&access, &limits);
-                without_sort += usize::from(is_met);
-                plan.sort = if is_met { Vec::new() } else { sort.clone() };
+            for mut access in ways(&limits, &needed, &goal) {
+                let order = goal.order_of(&access, &limits);
+                without_sort += usize::from(order.is_some());
+                backwards += usize::from(order == Some(Order::Descending));
+                access.order = order.unwrap_or(Order::Ascending);
+                plan.sort = match order {
+                    Some(_) => Vec::new(),
+                    None => sort.clone(),
+                };
                 plan.source.as_mut().unwrap().parts = one(access);
                 let rows = run(execute::run_select(&snapshot, &plan)).unwrap().rows;
                 assert_eq!(rows, expected, "{sql}\n{:?}", plan.describe());
@@ -1204,6 +1250,7 @@ mod tests {
             }
         }
         assert!(without_sort > 300, "{without_sort}");
+        assert!(backwards > 100, "{backwards}");
         assert!(split_count > 300, "{split_count}");
     }
 
@@ -1368,8 +1415,29 @@ mod tests {
                 "read all of p, about 10000 rows",
             ),
             (
+                "* FROM p ORDER BY id DESC NULLS FIRST",
+                "read all of p, backwards, about 10000 rows",
+            ),
+            (
+                "* FROM p ORDER BY age DESC, id DESC LIMIT 5",
+                "read all of p in the order of index by_age, backwards, about 10000 rows; stop after the first 5 rows",
+            ),
+            (
+                "* FROM p ORDER BY age DESC, id LIMIT 5",
+                "read all of p, about 10000 rows; sort, and only keep the first 5 rows",
+            ),
+            (
+                "* FROM p WHERE city = 3 ORDER BY age DESC LIMIT 5",
+                "search p by index by_city_age (city =), backwards, about 1429 rows; stop after the first 5 rows",
+            ),
+            // Skipping only needs the index.
+            (
+                "* FROM p ORDER BY age LIMIT 5 OFFSET 8000",
+                "read all of p in the order of index by_age, about 10000 rows; stop after the first 8005 rows",
+            ),
+            (
                 "* FROM p ORDER BY id DESC",
-                "read all of p, about 10000 rows; sort",
+                "read all of p, backwards, about 10000 rows",
             ),
             (
                 "* FROM p LIMIT 5",

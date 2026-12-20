@@ -14,7 +14,7 @@ use std::{
 
 use rusqlite::{Connection, params};
 use visaldb::{
-    btree::{Snapshot, WriteTxn, collect_garbage},
+    btree::{Order, Snapshot, WriteTxn, collect_garbage},
     relational::{Column, Table, Type, Value, create_index, create_table, rows},
     store::{Cache, FileStore, MAIN_BRANCH},
 };
@@ -264,8 +264,15 @@ impl Database for Ours {
             for id in ids {
                 let key = [Value::Text(email(*id))];
                 let range = Bound::Included(&key[..]);
-                let mut cursor =
-                    rows::scan_index(&snapshot, &self.table, index, range, range).await?;
+                let mut cursor = rows::scan(
+                    &snapshot,
+                    &self.table,
+                    Some(index),
+                    range,
+                    range,
+                    Order::Ascending,
+                )
+                .await?;
                 sum += age_of(&cursor.next().await?.unwrap());
             }
             Ok(sum)
@@ -276,7 +283,8 @@ impl Database for Ours {
         wait(async {
             let snapshot = Snapshot::open(&self.store, MAIN_BRANCH).await?;
             let all = Bound::Unbounded;
-            let mut cursor = rows::scan(&snapshot, &self.table, all, all).await?;
+            let mut cursor =
+                rows::scan(&snapshot, &self.table, None, all, all, Order::Ascending).await?;
             let mut sum = 0;
             while let Some(row) = cursor.next().await? {
                 sum += age_of(&row);

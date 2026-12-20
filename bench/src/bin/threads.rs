@@ -17,6 +17,7 @@ use std::{
 use rusqlite::{Connection, TransactionBehavior, params};
 use visaldb::{
     Database, Error,
+    btree::Order,
     relational::{Column, Table, Type, Value, create_index, create_table, rows},
     store::{Cache, FileStore, MAIN_BRANCH},
 };
@@ -131,7 +132,7 @@ fn ours(path: PathBuf, work: &Work, exclusive: bool) -> (f64, usize) {
     let count = block_on(async {
         let snapshot = database.read(MAIN_BRANCH).await?;
         let all = std::ops::Bound::Unbounded;
-        let mut cursor = rows::scan(&snapshot, &table, all, all).await?;
+        let mut cursor = rows::scan(&snapshot, &table, None, all, all, Order::Ascending).await?;
         let mut count = 0;
         while cursor.next().await?.is_some() {
             count += 1;

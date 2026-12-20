@@ -479,6 +479,18 @@ mod tests {
         for (key, expected) in [(97, false), (98, true), (199, true), (200, false)] {
             assert_eq!(txn.tracker().has_read(&[2, key]), expected, "{key}");
         }
+        // The same for going backwards.
+        let mut cursor = run(txn.scan_back(vec![2, 60]..vec![2, 70])).unwrap();
+        run(cursor.next()).unwrap().unwrap();
+        assert_eq!(run(cursor.skip(2)).unwrap(), 2);
+        drop(cursor);
+        for (key, expected) in [(66, false), (67, true), (69, true), (70, false)] {
+            assert_eq!(txn.tracker().has_read(&[2, key]), expected, "{key}");
+        }
+        let mut cursor = run(txn.scan_back(vec![2, 60]..vec![2, 70])).unwrap();
+        while run(cursor.next()).unwrap().is_some() {}
+        drop(cursor);
+        assert!(txn.tracker().has_read(&[2, 60]) && !txn.tracker().has_read(&[2, 59]));
         // One that is never dropped cannot report, so it counts as everything.
         std::mem::forget(run(txn.scan(..)).unwrap());
         assert!(txn.tracker().has_read(&[0]));
@@ -691,7 +703,8 @@ mod tests {
     /// Something a transaction did, and what it got back.
     enum Step {
         Get(Vec<u8>, Option<Vec<u8>>),
-        Scan(Vec<u8>, Vec<u8>, usize, Vec<Vec<u8>>),
+        /// The range, whether it went backwards, how many to skip and to read, and the keys.
+        Scan(Vec<u8>, Vec<u8>, bool, [usize; 2], Vec<Vec<u8>>),
         Put(Vec<u8>, Vec<u8>),
         Insert(Vec<u8>, Vec<u8>, bool),
         Delete(Vec<u8>, bool),
@@ -711,13 +724,19 @@ mod tests {
                 let end = [&key[..], &random.bytes(3), b"\xff"].concat();
                 let limit = random.below(4);
                 let mut found = Vec::new();
-                let mut cursor = txn.scan(key.clone()..end.clone()).await?;
+                let range = key.clone()..end.clone();
+                let (backwards, skip) = (random.below(2) == 0, random.below(3));
+                let mut cursor = match backwards {
+                    true => txn.scan_back(range).await?,
+                    false => txn.scan(range).await?,
+                };
+                cursor.skip(skip).await?;
                 while found.len() < limit
                     && let Some(entry) = cursor.next().await?
                 {
                     found.push(entry.key().to_vec());
                 }
-                Step::Scan(key, end, limit, found)
+                Step::Scan(key, end, backwards, [skip, limit], found)
             }
             2 => {
                 txn.put(&key, &value).await?;
@@ -738,9 +757,12 @@ mod tests {
     fn replay(step: Step, model: &mut BTreeMap<Vec<u8>, Vec<u8>>) {
         match step {
             Step::Get(key, found) => assert_eq!(model.get(&key), found.as_ref()),
-            Step::Scan(start, end, limit, found) => {
-                let keys = model.range(start..end).map(|(key, _)| key).take(limit);
-                assert!(keys.eq(&found));
+            Step::Scan(start, end, backwards, [skip, limit], found) => {
+                let mut keys: Vec<_> = model.range(start..end).map(|(key, _)| key).collect();
+                if backwards {
+                    keys.reverse();
+                }
+                assert!(keys.into_iter().skip(skip).take(limit).eq(&found));
             }
             Step::Put(key, value) => {
                 model.insert(key, value);
