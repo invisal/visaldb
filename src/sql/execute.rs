@@ -10,6 +10,7 @@ use super::{
     plan::{
         Part, SelectPlan, SortKey, Source, assigned_columns, plan_delete, plan_select, plan_update,
     },
+    prepared::Known,
     syntax::{CreateIndex, CreateTable, Delete, Direction, Insert, Select, Statement, Update},
 };
 use join::read_joined;
@@ -18,7 +19,7 @@ use crate::{
     Error, Result,
     btree::{Order, Reader, WriteTxn},
     relational::{
-        self, Column, Value, encode_value, find_table,
+        self, Column, Value, encode_value,
         rows::{self, Change},
     },
     store::PageStore,
@@ -30,13 +31,14 @@ pub async fn run<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     statement: &Statement,
     parameters: &[Value],
+    known: &Known,
 ) -> Result<QueryResult> {
     match statement {
-        Statement::Select(query) => select(txn, query, parameters).await,
-        Statement::Explain(statement) => explain(txn, statement, parameters).await,
-        Statement::Insert(statement) => insert(txn, statement, parameters).await,
-        Statement::Update(statement) => update(txn, statement, parameters).await,
-        Statement::Delete(statement) => delete(txn, statement, parameters).await,
+        Statement::Select(query) => select(txn, query, parameters, known).await,
+        Statement::Explain(statement) => explain(txn, statement, parameters, known).await,
+        Statement::Insert(statement) => insert(txn, statement, parameters, known).await,
+        Statement::Update(statement) => update(txn, statement, parameters, known).await,
+        Statement::Delete(statement) => delete(txn, statement, parameters, known).await,
         Statement::CreateTable(statement) => create_table(txn, statement, parameters).await,
         Statement::CreateIndex(statement) => create_index(txn, statement).await,
         Statement::Begin | Statement::Commit | Statement::Rollback => Err(Error::Unsupported(
@@ -49,8 +51,9 @@ pub async fn select(
     reader: &impl Reader,
     select: &Select,
     parameters: &[Value],
+    known: &Known,
 ) -> Result<QueryResult> {
-    let plan = plan_select(reader, select, parameters).await?;
+    let plan = plan_select(reader, known, select, parameters).await?;
     run_select(reader, &plan).await
 }
 
@@ -59,11 +62,12 @@ pub async fn explain(
     reader: &impl Reader,
     statement: &Statement,
     parameters: &[Value],
+    known: &Known,
 ) -> Result<QueryResult> {
     let plan = match statement {
-        Statement::Select(select) => plan_select(reader, select, parameters).await?,
-        Statement::Update(update) => plan_update(reader, update, parameters).await?,
-        Statement::Delete(delete) => plan_delete(reader, delete, parameters).await?,
+        Statement::Select(select) => plan_select(reader, known, select, parameters).await?,
+        Statement::Update(update) => plan_update(reader, known, update, parameters).await?,
+        Statement::Delete(delete) => plan_delete(reader, known, delete, parameters).await?,
         _ => return Err(Error::Unsupported("EXPLAIN for this statement".into())),
     };
     let lines = plan.describe().into_iter();
@@ -414,8 +418,9 @@ async fn insert<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     insert: &Insert,
     parameters: &[Value],
+    known: &Known,
 ) -> Result<QueryResult> {
-    let table = find_table(txn, &insert.table).await?;
+    let table = known.table(txn, &insert.table).await?;
     // The position in the table of each inserted value.
     let positions = match &insert.columns {
         Some(names) => table.positions(names)?,
@@ -446,8 +451,9 @@ async fn update<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     update: &Update,
     parameters: &[Value],
+    known: &Known,
 ) -> Result<QueryResult> {
-    let plan = plan_update(txn, update, parameters).await?;
+    let plan = plan_update(txn, known, update, parameters).await?;
     // All rows are found before the first one changes. Otherwise a row that moves in
     // an index could be found again.
     let found = run_select(txn, &plan).await?.rows;
@@ -471,8 +477,9 @@ async fn delete<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     delete: &Delete,
     parameters: &[Value],
+    known: &Known,
 ) -> Result<QueryResult> {
-    let plan = plan_delete(txn, delete, parameters).await?;
+    let plan = plan_delete(txn, known, delete, parameters).await?;
     let found = run_select(txn, &plan).await?.rows;
     if let Some(Source { table, .. }) = &plan.source {
         rows::delete_all(txn, table, &found).await?;

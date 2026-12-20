@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
-    relational::{Type, find_table},
+    Error,
+    relational::{Type, drop_table, find_table},
     store::{MAIN_BRANCH, MemoryStore},
     test_util::run as wait,
 };
@@ -977,6 +978,10 @@ fn left_join_keeps_rows_without_a_match() {
         let counts = "SELECT u.name, count(o.id) FROM users u
             LEFT OUTER JOIN orders o ON o.user_id = u.id GROUP BY u.name ORDER BY 1";
         assert_eq!(rows(db, counts), "Ann|2, Bob|1, Cid|0, Dan|1");
+        // One row of the second table, but all of the first.
+        let one = "SELECT o.id, u.name FROM orders o LEFT JOIN users u ON u.id = 1
+            WHERE o.id < 12 ORDER BY o.id";
+        assert_eq!(rows(db, one), "10|Ann, 11|Ann");
         // A column that only the ON of a later table uses.
         let chain = "SELECT o.id, c.name FROM orders o LEFT JOIN users u ON u.id = o.user_id
             LEFT JOIN cities c ON c.id = u.city AND o.amount < 5 ORDER BY o.id";
@@ -1101,4 +1106,136 @@ fn join_sees_the_changes_of_the_transaction() {
     let found: Vec<_> = run(sql).rows.iter().map(|row| row[0].clone()).collect();
     assert_eq!(found, [2, 4, 3].map(Value::Integer));
     run("COMMIT");
+}
+
+#[test]
+fn prepared_statements_run_with_other_parameters() {
+    let db = shop();
+    let join = "SELECT u.name, o.id FROM orders o JOIN users u ON u.id = o.user_id
+        WHERE u.id = ? ORDER BY o.id";
+    let prepared = db.prepare(join).unwrap();
+    for id in [1, 3, 2, 1] {
+        let parameters = [Value::Integer(id)];
+        let result = wait(db.run(MAIN_BRANCH, &prepared, &parameters));
+        assert_eq!(
+            result.unwrap(),
+            run_with(&db, join, &parameters).unwrap(),
+            "{id}"
+        );
+    }
+    assert!(matches!(
+        wait(db.run(MAIN_BRANCH, &prepared, &[])),
+        Err(Error::WrongParameterCount {
+            expected: 1,
+            found: 0
+        })
+    ));
+
+    // In a transaction, and the same one in another connection.
+    let insert = db.prepare("INSERT INTO cities VALUES (?, ?)").unwrap();
+    let begin = db.prepare("BEGIN").unwrap();
+    let mut connection = db.connect(MAIN_BRANCH);
+    wait(connection.run(&begin, &[])).unwrap();
+    for id in 10..20 {
+        let values = [Value::Integer(id), Value::Text(format!("City {id}"))];
+        assert_eq!(wait(connection.run(&insert, &values)).unwrap().changes, 1);
+    }
+    let outside = [Value::Integer(20), Value::Null];
+    wait(db.connect(MAIN_BRANCH).run(&insert, &outside)).unwrap();
+    wait(connection.execute("COMMIT", &[])).unwrap();
+    assert_eq!(rows(&db, "SELECT count(*) FROM cities"), "14");
+
+    // A mistake fails the transaction, as it does without preparing.
+    wait(connection.run(&begin, &[])).unwrap();
+    assert!(wait(connection.run(&insert, &[])).is_err());
+    let failed = wait(connection.run(&insert, &outside));
+    assert!(matches!(failed, Err(Error::TransactionFailed)));
+    drop(connection);
+
+    assert!(db.prepare("SELEC").is_err());
+}
+
+#[test]
+fn prepared_statements_notice_changed_tables() {
+    let db = Database::new(MemoryStore::new());
+    let all = db.prepare("SELECT * FROM T WHERE b = ?").unwrap();
+    let explain = db.prepare("EXPLAIN SELECT * FROM t WHERE b = ?").unwrap();
+    let insert = db.prepare("INSERT INTO t VALUES (1, ?)").unwrap();
+    let two = [Value::Integer(2)];
+    let run_prepared = |prepared| wait(db.run(MAIN_BRANCH, prepared, &two));
+    let is_missing = |result| matches!(result, Err(Error::TableNotFound(name)) if name == "T");
+    assert!(is_missing(run_prepared(&all)));
+
+    run(&db, "CREATE TABLE t (a INT PRIMARY KEY, b INT)").unwrap();
+    run_prepared(&insert).unwrap();
+    let others: Vec<_> = (100..1000).map(|a| format!("({a}, {a})")).collect();
+    run(&db, &format!("INSERT INTO t VALUES {}", others.join(", "))).unwrap();
+    assert_eq!(run_prepared(&all).unwrap().columns, ["a", "b"]);
+    let plan = |prepared| show(&run_prepared(prepared).unwrap().rows[0][0]);
+    assert!(plan(&explain).starts_with("read all"));
+    run(&db, "CREATE INDEX by_b ON t (b)").unwrap();
+    assert!(plan(&explain).starts_with("search t by index by_b"));
+    assert_eq!(run_prepared(&all).unwrap().rows.len(), 1);
+
+    // Drop the table, and create another one with the same name.
+    let mut txn = wait(db.write(MAIN_BRANCH)).unwrap();
+    wait(drop_table(&mut txn, "t")).unwrap();
+    wait(txn.commit()).unwrap();
+    assert!(is_missing(run_prepared(&all)));
+    run(&db, "CREATE TABLE t (b INT PRIMARY KEY, c TEXT, a INT)").unwrap();
+    assert!(matches!(
+        run_prepared(&insert),
+        Err(Error::WrongValueCount { .. })
+    ));
+    run(&db, "INSERT INTO t VALUES (2, 'x', 5)").unwrap();
+    let result = run_prepared(&all).unwrap();
+    assert_eq!(result.columns, ["b", "c", "a"]);
+    assert_eq!(result.rows[0][1], Value::Text("x".into()));
+}
+
+#[test]
+fn prepared_statements_choose_the_plan_for_each_run() {
+    let db = Database::new(MemoryStore::new());
+    run(&db, "CREATE TABLE t (a INT PRIMARY KEY, b INT, c INT)").unwrap();
+    run(&db, "CREATE INDEX by_b ON t (b)").unwrap();
+    let values: Vec<_> = (0..2000).map(|a| format!("({a}, {a}, 0)")).collect();
+    run(&db, &format!("INSERT INTO t VALUES {}", values.join(", "))).unwrap();
+    let explain = db.prepare("EXPLAIN SELECT c FROM t WHERE b < ?").unwrap();
+    for (limit, expected) in [(5, "search t by index"), (1900, "read all"), (5, "search")] {
+        let result = wait(db.run(MAIN_BRANCH, &explain, &[Value::Integer(limit)]));
+        let plan = show(&result.unwrap().rows[0][0]);
+        assert!(plan.starts_with(expected), "{limit}: {plan}");
+    }
+}
+
+#[test]
+fn prepared_statements_conflict_with_changes_of_the_table() {
+    // The table is not decoded again, but still counts as read.
+    let db = shop();
+    let insert = db.prepare("INSERT INTO cities VALUES (?, 'x')").unwrap();
+    wait(db.run(MAIN_BRANCH, &insert, &[Value::Integer(50)])).unwrap();
+    let mut connection = db.connect(MAIN_BRANCH);
+    wait(connection.execute("BEGIN", &[])).unwrap();
+    wait(connection.run(&insert, &[Value::Integer(51)])).unwrap();
+    run(&db, "CREATE INDEX by_name ON cities (name)").unwrap();
+    let result = wait(connection.execute("COMMIT", &[]));
+    assert!(matches!(result, Err(Error::Conflict { .. })), "{result:?}");
+}
+
+#[test]
+fn threads_can_share_a_prepared_statement() {
+    let db = shop();
+    let insert = db.prepare("INSERT INTO cities VALUES (?, 'x')").unwrap();
+    std::thread::scope(|scope| {
+        for thread in 0..4 {
+            let (db, insert) = (&db, &insert);
+            scope.spawn(move || {
+                for id in 0..50 {
+                    let id = Value::Integer(100 + thread * 50 + id);
+                    crate::test_util::block_on(db.run(MAIN_BRANCH, insert, &[id])).unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(rows(&db, "SELECT count(*) FROM cities"), "203");
 }

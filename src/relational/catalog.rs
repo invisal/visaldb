@@ -5,6 +5,8 @@
 //! [1]["next_id"]           -> ID for the next table or index
 //! ```
 
+use std::sync::Arc;
+
 use std::{borrow::Cow, collections::HashSet, ops::Bound};
 
 use super::{Column, Index, Row, Table, Value, encode_key, encode_row, prefix_range, rows};
@@ -27,6 +29,42 @@ pub async fn find_table(reader: &impl Reader, name: &str) -> Result<Table> {
     match reader.get(&table_key(name)).await? {
         Some(bytes) => Table::decode(&bytes),
         None => Err(Error::TableNotFound(name.to_owned())),
+    }
+}
+
+/// A table with the bytes that it was decoded from.
+#[derive(Clone)]
+pub(crate) struct Definition {
+    key: Arc<[u8]>,
+    bytes: Arc<[u8]>,
+    pub table: Arc<Table>,
+}
+
+impl Definition {
+    pub async fn find(reader: &impl Reader, name: &str) -> Result<Self> {
+        let key = table_key(name);
+        let decode = |bytes: &[u8]| Self::decode(key.as_slice().into(), bytes);
+        let found = reader.read(&key, decode).await?;
+        found.ok_or_else(|| Error::TableNotFound(name.to_owned()))
+    }
+
+    /// Returns the table with the same name as it is now, or `None` if it is the same.
+    /// This still counts as reading it.
+    pub async fn changed(&self, reader: &impl Reader, name: &str) -> Result<Option<Self>> {
+        let decode = |bytes: &[u8]| match *bytes == *self.bytes {
+            true => Ok(None),
+            false => Self::decode(self.key.clone(), bytes).map(Some),
+        };
+        let found = reader.read(&self.key, decode).await?;
+        found.ok_or_else(|| Error::TableNotFound(name.to_owned()))
+    }
+
+    fn decode(key: Arc<[u8]>, bytes: &[u8]) -> Result<Self> {
+        Ok(Self {
+            key,
+            bytes: bytes.into(),
+            table: Arc::new(Table::decode(bytes)?),
+        })
     }
 }
 

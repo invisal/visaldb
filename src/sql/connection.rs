@@ -1,4 +1,4 @@
-use super::{QueryResult, execute, prepare, syntax::Statement};
+use super::{Prepared, QueryResult, execute, syntax::Statement};
 use crate::{Database, Error, Result, Writer, relational::Value, store::PageStore};
 
 /// Runs SQL statements one after another, with transactions over several of them.
@@ -37,18 +37,40 @@ impl<S: PageStore> Database<S> {
     }
 }
 
-impl<S: PageStore> Connection<'_, S> {
+impl<'a, S: PageStore> Connection<'a, S> {
     /// Runs one SQL statement. See [`Database::execute`] for the parameters.
     pub async fn execute(&mut self, sql: &str, parameters: &[Value]) -> Result<QueryResult> {
-        // Only a statement that succeeds puts the transaction back. If it fails, or if
-        // this future is dropped, it may have changed only some of its rows.
-        let is_open = self.in_transaction();
-        let next = match is_open {
+        let transaction = self.take();
+        let prepared = Prepared::new(sql)?;
+        self.run_in(transaction, &prepared, parameters).await
+    }
+
+    /// Like `execute`, for a statement from [`Database::prepare`].
+    pub async fn run(&mut self, prepared: &Prepared, parameters: &[Value]) -> Result<QueryResult> {
+        let transaction = self.take();
+        self.run_in(transaction, prepared, parameters).await
+    }
+
+    /// Only a statement that succeeds puts the transaction back. If it fails, or if its
+    /// future is dropped, it may have changed only some of its rows.
+    fn take(&mut self) -> Transaction<'a, S> {
+        let next = match self.in_transaction() {
             true => Transaction::Failed,
             false => Transaction::None,
         };
-        let transaction = std::mem::replace(&mut self.transaction, next);
-        let statement = prepare(sql, parameters)?;
+        std::mem::replace(&mut self.transaction, next)
+    }
+
+    async fn run_in(
+        &mut self,
+        transaction: Transaction<'a, S>,
+        prepared: &Prepared,
+        parameters: &[Value],
+    ) -> Result<QueryResult> {
+        prepared.check(parameters)?;
+        let Prepared {
+            statement, known, ..
+        } = prepared;
         match (transaction, statement) {
             (Transaction::None, Statement::Begin) => {
                 let txn = self.database.write(&self.branch).await?;
@@ -57,17 +79,17 @@ impl<S: PageStore> Connection<'_, S> {
             (Transaction::None, Statement::Commit | Statement::Rollback) => {
                 return Err(Error::NoTransaction);
             }
-            (Transaction::None, statement) => {
+            (Transaction::None, _) => {
                 let database = self.database;
-                return database.run(&self.branch, &statement, parameters).await;
+                return database.run(&self.branch, prepared, parameters).await;
             }
             (Transaction::Open(_), Statement::Begin) => return Err(Error::TransactionOpen),
             (Transaction::Open(txn), Statement::Commit) => {
                 self.transaction = Transaction::None;
                 txn.commit().await?;
             }
-            (Transaction::Open(mut txn), statement) if statement != Statement::Rollback => {
-                let result = execute::run(&mut txn, &statement, parameters).await?;
+            (Transaction::Open(mut txn), statement) if *statement != Statement::Rollback => {
+                let result = execute::run(&mut txn, statement, parameters, known).await?;
                 self.transaction = Transaction::Open(txn);
                 return Ok(result);
             }
@@ -265,5 +287,8 @@ mod tests {
         check(db.execute(MAIN_BRANCH, "SELECT 1", &[]));
         let mut connection = db.connect(MAIN_BRANCH);
         check(connection.execute("SELECT 1", &[]));
+        let prepared = db.prepare("SELECT 1").unwrap();
+        check(db.run(MAIN_BRANCH, &prepared, &[]));
+        check(connection.run(&prepared, &[]));
     }
 }

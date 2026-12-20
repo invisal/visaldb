@@ -4,7 +4,7 @@
 //! one after the other, and can become several rows or none. Every table is tried as
 //! the first one, and from there the cheapest table is added until all are joined.
 
-use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::{
     Choice, Goal, INDEX_ROW_COST, Limits, Needed, SORT_ROW_COST, SelectPlan, Source,
@@ -17,7 +17,7 @@ use crate::{
         Table, Type, Value,
         rows::{self, Columns},
     },
-    sql::{expression::Expression, syntax::Comparison},
+    sql::{expression::Expression, prepared::Known, syntax::Comparison},
 };
 
 /// Cost of finding one key, where 1 is the cost of the next row of a table.
@@ -93,7 +93,7 @@ impl Lookup {
 
 /// A table to join, with the condition after ON.
 pub struct Input {
-    pub table: Table,
+    pub table: Arc<Table>,
     pub start: usize,
     pub is_left: bool,
     pub on: Option<Expression>,
@@ -128,6 +128,8 @@ struct Candidate<'t> {
     choice: Choice,
     /// About how many rows match the filter.
     rows: f64,
+    /// The filter has a whole unique key, so there is at most one row.
+    is_single: bool,
     /// About how many rows the table has.
     total: f64,
 }
@@ -155,6 +157,7 @@ struct Order {
 /// Completes the plan, which has only the condition and everything after it.
 pub async fn plan_joins(
     reader: &impl Reader,
+    known: &Known,
     inputs: Vec<Input>,
     mut plan: SelectPlan,
 ) -> Result<SelectPlan> {
@@ -184,7 +187,7 @@ pub async fn plan_joins(
             let used = plan.output_columns(row_width);
             candidates.push(candidate(reader, &inputs, position, &conditions, used).await?);
         }
-        let order = best_order(reader, &candidates, &goal).await?;
+        let order = best_order(reader, known, &mut candidates, &goal).await?;
         let parts = candidates.into_iter().map(|each| Parts {
             filter: each.filter,
             on: each.on,
@@ -393,8 +396,6 @@ async fn candidate<'t>(
     }
     let goal = Goal::of_join(Some(Vec::new()), None, false);
     let choice = choose(reader, table, filter.as_ref(), &needed, &goal).await?;
-    let unbounded = std::ops::Bound::Unbounded;
-    let total = rows::estimate(reader, table, None, unbounded, unbounded).await?;
     let is_known = match &choice.parts[..] {
         [part] => filter.is_none() || part.access.is_exact,
         _ => true,
@@ -402,6 +403,7 @@ async fn candidate<'t>(
     let matching = choice.matching as f64;
     Ok(Candidate {
         input,
+        is_single: choice.is_single(table),
         limits,
         needed,
         on,
@@ -411,23 +413,38 @@ async fn candidate<'t>(
             true => matching,
             false => matching / UNKNOWN_SELECTIVITY as f64,
         },
-        total: total.max(1) as f64,
+        total: matching,
         filter,
     })
 }
 
 async fn best_order(
     reader: &impl Reader,
-    candidates: &[Candidate<'_>],
+    known: &Known,
+    candidates: &mut [Candidate<'_>],
     goal: &Goal,
 ) -> Result<Order> {
-    let mut known = HashMap::new();
+    // Nothing is better than to start with one row, unless only some rows are needed.
+    let is_single = |each: &Candidate<'_>| each.is_single && !each.input.is_left;
+    let single = match goal.rows {
+        None => candidates.iter().position(is_single),
+        Some(_) => None,
+    };
+    for (position, candidate) in candidates.iter_mut().enumerate() {
+        // Without a filter, all rows were counted already.
+        if candidate.filter.is_some() && single != Some(position) {
+            let (table, all) = (&candidate.input.table, std::ops::Bound::Unbounded);
+            candidate.total = rows::estimate(reader, table, None, all, all).await? as f64;
+        }
+        candidate.total = candidate.total.max(1.0);
+    }
+    let candidates = &*candidates;
     let mut best: Option<Order> = None;
     for (first, candidate) in candidates.iter().enumerate() {
-        if candidate.input.is_left {
+        if candidate.input.is_left || single.is_some_and(|single| single != first) {
             continue;
         }
-        let steps = add_tables(reader, candidates, first, candidate.rows, &mut known).await?;
+        let steps = add_tables(reader, candidates, first, candidate.rows, known).await?;
         let rows = steps.last().map_or(candidate.rows, |step| step.rows);
         let cost = |choice: &Choice, steps: &[Step]| {
             choice.cost as f64 + steps.iter().map(|step| step.cost).sum::<f64>()
@@ -456,7 +473,7 @@ async fn best_order(
                 Some(wanted) => candidate.rows.min(wanted as f64),
                 None => candidate.rows,
             };
-            let steps = add_tables(reader, candidates, first, first_rows, &mut known).await?;
+            let steps = add_tables(reader, candidates, first, first_rows, known).await?;
             let cost = cost(&choice, &steps);
             if choice.is_sorted && cost <= order.cost {
                 order = Order {
@@ -513,16 +530,13 @@ impl Goal {
     }
 }
 
-/// How many rows have the same key, by table, index and number of columns.
-type RowsPerKey = HashMap<(usize, Option<usize>, usize), f64>;
-
 /// Adds the cheapest table, until all are joined.
 async fn add_tables(
     reader: &impl Reader,
     candidates: &[Candidate<'_>],
     first: usize,
     mut rows: f64,
-    known: &mut RowsPerKey,
+    known: &Known,
 ) -> Result<Vec<Step>> {
     let mut joined: u64 = 1 << first;
     let mut steps = Vec::new();
@@ -557,7 +571,7 @@ async fn step(
     table: usize,
     joined: u64,
     rows: f64,
-    known: &mut RowsPerKey,
+    known: &Known,
 ) -> Result<Step> {
     let definition = &candidate.input.table;
     let usable = candidate.equalities.iter();
@@ -598,14 +612,12 @@ async fn step(
         }
         let is_whole = keys.len() == columns.len();
         let is_unique = is_whole && index.is_none_or(|index| definition.indexes[index].unique);
-        let per_key = match known.get(&(table, index, keys.len())) {
-            _ if is_unique => 1.0,
-            Some(per_key) => *per_key,
-            None => {
-                let found = index.map(|index| &definition.indexes[index]);
-                let per_key = rows::rows_per_key(reader, definition, found, keys.len()).await?;
-                known.insert((table, index, keys.len()), per_key);
-                per_key
+        let per_key = match is_unique {
+            true => 1.0,
+            false => {
+                let (count, total) = (keys.len(), candidate.total);
+                let per_key = known.rows_per_key(reader, definition, index, count, total);
+                per_key.await?
             }
         };
         let (condition, output) = (&candidate.needed.condition, &candidate.needed.output);

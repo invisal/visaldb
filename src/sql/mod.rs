@@ -11,10 +11,12 @@ mod expression;
 mod group;
 mod parse;
 mod plan;
+mod prepared;
 mod syntax;
 
-use crate::{Database, Error, Result, relational::Value, store::PageStore};
+use crate::{Database, Result, relational::Value, store::PageStore};
 pub use connection::Connection;
+pub use prepared::Prepared;
 use syntax::Statement;
 
 /// What a statement returned.
@@ -40,29 +42,33 @@ impl<S: PageStore> Database<S> {
         sql: &str,
         parameters: &[Value],
     ) -> Result<QueryResult> {
-        let statement = prepare(sql, parameters)?;
-        self.run(branch, &statement, parameters).await
+        self.run(branch, &Prepared::new(sql)?, parameters).await
     }
 
-    async fn run(
+    /// Like [`Database::execute`], for a statement from [`Database::prepare`].
+    pub async fn run(
         &self,
         branch: &str,
-        statement: &Statement,
+        prepared: &Prepared,
         parameters: &[Value],
     ) -> Result<QueryResult> {
+        prepared.check(parameters)?;
+        let Prepared {
+            statement, known, ..
+        } = prepared;
         match statement {
             Statement::Select(select) => {
                 let snapshot = self.read(branch).await?;
-                execute::select(&snapshot, select, parameters).await
+                execute::select(&snapshot, select, parameters, known).await
             }
             Statement::Explain(statement) => {
                 let snapshot = self.read(branch).await?;
-                execute::explain(&snapshot, statement, parameters).await
+                execute::explain(&snapshot, statement, parameters, known).await
             }
             Statement::CreateIndex(_) => {
                 // This can take long, and change a lot.
                 let mut txn = self.write_exclusive(branch).await?;
-                let result = execute::run(&mut txn, statement, parameters).await?;
+                let result = execute::run(&mut txn, statement, parameters, known).await?;
                 txn.commit().await?;
                 Ok(result)
             }
@@ -70,7 +76,7 @@ impl<S: PageStore> Database<S> {
                 let mut attempt = 0;
                 loop {
                     let mut txn = self.begin_attempt(branch, attempt).await?;
-                    let result = execute::run(&mut txn, statement, parameters).await?;
+                    let result = execute::run(&mut txn, statement, parameters, known).await?;
                     match txn.commit().await {
                         Ok(_) => return Ok(result),
                         Err(error) => self.check_retry(error, &mut attempt)?,
@@ -79,18 +85,6 @@ impl<S: PageStore> Database<S> {
             }
         }
     }
-}
-
-/// Parses a statement, and checks that it has all its parameters.
-fn prepare(sql: &str, parameters: &[Value]) -> Result<Statement> {
-    let (statement, expected) = parse::parse(sql)?;
-    if parameters.len() != expected {
-        return Err(Error::WrongParameterCount {
-            expected,
-            found: parameters.len(),
-        });
-    }
-    Ok(statement)
 }
 
 #[cfg(test)]

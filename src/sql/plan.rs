@@ -9,12 +9,13 @@
 
 mod join;
 
-use std::{cell::RefCell, cmp::Ordering, collections::HashMap, ops::Bound};
+use std::{cell::RefCell, cmp::Ordering, collections::HashMap, ops::Bound, sync::Arc};
 
 use super::{
     bind::{Output, Scope, ScopeTable},
     expression::Expression,
     group::Grouping,
+    prepared::Known,
     syntax::{
         self, Comparison, Delete, Direction, FromTable, Function, Select, TableReference, Update,
     },
@@ -26,7 +27,7 @@ use crate::{
     Error, Result,
     btree::{Order, Reader},
     relational::{
-        Index, Table, Type, Value, find_table,
+        Index, Table, Type, Value,
         rows::{self, Columns},
     },
 };
@@ -136,7 +137,7 @@ impl Shape {
 
 /// The rows of all parts together.
 pub struct Source {
-    pub table: Table,
+    pub table: Arc<Table>,
     /// Usually one. For `a = 1 OR b = 2` there can be one for each side.
     pub parts: Vec<Part>,
 }
@@ -197,12 +198,13 @@ impl Range {
 
 pub async fn plan_select(
     reader: &impl Reader,
+    known: &Known,
     select: &Select,
     parameters: &[Value],
 ) -> Result<SelectPlan> {
     let shape = |scope: &Scope<'_>| shape(select, scope);
     let filter = select.filter.as_ref();
-    plan(reader, &select.from, filter, parameters, shape).await
+    plan(reader, known, &select.from, filter, parameters, shape).await
 }
 
 fn shape(select: &Select, scope: &Scope<'_>) -> Result<Shape> {
@@ -282,6 +284,7 @@ const NOTHING: Expression = Expression::Constant(Value::Null);
 /// Plans how to find the rows to delete. The result has what `rows::delete_all` needs.
 pub async fn plan_delete(
     reader: &impl Reader,
+    known: &Known,
     delete: &Delete,
     parameters: &[Value],
 ) -> Result<SelectPlan> {
@@ -292,13 +295,22 @@ pub async fn plan_delete(
         Ok(Shape::unsorted(outputs))
     };
     let filter = delete.filter.as_ref();
-    plan(reader, &[only(&delete.table)], filter, parameters, outputs).await
+    plan(
+        reader,
+        known,
+        &[only(&delete.table)],
+        filter,
+        parameters,
+        outputs,
+    )
+    .await
 }
 
 /// Plans how to find the rows to update. The result has the old row, as far as
 /// `rows::update_all` needs it, followed by the new one.
 pub async fn plan_update(
     reader: &impl Reader,
+    known: &Known,
     update: &Update,
     parameters: &[Value],
 ) -> Result<SelectPlan> {
@@ -316,7 +328,15 @@ pub async fn plan_update(
         Ok(Shape::unsorted(outputs))
     };
     let filter = update.filter.as_ref();
-    plan(reader, &[only(&update.table)], filter, parameters, outputs).await
+    plan(
+        reader,
+        known,
+        &[only(&update.table)],
+        filter,
+        parameters,
+        outputs,
+    )
+    .await
 }
 
 pub fn assigned_columns(table: &Table, update: &Update) -> Result<Vec<usize>> {
@@ -356,13 +376,14 @@ fn only(table: &TableReference) -> FromTable {
 
 async fn plan(
     reader: &impl Reader,
+    known: &Known,
     from: &[FromTable],
     filter: Option<&syntax::Expression>,
     parameters: &[Value],
     shape: impl FnOnce(&Scope<'_>) -> Result<Shape>,
 ) -> Result<SelectPlan> {
     let name = |from: &FromTable| from.table.alias.clone().unwrap_or(from.table.name.clone());
-    let mut tables: Vec<Table> = Vec::new();
+    let mut tables: Vec<Arc<Table>> = Vec::new();
     for (position, each) in from.iter().enumerate() {
         let is_same = |other: &FromTable| name(other).eq_ignore_ascii_case(&name(each));
         if from[..position].iter().any(is_same) {
@@ -371,7 +392,7 @@ async fn plan(
                 format!("{name} is in FROM twice, and needs another name, such as {name} AS b");
             return Err(Error::InvalidQuery(reason));
         }
-        tables.push(find_table(reader, &each.table.name).await?);
+        tables.push(known.table(reader, &each.table.name).await?);
     }
 
     let (shape, filter, on) = {
@@ -431,7 +452,7 @@ async fn plan(
                     on,
                 }
             });
-        return plan_joins(reader, inputs.collect(), plan).await;
+        return plan_joins(reader, known, inputs.collect(), plan).await;
     }
     if let Some(table) = tables.pop() {
         plan.row_width = table.columns.len();
@@ -650,6 +671,16 @@ struct Choice {
     matching: u64,
     /// The rows come in the right order.
     is_sorted: bool,
+}
+
+impl Choice {
+    /// Returns whether there is at most one row.
+    fn is_single(&self, table: &Table) -> bool {
+        match &self.parts[..] {
+            [part] => part.access.ranges.len() <= 1 && part.access.is_unique(table),
+            _ => false,
+        }
+    }
 }
 
 /// Returns the cheapest way to read the rows.
@@ -1429,7 +1460,13 @@ mod tests {
                 .collect();
             let outputs = ["*", "id", "b, b + 1, b, id", "t, a, id", "x, id"][random.below(5)];
             let sql = format!("SELECT {outputs} FROM r WHERE {}", conditions.join(" AND "));
-            let mut plan = run(plan_select(&snapshot, &parsed(&sql), &[])).unwrap();
+            let mut plan = run(plan_select(
+                &snapshot,
+                &Known::default(),
+                &parsed(&sql),
+                &[],
+            ))
+            .unwrap();
             let mut results = vec![(String::new(), read(&plan))];
             let table = plan.source.as_ref().unwrap().table.clone();
             let needed = plan.needed(&table);
@@ -1456,7 +1493,7 @@ mod tests {
             }
             // Counting does not look at rows that have to match anyway.
             let count = parsed(&sql.replace(&format!("SELECT {outputs}"), "SELECT count(*)"));
-            let mut count = run(plan_select(&snapshot, &count, &[])).unwrap();
+            let mut count = run(plan_select(&snapshot, &Known::default(), &count, &[])).unwrap();
             let expected = vec![vec![Value::Integer(results[0].1.len() as i64)]];
             let chosen = run(execute::run_select(&snapshot, &count)).unwrap();
             assert_eq!(chosen.rows, expected, "{sql}\n{:?}", count.describe());
@@ -1542,7 +1579,7 @@ mod tests {
             sql += &format!(" LIMIT {count} OFFSET {offset}");
 
             // Reads everything, then sorts everything.
-            let mut plan = run(plan_select(&snapshot, &all, &[])).unwrap();
+            let mut plan = run(plan_select(&snapshot, &Known::default(), &all, &[])).unwrap();
             let table = plan.source.as_ref().unwrap().table.clone();
             let needed = plan.needed(&table);
             let mut limits = Limits::none(&table);
@@ -1557,8 +1594,14 @@ mod tests {
             let read_all = ways(&limits, &needed, &nothing).swap_remove(0);
             limits.is_exact = true;
             plan.source.as_mut().unwrap().parts = one(read_all);
-            let unsorted = run(plan_select(&snapshot, &parsed(&sql), &[])).unwrap();
-            let expected_plan = run(plan_select(&snapshot, &all, &[])).unwrap();
+            let unsorted = run(plan_select(
+                &snapshot,
+                &Known::default(),
+                &parsed(&sql),
+                &[],
+            ))
+            .unwrap();
+            let expected_plan = run(plan_select(&snapshot, &Known::default(), &all, &[])).unwrap();
             plan.sort = sort_keys(&all, &expected_plan);
             let rows = run(execute::run_select(&snapshot, &plan)).unwrap().rows;
             let expected: Vec<_> = rows.into_iter().skip(offset).take(count).collect();
