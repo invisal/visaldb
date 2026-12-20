@@ -9,11 +9,14 @@ use super::{
     expression::Expression,
     group::{Grouping, Groups},
     plan::{
-        Part, SelectPlan, SortKey, Source, assigned_columns, insert_positions, plan_delete,
-        plan_select, plan_update, returning,
+        Part, SelectPlan, SortKey, Source, assigned_columns, check_inserted, insert_positions,
+        plan_delete, plan_select, plan_update, returning,
     },
     prepared::Known,
-    syntax::{CreateIndex, CreateTable, Delete, Direction, Insert, Select, Statement, Update},
+    syntax::{
+        CreateIndex, CreateTable, Delete, Direction, Insert, InsertSource, Select, Statement,
+        Update,
+    },
 };
 use join::read_joined;
 
@@ -453,10 +456,27 @@ async fn insert<S: PageStore>(
     let defaults: Vec<_> = defaults.collect();
     let outputs = returning(&table, insert, parameters)?;
     let mut inserted = Vec::new();
-    for values in &insert.rows {
+    // All rows are read before the first one is added, as they can be from the same table.
+    let new_rows: Vec<Vec<Value>> = match &insert.source {
+        InsertSource::Values(rows) => {
+            let values = |row: &Vec<_>| {
+                row.iter()
+                    .map(|value| evaluate(value, parameters))
+                    .collect()
+            };
+            rows.iter().map(values).collect::<Result<_>>()?
+        }
+        InsertSource::Query(query) => {
+            let result = select(txn, query, parameters, known).await?;
+            check_inserted(&table, &positions, &result.types)?;
+            result.rows
+        }
+    };
+    let count = new_rows.len();
+    for values in new_rows {
         let mut row = defaults.clone();
         for (position, value) in positions.iter().zip(values) {
-            row[*position] = evaluate(value, parameters)?;
+            row[*position] = value;
         }
         let row = rows::insert(txn, &table, row).await?;
         if !table.foreign_keys.is_empty() || !outputs.is_empty() {
@@ -476,7 +496,7 @@ async fn insert<S: PageStore>(
         columns: outputs.iter().map(|output| output.name.clone()).collect(),
         types: outputs.iter().map(|output| output.value_type).collect(),
         rows: returned.collect::<Result<_>>()?,
-        changes: insert.rows.len() as u64,
+        changes: count as u64,
     })
 }
 

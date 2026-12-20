@@ -17,8 +17,8 @@ use sqlparser::{
 
 use super::syntax::{
     Arithmetic, ColumnDefinition, Comparison, CreateIndex, CreateTable, Delete, Direction, Drop,
-    Expression, ForeignKeyDefinition, FromTable, Function, Insert, MAX_DEPTH, OrderTerm, Select,
-    SelectItem, Statement, TableReference, Unique, Update,
+    Expression, ForeignKeyDefinition, FromTable, Function, Insert, InsertSource, MAX_DEPTH,
+    OrderTerm, Select, SelectItem, Statement, TableReference, Unique, Update,
 };
 use crate::{
     Error, Result,
@@ -49,6 +49,10 @@ pub fn parse(sql: &str) -> Result<(Statement, usize)> {
     Ok((statement, converter.parameters))
 }
 
+/// The parser counts more than one level for each expression in parentheses. It gets more
+/// stack when it needs it.
+const MAX_PARSER_DEPTH: usize = 3 * MAX_DEPTH;
+
 fn tokenize(sql: &str) -> Result<Vec<TokenWithSpan>> {
     let tokens = Tokenizer::new(&SQLiteDialect {}, sql).tokenize_with_location();
     let tokens = tokens.map_err(|error| Error::Syntax(error.to_string()))?;
@@ -78,7 +82,8 @@ fn rename_auto_increment(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
 }
 
 fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<Vec<ast::Statement>> {
-    let mut parser = Parser::new(&SQLiteDialect {}).with_tokens_with_locations(tokens);
+    let parser = Parser::new(&SQLiteDialect {}).with_recursion_limit(MAX_PARSER_DEPTH);
+    let mut parser = parser.with_tokens_with_locations(tokens);
     let statements = parser.parse_statements();
     statements.map_err(|error| Error::Syntax(error.to_string()))
 }
@@ -103,25 +108,35 @@ fn is_offset_first(tokens: &[TokenWithSpan]) -> bool {
 
 /// Returns the text of everything that is selected, to name the result columns.
 fn item_names(tokens: &[TokenWithSpan]) -> Vec<String> {
+    let is = |keyword| move |token: &TokenWithSpan| is_keyword(&token.token, keyword);
+    let mut names = Vec::new();
+    if let Some(select) = tokens.iter().position(is(Keyword::SELECT)) {
+        names = item_names_after(tokens, select);
+    }
+    if start(tokens).starts_with("INSERT")
+        && let Some(returning) = tokens.iter().rposition(is(Keyword::RETURNING))
+    {
+        names.extend(item_names_after(tokens, returning));
+    }
+    names
+}
+
+/// Returns the names of the items that follow the word at `start`.
+fn item_names_after(tokens: &[TokenWithSpan], start: usize) -> Vec<String> {
     /// What can come after the items.
-    const END: [Keyword; 6] = [
+    const END: [Keyword; 7] = [
         Keyword::FROM,
         Keyword::WHERE,
         Keyword::GROUP,
         Keyword::HAVING,
         Keyword::ORDER,
         Keyword::LIMIT,
+        Keyword::RETURNING,
     ];
 
     let mut names = vec![String::new()];
     let mut depth = 0;
-    let is = |keyword| move |token: &TokenWithSpan| is_keyword(&token.token, keyword);
-    let start = tokens.iter().position(is(Keyword::SELECT));
-    let start = start.or_else(|| tokens.iter().rposition(is(Keyword::RETURNING)));
-    for token in tokens
-        .iter()
-        .skip(start.map_or(tokens.len(), |start| start + 1))
-    {
+    for token in &tokens[start + 1..] {
         let token = &token.token;
         match token {
             Token::LParen => depth += 1,
@@ -497,22 +512,28 @@ impl Converter {
         let Some(source) = source else {
             return unsupported("INSERT without VALUES");
         };
-        let ast::SetExpr::Values(values) = query_body(*source)? else {
-            return unsupported("INSERT without VALUES");
-        };
         let columns: Vec<_> = columns
             .into_iter()
             .map(single_name)
             .collect::<Result<_>>()?;
-        let rows = values.rows.into_iter().map(|row| {
-            let values = row.content.into_iter();
-            values.map(|value| self.expression(value)).collect()
-        });
+        let source = match &*source.body {
+            ast::SetExpr::Values(_) => {
+                let ast::SetExpr::Values(values) = query_body(*source)? else {
+                    unreachable!("was checked above");
+                };
+                let rows = values.rows.into_iter().map(|row| {
+                    let values = row.content.into_iter();
+                    values.map(|value| self.expression(value)).collect()
+                });
+                InsertSource::Values(rows.collect::<Result<_>>()?)
+            }
+            _ => InsertSource::Query(Box::new(self.query(*source)?)),
+        };
         Ok(Insert {
             table: single_name(table)?,
             columns: (!columns.is_empty()).then_some(columns),
-            rows: rows.collect::<Result<_>>()?,
-            // After the rows, as this also numbers the parameters.
+            source,
+            // After the source, as this also numbers the parameters.
             returning: (returning.into_iter())
                 .map(|item| self.select_item(item))
                 .collect::<Result<_>>()?,
@@ -786,6 +807,9 @@ impl Converter {
                 }
                 (ast::UnaryOperator::Minus, expr) => {
                     Expression::Negate(Box::new(self.expression(expr)?))
+                }
+                (ast::UnaryOperator::Plus, expr) => {
+                    Expression::Plus(Box::new(self.expression(expr)?))
                 }
                 (op, _) => return unsupported(format!("operator {op}")),
             },
@@ -1235,7 +1259,6 @@ mod tests {
             "SELECT a COLLATE nocase",
             "INSERT OR REPLACE INTO t VALUES (1)",
             "REPLACE INTO t VALUES (1)",
-            "INSERT INTO t SELECT 1",
             "INSERT INTO t DEFAULT VALUES",
             "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING",
             "INSERT INTO t VALUES (1) LIMIT 1",
@@ -1391,7 +1414,9 @@ mod tests {
     fn long_and_deep_statements_do_not_overflow_the_stack() {
         let rows = vec!["(1, 'a')"; 100_000].join(", ");
         let (statement, _) = parse(&format!("INSERT INTO t VALUES {rows}")).unwrap();
-        assert!(matches!(statement, Statement::Insert(insert) if insert.rows.len() == 100_000));
+        assert!(
+            matches!(statement, Statement::Insert(Insert { source: InsertSource::Values(rows), .. }) if rows.len() == 100_000)
+        );
         let Expression::Or(all) = filter(&vec!["a = 1"; 900].join(" OR ")) else {
             panic!("expected a list");
         };

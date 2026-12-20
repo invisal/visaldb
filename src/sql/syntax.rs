@@ -82,9 +82,15 @@ pub struct Insert {
     pub table: String,
     /// `None` means all columns, in the order of the table.
     pub columns: Option<Vec<String>>,
-    pub rows: Vec<Vec<Expression>>,
+    pub source: InsertSource,
     /// What to return for each new row.
     pub returning: Vec<SelectItem>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum InsertSource {
+    Values(Vec<Vec<Expression>>),
+    Query(Box<Select>),
 }
 
 #[derive(Debug, PartialEq)]
@@ -166,6 +172,8 @@ pub enum Expression {
         name: String,
     },
     Not(Box<Expression>),
+    /// A `+` without effect, which still needs a number.
+    Plus(Box<Expression>),
     Negate(Box<Expression>),
     IsNull(Box<Expression>),
     /// All of them. These are lists, because there can be hundreds, which would

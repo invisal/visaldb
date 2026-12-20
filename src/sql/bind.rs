@@ -80,11 +80,8 @@ impl Scope<'_> {
     pub fn assigned(&self, expression: &syntax::Expression, column: &Column) -> Result<Expression> {
         let (bound, found) = self.bind(expression, 0)?;
         self.learn(expression, Some(column.column_type));
-        match (column.column_type, found) {
-            (_, None) | (Type::Real, Some(Type::Integer)) => Ok(bound),
-            (expected, Some(found)) if expected == found => Ok(bound),
-            _ => Err(Error::WrongType(column.name.clone())),
-        }
+        expect_type_of(column, found)?;
+        Ok(bound)
     }
 
     pub fn outputs(&self, items: &[SelectItem]) -> Result<Vec<Output>> {
@@ -229,7 +226,7 @@ impl Scope<'_> {
             Syntax::Parameter(index) => {
                 types.borrow_mut()[*index].get_or_insert(expected);
             }
-            Syntax::Negate(value) => self.learn(value, Some(expected)),
+            Syntax::Plus(value) | Syntax::Negate(value) => self.learn(value, Some(expected)),
             Syntax::Arithmetic(_, left, right) => {
                 self.learn(left, Some(expected));
                 self.learn(right, Some(expected));
@@ -265,6 +262,11 @@ impl Scope<'_> {
                 self.learn(value, Some(Type::Boolean));
                 expect(found, Type::Boolean, "NOT")?;
                 (Expression::Not(Box::new(bound)), Some(Type::Boolean))
+            }
+            Syntax::Plus(value) => {
+                let (value, found) = bind(value)?;
+                expect_number(found)?;
+                (value, found)
             }
             Syntax::Negate(value) => {
                 let (value, found) = bind(value)?;
@@ -417,6 +419,15 @@ impl Scope<'_> {
                 Err(Error::ColumnNotFound(name))
             }
         }
+    }
+}
+
+/// Checks that values of type `found` can be stored in the column.
+pub fn expect_type_of(column: &Column, found: Option<Type>) -> Result<()> {
+    match (column.column_type, found) {
+        (_, None) | (Type::Real, Some(Type::Integer)) => Ok(()),
+        (expected, Some(found)) if expected == found => Ok(()),
+        _ => Err(Error::WrongType(column.name.clone())),
     }
 }
 

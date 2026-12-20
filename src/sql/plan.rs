@@ -12,13 +12,13 @@ mod join;
 use std::{borrow::Cow, cell::RefCell, cmp::Ordering, collections::HashMap, ops::Bound, sync::Arc};
 
 use super::{
-    bind::{Output, Parameters, Scope, ScopeTable},
+    bind::{Output, Parameters, Scope, ScopeTable, expect_type_of},
     expression::Expression,
     group::Grouping,
     prepared::Known,
     syntax::{
-        self, Comparison, Delete, Direction, FromTable, Function, Insert, Select, Statement,
-        TableReference, Update,
+        self, Comparison, Delete, Direction, FromTable, Function, Insert, InsertSource, Select,
+        Statement, TableReference, Update,
     },
 };
 use join::{Input, plan_joins};
@@ -491,6 +491,16 @@ pub async fn describe(
         _ => return Ok(Vec::new()),
     };
     let tables = find_tables(reader, known, &from).await?;
+    if let (Statement::Insert(insert), [table]) = (statement, &tables[..])
+        && let InsertSource::Query(select) = &insert.source
+    {
+        let tables = find_tables(reader, known, &select.from).await?;
+        let outputs = |scope: &Scope<'_>| shape(select, scope);
+        let filter = select.filter.as_ref();
+        let outputs = infer_types(&select.from, &tables, filter, types, outputs)?;
+        let found: Vec<_> = outputs.iter().map(|output| output.value_type).collect();
+        check_inserted(table, &insert_positions(table, insert)?, &found)?;
+    }
     let outputs = |scope: &Scope<'_>| match (statement, &tables[..]) {
         (Statement::Select(select), _) => shape(select, scope),
         (Statement::Update(update), [table]) => {
@@ -507,19 +517,33 @@ pub async fn describe(
                 tables: &[],
                 ..*scope
             };
-            for row in &insert.rows {
-                for (column, value) in positions.iter().zip(row) {
-                    scope.assigned(value, &table.columns[*column])?;
+            if let InsertSource::Values(rows) = &insert.source {
+                for row in rows {
+                    for (column, value) in positions.iter().zip(row) {
+                        scope.assigned(value, &table.columns[*column])?;
+                    }
                 }
             }
             Ok(Shape::unsorted(returning))
         }
         _ => Ok(Shape::unsorted(Vec::new())),
     };
+    infer_types(&from, &tables, filter, types, outputs)
+}
+
+/// Binds a statement until no more types of parameters are found. Returns the columns of
+/// the result.
+fn infer_types(
+    from: &[FromTable],
+    tables: &[Arc<Table>],
+    filter: Option<&syntax::Expression>,
+    types: &mut Vec<Option<Type>>,
+    outputs: impl Fn(&Scope<'_>) -> Result<Shape>,
+) -> Result<Vec<Output>> {
     loop {
         let before = types.iter().flatten().count();
         let found = RefCell::new(std::mem::take(types));
-        let bound = bind(&from, &tables, filter, Parameters::Types(&found), outputs);
+        let bound = bind(from, tables, filter, Parameters::Types(&found), &outputs);
         *types = found.into_inner();
         let (mut shape, ..) = bound?;
         // A type can be what it takes to find out that of something before it.
@@ -537,13 +561,28 @@ pub fn insert_positions(table: &Table, insert: &Insert) -> Result<Vec<usize>> {
         None => (0..table.visible_columns().len()).collect(),
     };
     check_numbers(table, &positions)?;
-    match insert.rows.iter().find(|row| row.len() != positions.len()) {
+    let InsertSource::Values(rows) = &insert.source else {
+        return Ok(positions); // `check_inserted` checks this.
+    };
+    match rows.iter().find(|row| row.len() != positions.len()) {
         Some(row) => Err(Error::WrongValueCount {
             expected: positions.len(),
             found: row.len(),
         }),
         None => Ok(positions),
     }
+}
+
+/// Checks that the result of a query, with columns of these types, can be added to a table.
+pub fn check_inserted(table: &Table, positions: &[usize], types: &[Option<Type>]) -> Result<()> {
+    if types.len() != positions.len() {
+        return Err(Error::WrongValueCount {
+            expected: positions.len(),
+            found: types.len(),
+        });
+    }
+    let mut columns = positions.iter().zip(types);
+    columns.try_for_each(|(position, found)| expect_type_of(&table.columns[*position], *found))
 }
 
 async fn plan(

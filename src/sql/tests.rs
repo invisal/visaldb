@@ -1852,3 +1852,68 @@ fn insert_returns_what_was_stored() {
     }
     assert_eq!(rows(&db, "SELECT COUNT(*) FROM t"), "2");
 }
+
+#[test]
+fn rows_can_come_from_a_query() {
+    let db = users();
+    run(
+        &db,
+        "CREATE TABLE t (id SERIAL PRIMARY KEY, name TEXT, size REAL DEFAULT 7)",
+    )
+    .unwrap();
+    let copy = "INSERT INTO t (name, size) SELECT name, id FROM users WHERE id > 1 ORDER BY id DESC LIMIT 2";
+    assert_eq!(run(&db, copy).unwrap().changes, 2);
+    assert_eq!(rows(&db, "SELECT * FROM t"), "1|dan|4.0, 2|cat|3.0");
+    // From the same table, which must not go on with the new rows.
+    let double = "INSERT INTO t (name) SELECT name FROM t RETURNING id + 1, size";
+    let result = run(&db, double).unwrap();
+    assert_eq!(result.columns, ["id + 1", "size"]);
+    assert_eq!(
+        rows(&db, "SELECT * FROM t WHERE id > 2"),
+        "3|dan|7.0, 4|cat|7.0"
+    );
+    let count = "INSERT INTO t SELECT 10 * COUNT(*), 'n', NULL FROM t HAVING COUNT(*) > 0";
+    run(&db, count).unwrap();
+    assert_eq!(rows(&db, "SELECT * FROM t WHERE id > 4"), "40|n|NULL");
+    for (sql, expected) in [
+        ("INSERT INTO t SELECT id FROM users", "expected 3"),
+        ("INSERT INTO t SELECT * FROM users", "expected 3"),
+        // Also an error if there are no rows.
+        (
+            "INSERT INTO t (name) SELECT id FROM users WHERE id > 99",
+            "wrong type",
+        ),
+        ("INSERT INTO t (id) SELECT 1", "primary key"),
+        ("INSERT INTO t (id) SELECT id FROM missing", "not found"),
+    ] {
+        let error = error(&db, sql);
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
+
+    let sql = "INSERT INTO t (name) SELECT name FROM users WHERE id = ? RETURNING id";
+    let description = wait(
+        db.connect(MAIN_BRANCH)
+            .describe(&db.prepare(sql).unwrap(), &[]),
+    );
+    let description = description.unwrap();
+    assert_eq!(description.parameters, [Some(Type::Integer)]);
+    assert_eq!(description.columns, ["id"]);
+    assert_eq!(
+        run_with(&db, sql, &[Value::Integer(1)]).unwrap().rows,
+        [[Value::Integer(41)]]
+    );
+}
+
+#[test]
+fn a_plus_in_front_changes_nothing() {
+    let db = users();
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT + 5, - + - + id, +NULL, + 1.5 FROM users WHERE + id = + 2"
+        ),
+        "5|2|NULL|1.5"
+    );
+    error(&db, "SELECT + name FROM users");
+    error(&db, "SELECT + (1 = 1)");
+}

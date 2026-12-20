@@ -1,0 +1,14 @@
+[package]
+name = "slt"
+version = "0.1.0"
+edition = "2024"
+
+# Separate from the database, as it is only for testing.
+[workspace]
+
+[dependencies]
+md5 = "0.8.0"
+visaldb = { path = ".." }
+
+[profile.release]
+debug = true
