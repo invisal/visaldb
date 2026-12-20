@@ -855,9 +855,11 @@ impl Goal {
         }
         let order = self.order.as_ref()?;
         let key = &limits.table.primary_key;
-        let sorted_by = way.index(limits.table).map(|index| &index.columns);
+        let of_index = way.index(limits.table).into_iter();
+        let of_index = of_index.flat_map(|index| index.columns.iter().zip(&index.orders));
         // The entries of an index end with the primary key.
-        let mut sorted_by = sorted_by.into_iter().flatten().chain(key);
+        let of_key = key.iter().map(|column| (column, &Order::Ascending));
+        let mut sorted_by = of_index.chain(of_key);
         // A column that always has the same value changes nothing.
         let is_fixed = |column: &usize| {
             let values = &limits.columns[*column].values;
@@ -872,15 +874,18 @@ impl Goal {
                 return true;
             }
             seen.push(*column);
-            let mut others = sorted_by.by_ref().filter(|column| !is_fixed(column));
-            let order = match direction.descending {
-                false => Order::Ascending,
-                true => Order::Descending,
+            let mut others = sorted_by.by_ref().filter(|(column, _)| !is_fixed(column));
+            let Some((next, next_order)) = others.next() else {
+                return false;
             };
-            // Keys have NULL first, and so it is last when going backwards.
+            let order = match direction.descending == (*next_order == Order::Descending) {
+                true => Order::Ascending,
+                false => Order::Descending,
+            };
+            // NULL is the smallest value, and so it is last if the largest one is first.
             let has_nulls = !limits.table.columns[*column].not_null && !key.contains(column);
             let nulls_fit = direction.nulls_first != direction.descending || !has_nulls;
-            nulls_fit && *found.get_or_insert(order) == order && others.next() == Some(column)
+            nulls_fit && next == column && *found.get_or_insert(order) == order
         });
         is_met.then(|| found.unwrap_or(Order::Ascending))
     }
@@ -1147,14 +1152,14 @@ fn ways(limits: &Limits<'_>, needed: &Needed, goal: &Goal) -> Vec<Access> {
     // Skipped rows only need the condition.
     let of_rows = |output| Columns::new(table, condition, output);
     let key = &table.primary_key;
-    let mut ways = vec![limits.access(None, key, of_rows(output), of_rows(&nothing))];
+    let mut ways = vec![limits.access(None, key, &[], of_rows(output), of_rows(&nothing))];
     for (position, index) in table.indexes.iter().enumerate() {
         let columns = |output| {
             let of_index = Columns::of_index(table, index, condition, output);
             of_index.unwrap_or_else(|| of_rows(output))
         };
         let (read, skip) = (columns(output), columns(&nothing));
-        let way = limits.access(Some(position), &index.columns, read, skip);
+        let way = limits.access(Some(position), &index.columns, &index.orders, read, skip);
         if way.equal > 0
             || way.has_limits
             || goal.has_order() && goal.order_of(&way, limits).is_some()
@@ -1393,11 +1398,13 @@ impl<'t> Limits<'t> {
         }
     }
 
-    /// Returns the ranges to read from something that is sorted by some columns.
+    /// Returns the ranges to read from something that is sorted by some columns, in the
+    /// order that they have there. Columns without an element in `orders` are ascending.
     fn access(
         &self,
         index: Option<usize>,
         sorted_by: &[usize],
+        orders: &[Order],
         columns: Columns,
         skip_columns: Columns,
     ) -> Access {
@@ -1414,12 +1421,16 @@ impl<'t> Limits<'t> {
         };
         // Every combination of the known values of the first columns.
         let mut prefixes = vec![Vec::new()];
-        for column in sorted_by {
+        for (position, column) in sorted_by.iter().enumerate() {
             let Some(values) = &self.columns[*column].values else {
                 break;
             };
             if prefixes.len() * values.len() > MAX_RANGES {
                 break;
+            }
+            let mut values = values.clone();
+            if orders.get(position) == Some(&Order::Descending) {
+                values.reverse();
             }
             let longer = prefixes.iter().flat_map(|prefix| {
                 let prefix: &Vec<Value> = prefix;
@@ -1695,8 +1706,8 @@ mod tests {
                 "CREATE TABLE r (a INT, b INT, x REAL, t TEXT, id INT, PRIMARY KEY (a, x, id))",
                 "CREATE INDEX by_b ON r (b)",
                 "CREATE INDEX by_tb ON r (t, b)",
-                "CREATE INDEX by_xat ON r (x, a, t)",
-                "CREATE UNIQUE INDEX by_btid ON r (b, t, id)",
+                "CREATE INDEX by_xat ON r (x DESC, a, t DESC)",
+                "CREATE UNIQUE INDEX by_btid ON r (b, t DESC, id)",
             ],
         );
         let mut random = Random(1);
@@ -1817,6 +1828,8 @@ mod tests {
             &[
                 "CREATE TABLE r (a INT, b INT, t TEXT, id INT, PRIMARY KEY (a, id))",
                 "CREATE INDEX by_b ON r (b)",
+                "CREATE INDEX by_b_back ON r (b DESC, t)",
+                "CREATE INDEX by_bt ON r (b, t DESC, a)",
                 "CREATE INDEX by_tb ON r (t, b)",
                 "CREATE UNIQUE INDEX by_id ON r (id)",
             ],

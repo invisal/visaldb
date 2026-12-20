@@ -162,7 +162,14 @@ async fn create(database: &Database<Store>) -> visaldb::Result<Table> {
     });
     let mut txn = database.write_exclusive(MAIN_BRANCH).await?;
     create_table(&mut txn, "users", columns.to_vec(), &["id"]).await?;
-    let table = create_index(&mut txn, "by_email", "users", &["email"], true).await?;
+    let table = create_index(
+        &mut txn,
+        "by_email",
+        "users",
+        &[("email", Order::Ascending)],
+        true,
+    )
+    .await?;
     for id in 0..ROWS {
         rows::insert(&mut txn, &table, row(id)).await?;
     }

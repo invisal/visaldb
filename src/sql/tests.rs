@@ -2974,3 +2974,72 @@ fn the_rows_of_queries_can_be_combined() {
         "900"
     );
 }
+
+#[test]
+fn indexes_can_be_descending() {
+    let db = Database::new(MemoryStore::new());
+    run(
+        &db,
+        "CREATE TABLE post (id INT PRIMARY KEY, author INT, day INT, text TEXT)",
+    )
+    .unwrap();
+    for id in 0..2_000 {
+        let day = if id % 10 == 0 {
+            "NULL".into()
+        } else {
+            (id * 7 % 300).to_string()
+        };
+        let sql = format!(
+            "INSERT INTO post VALUES ({id}, {}, {day}, 'text {id}')",
+            id % 20
+        );
+        run(&db, &sql).unwrap();
+    }
+    let queries = [
+        "SELECT id FROM post ORDER BY author, day DESC, id LIMIT 5",
+        "SELECT id FROM post ORDER BY author DESC, day, id DESC LIMIT 5",
+        "SELECT id FROM post WHERE author = 3 AND day < 100 ORDER BY day DESC, id LIMIT 5",
+        "SELECT COUNT(*), MIN(day), MAX(day) FROM post WHERE author = 3 AND day >= 20 AND day < 100",
+        "SELECT COUNT(*), MIN(day), MAX(day) FROM post WHERE author = 3 AND day > 20",
+        "SELECT COUNT(*), MIN(day), MAX(day) FROM post WHERE author = 3 AND day <= 20",
+        "SELECT COUNT(*) FROM post WHERE author = 10 AND day IS NULL",
+        "SELECT id FROM post WHERE author IN (3, 5) ORDER BY author, day DESC, id LIMIT 3 OFFSET 99",
+        "SELECT MAX(day) FROM post WHERE author = 7",
+    ];
+    let before = queries.map(|sql| rows(&db, sql));
+    run(&db, "CREATE INDEX newest ON post (author, day DESC)").unwrap();
+    for (sql, expected) in queries.iter().zip(before) {
+        assert_eq!(rows(&db, sql), expected, "{sql}");
+        let plan = rows(&db, &format!("EXPLAIN {sql}"));
+        assert!(
+            plan.contains("index newest") && !plan.contains("sort"),
+            "{sql}: {plan}"
+        );
+    }
+    // This is neither the order of the index, nor the other way around.
+    let plan = rows(
+        &db,
+        "EXPLAIN SELECT id FROM post ORDER BY author, day, id LIMIT 5",
+    );
+    assert!(plan.contains("sort"), "{plan}");
+
+    run(&db, "CREATE UNIQUE INDEX by_text ON post (text DESC)").unwrap();
+    let error = error(&db, "INSERT INTO post VALUES (5000, 1, 1, 'text 77')");
+    assert!(error.contains("by_text"), "{error}");
+    assert_eq!(
+        rows(&db, "SELECT id FROM post WHERE text = 'text 77'"),
+        "77"
+    );
+
+    // Foreign keys use it in both tables.
+    run(&db, "CREATE TABLE likes (id INT PRIMARY KEY, post TEXT REFERENCES post (text) ON DELETE CASCADE)").unwrap();
+    run(&db, "CREATE INDEX by_post ON likes (post DESC)").unwrap();
+    run(
+        &db,
+        "INSERT INTO likes VALUES (1, 'text 1'), (2, 'text 2'), (3, 'text 1')",
+    )
+    .unwrap();
+    assert!(run(&db, "INSERT INTO likes VALUES (4, 'nothing')").is_err());
+    run(&db, "DELETE FROM post WHERE id = 1").unwrap();
+    assert_eq!(rows(&db, "SELECT id FROM likes"), "2");
+}

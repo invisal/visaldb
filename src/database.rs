@@ -317,7 +317,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        btree::collect_garbage,
+        btree::{Order, collect_garbage},
         store::{FileStore, MAIN_BRANCH, MemoryStore},
         test_util::{Random, block_on, read_all, run},
     };
@@ -628,7 +628,14 @@ mod tests {
         // A new index must have all rows, also one added at the same time.
         let mut a = run(database.write(MAIN_BRANCH)).unwrap();
         let mut b = run(database.write(MAIN_BRANCH)).unwrap();
-        run(create_index(&mut a, "by_email", "users", &["email"], true)).unwrap();
+        run(create_index(
+            &mut a,
+            "by_email",
+            "users",
+            &[("email", Order::Ascending)],
+            true,
+        ))
+        .unwrap();
         run(insert(&mut b, 1, "a@x")).unwrap();
         run(a.commit()).unwrap();
         assert!(matches!(run(b.commit()), Err(Error::Conflict { .. })));

@@ -23,6 +23,7 @@ use super::syntax::{
 };
 use crate::{
     Error, Result,
+    btree::Order,
     relational::{Numbering, OnDelete, Type, Value},
 };
 
@@ -1424,7 +1425,7 @@ fn create_index(mut create: ast::CreateIndex) -> Result<CreateIndex> {
     Ok(CreateIndex {
         name: single_name(name)?,
         table: single_name(table)?,
-        columns: index_columns(columns)?,
+        columns: ordered_columns(columns)?,
         unique,
         if_not_exists,
     })
@@ -1466,24 +1467,41 @@ fn foreign_key(key: ast::ForeignKeyConstraint) -> Result<ForeignKeyDefinition> {
     })
 }
 
+/// Returns the columns of a constraint.
 fn index_columns(columns: Vec<ast::IndexColumn>) -> Result<Vec<String>> {
-    let names = columns.into_iter().map(|column| match column {
+    let columns = ordered_columns(columns)?.into_iter();
+    let names = columns.map(|(name, order)| match order {
+        Order::Ascending => Ok(name),
+        Order::Descending => unsupported("DESC in a constraint"),
+    });
+    names.collect()
+}
+
+fn ordered_columns(columns: Vec<ast::IndexColumn>) -> Result<Vec<(String, Order)>> {
+    let columns = columns.into_iter().map(|column| match column {
         ast::IndexColumn {
             column:
                 ast::OrderByExpr {
                     expr: Expr::Identifier(name),
-                    options:
-                        ast::OrderByOptions {
-                            sort: None | Some(ast::OrderBySort::Asc),
-                            nulls_first: None,
-                        },
+                    options: ast::OrderByOptions { sort, nulls_first },
                     with_fill: None,
                 },
             operator_class: None,
-        } => Ok(name.value),
+        } => {
+            let order = match sort {
+                None | Some(ast::OrderBySort::Asc) => Order::Ascending,
+                Some(ast::OrderBySort::Desc) => Order::Descending,
+                Some(_) => return unsupported("this order of an index"),
+            };
+            // NULL is the smallest value.
+            if nulls_first.is_some_and(|first| first != (order == Order::Ascending)) {
+                return unsupported("an index with NULL as the largest value");
+            }
+            Ok((name.value, order))
+        }
         _ => unsupported("a key with something else than plain columns"),
     });
-    names.collect()
+    columns.collect()
 }
 
 fn single_name(name: ObjectName) -> Result<String> {
@@ -1680,7 +1698,9 @@ mod tests {
             "CREATE TABLE t (a CHAR(10))",
             "CREATE TABLE t (a DATE)",
             "CREATE INDEX i ON t (a) WHERE a > 1",
-            "CREATE INDEX i ON t (a DESC)",
+            "CREATE INDEX i ON t (a DESC NULLS FIRST)",
+            "CREATE INDEX i ON t (a NULLS LAST)",
+            "CREATE TABLE t (a INT PRIMARY KEY, b INT, UNIQUE (b DESC))",
             "CREATE INDEX i ON t (a + 1)",
             "DROP VIEW t CASCADE",
             "CREATE VIEW v AS SELECT ?",

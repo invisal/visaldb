@@ -370,6 +370,7 @@ async fn adjust_indexes<S: PageStore>(txn: &mut WriteTxn<'_, S>, table: &mut Tab
         let index = Index {
             id: next_id(txn).await?,
             name: free_name,
+            orders: vec![Order::Ascending; columns.len()],
             columns,
             unique: false,
             is_automatic: true,
@@ -384,13 +385,15 @@ async fn adjust_indexes<S: PageStore>(txn: &mut WriteTxn<'_, S>, table: &mut Tab
 /// it. Returns the new table definition, which must be used from now on. Index
 /// names are unique in the whole database.
 ///
+/// NULL is smaller than all other values, so it is last in a descending column.
+///
 /// If this fails, for example because a unique index finds duplicates, the
 /// transaction must not be committed.
 pub async fn create_index<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     name: &str,
     table_name: &str,
-    columns: &[&str],
+    columns: &[(&str, Order)],
     unique: bool,
 ) -> Result<Table> {
     let mut table = find_table(txn, table_name).await?;
@@ -400,7 +403,8 @@ pub async fn create_index<S: PageStore>(
     if columns.is_empty() {
         return Err(Error::InvalidTable("an index needs a column".into()));
     }
-    let columns = find_columns(&table.columns, columns)?;
+    let (names, orders): (Vec<_>, _) = columns.iter().copied().unzip();
+    let columns = find_columns(&table.columns, &names)?;
     if let Some((other, position)) = find_index(txn, name).await? {
         // The user does not know about automatic ones. If this index replaces it, the name
         // is free.
@@ -413,6 +417,7 @@ pub async fn create_index<S: PageStore>(
         id: next_id(txn).await?,
         name: name.to_owned(),
         columns,
+        orders,
         unique,
         is_automatic: false,
     };

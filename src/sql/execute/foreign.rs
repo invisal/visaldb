@@ -242,10 +242,12 @@ async fn find_rows<S: PageStore>(
 /// of their entries in an index.
 fn row_key(table: &Table, columns: &[usize], values: &[Value]) -> Result<Vec<u8>> {
     let index = table.access_by(columns).ok_or(NO_INDEX)?;
-    let (id, key) = index.map_or((table.id, &table.primary_key), |index| {
-        (index.id, &index.columns)
-    });
-    Ok(encode_key(id, &in_order(key, columns, values)?))
+    let key = index.map_or(&table.primary_key, |index| &index.columns);
+    let values = in_order(key, columns, values)?;
+    Ok(match index {
+        Some(index) => index.key_of(&values),
+        None => encode_key(table.id, &values),
+    })
 }
 
 /// Puts the values of `columns` in the order that they have in a key.

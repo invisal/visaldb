@@ -1,7 +1,7 @@
 use std::{borrow::Cow, fmt};
 
 use super::{Row, Value, encode_row};
-use crate::{Error, Result};
+use crate::{Error, Result, btree::Order};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Type {
@@ -87,6 +87,8 @@ pub struct Index {
     pub name: String,
     /// Indexes into the columns of the table.
     pub columns: Vec<usize>,
+    /// How each of those columns is sorted.
+    pub orders: Vec<Order>,
     /// No two rows can have the same values, unless one of them is NULL.
     pub unique: bool,
     /// Created for a foreign key, as no other index could find its rows.
@@ -153,6 +155,7 @@ impl Type {
 ///           | list of indexes | list of foreign keys | list of referencing tables
 /// Column:   name | type | not null | default | most characters, or NULL | numbering
 /// Index:    ID | name | list of column numbers | unique | automatic
+///           | list of the positions in the first list that are descending
 /// Foreign:  name | list of column numbers | parent | list of its column numbers
 ///           | on delete
 /// ```
@@ -429,12 +432,16 @@ impl Column {
 
 impl Index {
     fn encode(&self) -> Value {
+        let orders = self.orders.iter().enumerate();
+        let descending = orders.filter(|(_, order)| **order == Order::Descending);
+        let descending = descending.map(|(position, _)| position);
         Value::Blob(encode_row(&[
             Value::Integer(self.id.into()),
             Value::Text(self.name.clone()),
             encode_numbers(&self.columns),
             Value::Boolean(self.unique),
             Value::Boolean(self.is_automatic),
+            encode_numbers(&descending.collect::<Vec<_>>()),
         ]))
     }
 
@@ -458,10 +465,25 @@ impl Index {
             Some(Value::Boolean(is_automatic)) => is_automatic,
             Some(_) => return Ok(None),
         };
+        let mut orders = vec![Order::Ascending; columns.len()];
+        // Indexes from before there were descending ones do not have this.
+        match row.get(5)? {
+            None => {}
+            Some(Value::Blob(descending)) => {
+                let Some(descending) = decode_numbers(&descending, columns.len())? else {
+                    return Ok(None);
+                };
+                for position in descending {
+                    orders[position] = Order::Descending;
+                }
+            }
+            Some(_) => return Ok(None),
+        }
         Ok(Some(Self {
             id,
             name,
             columns,
+            orders,
             unique,
             is_automatic,
         }))

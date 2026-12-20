@@ -12,13 +12,20 @@
 //! Blob     5 | like text
 //! ```
 //!
+//! All bytes of a value in a descending column of an index are flipped. This reverses the
+//! order, and also the type is another one then, so that keys can be read without knowing
+//! the index.
+//!
 //! No encoded value is the start of another one. So the keys that start with
 //! the encoding of some values are exactly those whose first values are equal.
 
 use std::ops::Bound;
 
 use super::Value;
-use crate::{Error, Result, btree::KeyRange};
+use crate::{
+    Error, Result,
+    btree::{KeyRange, Order},
+};
 
 const NULL: u8 = 0;
 const BOOLEAN: u8 = 1;
@@ -26,6 +33,13 @@ const INTEGER: u8 = 2;
 const REAL: u8 = 3;
 const TEXT: u8 = 4;
 const BLOB: u8 = 5;
+
+const FLIPPED_NULL: u8 = !NULL;
+const FLIPPED_INTEGER: u8 = !INTEGER;
+const FLIPPED_REAL: u8 = !REAL;
+const FLIPPED_BOOLEAN: u8 = !BOOLEAN;
+const FLIPPED_TEXT: u8 = !TEXT;
+const FLIPPED_BLOB: u8 = !BLOB;
 
 const SIGN: u64 = 1 << 63;
 
@@ -59,6 +73,15 @@ pub(crate) fn encode_value(key: &mut Vec<u8>, value: &Value) {
             key.push(BLOB);
             encode_bytes(key, bytes);
         }
+    }
+}
+
+/// Like `encode_value`, for a column that has this order in an index.
+pub(super) fn encode_ordered(key: &mut Vec<u8>, value: &Value, order: Order) {
+    let start = key.len();
+    encode_value(key, value);
+    if order == Order::Descending {
+        key[start..].iter_mut().for_each(|byte| *byte = !*byte);
     }
 }
 
@@ -96,6 +119,17 @@ pub(super) fn decode_value(values: &mut &[u8]) -> Result<Value> {
             Value::Text(text)
         }
         BLOB => Value::Blob(decode_bytes(values)?),
+        FLIPPED_NULL => Value::Null,
+        FLIPPED_INTEGER => Value::Integer((!u64::from_be_bytes(take(values)?) ^ SIGN) as i64),
+        FLIPPED_REAL => Value::Real(decode_real(!u64::from_be_bytes(take(values)?))),
+        FLIPPED_BOOLEAN | FLIPPED_TEXT | FLIPPED_BLOB => {
+            let all = *values;
+            skip_rest(kind, values)?;
+            let mut value = vec![!kind];
+            let bytes = &all[..all.len() - values.len()];
+            value.extend(bytes.iter().map(|byte| !byte));
+            decode_value(&mut &value[..])?
+        }
         _ => return Err(Error::CorruptKey("unknown value type")),
     })
 }
@@ -103,24 +137,35 @@ pub(super) fn decode_value(values: &mut &[u8]) -> Result<Value> {
 /// Removes the first of some encoded values without decoding it.
 pub(super) fn skip_value(values: &mut &[u8]) -> Result<()> {
     let [kind] = take(values)?;
+    skip_rest(kind, values)
+}
+
+/// Removes what comes after the first byte of a value.
+fn skip_rest(kind: u8, values: &mut &[u8]) -> Result<()> {
     match kind {
-        NULL => {}
-        BOOLEAN => {
+        NULL | FLIPPED_NULL => {}
+        BOOLEAN | FLIPPED_BOOLEAN => {
             take::<1>(values)?;
         }
-        INTEGER | REAL => {
+        INTEGER | REAL | FLIPPED_INTEGER | FLIPPED_REAL => {
             take::<8>(values)?;
         }
-        TEXT | BLOB => loop {
-            let zero = values.iter().position(|byte| *byte == 0);
-            *values = &values[zero.unwrap_or(values.len())..];
-            if take(values)? == [0, 0] {
-                break;
-            }
-        },
+        TEXT | BLOB => skip_bytes(values, 0)?,
+        FLIPPED_TEXT | FLIPPED_BLOB => skip_bytes(values, !0)?,
         _ => return Err(Error::CorruptKey("unknown value type")),
     }
     Ok(())
+}
+
+/// Removes everything up to two bytes that are `zero`.
+fn skip_bytes(values: &mut &[u8], zero: u8) -> Result<()> {
+    loop {
+        let found = values.iter().position(|byte| *byte == zero);
+        *values = &values[found.unwrap_or(values.len())..];
+        if take(values)? == [zero, zero] {
+            return Ok(());
+        }
+    }
 }
 
 /// Returns the range of all keys that start with `prefix`. With a key from
@@ -261,16 +306,36 @@ mod tests {
         let mut random = Random(1);
         for _ in 0..200_000 {
             let kinds = [random.below(5), random.below(5)];
+            let orders = [(); 2].map(|()| match random.below(2) {
+                0 => Order::Ascending,
+                _ => Order::Descending,
+            });
+            let encode = |values: &[Value]| {
+                let mut key = encode_key(7, &[]);
+                for (value, order) in values.iter().zip(orders) {
+                    encode_ordered(&mut key, value, order);
+                }
+                key
+            };
             let mut row = || kinds.map(|kind| random_value(&mut random, kind));
             let (a, b) = (row(), row());
-            let (key_a, key_b) = (encode_key(7, &a), encode_key(7, &b));
+            let (key_a, key_b) = (encode(&a), encode(&b));
             assert_eq!(decode_key(&key_a).unwrap(), (7, a.to_vec()));
 
-            let expected = compare(&a[0], &b[0]).then_with(|| compare(&a[1], &b[1]));
+            let (_, mut second) = split_key(&key_a).unwrap();
+            skip_value(&mut second).unwrap();
+            assert_eq!(decode_value(&mut second).unwrap(), a[1]);
+            assert!(second.is_empty());
+
+            let compare_at = |position: usize| match orders[position] {
+                Order::Ascending => compare(&a[position], &b[position]),
+                Order::Descending => compare(&b[position], &a[position]),
+            };
+            let expected = compare_at(0).then_with(|| compare_at(1));
             assert_eq!(key_a.cmp(&key_b), expected, "{a:?} {b:?}");
 
             // A prefix finds exactly the rows with the same first value.
-            let range = prefix_range(encode_key(7, &b[..1]));
+            let range = prefix_range(encode(&b[..1]));
             assert_eq!(range.contains(&key_a), compare(&a[0], &b[0]).is_eq());
         }
     }
@@ -301,7 +366,7 @@ mod tests {
         let mut random = Random(1);
         for _ in 0..100_000 {
             let key: Vec<u8> = (0..random.below(20))
-                .map(|_| [0, 1, 2, 3, 4, 5, 6, 128, 255][random.below(9)])
+                .map(|_| [0, 1, 2, 3, 4, 5, 6, 128, 250, 251, 252, 253, 254, 255][random.below(14)])
                 .collect();
             let _ = decode_key(&key);
         }

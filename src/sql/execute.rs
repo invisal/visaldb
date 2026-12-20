@@ -814,7 +814,9 @@ async fn create_table<S: PageStore>(
     for unique in &create.unique {
         let default_name = || format!("{}_{}_key", create.name, unique.columns.join("_"));
         let name = unique.name.clone().unwrap_or_else(default_name);
-        relational::create_index(txn, &name, &create.name, &names(&unique.columns), true).await?;
+        let columns = names(&unique.columns).into_iter();
+        let columns: Vec<_> = columns.map(|name| (name, Order::Ascending)).collect();
+        relational::create_index(txn, &name, &create.name, &columns, true).await?;
     }
     for foreign_key in &create.foreign_keys {
         let default_name = || format!("{}_{}_fkey", create.name, foreign_key.columns.join("_"));
@@ -834,7 +836,10 @@ async fn create_index<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     create: &CreateIndex,
 ) -> Result<QueryResult> {
-    let columns = names(&create.columns);
+    let columns = create.columns.iter();
+    let columns: Vec<_> = columns
+        .map(|(name, order)| (name.as_str(), *order))
+        .collect();
     let result =
         relational::create_index(txn, &create.name, &create.table, &columns, create.unique).await;
     match result {

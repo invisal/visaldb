@@ -1,6 +1,9 @@
 //! What a SQL statement says, before we know whether it makes sense.
 
-use crate::relational::{Numbering, OnDelete, Type, Value};
+use crate::{
+    btree::Order,
+    relational::{Numbering, OnDelete, Type, Value},
+};
 
 /// Deepest expression. Builds without optimization need about 10 KB of stack for
 /// each level, and threads usually have 2 MB.
@@ -133,7 +136,7 @@ pub struct Unique {
 pub struct CreateIndex {
     pub name: String,
     pub table: String,
-    pub columns: Vec<String>,
+    pub columns: Vec<(String, Order)>,
     pub unique: bool,
     pub if_not_exists: bool,
 }

@@ -18,7 +18,8 @@ use super::{
     catalog::numbers_key,
     decode_row, encode_key, encode_row,
     key::{
-        decode_value as decode_key_value, encode_value as encode_key_value, skip_value, split_key,
+        decode_value as decode_key_value, encode_ordered, encode_value as encode_key_value,
+        skip_value, split_key,
     },
     prefix_range,
     row::decode_some,
@@ -238,7 +239,8 @@ async fn check_unique_index<S: PageStore>(
     if values.clone().any(|value| *value == Value::Null) {
         return Ok(());
     }
-    let mut cursor = txn.scan(prefix_range(encode_key(index.id, values))).await?;
+    let range = prefix_range(index.key_of(values));
+    let mut cursor = txn.scan(range).await?;
     while let Some(entry) = cursor.next().await? {
         if Some(entry.key()) != old_key {
             return Err(Error::DuplicateValue(index.name.clone()));
@@ -256,6 +258,10 @@ async fn check_unique_index<S: PageStore>(
 ///
 /// NULL sorts before all other values, so a range without a start has the rows with
 /// NULL too.
+///
+/// The start is always the smaller bound, whatever the order of the columns in the index
+/// is. If that is not the same for all columns of the bounds, the rows are only together if
+/// the bounds just differ in their last column, so anything else is an error.
 pub async fn scan<'r, R: Reader>(
     reader: &'r R,
     table: &'r Table,
@@ -264,10 +270,7 @@ pub async fn scan<'r, R: Reader>(
     end: Bound<&[Value]>,
     order: Order,
 ) -> Result<RowCursor<'r, R>> {
-    let range = match index {
-        Some(index) => key_range(table, index.id, &index.columns, start, end)?,
-        None => key_range(table, table.id, &table.primary_key, start, end)?,
-    };
+    let range = key_range(table, index, start, end)?;
     Ok(RowCursor {
         cursor: reader.scan(range, order).await?,
         reader,
@@ -330,25 +333,26 @@ pub async fn estimate(
     start: Bound<&[Value]>,
     end: Bound<&[Value]>,
 ) -> Result<u64> {
-    let (id, columns) = match index {
-        Some(index) => (index.id, &index.columns),
-        None => (table.id, &table.primary_key),
-    };
-    let range = key_range(table, id, columns, start, end)?;
+    let range = key_range(table, index, start, end)?;
     reader.estimate(&range).await
 }
 
-/// Returns the range of keys between values of `columns`, which are the first
-/// ones in the keys that start with `id`.
-fn key_range(
+/// Returns the range of keys between values of the first columns of an index, or of the
+/// primary key.
+fn key_range<'v>(
     table: &Table,
-    id: u32,
-    columns: &[usize],
-    start: Bound<&[Value]>,
-    end: Bound<&[Value]>,
+    index: Option<&Index>,
+    mut start: Bound<&'v [Value]>,
+    mut end: Bound<&'v [Value]>,
 ) -> Result<KeyRange> {
+    let id = index.map_or(table.id, |index| index.id);
+    if let Some(index) = index
+        && is_reversed(index, start, end)?
+    {
+        (start, end) = (end, start);
+    }
     let (all_start, all_end) = prefix_range(encode_key(id, &[]));
-    let encode = |values| partial_key(table, id, columns, values);
+    let encode = |values| partial_key(table, index, values);
     // `prefix_range` ends right after the last key with the prefix.
     let after = |values| Ok::<_, Error>(prefix_range(encode(values)?).1);
     if let (Bound::Included(first), Bound::Included(last)) = (start, end)
@@ -370,6 +374,28 @@ fn key_range(
         Bound::Excluded(values) => Bound::Excluded(encode(values)?),
     };
     Ok((start, end))
+}
+
+/// Returns whether the keys of larger values come first.
+fn is_reversed(index: &Index, start: Bound<&[Value]>, end: Bound<&[Value]>) -> Result<bool> {
+    let values = |bound| match bound {
+        Bound::Included(values) | Bound::Excluded(values) => values,
+        Bound::Unbounded => &[][..],
+    };
+    let (start, end) = (values(start), values(end));
+    let count = start.len().max(end.len()).min(index.orders.len());
+    let Some((last, others)) = index.orders[..count].split_last() else {
+        return Ok(false);
+    };
+    if others.iter().any(|order| order != last) {
+        // Equal values can look different, such as 0.0 and -0.0.
+        let first = |values: &[Value]| values.get(..others.len()).map(|all| encode_key(0, all));
+        if first(start).is_none() || first(start) != first(end) {
+            let reason = "a range over columns with different orders";
+            return Err(Error::Unsupported(reason.to_owned()));
+        }
+    }
+    Ok(*last == Order::Descending)
 }
 
 /// A stored row, and what it becomes.
@@ -723,6 +749,17 @@ fn row_key(table: &Table, index: &Index, entry: &[u8]) -> Result<Vec<u8>> {
     Ok([&table.id.to_be_bytes(), primary_key].concat())
 }
 
+impl Index {
+    /// Returns the start of the keys of all entries with these values in the first columns.
+    pub(crate) fn key_of<'v>(&self, values: impl IntoIterator<Item = &'v Value>) -> Vec<u8> {
+        let mut key = encode_key(self.id, []);
+        for (value, order) in values.into_iter().zip(&self.orders) {
+            encode_ordered(&mut key, value, *order);
+        }
+        key
+    }
+}
+
 impl Table {
     /// Makes a row from some of its columns. The others get their default.
     pub fn row(&self, values: Vec<(&str, Value)>) -> Result<Vec<Value>> {
@@ -797,8 +834,10 @@ fn index_keys(table: &Table, row: &[Value]) -> Result<Vec<Vec<u8>>> {
 
 /// Ends with the primary key, so that rows with equal values have other keys.
 fn index_key(table: &Table, index: &Index, row: &[Value]) -> Result<Vec<u8>> {
-    let columns = index.columns.iter().chain(&table.primary_key);
-    let key = encode_key(index.id, columns.map(|column| &row[*column]));
+    let mut key = index.key_of(index.columns.iter().map(|column| &row[*column]));
+    for column in &table.primary_key {
+        encode_key_value(&mut key, &row[*column]);
+    }
     check_key_size(&key)?;
     Ok(key)
 }
@@ -847,20 +886,23 @@ fn decode(table: &Table, key: &[u8], value: &[u8]) -> Result<Vec<Value>> {
 
 fn full_key(table: &Table, values: &[Value]) -> Result<Vec<u8>> {
     check_count(table.primary_key.len(), values.len())?;
-    partial_key(table, table.id, &table.primary_key, values)
+    partial_key(table, None, values)
 }
 
-/// Encodes a key that starts with `id` and values for the first of `columns`.
-fn partial_key(table: &Table, id: u32, columns: &[usize], values: &[Value]) -> Result<Vec<u8>> {
+/// Encodes the start of a key of an index, or of the primary key, from its first values.
+fn partial_key(table: &Table, index: Option<&Index>, values: &[Value]) -> Result<Vec<u8>> {
+    let columns = index.map_or(&table.primary_key, |index| &index.columns);
     if values.len() > columns.len() {
         check_count(columns.len(), values.len())?;
     }
-    let mut key = encode_key(id, &[]);
-    for (index, value) in columns.iter().zip(values) {
-        let value = check_type(table, *index, Cow::Borrowed(value))?;
-        encode_key_value(&mut key, &value);
-    }
-    Ok(key)
+    let values = columns.iter().zip(values);
+    let values = values.map(|(column, value)| check_type(table, *column, Cow::Borrowed(value)));
+    let values = values.collect::<Result<Vec<_>>>()?;
+    let values = values.iter().map(|value| &**value);
+    Ok(match index {
+        Some(index) => index.key_of(values),
+        None => encode_key(table.id, values),
+    })
 }
 
 fn check_count(expected: usize, found: usize) -> Result<()> {
@@ -1009,11 +1051,18 @@ mod tests {
             txn,
             "by_name",
             "users",
-            &["name", "score"],
+            &[("name", Order::Ascending), ("score", Order::Descending)],
             false,
         ))
         .unwrap();
-        run(create_index(txn, "by_score", "users", &["score"], true)).unwrap()
+        run(create_index(
+            txn,
+            "by_score",
+            "users",
+            &[("score", Order::Descending)],
+            true,
+        ))
+        .unwrap()
     }
 
     /// Checks that each index has exactly the rows of the table, in its order.
@@ -1094,7 +1143,7 @@ mod tests {
             }
             if step == 2_500 {
                 // An index created now must also have the rows from before.
-                let columns = ["region", "name"];
+                let columns = [("region", Order::Descending), ("name", Order::Ascending)];
                 table = run(create_index(&mut txn, "late", "users", &columns, false)).unwrap();
             }
         }
@@ -1117,7 +1166,14 @@ mod tests {
         let store = MemoryStore::new();
         let mut txn = begin(&store);
         create_users(&mut txn);
-        let table = run(create_index(&mut txn, "by_name", "users", &["name"], true)).unwrap();
+        let table = run(create_index(
+            &mut txn,
+            "by_name",
+            "users",
+            &[("name", Order::Ascending)],
+            true,
+        ))
+        .unwrap();
         let without_name = |id| {
             let mut row = user("asia", id, "");
             row[0] = Value::Null;
@@ -1142,7 +1198,14 @@ mod tests {
         let store = MemoryStore::new();
         let mut txn = begin(&store);
         create_users(&mut txn);
-        let table = run(create_index(&mut txn, "by_name", "users", &["name"], false)).unwrap();
+        let table = run(create_index(
+            &mut txn,
+            "by_name",
+            "users",
+            &[("name", Order::Ascending)],
+            false,
+        ))
+        .unwrap();
         for (id, name) in ["b", "a", "b", "c"].into_iter().enumerate() {
             run(insert(&mut txn, &table, user("asia", id as i64, name))).unwrap();
         }
@@ -1174,8 +1237,11 @@ mod tests {
         assert_eq!(find_table_now(&txn), table);
         run(insert(&mut txn, &table, user("asia", 1, "Alice"))).unwrap();
 
-        let mut create =
-            |name, columns: &[&str]| run(create_index(&mut txn, name, "users", columns, false));
+        let mut create = |name, columns: &[&str]| {
+            let columns = columns.iter().map(|name| (*name, Order::Ascending));
+            let columns: Vec<_> = columns.collect();
+            run(create_index(&mut txn, name, "users", &columns, false))
+        };
         assert!(matches!(
             create("BY_NAME", &["name"]),
             Err(Error::IndexExists(_))
@@ -1216,7 +1282,13 @@ mod tests {
             run(insert(&mut txn, &table, user("asia", id, "Alice"))).unwrap();
         }
         assert!(matches!(
-            run(create_index(&mut txn, "x", "users", &["name"], true)),
+            run(create_index(
+                &mut txn,
+                "x",
+                "users",
+                &[("name", Order::Ascending)],
+                true
+            )),
             Err(Error::DuplicateValue(_))
         ));
     }
@@ -1339,6 +1411,35 @@ mod tests {
         assert_eq!(count(Excluded(&asia_2), Included(&asia)), 1);
         assert_eq!(count(Included(&asia_2), Included(&asia_2)), 1);
         assert_eq!(count(Excluded(&asia_2), Excluded(&asia_2)), 0);
+    }
+
+    #[test]
+    fn ranges_of_mixed_orders_must_be_together() {
+        use Bound::{Excluded, Included, Unbounded};
+
+        let store = MemoryStore::new();
+        let mut txn = begin(&store);
+        create_users(&mut txn);
+        let columns = [("name", Order::Ascending), ("score", Order::Descending)];
+        let table = run(create_index(&mut txn, "mixed", "users", &columns, false)).unwrap();
+        let (low, high) = ([text("a"), integer(1)], [text("a"), integer(5)]);
+        let other = [text("b"), integer(5)];
+        let check = |start, end| {
+            let scan = scan(
+                &txn,
+                &table,
+                table.indexes.first(),
+                start,
+                end,
+                Order::Ascending,
+            );
+            run(scan).is_ok()
+        };
+        assert!(check(Included(&low), Excluded(&high)));
+        assert!(check(Included(&low[..1]), Excluded(&high)));
+        assert!(check(Included(&low[..1]), Excluded(&other[..1])));
+        assert!(!check(Included(&low), Excluded(&other)));
+        assert!(!check(Included(&low), Unbounded));
     }
 
     /// Multi-threaded async runtimes can only run futures that are `Send`.

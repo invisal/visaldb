@@ -184,7 +184,14 @@ impl Ours {
         let table = wait(async {
             let mut txn = WriteTxn::begin(&store, MAIN_BRANCH).await?;
             create_table(&mut txn, "users", columns.to_vec(), &["id"]).await?;
-            let table = create_index(&mut txn, "by_email", "users", &["email"], true).await?;
+            let table = create_index(
+                &mut txn,
+                "by_email",
+                "users",
+                &[("email", Order::Ascending)],
+                true,
+            )
+            .await?;
             txn.commit().await?;
             Ok(table)
         });
