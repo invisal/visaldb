@@ -12,11 +12,13 @@ mod group;
 mod parse;
 mod plan;
 mod prepared;
+mod split;
 mod syntax;
 
 use crate::{Database, Result, relational::Value, store::PageStore};
 pub use connection::Connection;
 pub use prepared::Prepared;
+pub use split::statement_end;
 use syntax::Statement;
 
 /// What a statement returned.

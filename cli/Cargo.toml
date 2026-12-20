@@ -1,0 +1,17 @@
+[package]
+name = "visaldb-cli"
+version = "0.1.0"
+edition = "2024"
+
+# Separate from the database, so that what only a program needs is not one of its
+# dependencies.
+[workspace]
+
+[[bin]]
+name = "visaldb"
+path = "src/main.rs"
+
+[dependencies]
+rustyline = { version = "19.0.0", default-features = false }
+unicode-width = "0.2.3"
+visaldb = { path = ".." }

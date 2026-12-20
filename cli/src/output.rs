@@ -1,0 +1,216 @@
+//! Prints rows and table definitions.
+
+use std::{
+    fmt::Write as _,
+    io::{self, Write as _},
+};
+
+use unicode_width::UnicodeWidthStr;
+use visaldb::{
+    relational::{Table, Value},
+    sql::QueryResult,
+};
+
+/// Unlike `print!`, returns an error if nobody reads the output any more.
+pub fn write(text: &str) -> io::Result<()> {
+    let mut output = io::stdout().lock();
+    output.write_all(text.as_bytes())?;
+    output.flush()
+}
+
+pub fn print_rows(result: &QueryResult, as_csv: bool) -> io::Result<()> {
+    let mut output = io::BufWriter::new(io::stdout().lock());
+    match as_csv {
+        true => write_csv(&mut output, result)?,
+        false => write_table(&mut output, result)?,
+    }
+    output.flush()
+}
+
+fn write_csv(output: &mut impl io::Write, result: &QueryResult) -> io::Result<()> {
+    let names = result.columns.iter().map(|name| quote_csv(name));
+    writeln!(output, "{}", names.collect::<Vec<_>>().join(","))?;
+    for row in &result.rows {
+        let values = row.iter().map(|value| match value {
+            Value::Null => String::new(),
+            Value::Text(text) => quote_csv(text),
+            other => show(other),
+        });
+        writeln!(output, "{}", values.collect::<Vec<_>>().join(","))?;
+    }
+    Ok(())
+}
+
+/// An empty text has quotes, so that it is not the same as NULL.
+fn quote_csv(text: &str) -> String {
+    match text.is_empty() || text.contains([',', '"', '\n', '\r']) {
+        true => format!("\"{}\"", text.replace('"', "\"\"")),
+        false => text.to_owned(),
+    }
+}
+
+fn write_table(output: &mut impl io::Write, result: &QueryResult) -> io::Result<()> {
+    let names: Vec<_> = result
+        .columns
+        .iter()
+        .map(|name| on_one_line(name))
+        .collect();
+    let rows = result.rows.iter().map(|row| {
+        let values = row.iter().map(|value| on_one_line(&show(value)));
+        values.collect::<Vec<_>>()
+    });
+    let rows: Vec<_> = rows.collect();
+    let mut widths: Vec<_> = names.iter().map(|name| name.width()).collect();
+    for row in &rows {
+        for (width, value) in widths.iter_mut().zip(row) {
+            *width = value.width().max(*width);
+        }
+    }
+
+    let lines = widths.iter().map(|width| "-".repeat(*width));
+    write_line(output, &names, &widths, |_| false)?;
+    writeln!(output, "{}", lines.collect::<Vec<_>>().join("-+-"))?;
+    for (row, values) in result.rows.iter().zip(&rows) {
+        let is_number = |column: usize| matches!(row[column], Value::Integer(_) | Value::Real(_));
+        write_line(output, values, &widths, is_number)?;
+    }
+    Ok(())
+}
+
+fn write_line(
+    output: &mut impl io::Write,
+    values: &[String],
+    widths: &[usize],
+    is_right: impl Fn(usize) -> bool,
+) -> io::Result<()> {
+    let mut line = String::new();
+    for (column, (value, width)) in values.iter().zip(widths).enumerate() {
+        if column > 0 {
+            line.push_str(" | ");
+        }
+        let space = " ".repeat(width - value.width());
+        match is_right(column) {
+            true => line.extend([space.as_str(), value]),
+            false => line.extend([value.as_str(), &space]),
+        }
+    }
+    writeln!(output, "{}", line.trim_end())
+}
+
+/// Shows special characters as `\n` and so on. They would break the table, and some can
+/// even control the terminal.
+fn on_one_line(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character.is_control() {
+            true => result.extend(character.escape_default()),
+            false => result.push(character),
+        }
+    }
+    result
+}
+
+fn show(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".into(),
+        Value::Boolean(value) => value.to_string(),
+        Value::Integer(value) => value.to_string(),
+        Value::Real(value) => format!("{value:?}"),
+        Value::Text(value) => value.clone(),
+        Value::Blob(bytes) => {
+            let mut text = String::from("x'");
+            for byte in bytes {
+                let _ = write!(text, "{byte:02x}");
+            }
+            text + "'"
+        }
+    }
+}
+
+/// Returns the statements that create the table. `is_name` says whether a word can be a
+/// name without quotes.
+pub fn show_schema(table: &Table, is_name: &impl Fn(&str) -> bool) -> String {
+    let quote = |name: &str| {
+        let is_simple = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        match name.chars().all(is_simple) && is_name(name) {
+            true => name.to_owned(),
+            false => format!("\"{}\"", name.replace('"', "\"\"")),
+        }
+    };
+    let list = |columns: &[usize]| {
+        let names = columns
+            .iter()
+            .map(|column| quote(&table.columns[*column].name));
+        names.collect::<Vec<_>>().join(", ")
+    };
+    let mut text = format!("CREATE TABLE {} (\n", quote(&table.name));
+    for (position, column) in table.columns.iter().enumerate() {
+        let _ = write!(text, "    {} {}", quote(&column.name), column.column_type);
+        // The primary key is never NULL anyway.
+        if column.not_null && !table.primary_key.contains(&position) {
+            text.push_str(" NOT NULL");
+        }
+        match &column.default {
+            Value::Null => {}
+            Value::Text(value) => {
+                let _ = write!(text, " DEFAULT '{}'", value.replace('\'', "''"));
+            }
+            value => {
+                let _ = write!(text, " DEFAULT {}", show(value));
+            }
+        }
+        text.push_str(",\n");
+    }
+    let _ = writeln!(text, "    PRIMARY KEY ({})\n);", list(&table.primary_key));
+    for index in &table.indexes {
+        let unique = if index.unique { "UNIQUE " } else { "" };
+        let _ = writeln!(
+            text,
+            "CREATE {unique}INDEX {} ON {} ({});",
+            quote(&index.name),
+            quote(&table.name),
+            list(&index.columns)
+        );
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use visaldb::{
+        Database,
+        store::{MAIN_BRANCH, MemoryStore},
+    };
+
+    use super::*;
+    use crate::block_on;
+
+    #[test]
+    fn the_schema_creates_the_same_table() {
+        let original = Database::new(MemoryStore::new());
+        let is_name = |name: &str| {
+            let sql = format!("CREATE TABLE {name} ({name} INTEGER PRIMARY KEY)");
+            original.prepare(&sql).is_ok()
+        };
+        let create = r#"
+            CREATE TABLE "odd ""name" ("select" INT, b TEXT DEFAULT 'it''s', "ü" REAL NOT NULL DEFAULT -1.5,
+                c BOOLEAN DEFAULT true, d BLOB DEFAULT x'00ff', e INT DEFAULT -3, PRIMARY KEY (b, "select"))"#;
+        let index = r#"CREATE UNIQUE INDEX "by c" ON "odd ""name" (c, "ü")"#;
+        let schema = |database: &Database<_>| {
+            let tables = block_on(database.connect(MAIN_BRANCH).tables()).unwrap();
+            (show_schema(&tables[0], &is_name), tables)
+        };
+        for sql in [create, index] {
+            block_on(original.execute(MAIN_BRANCH, sql, &[])).unwrap();
+        }
+        let (text, tables) = schema(&original);
+        let copy = Database::new(MemoryStore::new());
+        for sql in text.split_inclusive(';') {
+            if !sql.trim().is_empty() {
+                let result = block_on(copy.execute(MAIN_BRANCH, sql, &[]));
+                result.unwrap_or_else(|error| panic!("{sql}: {error}"));
+            }
+        }
+        assert_eq!(schema(&copy), (text, tables));
+    }
+}

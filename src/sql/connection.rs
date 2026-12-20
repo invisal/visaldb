@@ -1,5 +1,9 @@
 use super::{Prepared, QueryResult, execute, syntax::Statement};
-use crate::{Database, Error, Result, Writer, relational::Value, store::PageStore};
+use crate::{
+    Database, Error, Result, Writer,
+    relational::{Table, Value, list_tables},
+    store::PageStore,
+};
 
 /// Runs SQL statements one after another, with transactions over several of them.
 /// Any number of connections can be open at the same time.
@@ -103,6 +107,15 @@ impl<'a, S: PageStore> Connection<'a, S> {
         Ok(QueryResult::default())
     }
 
+    /// Returns all tables, sorted by name, with the changes of the open transaction.
+    pub async fn tables(&self) -> Result<Vec<Table>> {
+        match &self.transaction {
+            Transaction::Open(txn) => list_tables(&***txn).await,
+            Transaction::None => list_tables(&self.database.read(&self.branch).await?).await,
+            Transaction::Failed => Err(Error::TransactionFailed),
+        }
+    }
+
     /// Returns whether a transaction was started and not ended yet, also if it failed.
     pub fn in_transaction(&self) -> bool {
         !matches!(self.transaction, Transaction::None)
@@ -199,6 +212,11 @@ mod tests {
             "CREATE TABLE logs (id INT PRIMARY KEY, kind INT)",
         );
         run(&mut connection, "INSERT INTO logs VALUES (1, 5), (2, 6)");
+        let count = |connection: &Connection<_>| wait(connection.tables()).unwrap().len();
+        assert_eq!(
+            (count(&connection), count(&db.connect(MAIN_BRANCH))),
+            (2, 1)
+        );
         run(&mut connection, "CREATE INDEX by_kind ON logs (kind)");
         run(&mut connection, "DELETE FROM logs WHERE kind = 5");
         run(&mut connection, "COMMIT");
@@ -290,5 +308,6 @@ mod tests {
         let prepared = db.prepare("SELECT 1").unwrap();
         check(db.run(MAIN_BRANCH, &prepared, &[]));
         check(connection.run(&prepared, &[]));
+        check(connection.tables());
     }
 }
