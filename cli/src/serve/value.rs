@@ -24,6 +24,7 @@ pub fn pg_type(value_type: Option<Type>) -> PgType {
         Some(Type::Real) => PgType::FLOAT8,
         Some(Type::Decimal) => PgType::NUMERIC,
         Some(Type::Blob) => PgType::BYTEA,
+        Some(Type::Character) => PgType::BPCHAR,
         Some(Type::Text) | None => PgType::TEXT,
     }
 }
@@ -87,7 +88,7 @@ fn decode_text(text: &str, value_type: Type) -> Option<Value> {
         // This also reads Infinity and NaN.
         Type::Real => Value::Real(text.trim().parse().ok()?),
         Type::Decimal => decimal(text.trim())?,
-        Type::Text => Value::Text(text.to_owned()),
+        Type::Text | Type::Character => Value::Text(text.to_owned()),
         Type::Blob => Value::Blob(decode_blob(text)?),
     })
 }
@@ -157,7 +158,9 @@ fn decode_binary(bytes: &[u8], pg_type: &PgType, value_type: Type) -> Option<Val
         (Type::Decimal, _) => decode_numeric(bytes)?,
         (Type::Real, 4) => Value::Real(f32::from_be_bytes(bytes.try_into().ok()?).into()),
         (Type::Real, 8) => Value::Real(f64::from_be_bytes(bytes.try_into().ok()?)),
-        (Type::Text, _) => Value::Text(std::str::from_utf8(bytes).ok()?.to_owned()),
+        (Type::Text | Type::Character, _) => {
+            Value::Text(std::str::from_utf8(bytes).ok()?.to_owned())
+        }
         (Type::Blob, _) => Value::Blob(bytes.to_vec()),
         _ => return None,
     })
@@ -262,7 +265,9 @@ pub fn encode(
             FieldFormat::Binary => encoder.encode_field(value),
         },
         (Value::Decimal(value), Some(Type::Decimal)) => encoder.encode_field(&Numeric(*value)),
-        (Value::Text(value), Some(Type::Text) | None) => encoder.encode_field(value),
+        (Value::Text(value), Some(Type::Text | Type::Character) | None) => {
+            encoder.encode_field(value)
+        }
         (Value::Blob(value), Some(Type::Blob)) => encoder.encode_field(value),
         // The client would read it wrongly.
         _ => Err(failure("0A000", "the types of the result have changed")),

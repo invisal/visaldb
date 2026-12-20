@@ -516,6 +516,28 @@ impl ToSql for Numeric {
 }
 
 #[test]
+fn char_columns_have_their_own_type() {
+    let server = Server::start("char");
+    let mut client = server.connect();
+    query(
+        &mut client,
+        "CREATE TABLE t (id INT PRIMARY KEY, c CHAR(4))",
+    );
+    let insert = client.prepare("INSERT INTO t VALUES ($1, $2)").unwrap();
+    assert_eq!(insert.params(), [Type::INT8, Type::BPCHAR]);
+    client.execute(&insert, &[&1_i64, &"ab  "]).unwrap();
+    let find = client
+        .prepare("SELECT c FROM t WHERE c = $1 AND c IN ('x', $1)")
+        .unwrap();
+    assert_eq!(find.params(), [Type::BPCHAR]);
+    assert_eq!(find.columns()[0].type_(), &Type::BPCHAR);
+    for text in ["ab", "ab ", "ab      "] {
+        let row = client.query_one(&find, &[&text]).unwrap();
+        assert_eq!(row.get::<_, String>(0), "ab", "{text:?}");
+    }
+}
+
+#[test]
 fn decimal_numbers_are_sent_like_in_postgres() {
     let server = Server::start("decimal");
     let mut client = server.connect();

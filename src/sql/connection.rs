@@ -428,7 +428,7 @@ mod tests {
                 Some(Integer) => Value::Integer(7),
                 Some(Real) => Value::Real(1.5),
                 Some(Type::Decimal) => Value::Decimal(crate::relational::Decimal::new(15, 1)),
-                Some(Text) => Value::Text("a".into()),
+                Some(Text | Type::Character) => Value::Text("a".into()),
                 Some(Blob) => Value::Blob(vec![1]),
             };
             let values: Vec<_> = parameters.iter().map(value).collect();

@@ -7,7 +7,7 @@ use super::{
     group::Aggregate,
     plan::{Applied, Relation},
     prepared::Known,
-    syntax::{self, Function, MAX_DEPTH, SelectItem},
+    syntax::{self, Comparison, Function, MAX_DEPTH, SelectItem},
 };
 use crate::{
     Error, Result,
@@ -117,7 +117,7 @@ impl OuterColumn {
             Some(Type::Integer) => Value::Integer(0),
             Some(Type::Real) => Value::Real(0.0),
             Some(Type::Decimal) => Value::Decimal(Decimal::new(0, 0)),
-            Some(Type::Text) => Value::Text(String::new()),
+            Some(Type::Text | Type::Character) => Value::Text(String::new()),
             Some(Type::Blob) => Value::Blob(Vec::new()),
         }
     }
@@ -245,12 +245,13 @@ impl<'a> ScopeTable<'a> {
 
 /// Returns the type for two types of which values are put together, if there is one.
 pub fn common_type(one: Type, other: Type) -> Option<Type> {
-    use Type::{Decimal, Integer, Real};
+    use Type::{Character, Decimal, Integer, Real, Text};
 
     match (one, other) {
         _ if one == other => Some(one),
         (Real, Integer | Decimal) | (Integer | Decimal, Real) => Some(Real),
         (Decimal, Integer) | (Integer, Decimal) => Some(Decimal),
+        (Text, Character) | (Character, Text) => Some(Text),
         _ => None,
     }
 }
@@ -521,7 +522,7 @@ impl Scope<'_> {
 
     /// Binds expressions that are compared, or calculated with each other. If one is a
     /// decimal number, a number such as 1.10 in the others is one too, and otherwise it is
-    /// a real.
+    /// a real. In the same way, a text such as 'a ' is a CHAR if all others are.
     fn bind_together<'e>(
         &self,
         all: impl Iterator<Item = &'e syntax::Expression> + Clone,
@@ -532,11 +533,35 @@ impl Scope<'_> {
         let has_decimal = bound.iter().any(|(_, found)| *found == Some(Type::Decimal));
         if has_decimal && !self.is_exact {
             let scope = self.exact_for(Some(Type::Decimal));
-            for (bound, expression) in bound.iter_mut().zip(all) {
+            for (bound, expression) in bound.iter_mut().zip(all.clone()) {
                 if bound.1 == Some(Type::Real) && is_calculation(expression) {
                     *bound = scope.bind(expression, depth)?;
                 }
             }
+        }
+        let others = bound.iter().zip(all.clone());
+        let others = others.filter(|(_, each)| !is_literal(each));
+        let mut types = others.filter_map(|((_, found), _)| *found);
+        if types.next() == Some(Type::Character) && types.all(|each| each == Type::Character) {
+            for (bound, expression) in bound.iter_mut().zip(all) {
+                if is_literal(expression) {
+                    as_character(bound);
+                }
+            }
+        }
+        Ok(bound)
+    }
+
+    /// Binds expressions that are compared. If one is a CHAR, all texts are, so that
+    /// spaces at the end mean nothing.
+    fn bind_compared<'e>(
+        &self,
+        all: impl Iterator<Item = &'e syntax::Expression> + Clone,
+        depth: usize,
+    ) -> Result<Vec<Typed>> {
+        let mut bound = self.bind_together(all, depth)?;
+        if (bound.iter()).any(|(_, found)| *found == Some(Type::Character)) {
+            bound.iter_mut().for_each(as_character);
         }
         Ok(bound)
     }
@@ -547,7 +572,7 @@ impl Scope<'_> {
         right: &syntax::Expression,
         depth: usize,
     ) -> Result<[Typed; 2]> {
-        let mut bound = self.bind_together([left, right].into_iter(), depth)?;
+        let mut bound = self.bind_compared([left, right].into_iter(), depth)?;
         let right = bound.pop().expect("there is one for each");
         Ok([bound.pop().expect("there is one for each"), right])
     }
@@ -596,14 +621,24 @@ impl Scope<'_> {
                     aggregates: self.aggregates.filter(|_| !is_applied),
                     ..self.exact_for(value_type)
                 };
-                let (bound, found) = scope.bind(value, depth + 1)?;
+                let mut bound = scope.bind(value, depth + 1)?;
+                if value_type == Some(Type::Character) {
+                    as_character(&mut bound);
+                }
+                let (bound, found) = bound;
                 self.learn(value, value_type);
                 expect_comparable(found, value_type)?;
+                let has_spaces = (found, value_type) == (Some(Type::Character), Some(Type::Text));
+                if has_spaces && is_applied {
+                    let reason = "CHAR in a subquery that finds TEXT and uses other tables";
+                    return Err(Error::Unsupported(reason.to_owned()));
+                }
                 if is_applied {
                     let contains = self.apply(*index, Some(bound))?;
                     return Ok((contains, Some(Type::Boolean)));
                 }
                 let list = match result {
+                    Some(FoundResult::List(list)) if has_spaces => Arc::new(list.as_character()),
                     Some(FoundResult::List(list)) => list.clone(),
                     _ => Arc::new(List::new(Vec::new())),
                 };
@@ -665,7 +700,7 @@ impl Scope<'_> {
             }
             Syntax::Between(value, low, high) => {
                 let all = [&**value, &**low, &**high].into_iter();
-                let mut all = self.bind_together(all, depth + 1)?.into_iter();
+                let mut all = self.bind_compared(all, depth + 1)?.into_iter();
                 let mut next = || all.next().expect("there is one for each");
                 let ((bound, value_type), (bound_low, low_type)) = (next(), next());
                 let (bound_high, high_type) = next();
@@ -680,7 +715,7 @@ impl Scope<'_> {
             }
             Syntax::In(value, list) => {
                 let all = std::iter::once(&**value).chain(list);
-                let mut all = self.bind_together(all, depth + 1)?.into_iter();
+                let mut all = self.bind_compared(all, depth + 1)?.into_iter();
                 let (bound, value_type) = all.next().expect("there is one for each");
                 let list = list.iter().zip(all).map(|(item, (bound_item, item_type))| {
                     self.learn(value, item_type);
@@ -710,6 +745,20 @@ impl Scope<'_> {
                 self.learn(value, other_type);
                 self.learn(other, found);
                 expect_comparable(found, other_type)?;
+                if found == Some(Type::Character)
+                    && let (whole, Some(Type::Text)) = bind(value)?
+                    && !is_literal(value)
+                {
+                    // The comparison ignores spaces at the end, but the result has them.
+                    let (left, right) = (Box::new(bound), Box::new(bound_other));
+                    let is_equal = Expression::Compare(Comparison::Equal, left, right);
+                    let case = Case {
+                        operand: None,
+                        branches: vec![(is_equal, Expression::Constant(Value::Null))],
+                        otherwise: whole,
+                    };
+                    return Ok((Expression::Case(Box::new(case)), Some(Type::Text)));
+                }
                 let (value, other) = (Box::new(bound), Box::new(bound_other));
                 (Expression::NullIf(value, other), found)
             }
@@ -722,11 +771,15 @@ impl Scope<'_> {
                 branches,
                 otherwise,
             } => {
-                let bound = operand.as_deref().map(bind).transpose()?;
+                let whens = branches.iter().map(|(when, _)| when);
+                let all = operand.as_deref().into_iter().chain(whens.clone());
+                let mut all = match operand {
+                    Some(_) => self.bind_compared(all, depth + 1)?,
+                    None => all.map(bind).collect::<Result<_>>()?,
+                };
+                let bound = operand.as_ref().map(|_| all.remove(0));
                 let (bound, operand_type) = bound.unzip();
-                let conditions = branches.iter().map(|(when, _)| {
-                    let scope = self.exact_for(operand_type.flatten());
-                    let (bound, found) = scope.bind(when, depth + 1)?;
+                let conditions = whens.zip(all).map(|(when, (bound, found))| {
                     match (operand, operand_type) {
                         (Some(operand), Some(operand_type)) => {
                             self.learn(operand, found);
@@ -956,7 +1009,9 @@ pub fn expect_type_of(column: &Column, found: Option<Type>) -> Result<()> {
     match (column.column_type, found) {
         (_, None)
         | (Type::Real, Some(Type::Integer | Type::Decimal))
-        | (Type::Decimal, Some(Type::Integer | Type::Real)) => Ok(()),
+        | (Type::Decimal, Some(Type::Integer | Type::Real))
+        | (Type::Text, Some(Type::Character))
+        | (Type::Character, Some(Type::Text)) => Ok(()),
         (expected, Some(found)) if expected == found => Ok(()),
         _ => Err(Error::WrongType(column.name.clone())),
     }
@@ -1030,6 +1085,23 @@ fn by_alias(expression: &syntax::Expression, outputs: &[Output]) -> Option<Expre
     let mut aliases = outputs.iter().filter(|output| output.is_alias);
     let found = aliases.find(|output| output.name.eq_ignore_ascii_case(name));
     found.map(|output| output.expression.clone())
+}
+
+/// Returns whether this is a value that only gets its type from what it is used with.
+fn is_literal(expression: &syntax::Expression) -> bool {
+    matches!(
+        expression,
+        syntax::Expression::Constant(_) | syntax::Expression::Parameter(_)
+    )
+}
+
+/// Makes a text a CHAR, in which spaces at the end mean nothing.
+fn as_character((expression, found): &mut Typed) {
+    if *found == Some(Type::Text) {
+        let text = std::mem::replace(expression, Expression::Constant(Value::Null));
+        *expression = Expression::Cast(Box::new(text), Type::Character, Size::Any).fold();
+        *found = Some(Type::Character);
+    }
 }
 
 fn constant(value: &Value) -> Typed {

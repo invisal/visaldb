@@ -1548,7 +1548,13 @@ fn column_type(data_type: &ast::DataType) -> Result<(Type, Size)> {
         | DataType::Varchar(None)
         | DataType::CharVarying(None)
         | DataType::CharacterVarying(None) => Type::Text,
-        DataType::Varchar(Some(length))
+        // As the SQL standard says.
+        DataType::Char(None) | DataType::Character(None) => {
+            return Ok((Type::Character, Size::Characters(1)));
+        }
+        DataType::Char(Some(length))
+        | DataType::Character(Some(length))
+        | DataType::Varchar(Some(length))
         | DataType::CharVarying(Some(length))
         | DataType::CharacterVarying(Some(length)) => {
             let CharacterLength::IntegerLength {
@@ -1562,7 +1568,11 @@ fn column_type(data_type: &ast::DataType) -> Result<(Type, Size)> {
                 let reason = format!("the length of {data_type} must be from 1 to {MAX_LENGTH}");
                 return Err(Error::InvalidTable(reason));
             }
-            return Ok((Type::Text, Size::Characters(*length as u32)));
+            let column_type = match data_type {
+                DataType::Char(_) | DataType::Character(_) => Type::Character,
+                _ => Type::Text,
+            };
+            return Ok((column_type, Size::Characters(*length as u32)));
         }
         DataType::Decimal(digits) | DataType::Numeric(digits) | DataType::Dec(digits) => {
             let (precision, scale) = match *digits {
@@ -1728,7 +1738,7 @@ mod tests {
             "CREATE TABLE t (a INT, PRIMARY KEY (a DESC))",
             "CREATE TABLE t (a TEXT COLLATE nocase)",
             "CREATE TABLE t (a VARCHAR(10 OCTETS))",
-            "CREATE TABLE t (a CHAR(10))",
+            "CREATE TABLE t (a CHAR(10 OCTETS))",
             "CREATE TABLE t (a DATE)",
             "CREATE INDEX i ON t (a) WHERE a > 1",
             "CREATE INDEX i ON t (a DESC NULLS FIRST)",

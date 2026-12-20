@@ -17,6 +17,7 @@ pub(crate) use decimal::{DecimalSum, MAX_DIGITS, Rounding};
 pub(crate) use key::encode_equal;
 pub use key::{decode_key, encode_key, prefix_range};
 pub use row::{Row, decode_row, encode_row};
+pub(crate) use table::remove_spaces;
 pub use table::{Column, ForeignKey, Index, Numbering, OnDelete, Size, Table, Type};
 pub(crate) use value::cut_text;
 pub use value::{Value, show_real};

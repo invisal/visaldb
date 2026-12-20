@@ -12,6 +12,8 @@ pub enum Type {
     Real,
     Decimal,
     Text,
+    /// A text without spaces at its end. Its values are the same as for `Text`.
+    Character,
     Blob,
 }
 
@@ -117,6 +119,7 @@ impl fmt::Display for Type {
             Type::Real => "REAL",
             Type::Decimal => "DECIMAL",
             Type::Text => "TEXT",
+            Type::Character => "CHAR",
             Type::Blob => "BLOB",
         })
     }
@@ -141,7 +144,7 @@ impl Type {
             | (Type::Integer, Value::Integer(_))
             | (Type::Real, Value::Real(_))
             | (Type::Decimal, Value::Decimal(_))
-            | (Type::Text, Value::Text(_))
+            | (Type::Text | Type::Character, Value::Text(_))
             | (Type::Blob, Value::Blob(_))
             | (_, Value::Null) => Some(value),
             _ => None,
@@ -157,6 +160,7 @@ impl Type {
             Type::Text => 4,
             Type::Blob => 5,
             Type::Decimal => 6,
+            Type::Character => 7,
         }
     }
 
@@ -168,6 +172,7 @@ impl Type {
             Type::Text,
             Type::Blob,
             Type::Decimal,
+            Type::Character,
         ];
         all.into_iter().find(|each| each.code() == code)
     }
@@ -342,6 +347,11 @@ impl Table {
     }
 }
 
+/// Removes the spaces at the end, which mean nothing in a CHAR.
+pub(crate) fn remove_spaces(text: &mut String) {
+    text.truncate(text.trim_end_matches(' ').len());
+}
+
 impl Column {
     /// The key of a table without a primary key.
     pub(crate) fn hidden_key() -> Self {
@@ -368,6 +378,9 @@ impl Column {
     pub fn type_name(&self) -> String {
         match self.size {
             Size::Any => self.column_type.to_string(),
+            Size::Characters(max) if self.column_type == Type::Character => {
+                format!("CHAR({max})")
+            }
             Size::Characters(max) => format!("VARCHAR({max})"),
             Size::Digits { precision, scale } => format!("DECIMAL({precision}, {scale})"),
         }
@@ -391,7 +404,8 @@ impl Column {
     }
 
     /// Returns the value as it is in a key. Fails if it is not a value that the column can
-    /// have, as rounding it would find other rows.
+    /// have, as rounding it would find other rows. For the same reason, spaces at the end
+    /// stay, also for CHAR.
     pub(super) fn accept_key<'v>(&self, value: Cow<'v, Value>) -> Result<Cow<'v, Value>> {
         let value = self.accept(value)?;
         if let (Size::Digits { scale, .. }, Value::Decimal(number)) = (self.size, &*value) {
@@ -420,8 +434,11 @@ impl Column {
     }
 
     /// Checks the length of a text. As the SQL standard says, spaces at the end that are
-    /// too many are removed. Decimal numbers are rounded.
+    /// too many are removed, and for CHAR all of them. Decimal numbers are rounded.
     pub(super) fn fit(&self, value: &mut Value) -> Result<()> {
+        if let (Type::Character, Value::Text(text)) = (self.column_type, &mut *value) {
+            remove_spaces(text);
+        }
         let (max, text) = match (self.size, value) {
             (Size::Characters(max), Value::Text(text)) => (max, text),
             (Size::Digits { precision, scale }, Value::Decimal(number)) => {
@@ -491,7 +508,7 @@ impl Column {
                 scale: size as u8,
             },
             // Tables from before there was a limit do not have this field.
-            (Type::Text, Some(Value::Integer(max))) => match u32::try_from(max) {
+            (Type::Text | Type::Character, Some(Value::Integer(max))) => match u32::try_from(max) {
                 Ok(max) => Size::Characters(max),
                 Err(_) => return Ok(None),
             },

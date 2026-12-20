@@ -1292,6 +1292,100 @@ fn rows_read_for_update_cannot_change_before_commit() {
 }
 
 #[test]
+fn spaces_at_the_end_of_char_mean_nothing() {
+    let db = Database::new(MemoryStore::new());
+    for sql in [
+        "CREATE TABLE t (c CHAR(4) PRIMARY KEY, one CHARACTER, v TEXT, n INT DEFAULT 1)",
+        "INSERT INTO t VALUES ('ab  ', 'x      ', 'ab ', 1), ('b', ' ', 'b', 2), (' c', NULL, 'ab', 3)",
+        "CREATE INDEX by_v ON t (v)",
+        "CREATE TABLE child (id INT PRIMARY KEY, c CHAR(9) REFERENCES t ON DELETE CASCADE)",
+        "INSERT INTO child VALUES (1, 'ab    '), (2, 'b')",
+    ] {
+        run(&db, sql).unwrap();
+    }
+    assert_eq!(rows(&db, "SELECT c, one FROM t"), " c|NULL, ab|x, b|");
+    // Spaces at the end only count if no side is a CHAR.
+    for (condition, expected) in [
+        ("c = 'ab'", "1"),
+        ("c = 'ab        '", "1"),
+        ("'ab ' = c", "1"),
+        ("c = ' ab'", ""),
+        ("c <> 'ab '", "3, 2"),
+        ("c > 'ab '", "2"),
+        ("c >= 'ab ' AND c <= 'b '", "1, 2"),
+        ("c BETWEEN 'ab  ' AND 'ab  '", "1"),
+        ("c IN ('ab ', 'b  ')", "1, 2"),
+        ("c NOT IN ('ab ', 'b  ')", "3"),
+        ("c = CAST('ab ' AS TEXT)", "1"),
+        ("c = CAST('ab ' AS CHAR(3))", "1"),
+        ("v = CAST('ab ' AS CHAR(3))", "3, 1"),
+        ("v = CAST('ab ' AS TEXT)", "1"),
+        ("one = 'x '", "1"),
+        ("one = '   '", "2"),
+        ("c = v", "1, 2"),
+        ("c IN (SELECT v FROM t)", "1, 2"),
+        ("v IN (SELECT c FROM t)", "3, 1, 2"),
+        ("v IN (SELECT d.c FROM t d WHERE d.n = t.n)", "1, 2"),
+        ("NULLIF(v, c) = 'ab'", "3"),
+        ("NULLIF(v, one) = 'ab '", "1"),
+        ("v = 'ab '", "1"),
+        ("'ab ' IN (SELECT c FROM child)", "3, 1, 2"),
+        ("'ab ' IN (SELECT d.c FROM child d WHERE d.c = t.c)", "1"),
+        (
+            "(SELECT MAX(d.c) FROM child d WHERE d.c = t.c) = 'b  '",
+            "2",
+        ),
+        ("CASE c WHEN 'b ' THEN TRUE ELSE FALSE END", "2"),
+        ("CASE 'b ' WHEN c THEN TRUE ELSE FALSE END", "2"),
+        ("NULLIF(c, 'b  ') IS NULL", "2"),
+        ("COALESCE(one, 'z ') = 'z '", "3"),
+    ] {
+        let sql = format!("SELECT n FROM t WHERE {condition}");
+        assert_eq!(rows(&db, &sql), expected, "{condition}");
+    }
+    for (sql, expected) in [
+        // With an index for each side.
+        (
+            "SELECT a.n, b.n FROM t a JOIN t b ON a.c = b.v ORDER BY 1, 2",
+            "1|1, 1|3, 2|2",
+        ),
+        (
+            "SELECT a.n, b.n FROM t a LEFT JOIN t b ON b.c = a.v ORDER BY 1",
+            "1|1, 2|2, 3|1",
+        ),
+        (
+            "SELECT n FROM (SELECT c AS d, n FROM t LIMIT 9) q WHERE d = 'b '",
+            "2",
+        ),
+        (
+            "SELECT CAST('abc' AS CHAR), CAST('a b' AS CHAR(2)), CAST(12 AS CHAR(5))",
+            "a|a|12",
+        ),
+        (
+            "SELECT COUNT(*) FROM (SELECT c FROM t UNION SELECT c FROM child) q",
+            "3",
+        ),
+    ] {
+        assert_eq!(rows(&db, sql), expected, "{sql}");
+    }
+    for sql in [
+        "INSERT INTO t (c) VALUES ('b  ')",
+        "INSERT INTO t (c) VALUES ('abcde')",
+        "UPDATE t SET one = 'xy' WHERE n = 1",
+        "CREATE TABLE u (id INT PRIMARY KEY, a CHAR(0))",
+        "SELECT c + 1 FROM t",
+        "SELECT n FROM t WHERE c IN (SELECT d.v FROM t d WHERE d.n = t.n)",
+        "CREATE TABLE u (id INT PRIMARY KEY, a VARCHAR(4) REFERENCES t)",
+    ] {
+        error(&db, sql);
+    }
+    run(&db, "UPDATE t SET v = c, one = v WHERE c = 'b '").unwrap();
+    run(&db, "DELETE FROM t WHERE c = 'ab   '").unwrap();
+    assert_eq!(rows(&db, "SELECT id FROM child"), "2");
+    assert_eq!(rows(&db, "SELECT one, v FROM t WHERE c = 'b'"), "b|b");
+}
+
+#[test]
 fn the_length_of_text_can_have_a_limit() {
     let db = Database::new(MemoryStore::new());
     run(

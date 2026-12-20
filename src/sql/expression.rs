@@ -5,7 +5,7 @@ use std::{borrow::Cow, cmp::Ordering, sync::Arc};
 use super::syntax::{Arithmetic, Comparison};
 use crate::{
     Error, Result,
-    relational::{Decimal, Rounding, Size, Type, Value, cut_text, show_real},
+    relational::{Decimal, Rounding, Size, Type, Value, cut_text, remove_spaces, show_real},
 };
 
 /// The types of all parts were checked before.
@@ -53,6 +53,20 @@ impl List {
         values.sort_unstable_by(|a, b| a.compare(b).unwrap_or(Ordering::Equal));
         values.dedup_by(|a, b| a.compare(b) == Some(Ordering::Equal));
         Self { values, has_null }
+    }
+
+    /// Returns the list with each text as a CHAR has it.
+    pub fn as_character(&self) -> Self {
+        let values = self.values.iter().cloned().map(|mut value| {
+            if let Value::Text(text) = &mut value {
+                remove_spaces(text);
+            }
+            value
+        });
+        Self {
+            has_null: self.has_null,
+            ..Self::new(values.collect())
+        }
     }
 
     /// Returns whether the value is in the list, or `None` if a NULL makes this unknown.
@@ -430,9 +444,15 @@ fn cast(value: Cow<'_, Value>, to: Type, size: Size) -> Result<Value> {
     if to == Type::Decimal {
         return cast_to_decimal(value, size);
     }
-    let mut value = cast_to(value, to)?;
-    if let (Size::Characters(max), Value::Text(text)) = (size, &mut value) {
-        cut_text(text, max);
+    let is_character = to == Type::Character;
+    let mut value = cast_to(value, if is_character { Type::Text } else { to })?;
+    if let Value::Text(text) = &mut value {
+        if let Size::Characters(max) = size {
+            cut_text(text, max);
+        }
+        if is_character {
+            remove_spaces(text);
+        }
     }
     Ok(value)
 }
