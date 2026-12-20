@@ -1,0 +1,343 @@
+//! The page map and the table of segments at one segment, so that opening does not have to
+//! read every segment header there ever was.
+//!
+//! A checkpoint has nothing that the segments up to it do not have: it can always be made
+//! again from them. So a lost or damaged one only makes opening slower.
+//!
+//! ```text
+//! magic, format version, database, sequence, time, next page ID, branches
+//! segments: count, then for each the difference to the sequence before, the difference to
+//!           the time before, the number of slots, and when it died
+//! page map: count, then for each the difference to the page ID before, the difference to
+//!           the segment before, and the slot
+//! CRC-32 of all of the above
+//! ```
+//!
+//! Both lists are sorted, and their numbers are close to each other, so most take one or two
+//! bytes. A page map of 1 GB of pages takes about 1–1.5 MB.
+
+use std::collections::BTreeMap;
+
+use super::encoding::{DatabaseId, Reader, Writer, check_kind, checked};
+use crate::store::{Error, PageId, Result, Root};
+
+const MAGIC: &[u8; 8] = b"vdbchkp\0";
+const FORMAT_VERSION: u32 = 1;
+
+/// Where a page is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Location {
+    pub segment: u64,
+    pub slot: u32,
+}
+
+/// A segment that is still in S3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SegmentInfo {
+    pub sequence: u64,
+    /// Milliseconds since 1970, from its header.
+    pub time: u64,
+    /// How many slots it has, live or not.
+    pub slots: u32,
+    /// The segment after whose flush none of its pages was live any more. A segment cannot
+    /// die before it was written.
+    pub died_at: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub database: DatabaseId,
+    /// The last segment that this has.
+    pub sequence: u64,
+    pub time: u64,
+    pub next_page_id: u64,
+    pub branches: BTreeMap<String, Root>,
+    /// In increasing order of sequence.
+    pub segments: Vec<SegmentInfo>,
+    /// In increasing order of page ID. Each points to a slot of one of `segments`.
+    pub pages: Vec<(PageId, Location)>,
+}
+
+impl Checkpoint {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut writer = Writer::default();
+        writer.bytes(MAGIC);
+        writer.u32(FORMAT_VERSION);
+        writer.bytes(&self.database.0);
+        writer.u64(self.sequence);
+        writer.u64(self.time);
+        writer.u64(self.next_page_id);
+        writer.branches(&self.branches)?;
+
+        writer.varint(self.segments.len() as u64);
+        let (mut sequence, mut time) = (None, 0);
+        for segment in &self.segments {
+            if sequence.is_some_and(|sequence| segment.sequence <= sequence) {
+                return Err(Error::InvalidCommit("segments must be in increasing order"));
+            }
+            let died = match segment.died_at {
+                None => 0,
+                Some(died_at) if died_at >= segment.sequence => died_at - segment.sequence + 1,
+                Some(_) => {
+                    return Err(Error::InvalidCommit("a segment died before it was written"));
+                }
+            };
+            writer.varint(segment.sequence - sequence.unwrap_or(0));
+            // Clocks of different machines can go back.
+            writer.signed(segment.time.wrapping_sub(time) as i64);
+            writer.varint(segment.slots.into());
+            writer.varint(died);
+            (sequence, time) = (Some(segment.sequence), segment.time);
+        }
+
+        writer.varint(self.pages.len() as u64);
+        let (mut id, mut segment) = (None, 0);
+        for (page, location) in &self.pages {
+            if id.is_some_and(|id| page.0 <= id) {
+                return Err(Error::InvalidCommit("pages must be in increasing order"));
+            }
+            writer.varint(page.0 - id.unwrap_or(0));
+            writer.signed(location.segment.wrapping_sub(segment) as i64);
+            writer.varint(location.slot.into());
+            (id, segment) = (Some(page.0), location.segment);
+        }
+        writer.checksum();
+        Ok(writer.0)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut reader = Reader(bytes);
+        check_kind(&mut reader, MAGIC, FORMAT_VERSION)?;
+        let mut reader = Reader(&checked(bytes)?[12..]);
+        let database = DatabaseId(reader.array()?);
+        let sequence = reader.u64()?;
+        let time = reader.u64()?;
+        let next_page_id = reader.u64()?;
+        let branches = reader.branches()?;
+        let malformed = Error::CorruptObject("malformed, although its checksum is right");
+
+        let count = reader.count()?;
+        let mut segments: Vec<SegmentInfo> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let previous = segments.last();
+            let step = reader.varint()?;
+            if step == 0 && previous.is_some() {
+                return Err(malformed);
+            }
+            let sequence = previous
+                .map_or(0, |previous| previous.sequence)
+                .checked_add(step)
+                .ok_or(Error::CorruptObject("a sequence is too large"))?;
+            let time = previous
+                .map_or(0, |previous| previous.time)
+                .wrapping_add(reader.signed()? as u64);
+            let slots = u32::try_from(reader.varint()?)
+                .map_err(|_| Error::CorruptObject("a segment has too many slots"))?;
+            let died_at = match reader.varint()? {
+                0 => None,
+                died => Some(
+                    sequence
+                        .checked_add(died - 1)
+                        .ok_or(Error::CorruptObject("a sequence is too large"))?,
+                ),
+            };
+            segments.push(SegmentInfo {
+                sequence,
+                time,
+                slots,
+                died_at,
+            });
+        }
+
+        let count = reader.count()?;
+        let mut pages: Vec<(PageId, Location)> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let previous = pages.last();
+            let step = reader.varint()?;
+            if step == 0 && previous.is_some() {
+                return Err(Error::CorruptObject("its pages are not in order"));
+            }
+            let id = previous
+                .map_or(0, |previous| previous.0.0)
+                .checked_add(step)
+                .ok_or(Error::CorruptObject("a page ID is too large"))?;
+            let segment = previous
+                .map_or(0, |previous| previous.1.segment)
+                .wrapping_add(reader.signed()? as u64);
+            let slot = u32::try_from(reader.varint()?)
+                .map_err(|_| Error::CorruptObject("a slot is too large"))?;
+            // Every page must be in a segment that it knows, in a slot that it has.
+            let index = segments
+                .binary_search_by_key(&segment, |info| info.sequence)
+                .map_err(|_| {
+                    Error::CorruptObject("a page is in a segment that it does not know")
+                })?;
+            if slot >= segments[index].slots {
+                return Err(Error::CorruptObject(
+                    "a page is in a slot that its segment lacks",
+                ));
+            }
+            pages.push((PageId(id), Location { segment, slot }));
+        }
+        reader.end()?;
+        Ok(Self {
+            database,
+            sequence,
+            time,
+            next_page_id,
+            branches,
+            segments,
+            pages,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{store::Version, test_util::Random};
+
+    fn checkpoint(segments: Vec<SegmentInfo>, pages: Vec<(PageId, Location)>) -> Checkpoint {
+        Checkpoint {
+            database: DatabaseId([3; 16]),
+            sequence: segments.last().map_or(0, |segment| segment.sequence),
+            time: 1_766_000_000_000,
+            next_page_id: 1 << 20,
+            branches: BTreeMap::from([(
+                "main".to_owned(),
+                Root {
+                    version: Version(12),
+                    page: Some(PageId(77)),
+                },
+            )]),
+            segments,
+            pages,
+        }
+    }
+
+    fn segment(sequence: u64, time: u64, slots: u32, died_at: Option<u64>) -> SegmentInfo {
+        SegmentInfo {
+            sequence,
+            time,
+            slots,
+            died_at,
+        }
+    }
+
+    fn at(segment: u64, slot: u32) -> Location {
+        Location { segment, slot }
+    }
+
+    /// Segments 1 to `count`, each with `slots` slots, about 10 seconds apart.
+    fn segments(random: &mut Random, count: u64, slots: u32) -> Vec<SegmentInfo> {
+        let mut time = 1_766_000_000_000;
+        (1..=count)
+            .map(|sequence| {
+                // Sometimes the clock goes back.
+                time = time + 10_000 - random.below(20) as u64 * 600;
+                let died_at = (random.below(4) == 0).then(|| sequence + random.below(1000) as u64);
+                segment(sequence, time, slots, died_at)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn comes_back_the_same() {
+        let mut random = Random::from_seed(3);
+        let segments = segments(&mut random, 500, 300);
+        let mut id = 0;
+        let pages = (0..20_000)
+            .map(|_| {
+                id += 1 + random.below(3) as u64;
+                let location = at(1 + random.below(500) as u64, random.below(300) as u32);
+                (PageId(id), location)
+            })
+            .collect();
+        let checkpoint = checkpoint(segments, pages);
+        let bytes = checkpoint.encode().unwrap();
+        assert_eq!(Checkpoint::decode(&bytes).unwrap(), checkpoint);
+    }
+
+    #[test]
+    fn may_be_empty() {
+        let checkpoint = checkpoint(Vec::new(), Vec::new());
+        assert_eq!(
+            Checkpoint::decode(&checkpoint.encode().unwrap()).unwrap(),
+            checkpoint
+        );
+    }
+
+    /// The estimate in docs/s3.md: about 1–1.5 MB for the page map of 1 GB.
+    #[test]
+    fn a_gigabyte_of_scattered_pages_takes_about_a_megabyte() {
+        let mut random = Random::from_seed(4);
+        let segments = segments(&mut random, 1000, 4096);
+        // The worst case: every page in another segment and slot than the one before.
+        let pages = (1..=262_144)
+            .map(|id| {
+                let location = at(1 + random.below(1000) as u64, random.below(4096) as u32);
+                (PageId(id), location)
+            })
+            .collect();
+        let bytes = checkpoint(segments, pages).encode().unwrap();
+        assert!(bytes.len() < 1_600_000, "{} bytes", bytes.len());
+    }
+
+    #[test]
+    fn refuses_what_it_could_not_read_back() {
+        let unordered = checkpoint(
+            vec![segment(1, 0, 9, None)],
+            vec![(PageId(5), at(1, 0)), (PageId(4), at(1, 1))],
+        );
+        assert!(unordered.encode().is_err());
+        let segments = checkpoint(vec![segment(2, 0, 9, None), segment(2, 0, 9, None)], vec![]);
+        assert!(segments.encode().is_err());
+        let early = checkpoint(vec![segment(5, 0, 9, Some(4))], vec![]);
+        assert!(early.encode().is_err());
+    }
+
+    #[test]
+    fn refuses_pages_where_no_segment_is() {
+        let missing = checkpoint(vec![segment(1, 0, 9, None)], vec![(PageId(1), at(2, 0))]);
+        let bytes = missing.encode().unwrap();
+        assert!(Checkpoint::decode(&bytes).is_err());
+        let slot = checkpoint(vec![segment(1, 0, 9, None)], vec![(PageId(1), at(1, 9))]);
+        assert!(Checkpoint::decode(&slot.encode().unwrap()).is_err());
+    }
+
+    #[test]
+    fn finds_any_damage() {
+        let mut random = Random::from_seed(5);
+        let segments = segments(&mut random, 20, 10);
+        let pages = (1..=50).map(|id| (PageId(id), at(1 + id % 20, (id % 10) as u32)));
+        let bytes = checkpoint(segments, pages.collect()).encode().unwrap();
+        for at in 0..bytes.len() {
+            let mut damaged = bytes.clone();
+            damaged[at] ^= 0x01;
+            assert!(Checkpoint::decode(&damaged).is_err(), "damage at byte {at}");
+        }
+        for length in 0..bytes.len() {
+            assert!(
+                Checkpoint::decode(&bytes[..length]).is_err(),
+                "cut at {length}"
+            );
+        }
+    }
+
+    #[test]
+    fn random_bytes_never_panic() {
+        let mut random = Random::from_seed(6);
+        for _ in 0..10_000 {
+            let mut bytes = random.bytes(200);
+            if bytes.len() >= 12 {
+                bytes[..8].copy_from_slice(MAGIC);
+                bytes[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+                // A right checksum, so that the rest is read too.
+                let at = bytes.len() - 4;
+                let checksum = crc32fast::hash(&bytes[..at]);
+                bytes[at..].copy_from_slice(&checksum.to_le_bytes());
+            }
+            let _ = Checkpoint::decode(&bytes);
+        }
+    }
+}

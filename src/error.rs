@@ -31,6 +31,8 @@ pub enum Error {
     CorruptPage(&'static str),
     CorruptRow(&'static str),
     CorruptKey(&'static str),
+    /// An object in S3 is damaged, from another database, or made by a newer version.
+    CorruptObject(&'static str),
     /// The key has this many bytes, more than the B-tree allows.
     KeyTooLarge(usize),
     /// Only one GC can run at a time.
@@ -128,6 +130,7 @@ impl fmt::Display for Error {
             Error::CorruptPage(reason) => write!(f, "corrupt page: {reason}"),
             Error::CorruptRow(reason) => write!(f, "corrupt row: {reason}"),
             Error::CorruptKey(reason) => write!(f, "corrupt key: {reason}"),
+            Error::CorruptObject(reason) => write!(f, "corrupt object: {reason}"),
             Error::KeyTooLarge(size) => write!(f, "key of {size} bytes is too large"),
             Error::TooManyRows => {
                 f.write_str("a subquery that is used as a value returned more than one row")

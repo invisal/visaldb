@@ -5,6 +5,9 @@ mod file;
 mod memory;
 mod object;
 mod page;
+// Nothing uses it yet, until S3Store does.
+#[allow(dead_code)]
+mod s3;
 #[cfg(test)]
 pub(crate) mod sim;
 mod space;
