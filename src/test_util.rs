@@ -44,9 +44,17 @@ pub fn block_on<T>(future: impl Future<Output = T>) -> T {
 }
 
 /// A small random number generator (xorshift), so failures can be repeated.
+#[derive(Default)]
 pub struct Random(pub u64);
 
 impl Random {
+    /// Unlike with the number itself, seeds that are close give very different results.
+    pub fn from_seed(seed: u64) -> Self {
+        let mixed = (seed ^ (seed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        Self((mixed ^ (mixed >> 31)) | 1)
+    }
+
     pub fn below(&mut self, limit: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;

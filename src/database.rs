@@ -396,7 +396,7 @@ mod tests {
     use super::*;
     use crate::{
         btree::{Order, collect_garbage},
-        store::{FileStore, MAIN_BRANCH, MemoryStore},
+        store::{FileStore, MAIN_BRANCH, MemoryStore, sim::SimDisk},
         test_util::{Random, block_on, read_all, run},
     };
 
@@ -955,6 +955,38 @@ mod tests {
         let snapshot = run(database.read(MAIN_BRANCH)).unwrap();
         let keys: Vec<_> = run(read_all(&snapshot)).unwrap().into_keys().collect();
         assert_eq!(keys, [b"a", b"b", b"d"]);
+        assert!(database.branches.is_empty());
+    }
+
+    #[test]
+    fn disk_error_only_fails_the_one_that_saves_the_group() {
+        let disk = SimDisk::default();
+        let database = Database::new(FileStore::open_on(disk.clone()).unwrap());
+        let first = database.branches.join(MAIN_BRANCH);
+        let mut commits: Vec<_> = [b"a", b"b", b"c"]
+            .into_iter()
+            .map(|key| {
+                let mut txn = run(database.write(MAIN_BRANCH)).unwrap();
+                run(txn.put(key, b"")).unwrap();
+                Box::pin(txn.commit())
+            })
+            .collect();
+        assert!(commits.iter_mut().all(|commit| poll(commit).is_pending()));
+        drop(first);
+        disk.fail_next_write();
+        let results: Vec<_> = commits.iter_mut().map(poll).collect();
+        assert!(matches!(
+            results[..],
+            [
+                Poll::Ready(Err(Error::Io(_))),
+                Poll::Ready(Ok(_)),
+                Poll::Ready(Ok(_))
+            ]
+        ));
+        drop(commits);
+        let snapshot = run(database.read(MAIN_BRANCH)).unwrap();
+        let keys: Vec<_> = run(read_all(&snapshot)).unwrap().into_keys().collect();
+        assert_eq!(keys, [b"b", b"c"]);
         assert!(database.branches.is_empty());
     }
 

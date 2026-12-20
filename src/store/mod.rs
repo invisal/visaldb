@@ -4,6 +4,8 @@ mod cache;
 mod file;
 mod memory;
 mod page;
+#[cfg(test)]
+pub(crate) mod sim;
 mod space;
 
 pub use cache::Cache;

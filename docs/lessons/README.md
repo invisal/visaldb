@@ -1,0 +1,19 @@
+# Lessons
+
+Traps that we fell into, or nearly did. Each note says what went wrong, why, which rule
+follows from it, and which test guards it.
+
+**Read the notes on storage before you change `src/store/file.rs`.** The code there has steps
+that look unnecessary, and the damage only shows after a disk error or a power failure.
+
+| Note | Rule in one line |
+|---|---|
+| [A sync after a failed sync proves nothing](failed-sync.md) | Write it again before you sync it again |
+| [A crash while a file is created](unfinished-file.md) | Every step can be the last one, also the first |
+| [Pages of a commit that failed](pages-of-a-failed-commit.md) | "Failed" can still mean that it is on the disk |
+| [A test that only proved itself](test-that-proves-itself.md) | Check for damage, not for our own rule |
+
+## Adding a note
+
+Add one when a bug surprised us, when a fix looks unnecessary, or when we believed something
+that was wrong. Use the same headings, keep it under a page, and add it to the table.
