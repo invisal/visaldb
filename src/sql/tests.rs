@@ -1917,3 +1917,165 @@ fn a_plus_in_front_changes_nothing() {
     error(&db, "SELECT + name FROM users");
     error(&db, "SELECT + (1 = 1)");
 }
+
+#[test]
+fn values_can_be_converted() {
+    let db = users();
+    for (sql, expected) in [
+        ("CAST(id AS TEXT)", "1"),
+        ("CAST(2.5 AS INT)", "2"),
+        ("CAST(3.5 AS INT)", "4"),
+        ("CAST(-2.6 AS INT)", "-3"),
+        ("CAST(id AS REAL) / 2", "0.5"),
+        ("CAST(0.1 AS TEXT)", "0.1"),
+        ("CAST(' 12 ' AS BIGINT) + 1", "13"),
+        (
+            "CAST('-9223372036854775808' AS INT)",
+            "-9223372036854775808",
+        ),
+        ("'1e3'::float8", "1000.0"),
+        ("CAST('yes' AS BOOLEAN)", "true"),
+        ("CAST('Fal' AS BOOLEAN)", "false"),
+        ("CAST(id = 1 AS INT)", "1"),
+        ("CAST(0 AS BOOLEAN)", "false"),
+        ("CAST(NULL AS INT)", "NULL"),
+        ("CAST('សួស្តី' AS VARCHAR(2))", "សួ"),
+        ("CAST(12345 AS VARCHAR(3))", "123"),
+        ("ABS(-5)", "5"),
+        ("ABS(id - 3.5)", "2.5"),
+        ("ABS(NULL)", "NULL"),
+    ] {
+        let sql = format!("SELECT {sql} FROM users WHERE id = 1");
+        assert_eq!(rows(&db, &sql), expected, "{sql}");
+    }
+    for (sql, expected) in [
+        ("CAST(name AS INT)", "\"ann\" is not a valid INTEGER"),
+        ("CAST('' AS REAL)", "is not a valid REAL"),
+        ("CAST('o' AS BOOLEAN)", "is not a valid BOOLEAN"),
+        ("CAST('' AS BOOLEAN)", "is not a valid BOOLEAN"),
+        ("CAST('1.5' AS INT)", "is not a valid INTEGER"),
+        ("CAST('9223372036854775808' AS INT)", "too large"),
+        ("CAST(9223372036854775808.0 AS INT)", "too large"),
+        ("CAST('1e999' AS REAL)", "too large"),
+        ("CAST(x'00' AS TEXT)", "cannot convert BLOB to TEXT"),
+        ("CAST(1.5 AS BOOLEAN)", "cannot convert REAL to BOOLEAN"),
+        ("CAST(name AS BLOB)", "cannot convert TEXT to BLOB"),
+        ("ABS(name)", "cannot calculate with TEXT"),
+        ("ABS(-9223372036854775808)", "too large"),
+        ("ABS(1, 2)", "wrong number of arguments"),
+    ] {
+        let error = error(&db, &format!("SELECT {sql} FROM users"));
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
+    // Nobody needs the value, so it is no error.
+    assert_eq!(
+        rows(&db, "SELECT CAST('x' AS INT) FROM users WHERE id > 99"),
+        ""
+    );
+}
+
+#[test]
+fn case_and_coalesce_choose_a_value() {
+    let db = users();
+    for (sql, expected) in [
+        (
+            "CASE WHEN age > 26 THEN 'old' WHEN age > 20 THEN 'young' ELSE '?' END",
+            "old, young, ?, ?",
+        ),
+        ("CASE WHEN age > 26 THEN id END", "1, NULL, NULL, NULL"),
+        (
+            "CASE id WHEN 1 THEN 'one' WHEN 1 + 1 THEN 'two' END",
+            "one, two, NULL, NULL",
+        ),
+        // NULL is not equal to NULL.
+        (
+            "CASE age WHEN NULL THEN 1 WHEN 25.0 THEN 2 ELSE 3 END",
+            "3, 2, 3, 3",
+        ),
+        // Only what is needed is calculated.
+        (
+            "CASE WHEN id = 1 THEN 0 ELSE 12 / (id - 1) END",
+            "0, 12, 6, 4",
+        ),
+        ("CASE WHEN id > 0 THEN id ELSE 1 / 0 END", "1, 2, 3, 4"),
+        // All results have the same type.
+        (
+            "CASE WHEN id < 3 THEN id ELSE 0.5 END",
+            "1.0, 2.0, 0.5, 0.5",
+        ),
+        ("COALESCE(age, id * 100)", "30, 25, 300, 400"),
+        ("COALESCE(age, score, 7)", "30.0, 25.0, 10.0, 1.5"),
+        ("COALESCE(NULL, age)", "30, 25, NULL, NULL"),
+        ("COALESCE(id, 1 / 0)", "1, 2, 3, 4"),
+        ("NULLIF(id, 2)", "1, NULL, 3, 4"),
+        ("NULLIF(id, age)", "1, 2, 3, 4"),
+        ("NULLIF(id, 3.0)", "1, 2, NULL, 4"),
+        ("100 / NULLIF(id - 1, 0)", "NULL, 100, 50, 33"),
+    ] {
+        assert_eq!(
+            rows(&db, &format!("SELECT {sql} FROM users")),
+            expected,
+            "{sql}"
+        );
+    }
+    for (sql, expected) in [
+        (
+            "SELECT SUM(CASE WHEN age IS NULL THEN 1 ELSE 0 END), COALESCE(SUM(age), 0) FROM users",
+            "2|55",
+        ),
+        ("SELECT COALESCE(SUM(age), 0) FROM users WHERE id > 99", "0"),
+        (
+            "SELECT CASE WHEN id < 3 THEN 'a' ELSE 'b' END AS kind, COUNT(*), CASE WHEN COUNT(age) > 0 THEN 1 END
+             FROM users GROUP BY kind ORDER BY kind DESC",
+            "b|2|NULL, a|2|1",
+        ),
+        ("SELECT id FROM users WHERE CASE WHEN id = 2 THEN TRUE END", "2"),
+        ("SELECT id FROM users ORDER BY COALESCE(age, 26), ABS(id - 4)", "2, 4, 3, 1"),
+    ] {
+        assert_eq!(rows(&db, sql), expected, "{sql}");
+    }
+    run(
+        &db,
+        "UPDATE users SET age = CASE name WHEN 'cat' THEN 40 ELSE age END WHERE id > 1",
+    )
+    .unwrap();
+    assert_eq!(rows(&db, "SELECT age FROM users"), "30, 25, 40, NULL");
+    for sql in [
+        "SELECT CASE WHEN id THEN 1 END FROM users",
+        "SELECT CASE id WHEN 'a' THEN 1 END FROM users",
+        "SELECT CASE WHEN TRUE THEN 1 ELSE 'a' END",
+        "SELECT COALESCE(id, name) FROM users",
+        "SELECT COALESCE()",
+        "SELECT NULLIF(1)",
+        "SELECT NULLIF(1, 'a')",
+        "SELECT CASE WHEN id = 1 THEN age END, COUNT(*) FROM users GROUP BY id",
+    ] {
+        error(&db, sql);
+    }
+}
+
+#[test]
+fn parameters_get_the_types_that_case_and_cast_need() {
+    use Type::{Boolean, Integer, Real, Text};
+
+    let db = users();
+    let connection = &mut db.connect(MAIN_BRANCH);
+    for (sql, expected) in [
+        ("SELECT CAST(? AS INT)", vec![Integer]),
+        ("SELECT COALESCE(score, ?) FROM users", vec![Real]),
+        ("SELECT NULLIF(?, name) FROM users", vec![Text]),
+        (
+            "SELECT CASE WHEN ? THEN ? ELSE 'a' END",
+            vec![Boolean, Text],
+        ),
+        (
+            "SELECT CASE ? WHEN id THEN 1.5 ELSE ? END FROM users",
+            vec![Integer, Real],
+        ),
+        ("SELECT ABS(?) > 1.5", vec![Real]),
+    ] {
+        let description = wait(connection.describe(&db.prepare(sql).unwrap(), &[])).unwrap();
+        let expected: Vec<_> = expected.into_iter().map(Some).collect();
+        assert_eq!(description.parameters, expected, "{sql}");
+    }
+}

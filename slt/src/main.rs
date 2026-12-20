@@ -38,6 +38,9 @@ Fails if a result was wrong. What we do not support is only counted.
 
   --all    Show every wrong result, and not only the first ones";
 
+/// Where we are right to return something else than the files expect.
+const LIKE_POSTGRES: &str = include_str!("../like-postgres.txt");
+
 /// How many wrong results to show without `--all`.
 const MAX_SHOWN: usize = 10;
 
@@ -207,6 +210,9 @@ fn run_file(path: &Path) -> Report {
             Ok(Outcome::Wrong(_)) if !has_all_changes => {
                 "another result after a failed change".to_owned()
             }
+            Ok(Outcome::Wrong(_)) if is_like_postgres(path, record.line) => {
+                "the result of PostgreSQL, where SQLite has another one".to_owned()
+            }
             Ok(Outcome::Wrong(result)) => {
                 report.wrong.push(format!("{}\n{result}", place()));
                 continue;
@@ -220,6 +226,13 @@ fn run_file(path: &Path) -> Report {
             .0 += 1;
     }
     report
+}
+
+fn is_like_postgres(path: &Path, line: usize) -> bool {
+    LIKE_POSTGRES.lines().any(|known| {
+        let known = known.rsplit_once(':');
+        known.is_some_and(|(file, number)| path.ends_with(file) && number == line.to_string())
+    })
 }
 
 enum Outcome {

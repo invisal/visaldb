@@ -1,3 +1,4 @@
+use crate::relational::Type;
 use std::{fmt, io};
 
 use crate::store::{PageId, Version};
@@ -34,6 +35,11 @@ pub enum Error {
     KeyTooLarge(usize),
     /// Only one GC can run at a time.
     GcRunning,
+    /// A text that should be converted is not a value of the type.
+    InvalidText {
+        text: String,
+        expected: Type,
+    },
     /// The column with this name had the highest possible number.
     NoNumbersLeft(String),
     /// A row with this primary key is already in the table with this name.
@@ -111,6 +117,9 @@ impl fmt::Display for Error {
             Error::CorruptRow(reason) => write!(f, "corrupt row: {reason}"),
             Error::CorruptKey(reason) => write!(f, "corrupt key: {reason}"),
             Error::KeyTooLarge(size) => write!(f, "key of {size} bytes is too large"),
+            Error::InvalidText { text, expected } => {
+                write!(f, "{text:?} is not a valid {expected}")
+            }
             Error::NoNumbersLeft(column) => write!(f, "no numbers left for column {column:?}"),
             Error::DeleteMainBranch => f.write_str("the main branch cannot be deleted"),
             Error::DuplicateKey(table) => {

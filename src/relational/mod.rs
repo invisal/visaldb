@@ -15,4 +15,5 @@ pub(crate) use key::encode_value;
 pub use key::{decode_key, encode_key, prefix_range};
 pub use row::{Row, decode_row, encode_row};
 pub use table::{Column, ForeignKey, Index, Numbering, OnDelete, Table, Type};
-pub use value::Value;
+pub(crate) use value::cut_text;
+pub use value::{Value, show_real};

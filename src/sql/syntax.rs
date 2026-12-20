@@ -186,6 +186,20 @@ pub enum Expression {
     /// copied into two comparisons, as that would double it for each nested one.
     Between(Box<Expression>, Box<Expression>, Box<Expression>),
     In(Box<Expression>, Vec<Expression>),
+    /// The value as another type, and the most characters if that is a limited text.
+    Cast(Box<Expression>, Type, Option<u32>),
+    Case {
+        /// What to compare with each `WHEN`. Without it, those are conditions.
+        operand: Option<Box<Expression>>,
+        /// Each `WHEN` and its `THEN`.
+        branches: Vec<(Expression, Expression)>,
+        otherwise: Option<Box<Expression>>,
+    },
+    /// The first one that is not NULL.
+    Coalesce(Vec<Expression>),
+    /// The first one, or NULL if both are equal.
+    NullIf(Box<Expression>, Box<Expression>),
+    Absolute(Box<Expression>),
     /// Calculated from all rows of a group.
     Aggregate {
         function: Function,

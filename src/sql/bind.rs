@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 
 use super::{
-    expression::Expression,
+    expression::{Case, Expression, can_cast},
     group::Aggregate,
     syntax::{self, Function, MAX_DEPTH, SelectItem},
 };
@@ -231,6 +231,22 @@ impl Scope<'_> {
                 self.learn(left, Some(expected));
                 self.learn(right, Some(expected));
             }
+            Syntax::Absolute(value) | Syntax::NullIf(value, _) => {
+                self.learn(value, Some(expected));
+            }
+            Syntax::Coalesce(all) => {
+                all.iter()
+                    .for_each(|value| self.learn(value, Some(expected)));
+            }
+            Syntax::Case {
+                branches,
+                otherwise,
+                ..
+            } => {
+                let results = branches.iter().map(|(_, then)| then);
+                let results = results.chain(otherwise.as_deref());
+                results.for_each(|result| self.learn(result, Some(expected)));
+            }
             _ => {}
         }
     }
@@ -334,6 +350,69 @@ impl Scope<'_> {
                 let list = list.collect::<Result<_>>()?;
                 (Expression::In(Box::new(bound), list), Some(Type::Boolean))
             }
+            Syntax::Cast(value, to, max_length) => {
+                let (bound, found) = bind(value)?;
+                self.learn(value, Some(*to));
+                if let Some(found) = found.filter(|found| !can_cast(*found, *to)) {
+                    return invalid(&format!("cannot convert {found} to {to}"));
+                }
+                (
+                    Expression::Cast(Box::new(bound), *to, *max_length),
+                    Some(*to),
+                )
+            }
+            Syntax::Absolute(value) => {
+                let (value, found) = bind(value)?;
+                expect_number(found)?;
+                (Expression::Absolute(Box::new(value)), found)
+            }
+            Syntax::NullIf(value, other) => {
+                let (bound, found) = bind(value)?;
+                let (bound_other, other_type) = bind(other)?;
+                self.learn(value, other_type);
+                self.learn(other, found);
+                expect_comparable(found, other_type)?;
+                let (value, other) = (Box::new(bound), Box::new(bound_other));
+                (Expression::NullIf(value, other), found)
+            }
+            Syntax::Coalesce(all) => {
+                let (all, found) = self.with_one_type(all.iter(), depth, "COALESCE")?;
+                (Expression::Coalesce(all), found)
+            }
+            Syntax::Case {
+                operand,
+                branches,
+                otherwise,
+            } => {
+                let bound = operand.as_deref().map(bind).transpose()?;
+                let (bound, operand_type) = bound.unzip();
+                let conditions = branches.iter().map(|(when, _)| {
+                    let (bound, found) = bind(when)?;
+                    match (operand, operand_type) {
+                        (Some(operand), Some(operand_type)) => {
+                            self.learn(operand, found);
+                            self.learn(when, operand_type);
+                            expect_comparable(operand_type, found)?;
+                        }
+                        _ => {
+                            self.learn(when, Some(Type::Boolean));
+                            expect(found, Type::Boolean, "a condition")?;
+                        }
+                    }
+                    Ok(bound)
+                });
+                let conditions: Vec<_> = conditions.collect::<Result<_>>()?;
+                let null = syntax::Expression::Constant(Value::Null);
+                let results = branches.iter().map(|(_, then)| then);
+                let results = results.chain([otherwise.as_deref().unwrap_or(&null)]);
+                let (mut results, found) = self.with_one_type(results, depth, "CASE")?;
+                let case = Case {
+                    operand: bound,
+                    otherwise: results.pop().expect("was added above"),
+                    branches: conditions.into_iter().zip(results).collect(),
+                };
+                (Expression::Case(Box::new(case)), found)
+            }
             Syntax::Aggregate {
                 function,
                 argument,
@@ -343,6 +422,41 @@ impl Scope<'_> {
                 return self.aggregate(*function, argument, *distinct, depth);
             }
         })
+    }
+
+    /// Binds expressions of which one will be the result, so all must have one type.
+    /// Integers become reals if there are both.
+    fn with_one_type<'e>(
+        &self,
+        all: impl Iterator<Item = &'e syntax::Expression> + Clone,
+        depth: usize,
+        what: &str,
+    ) -> Result<(Vec<Expression>, Option<Type>)> {
+        let bound = all.clone().map(|each| self.bind(each, depth + 1));
+        let bound: Vec<_> = bound.collect::<Result<_>>()?;
+        let mut common = None;
+        for (_, found) in &bound {
+            common = match (common, *found) {
+                (None, one) | (one, None) => one,
+                (Some(one), Some(other)) if one == other => Some(one),
+                (Some(Type::Integer | Type::Real), Some(Type::Integer | Type::Real)) => {
+                    Some(Type::Real)
+                }
+                (Some(one), Some(other)) => {
+                    return invalid(&format!("{what} cannot be both {one} and {other}"));
+                }
+            };
+        }
+        all.for_each(|each| self.learn(each, common));
+        let converted = bound
+            .into_iter()
+            .map(|(bound, found)| match (found, common) {
+                (Some(Type::Integer), Some(Type::Real)) => {
+                    Expression::Cast(Box::new(bound), Type::Real, None).fold()
+                }
+                _ => bound,
+            });
+        Ok((converted.collect(), common))
     }
 
     fn aggregate(

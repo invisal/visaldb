@@ -8,7 +8,7 @@ use pgwire::{
     },
     error::PgWireResult,
 };
-use visaldb::relational::{Type, Value};
+use visaldb::relational::{Type, Value, show_real};
 
 use super::failure;
 
@@ -196,48 +196,9 @@ pub fn encode(
     }
 }
 
-/// Writes a number like PostgreSQL: with as few digits as it takes to read the same number
-/// again, and with an exponent if it is very large or small.
-fn show_real(value: f64) -> String {
-    if value.is_infinite() {
-        return if value > 0.0 { "Infinity" } else { "-Infinity" }.to_owned();
-    }
-    let with_exponent = format!("{value:e}");
-    let parts = with_exponent.split_once('e');
-    let parts = parts.and_then(|(digits, exponent)| Some((digits, exponent.parse::<i32>().ok()?)));
-    match parts {
-        Some((digits, exponent)) if !(-4..15).contains(&exponent) => {
-            let sign = if exponent < 0 { '-' } else { '+' };
-            format!("{digits}e{sign}{:02}", exponent.abs())
-        }
-        _ => value.to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn reals_look_like_in_postgres() {
-        for (value, expected) in [
-            (0.0, "0"),
-            (-0.0, "-0"),
-            (1.0, "1"),
-            (-2.5, "-2.5"),
-            (0.1 + 0.2, "0.30000000000000004"),
-            (0.0001, "0.0001"),
-            (0.00001, "1e-05"),
-            (123_456_789_012_345.0, "123456789012345"),
-            (1e15, "1e+15"),
-            (-1.5e300, "-1.5e+300"),
-            (f64::INFINITY, "Infinity"),
-            (f64::NEG_INFINITY, "-Infinity"),
-            (f64::NAN, "NaN"),
-        ] {
-            assert_eq!(show_real(value), expected);
-        }
-    }
 
     #[test]
     fn texts_are_read_like_in_postgres() {

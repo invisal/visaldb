@@ -835,8 +835,37 @@ impl Converter {
             }
             Expr::BinaryOp { left, op, right } => self.binary(*left, op, *right)?,
             Expr::Like { .. } | Expr::ILike { .. } => return unsupported("LIKE"),
-            Expr::Case { .. } => return unsupported("CASE"),
-            Expr::Cast { .. } => return unsupported("CAST"),
+            Expr::Case {
+                case_token: _,
+                end_token: _,
+                operand,
+                conditions,
+                else_result,
+            } => {
+                // In the order of the text, as this also numbers the parameters.
+                let operand = operand.map(|operand| boxed(self, operand)).transpose()?;
+                let branches = conditions.into_iter().map(|branch| {
+                    let when = self.expression(branch.condition)?;
+                    Ok((when, self.expression(branch.result)?))
+                });
+                let branches = branches.collect::<Result<_>>()?;
+                let otherwise = else_result.map(|result| boxed(self, result)).transpose()?;
+                Expression::Case {
+                    operand,
+                    branches,
+                    otherwise,
+                }
+            }
+            Expr::Cast {
+                kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
+                expr,
+                data_type,
+                format: None,
+            } => {
+                let (to, max_length) = column_type(&data_type)?;
+                Expression::Cast(boxed(self, expr)?, to, max_length)
+            }
+            Expr::Cast { .. } => return unsupported("this kind of CAST"),
             Expr::Collate { .. } => return unsupported("COLLATE"),
             Expr::Function(function) => self.function(function)?,
             Expr::Subquery(_) | Expr::Exists { .. } | Expr::In { .. } => {
@@ -850,12 +879,14 @@ impl Converter {
         use ast::{DuplicateTreatment, FunctionArg, FunctionArgExpr, FunctionArguments};
 
         let name = function.name.to_string();
-        let found = match name.to_ascii_lowercase().as_str() {
-            "count" => Function::Count,
-            "sum" => Function::Sum,
-            "avg" => Function::Average,
-            "min" => Function::Min,
-            "max" => Function::Max,
+        let lower_name = name.to_ascii_lowercase();
+        let found = match lower_name.as_str() {
+            "count" => Some(Function::Count),
+            "sum" => Some(Function::Sum),
+            "avg" => Some(Function::Average),
+            "min" => Some(Function::Min),
+            "max" => Some(Function::Max),
+            "coalesce" | "nullif" | "abs" => None,
             _ => return unsupported(format!("function {name}")),
         };
         let ast::Function {
@@ -870,6 +901,38 @@ impl Converter {
         } = function
         else {
             return unsupported(format!("this use of {name}"));
+        };
+        let Some(found) = found else {
+            let has_more = !within_group.is_empty() || !list.clauses.is_empty();
+            if has_more || list.duplicate_treatment.is_some() {
+                return unsupported(format!("this use of {name}"));
+            }
+            let arguments = list.args.into_iter().map(|argument| match argument {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(argument)) => self.expression(argument),
+                _ => unsupported(format!("this argument of {name}")),
+            });
+            let mut arguments: Vec<_> = arguments.collect::<Result<_>>()?;
+            let last = arguments.pop().map(Box::new);
+            return match (
+                lower_name.as_str(),
+                last,
+                arguments.pop(),
+                arguments.is_empty(),
+            ) {
+                ("abs", Some(value), None, _) => Ok(Expression::Absolute(value)),
+                ("nullif", Some(other), Some(value), true) => {
+                    Ok(Expression::NullIf(Box::new(value), other))
+                }
+                ("coalesce", Some(last), before, _) => {
+                    arguments.extend(before);
+                    arguments.push(*last);
+                    Ok(Expression::Coalesce(arguments))
+                }
+                _ => {
+                    let reason = format!("{name} has the wrong number of arguments");
+                    Err(Error::InvalidQuery(reason))
+                }
+            };
         };
         let argument = match (list.args.pop(), list.args.is_empty()) {
             (Some(FunctionArg::Unnamed(argument)), true) => argument,
@@ -1126,11 +1189,19 @@ fn column_type(data_type: &ast::DataType) -> Result<(Type, Option<u32>)> {
     // Integers always have 64 bits, and reals too.
     let column_type = match data_type {
         DataType::Bool | DataType::Boolean => Type::Boolean,
-        DataType::Int(None) | DataType::Integer(None) | DataType::BigInt(None) => Type::Integer,
+        DataType::Int(None)
+        | DataType::Integer(None)
+        | DataType::BigInt(None)
+        | DataType::SmallInt(None)
+        | DataType::Int2(None)
+        | DataType::Int4(None)
+        | DataType::Int8(None) => Type::Integer,
         DataType::Real
         | DataType::Float(ExactNumberInfo::None)
         | DataType::Double(ExactNumberInfo::None)
-        | DataType::DoublePrecision => Type::Real,
+        | DataType::DoublePrecision
+        | DataType::Float4
+        | DataType::Float8 => Type::Real,
         DataType::Text
         | DataType::Varchar(None)
         | DataType::CharVarying(None)
@@ -1255,7 +1326,9 @@ mod tests {
             "SELECT a WHERE a IN (SELECT 1)",
             "SELECT a WHERE EXISTS (SELECT 1)",
             "SELECT a || b",
-            "SELECT CAST(a AS INT)",
+            "SELECT TRY_CAST(a AS INT)",
+            "SELECT CAST(a AS DECIMAL(5, 2))",
+            "SELECT COALESCE(DISTINCT a)",
             "SELECT a COLLATE nocase",
             "INSERT OR REPLACE INTO t VALUES (1)",
             "REPLACE INTO t VALUES (1)",

@@ -3,7 +3,10 @@
 use std::{borrow::Cow, cmp::Ordering};
 
 use super::syntax::{Arithmetic, Comparison};
-use crate::{Error, Result, relational::Value};
+use crate::{
+    Error, Result,
+    relational::{Type, Value, cut_text, show_real},
+};
 
 /// The types of all parts were checked before.
 #[derive(Clone, Debug, PartialEq)]
@@ -20,6 +23,19 @@ pub enum Expression {
     Arithmetic(Arithmetic, Box<Expression>, Box<Expression>),
     Between(Box<Expression>, Box<Expression>, Box<Expression>),
     In(Box<Expression>, Vec<Expression>),
+    Cast(Box<Expression>, Type, Option<u32>),
+    Case(Box<Case>),
+    Coalesce(Vec<Expression>),
+    NullIf(Box<Expression>, Box<Expression>),
+    Absolute(Box<Expression>),
+}
+
+/// See `syntax::Expression::Case`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Case {
+    pub operand: Option<Expression>,
+    pub branches: Vec<(Expression, Expression)>,
+    pub otherwise: Expression,
 }
 
 impl Expression {
@@ -32,7 +48,51 @@ impl Expression {
         match self {
             Expression::Constant(value) => Ok(Cow::Borrowed(value)),
             Expression::Column(index) => Ok(Cow::Borrowed(&row[*index])),
+            Expression::Case(_) | Expression::Coalesce(_) | Expression::NullIf(..) => {
+                self.choose(row)
+            }
             _ => self.calculate(row).map(Cow::Owned),
+        }
+    }
+
+    /// Returns the value of one of the parts. Calculates no more of them than needed, so
+    /// that a condition can prevent an error in another part.
+    fn choose<'v>(&'v self, row: &'v [Value]) -> Result<Cow<'v, Value>> {
+        const NULL: Cow<'_, Value> = Cow::Owned(Value::Null);
+        match self {
+            Expression::Case(case) => {
+                let operand = case.operand.as_ref();
+                let operand = operand.map(|operand| operand.evaluate(row)).transpose()?;
+                for (when, then) in &case.branches {
+                    let is_met = match &operand {
+                        Some(operand) => {
+                            operand.compare(&*when.evaluate(row)?) == Some(Ordering::Equal)
+                        }
+                        None => when.is_true(row)? == Some(true),
+                    };
+                    if is_met {
+                        return then.evaluate(row);
+                    }
+                }
+                case.otherwise.evaluate(row)
+            }
+            Expression::Coalesce(all) => {
+                for value in all {
+                    let value = value.evaluate(row)?;
+                    if *value != Value::Null {
+                        return Ok(value);
+                    }
+                }
+                Ok(NULL)
+            }
+            Expression::NullIf(value, other) => {
+                let value = value.evaluate(row)?;
+                match value.compare(&*other.evaluate(row)?) {
+                    Some(Ordering::Equal) => Ok(NULL),
+                    _ => Ok(value),
+                }
+            }
+            _ => self.evaluate(row),
         }
     }
 
@@ -43,6 +103,18 @@ impl Expression {
                 Value::Real(value) => Value::Real(-value),
                 _ => Value::Null,
             },
+            Expression::Absolute(value) => match &*value.evaluate(row)? {
+                Value::Integer(value) => Value::Integer(value.checked_abs().ok_or(TOO_LARGE)?),
+                Value::Real(value) => Value::Real(value.abs()),
+                _ => Value::Null,
+            },
+            Expression::Cast(value, to, max_length) => {
+                let mut value = cast(value.evaluate(row)?, *to)?;
+                if let (Some(max), Value::Text(text)) = (max_length, &mut value) {
+                    cut_text(text, *max);
+                }
+                value
+            }
             Expression::Arithmetic(operator, left, right) => {
                 calculate(*operator, &*left.evaluate(row)?, &*right.evaluate(row)?)?
             }
@@ -86,37 +158,61 @@ impl Expression {
             Expression::Constant(_)
             | Expression::Column(_)
             | Expression::Negate(_)
-            | Expression::Arithmetic(..) => match *self.evaluate(row)? {
+            | Expression::Arithmetic(..)
+            | Expression::Cast(..)
+            | Expression::Case(_)
+            | Expression::Coalesce(_)
+            | Expression::NullIf(..)
+            | Expression::Absolute(_) => match *self.evaluate(row)? {
                 Value::Boolean(value) => Some(value),
                 _ => None,
             },
         })
     }
 
+    /// Calls `visit` for each part that this expression directly consists of.
+    fn for_each_part<'e>(&'e self, visit: &mut impl FnMut(&'e Self)) {
+        match self {
+            Expression::Constant(_) | Expression::Column(_) => {}
+            Expression::Not(value)
+            | Expression::Negate(value)
+            | Expression::IsNull(value)
+            | Expression::Cast(value, ..)
+            | Expression::Absolute(value) => visit(value),
+            Expression::And(all) | Expression::Or(all) | Expression::Coalesce(all) => {
+                all.iter().for_each(visit);
+            }
+            Expression::Compare(_, left, right)
+            | Expression::Arithmetic(_, left, right)
+            | Expression::NullIf(left, right) => {
+                visit(left);
+                visit(right);
+            }
+            Expression::Between(value, low, high) => {
+                visit(value);
+                visit(low);
+                visit(high);
+            }
+            Expression::In(value, list) => {
+                visit(value);
+                list.iter().for_each(visit);
+            }
+            Expression::Case(case) => {
+                case.operand.iter().for_each(&mut *visit);
+                for (when, then) in &case.branches {
+                    visit(when);
+                    visit(then);
+                }
+                visit(&case.otherwise);
+            }
+        }
+    }
+
     /// Sets `used` to true for each column that is in the expression.
     pub fn find_columns(&self, used: &mut [bool]) {
         match self {
-            Expression::Constant(_) => {}
             Expression::Column(column) => used[*column] = true,
-            Expression::Not(value) | Expression::Negate(value) | Expression::IsNull(value) => {
-                value.find_columns(used);
-            }
-            Expression::And(all) | Expression::Or(all) => {
-                all.iter().for_each(|part| part.find_columns(used));
-            }
-            Expression::Compare(_, left, right) | Expression::Arithmetic(_, left, right) => {
-                left.find_columns(used);
-                right.find_columns(used);
-            }
-            Expression::Between(value, low, high) => {
-                value.find_columns(used);
-                low.find_columns(used);
-                high.find_columns(used);
-            }
-            Expression::In(value, list) => {
-                value.find_columns(used);
-                list.iter().for_each(|item| item.find_columns(used));
-            }
+            _ => self.for_each_part(&mut |part| part.find_columns(used)),
         }
     }
 
@@ -147,27 +243,32 @@ impl Expression {
                 let value = one(value)?;
                 Expression::In(value, list.into_iter().map(replace).collect::<Result<_>>()?)
             }
+            Expression::Cast(value, to, max_length) => {
+                Expression::Cast(one(value)?, to, max_length)
+            }
+            Expression::Absolute(value) => Expression::Absolute(one(value)?),
+            Expression::NullIf(value, other) => Expression::NullIf(one(value)?, one(other)?),
+            Expression::Coalesce(all) => {
+                Expression::Coalesce(all.into_iter().map(replace).collect::<Result<_>>()?)
+            }
+            Expression::Case(case) => {
+                let operand = case.operand.map(&mut *replace).transpose()?;
+                let branches = case.branches.into_iter();
+                let branches = branches.map(|(when, then)| Ok((replace(when)?, replace(then)?)));
+                Expression::Case(Box::new(Case {
+                    operand,
+                    branches: branches.collect::<Result<_>>()?,
+                    otherwise: replace(case.otherwise)?,
+                }))
+            }
         })
     }
 
     /// Replaces an expression that only has constants with its value. If it has none,
     /// as in `1 / 0`, the error should only happen when a row needs it.
     pub fn fold(self) -> Self {
-        let is_constant = |part: &Self| matches!(part, Expression::Constant(_));
-        let can_fold = match &self {
-            Expression::Constant(_) | Expression::Column(_) => false,
-            Expression::Not(value) | Expression::Negate(value) | Expression::IsNull(value) => {
-                is_constant(value)
-            }
-            Expression::And(all) | Expression::Or(all) => all.iter().all(is_constant),
-            Expression::Compare(_, left, right) | Expression::Arithmetic(_, left, right) => {
-                is_constant(left) && is_constant(right)
-            }
-            Expression::Between(value, low, high) => {
-                is_constant(value) && is_constant(low) && is_constant(high)
-            }
-            Expression::In(value, list) => is_constant(value) && list.iter().all(is_constant),
-        };
+        let mut can_fold = !matches!(self, Expression::Constant(_) | Expression::Column(_));
+        self.for_each_part(&mut |part| can_fold &= matches!(part, Expression::Constant(_)));
         let value = match can_fold {
             true => self.evaluate(&[]).ok().map(Cow::into_owned),
             false => None,
@@ -213,6 +314,77 @@ impl Comparison {
             Comparison::GreaterOrEqual => order.is_ge(),
         }
     }
+}
+
+/// Returns whether a value of one type can be made one of the other.
+pub fn can_cast(from: Type, to: Type) -> bool {
+    match (from, to) {
+        (Type::Blob, _) | (_, Type::Blob) => from == to,
+        (Type::Boolean, Type::Real) | (Type::Real, Type::Boolean) => false,
+        _ => true,
+    }
+}
+
+/// Only for types that `can_cast` accepts.
+fn cast(value: Cow<'_, Value>, to: Type) -> Result<Value> {
+    Ok(match (&*value, to) {
+        (Value::Integer(value), Type::Real) => Value::Real(*value as f64),
+        (Value::Integer(value), Type::Boolean) => Value::Boolean(*value != 0),
+        (Value::Integer(value), Type::Text) => Value::Text(value.to_string()),
+        (Value::Boolean(value), Type::Integer) => Value::Integer((*value).into()),
+        (Value::Boolean(value), Type::Text) => Value::Text(value.to_string()),
+        (Value::Real(value), Type::Integer) => {
+            // 2^63 is the first one that is too large. Also false for NaN.
+            let rounded = value.round_ties_even();
+            let limit = -(i64::MIN as f64);
+            if !(-limit..limit).contains(&rounded) {
+                return Err(TOO_LARGE);
+            }
+            Value::Integer(rounded as i64)
+        }
+        (Value::Real(value), Type::Text) => Value::Text(show_real(*value)),
+        (Value::Text(text), Type::Integer | Type::Real | Type::Boolean) => {
+            let value = parse_text(text.trim_ascii(), to)?;
+            value.ok_or_else(|| Error::InvalidText {
+                text: text.clone(),
+                expected: to,
+            })?
+        }
+        _ => value.into_owned(),
+    })
+}
+
+/// Returns `None` if the text is not a value of this type.
+fn parse_text(text: &str, to: Type) -> Result<Option<Value>> {
+    use std::num::IntErrorKind::{NegOverflow, PosOverflow};
+
+    Ok(match to {
+        Type::Integer => match text.parse() {
+            Ok(value) => Some(Value::Integer(value)),
+            Err(error) if matches!(error.kind(), PosOverflow | NegOverflow) => {
+                return Err(TOO_LARGE);
+            }
+            Err(_) => None,
+        },
+        Type::Real => match text.parse::<f64>() {
+            Ok(value) if value.is_infinite() && text.contains(|c: char| c.is_ascii_digit()) => {
+                return Err(Error::Calculation("the number is too large"));
+            }
+            result => result.ok().map(Value::Real),
+        },
+        _ => {
+            let text = text.to_ascii_lowercase();
+            // As many letters as needed to know which one it is.
+            let is_start = |word: &str| !text.is_empty() && word.starts_with(&text);
+            match text.as_str() {
+                "on" | "1" => Some(Value::Boolean(true)),
+                "of" | "off" | "0" => Some(Value::Boolean(false)),
+                _ if is_start("true") || is_start("yes") => Some(Value::Boolean(true)),
+                _ if is_start("false") || is_start("no") => Some(Value::Boolean(false)),
+                _ => None,
+            }
+        }
+    })
 }
 
 const TOO_LARGE: Error = Error::Calculation("the result is too large for an integer");
