@@ -105,16 +105,12 @@ impl Range {
 
 pub async fn plan_select(
     reader: &impl Reader,
-    select: Select,
+    select: &Select,
     parameters: &[Value],
 ) -> Result<SelectPlan> {
-    let Select {
-        items,
-        from,
-        filter,
-    } = select;
-    let outputs = |scope: &Scope<'_>| scope.outputs(items);
-    plan(reader, from.as_ref(), filter.as_ref(), parameters, outputs).await
+    let outputs = |scope: &Scope<'_>| scope.outputs(&select.items);
+    let (from, filter) = (select.from.as_ref(), select.filter.as_ref());
+    plan(reader, from, filter, parameters, outputs).await
 }
 
 /// Plans how to find the rows to delete. The result has their primary keys.
@@ -821,7 +817,7 @@ mod tests {
                 .collect();
             let outputs = ["*", "id", "b, b + 1, b, id", "t, a, id", "x, id"][random.below(5)];
             let sql = format!("SELECT {outputs} FROM r WHERE {}", conditions.join(" AND "));
-            let mut plan = run(plan_select(&snapshot, parsed(&sql), &[])).unwrap();
+            let mut plan = run(plan_select(&snapshot, &parsed(&sql), &[])).unwrap();
             let mut results = vec![(String::new(), read(&plan))];
             let table = plan.source.as_ref().unwrap().table.clone();
             let needed = Needed::new(&table, plan.filter.as_ref(), &plan.outputs);

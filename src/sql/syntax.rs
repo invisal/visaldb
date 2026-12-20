@@ -16,6 +16,9 @@ pub enum Statement {
     Select(Select),
     /// Describe how the rows for a statement would be found.
     Explain(Box<Statement>),
+    Begin,
+    Commit,
+    Rollback,
 }
 
 #[derive(Debug, PartialEq)]

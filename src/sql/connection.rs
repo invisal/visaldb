@@ -1,0 +1,269 @@
+use super::{QueryResult, execute, prepare, syntax::Statement};
+use crate::{Database, Error, Result, Writer, relational::Value, store::PageStore};
+
+/// Runs SQL statements one after another, with transactions over several of them.
+/// Any number of connections can be open at the same time.
+///
+/// Without BEGIN, each statement is a transaction of its own, as with
+/// [`Database::execute`]. After BEGIN, nobody else sees the changes until COMMIT, and
+/// ROLLBACK or dropping the connection discards them.
+///
+/// If a statement fails in a transaction, all of it has failed: the only thing left
+/// to do is ROLLBACK. COMMIT then also ends it, but with an error.
+///
+/// COMMIT fails with [`Error::Conflict`] if someone else changed what the transaction
+/// has read. Then everything from BEGIN on must be run again. A transaction also has
+/// the time limit of [`Database::write`].
+pub struct Connection<'a, S> {
+    database: &'a Database<S>,
+    branch: String,
+    transaction: Transaction<'a, S>,
+}
+
+enum Transaction<'a, S> {
+    None,
+    Open(Box<Writer<'a, S>>),
+    Failed,
+}
+
+impl<S: PageStore> Database<S> {
+    /// Opens a connection to a branch. This does not read anything yet.
+    pub fn connect(&self, branch: &str) -> Connection<'_, S> {
+        Connection {
+            database: self,
+            branch: branch.to_owned(),
+            transaction: Transaction::None,
+        }
+    }
+}
+
+impl<S: PageStore> Connection<'_, S> {
+    /// Runs one SQL statement. See [`Database::execute`] for the parameters.
+    pub async fn execute(&mut self, sql: &str, parameters: &[Value]) -> Result<QueryResult> {
+        // Only a statement that succeeds puts the transaction back. If it fails, or if
+        // this future is dropped, it may have changed only some of its rows.
+        let is_open = self.in_transaction();
+        let next = match is_open {
+            true => Transaction::Failed,
+            false => Transaction::None,
+        };
+        let transaction = std::mem::replace(&mut self.transaction, next);
+        let statement = prepare(sql, parameters)?;
+        match (transaction, statement) {
+            (Transaction::None, Statement::Begin) => {
+                let txn = self.database.write(&self.branch).await?;
+                self.transaction = Transaction::Open(Box::new(txn));
+            }
+            (Transaction::None, Statement::Commit | Statement::Rollback) => {
+                return Err(Error::NoTransaction);
+            }
+            (Transaction::None, statement) => {
+                let database = self.database;
+                return database.run(&self.branch, &statement, parameters).await;
+            }
+            (Transaction::Open(_), Statement::Begin) => return Err(Error::TransactionOpen),
+            (Transaction::Open(txn), Statement::Commit) => {
+                self.transaction = Transaction::None;
+                txn.commit().await?;
+            }
+            (Transaction::Open(mut txn), statement) if statement != Statement::Rollback => {
+                let result = execute::run(&mut txn, &statement, parameters).await?;
+                self.transaction = Transaction::Open(txn);
+                return Ok(result);
+            }
+            (_, Statement::Rollback) => self.transaction = Transaction::None,
+            (_, Statement::Commit) => {
+                self.transaction = Transaction::None;
+                return Err(Error::TransactionFailed);
+            }
+            _ => return Err(Error::TransactionFailed),
+        }
+        Ok(QueryResult::default())
+    }
+
+    /// Returns whether a transaction was started and not ended yet, also if it failed.
+    pub fn in_transaction(&self) -> bool {
+        !matches!(self.transaction, Transaction::None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        store::{MAIN_BRANCH, MemoryStore},
+        test_util::run as wait,
+    };
+
+    type Db = Database<MemoryStore>;
+
+    fn accounts() -> Db {
+        let db = Database::new(MemoryStore::new());
+        let mut connection = db.connect(MAIN_BRANCH);
+        run(
+            &mut connection,
+            "CREATE TABLE accounts (id INT PRIMARY KEY, money INT)",
+        );
+        run(
+            &mut connection,
+            "INSERT INTO accounts VALUES (1, 100), (2, 100)",
+        );
+        drop(connection);
+        db
+    }
+
+    fn run(connection: &mut Connection<MemoryStore>, sql: &str) -> QueryResult {
+        let result = wait(connection.execute(sql, &[]));
+        result.unwrap_or_else(|error| panic!("{sql}: {error}"))
+    }
+
+    fn fail(connection: &mut Connection<MemoryStore>, sql: &str) -> Error {
+        wait(connection.execute(sql, &[])).expect_err(sql)
+    }
+
+    fn money(connection: &mut Connection<MemoryStore>) -> Vec<i64> {
+        let rows = run(connection, "SELECT money FROM accounts").rows;
+        let money = rows.iter().map(|row| match row[0] {
+            Value::Integer(money) => money,
+            _ => panic!("{row:?}"),
+        });
+        money.collect()
+    }
+
+    const TAKE: &str = "UPDATE accounts SET money = money - 10 WHERE id = 1";
+    const GIVE: &str = "UPDATE accounts SET money = money + 10 WHERE id = 2";
+
+    #[test]
+    fn changes_are_visible_to_others_after_commit() {
+        let db = accounts();
+        let (mut a, mut b) = (db.connect(MAIN_BRANCH), db.connect(MAIN_BRANCH));
+        for (begin, commit) in [("BEGIN", "COMMIT"), ("BEGIN TRANSACTION", "END")] {
+            let before = money(&mut b);
+            run(&mut a, begin);
+            run(&mut a, TAKE);
+            run(&mut a, GIVE);
+            assert_eq!(money(&mut a), [before[0] - 10, before[1] + 10]);
+            assert_eq!(money(&mut b), before);
+            run(&mut a, commit);
+            assert!(!a.in_transaction());
+            assert_eq!(money(&mut b), [before[0] - 10, before[1] + 10]);
+        }
+    }
+
+    #[test]
+    fn rollback_and_drop_discard_the_changes() {
+        let db = accounts();
+        let mut connection = db.connect(MAIN_BRANCH);
+        run(&mut connection, "BEGIN");
+        run(&mut connection, TAKE);
+        run(&mut connection, "CREATE TABLE other (id INT PRIMARY KEY)");
+        run(&mut connection, "ROLLBACK");
+        assert_eq!(money(&mut connection), [100, 100]);
+        fail(&mut connection, "SELECT * FROM other");
+        // That was outside of a transaction, so nothing has failed.
+        run(&mut connection, "BEGIN");
+        run(&mut connection, TAKE);
+        drop(connection);
+        assert_eq!(money(&mut db.connect(MAIN_BRANCH)), [100, 100]);
+    }
+
+    #[test]
+    fn tables_can_be_created_and_used_in_one_transaction() {
+        let db = accounts();
+        let mut connection = db.connect(MAIN_BRANCH);
+        run(&mut connection, "BEGIN");
+        run(
+            &mut connection,
+            "CREATE TABLE logs (id INT PRIMARY KEY, kind INT)",
+        );
+        run(&mut connection, "INSERT INTO logs VALUES (1, 5), (2, 6)");
+        run(&mut connection, "CREATE INDEX by_kind ON logs (kind)");
+        run(&mut connection, "DELETE FROM logs WHERE kind = 5");
+        run(&mut connection, "COMMIT");
+        let rows = run(&mut connection, "SELECT id FROM logs WHERE kind >= 0").rows;
+        assert_eq!(rows, [[Value::Integer(2)]]);
+    }
+
+    #[test]
+    fn any_error_fails_the_whole_transaction() {
+        let db = accounts();
+        let mut connection = db.connect(MAIN_BRANCH);
+        for sql in [
+            "INSERT INTO accounts VALUES (3, 1), (1, 1)",
+            "SELECT * FROM missing",
+            "SELEC",
+            "SELECT ?",
+            "BEGIN",
+            "UPDATE accounts SET money = 1 / (id - 2)",
+        ] {
+            run(&mut connection, "BEGIN");
+            run(&mut connection, TAKE);
+            fail(&mut connection, sql);
+            assert!(connection.in_transaction());
+            let error = fail(&mut connection, "SELECT 1");
+            assert!(matches!(error, Error::TransactionFailed), "{sql}");
+            run(&mut connection, "ROLLBACK");
+            assert_eq!(money(&mut connection), [100, 100], "{sql}");
+        }
+
+        run(&mut connection, "BEGIN");
+        run(&mut connection, TAKE);
+        fail(&mut connection, "SELECT * FROM missing");
+        // Must not look as if the changes were saved.
+        let error = fail(&mut connection, "COMMIT");
+        assert!(matches!(error, Error::TransactionFailed));
+        assert!(!connection.in_transaction());
+        assert_eq!(money(&mut connection), [100, 100]);
+    }
+
+    #[test]
+    fn a_conflict_ends_the_transaction() {
+        let db = accounts();
+        let (mut a, mut b) = (db.connect(MAIN_BRANCH), db.connect(MAIN_BRANCH));
+        run(&mut a, "BEGIN");
+        run(&mut b, "BEGIN");
+        run(&mut a, TAKE);
+        run(&mut b, TAKE);
+        run(&mut a, "COMMIT");
+        assert!(matches!(fail(&mut b, "COMMIT"), Error::Conflict { .. }));
+        assert!(!b.in_transaction());
+        run(&mut b, "BEGIN");
+        run(&mut b, TAKE);
+        run(&mut b, "COMMIT");
+        assert_eq!(money(&mut a), [80, 100]);
+
+        // Other rows are not a conflict.
+        run(&mut a, "BEGIN");
+        run(&mut b, "BEGIN");
+        run(&mut a, TAKE);
+        run(&mut b, GIVE);
+        run(&mut a, "COMMIT");
+        run(&mut b, "COMMIT");
+        assert_eq!(money(&mut a), [70, 110]);
+    }
+
+    #[test]
+    fn begin_and_end_must_match() {
+        let db = accounts();
+        let mut connection = db.connect(MAIN_BRANCH);
+        for sql in ["COMMIT", "ROLLBACK"] {
+            assert!(matches!(fail(&mut connection, sql), Error::NoTransaction));
+        }
+        run(&mut connection, "BEGIN");
+        assert!(matches!(
+            fail(&mut connection, "BEGIN"),
+            Error::TransactionOpen
+        ));
+        let error = wait(db.execute(MAIN_BRANCH, "BEGIN", &[])).unwrap_err();
+        assert!(matches!(error, Error::Unsupported(_)));
+    }
+
+    #[test]
+    fn futures_are_send() {
+        fn check(_: impl Send) {}
+        let db = accounts();
+        check(db.execute(MAIN_BRANCH, "SELECT 1", &[]));
+        let mut connection = db.connect(MAIN_BRANCH);
+        check(connection.execute("SELECT 1", &[]));
+    }
+}

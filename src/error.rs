@@ -20,6 +20,12 @@ pub enum Error {
     },
     /// The transaction was open for longer than its time limit.
     TransactionExpired,
+    /// An earlier statement of the transaction failed, so it can only be rolled back.
+    TransactionFailed,
+    /// BEGIN inside a transaction.
+    TransactionOpen,
+    /// COMMIT or ROLLBACK without a transaction.
+    NoTransaction,
     InvalidCommit(&'static str),
     CorruptPage(&'static str),
     CorruptRow(&'static str),
@@ -73,6 +79,11 @@ impl fmt::Display for Error {
                 "commit conflict: expected version {}, found {}",
                 expected.0, actual.0
             ),
+            Error::TransactionFailed => {
+                f.write_str("the transaction has failed and can only be rolled back")
+            }
+            Error::TransactionOpen => f.write_str("there is already an open transaction"),
+            Error::NoTransaction => f.write_str("there is no open transaction"),
             Error::InvalidCommit(reason) => write!(f, "invalid commit: {reason}"),
             Error::CorruptPage(reason) => write!(f, "corrupt page: {reason}"),
             Error::CorruptRow(reason) => write!(f, "corrupt row: {reason}"),

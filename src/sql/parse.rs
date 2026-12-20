@@ -260,6 +260,24 @@ impl Converter {
                 }
                 _ => return unsupported("EXPLAIN for this statement"),
             },
+            ast::Statement::StartTransaction {
+                modes,
+                begin: _,
+                transaction: _,
+                modifier: None | Some(ast::TransactionModifier::Deferred),
+                statements,
+                exception: None,
+                has_end_keyword: false,
+            } if modes.is_empty() && statements.is_empty() => Statement::Begin,
+            ast::Statement::Commit {
+                chain: false,
+                end: _,
+                modifier: None,
+            } => Statement::Commit,
+            ast::Statement::Rollback {
+                chain: false,
+                savepoint: None,
+            } => Statement::Rollback,
             _ => return unsupported(&self.start),
         })
     }
@@ -859,7 +877,12 @@ mod tests {
             "DELETE FROM t, u",
             "DELETE FROM t JOIN u ON t.a = u.a",
             "DELETE t FROM t",
-            "BEGIN",
+            "BEGIN IMMEDIATE",
+            "BEGIN READ ONLY",
+            "START TRANSACTION ISOLATION LEVEL READ COMMITTED",
+            "COMMIT AND CHAIN",
+            "ROLLBACK TO a",
+            "SAVEPOINT a",
         ] {
             let error = error(sql);
             let is_rejected = ["not supported", "invalid SQL"]

@@ -119,20 +119,41 @@ impl<S: PageStore> Database<S> {
         branch: &str,
         mut work: impl AsyncFnMut(&mut Writer<'_, S>) -> Result<T>,
     ) -> Result<T> {
-        for _ in 0..SHARED_ATTEMPTS {
-            let mut txn = self.write(branch).await?;
+        let mut attempt = 0;
+        loop {
+            let mut txn = self.begin_attempt(branch, attempt).await?;
             let result = work(&mut txn).await?;
             match txn.commit().await {
                 Ok(_) => return Ok(result),
-                Err(Error::Conflict { .. }) => {}
-                Err(error) => return Err(error),
+                Err(error) => self.check_retry(error, &mut attempt)?,
             }
         }
+    }
+
+    /// Starts a transaction that is tried again after a conflict. `attempt` starts at
+    /// 0, and `check_retry` increases it.
+    ///
+    /// This is what `transaction` does. Use it directly where the future must be
+    /// `Send`, which the compiler cannot prove for one with an async closure.
+    pub(crate) async fn begin_attempt(
+        &self,
+        branch: &str,
+        attempt: usize,
+    ) -> Result<Writer<'_, S>> {
+        if attempt < SHARED_ATTEMPTS {
+            return self.write(branch).await;
+        }
         let limit = Some(self.write_time_limit);
-        let mut txn = self.begin_exclusive(branch, limit).await?;
-        let result = work(&mut txn).await?;
-        txn.commit().await?;
-        Ok(result)
+        self.begin_exclusive(branch, limit).await
+    }
+
+    /// Returns the error from a commit if trying again does not help.
+    pub(crate) fn check_retry(&self, error: Error, attempt: &mut usize) -> Result<()> {
+        if !matches!(error, Error::Conflict { .. }) || *attempt >= SHARED_ATTEMPTS {
+            return Err(error);
+        }
+        *attempt += 1;
+        Ok(())
     }
 
     /// With a time limit, the transaction is also tracked, so that others only get

@@ -12,9 +12,30 @@ use crate::{
     store::PageStore,
 };
 
+/// Runs a statement in a transaction. If this fails, it may have changed some rows
+/// already, so the transaction must not be committed.
+pub async fn run<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    statement: &Statement,
+    parameters: &[Value],
+) -> Result<QueryResult> {
+    match statement {
+        Statement::Select(query) => select(txn, query, parameters).await,
+        Statement::Explain(statement) => explain(txn, statement, parameters).await,
+        Statement::Insert(statement) => insert(txn, statement, parameters).await,
+        Statement::Update(statement) => update(txn, statement, parameters).await,
+        Statement::Delete(statement) => delete(txn, statement, parameters).await,
+        Statement::CreateTable(statement) => create_table(txn, statement, parameters).await,
+        Statement::CreateIndex(statement) => create_index(txn, statement).await,
+        Statement::Begin | Statement::Commit | Statement::Rollback => Err(Error::Unsupported(
+            "BEGIN and COMMIT without a connection".into(),
+        )),
+    }
+}
+
 pub async fn select(
     reader: &impl Reader,
-    select: Select,
+    select: &Select,
     parameters: &[Value],
 ) -> Result<QueryResult> {
     let plan = plan_select(reader, select, parameters).await?;
@@ -24,13 +45,13 @@ pub async fn select(
 /// Describes how the rows for a statement would be found, without running it.
 pub async fn explain(
     reader: &impl Reader,
-    statement: Statement,
+    statement: &Statement,
     parameters: &[Value],
 ) -> Result<QueryResult> {
     let plan = match statement {
         Statement::Select(select) => plan_select(reader, select, parameters).await?,
-        Statement::Update(update) => plan_update(reader, &update, parameters).await?,
-        Statement::Delete(delete) => plan_delete(reader, &delete, parameters).await?,
+        Statement::Update(update) => plan_update(reader, update, parameters).await?,
+        Statement::Delete(delete) => plan_delete(reader, delete, parameters).await?,
         _ => return Err(Error::Unsupported("EXPLAIN for this statement".into())),
     };
     let lines = plan.describe().into_iter();
@@ -155,7 +176,7 @@ impl<'p> Output<'p> {
     }
 }
 
-pub async fn insert<S: PageStore>(
+async fn insert<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     insert: &Insert,
     parameters: &[Value],
@@ -191,9 +212,7 @@ pub async fn insert<S: PageStore>(
     })
 }
 
-/// If this fails, some rows may be changed already, so the transaction must not be
-/// committed.
-pub async fn update<S: PageStore>(
+async fn update<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     update: &Update,
     parameters: &[Value],
@@ -237,7 +256,7 @@ pub async fn update<S: PageStore>(
     })
 }
 
-pub async fn delete<S: PageStore>(
+async fn delete<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     delete: &Delete,
     parameters: &[Value],
@@ -255,7 +274,7 @@ pub async fn delete<S: PageStore>(
     })
 }
 
-pub async fn create_table<S: PageStore>(
+async fn create_table<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     create: &CreateTable,
     parameters: &[Value],
@@ -289,7 +308,7 @@ pub async fn create_table<S: PageStore>(
     Ok(QueryResult::default())
 }
 
-pub async fn create_index<S: PageStore>(
+async fn create_index<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     create: &CreateIndex,
 ) -> Result<QueryResult> {

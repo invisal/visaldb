@@ -47,7 +47,7 @@ impl Scope<'_> {
         }
     }
 
-    pub fn outputs(&self, items: Vec<SelectItem>) -> Result<Vec<Output>> {
+    pub fn outputs(&self, items: &[SelectItem]) -> Result<Vec<Output>> {
         let mut outputs = Vec::new();
         for item in items {
             match item {
@@ -63,10 +63,11 @@ impl Scope<'_> {
                 }
                 SelectItem::Expression {
                     expression,
-                    mut name,
+                    name,
                     has_alias,
                 } => {
-                    let expression = self.expression(&expression)?;
+                    let mut name = name.clone();
+                    let expression = self.expression(expression)?;
                     if let (Expression::Column(index), false) = (&expression, has_alias)
                         && let Some((table, _)) = self.table
                     {
