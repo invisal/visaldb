@@ -1,7 +1,7 @@
-use super::{Prepared, QueryResult, execute, syntax::Statement};
+use super::{Description, Prepared, QueryResult, execute, syntax::Statement};
 use crate::{
     Database, Error, Result, Writer,
-    relational::{Table, Value, list_tables},
+    relational::{Table, Type, Value, list_tables},
     store::PageStore,
 };
 
@@ -58,6 +58,37 @@ impl<'a, S: PageStore> Connection<'a, S> {
     pub async fn run(&mut self, prepared: &Prepared, parameters: &[Value]) -> Result<QueryResult> {
         let transaction = self.take();
         self.run_in(transaction, prepared, parameters).await
+    }
+
+    /// Returns the types of the parameters and of the result, without running the
+    /// statement. `types` has those of the first parameters, where they are known.
+    /// The tables must exist. As with `run`, an error fails the transaction.
+    pub async fn describe(
+        &mut self,
+        prepared: &Prepared,
+        types: &[Option<Type>],
+    ) -> Result<Description> {
+        if let Statement::Begin | Statement::Commit | Statement::Rollback = prepared.statement {
+            return Ok(Description::default());
+        }
+        match self.take() {
+            Transaction::None => {
+                let reader = self.database.read(&self.branch).await?;
+                prepared.describe(&reader, types).await
+            }
+            Transaction::Open(txn) => {
+                let description = prepared.describe(&**txn, types).await?;
+                self.transaction = Transaction::Open(txn);
+                Ok(description)
+            }
+            Transaction::Failed => Err(Error::TransactionFailed),
+        }
+    }
+
+    /// Fails the open transaction, as an error in a statement does. This is for a program
+    /// that finds a mistake before it runs the statement.
+    pub fn fail(&mut self) {
+        self.take();
     }
 
     /// Only a statement that succeeds puts the transaction back. If it fails, or if its
@@ -288,6 +319,181 @@ mod tests {
     }
 
     #[test]
+    fn describes_statements_before_they_run() {
+        use Type::{Blob, Boolean, Integer, Real, Text};
+
+        let db = accounts();
+        let mut connection = db.connect(MAIN_BRANCH);
+        run(
+            &mut connection,
+            "CREATE TABLE t (id INT PRIMARY KEY, r REAL, s TEXT, ok BOOLEAN, d BLOB)",
+        );
+        let (none, int) = (None, Some(Integer));
+        for (sql, parameters, types) in [
+            (
+                "SELECT * FROM t WHERE id = ?",
+                vec![int],
+                vec![int, Some(Real), Some(Text), Some(Boolean), Some(Blob)],
+            ),
+            (
+                "SELECT s FROM t WHERE ? < r AND s IN (?, ?)",
+                vec![Some(Real), Some(Text), Some(Text)],
+                vec![Some(Text)],
+            ),
+            (
+                "SELECT id FROM t WHERE id BETWEEN ? AND ? LIMIT ? OFFSET ?",
+                vec![int; 4],
+                vec![int],
+            ),
+            (
+                "SELECT 1 FROM t WHERE ? BETWEEN r AND 5",
+                vec![Some(Real)],
+                vec![int],
+            ),
+            (
+                "SELECT 1 FROM t WHERE ? IN (s, 'a')",
+                vec![Some(Text)],
+                vec![int],
+            ),
+            (
+                "SELECT 1 FROM t WHERE ? AND NOT ? OR ok = ?",
+                vec![Some(Boolean); 3],
+                vec![int],
+            ),
+            (
+                "SELECT id + ?, -? * r, r / id FROM t",
+                vec![int, Some(Real)],
+                vec![int, Some(Real), Some(Real)],
+            ),
+            // Known only from what comes later.
+            (
+                "SELECT $1, $1 IS NULL FROM t WHERE $1 = $2 AND r = $2",
+                vec![Some(Real); 2],
+                vec![Some(Real), Some(Boolean)],
+            ),
+            (
+                "SELECT count(*), avg(id), sum(id + ?), max(s), min(r) FROM t",
+                vec![int],
+                vec![int, Some(Real), int, Some(Text), Some(Real)],
+            ),
+            (
+                "SELECT s AS x FROM t GROUP BY s HAVING count(*) > ? ORDER BY max(r), x",
+                vec![int],
+                vec![Some(Text)],
+            ),
+            (
+                "SELECT b.ok FROM t LEFT JOIN t AS b ON b.d = ? AND t.id = b.id",
+                vec![Some(Blob)],
+                vec![Some(Boolean)],
+            ),
+            ("SELECT ?, NULL", vec![none], vec![none, none]),
+            (
+                "EXPLAIN SELECT id FROM t WHERE r > ?",
+                vec![Some(Real)],
+                vec![Some(Text)],
+            ),
+            (
+                "INSERT INTO t (s, id, r) VALUES (?, ? + 1, -?), ('a', ?, ?)",
+                vec![Some(Text), int, Some(Real), int, Some(Real)],
+                vec![],
+            ),
+            (
+                "UPDATE t SET r = ?, d = ?, ok = ? WHERE id = ?",
+                vec![Some(Real), Some(Blob), Some(Boolean), int],
+                vec![],
+            ),
+            ("DELETE FROM t WHERE s = ?", vec![Some(Text)], vec![]),
+            ("CREATE TABLE u (id INT PRIMARY KEY)", vec![], vec![]),
+            ("BEGIN", vec![], vec![]),
+        ] {
+            let prepared = db.prepare(sql).unwrap();
+            let found = wait(connection.describe(&prepared, &[])).unwrap();
+            assert_eq!(
+                (&found.parameters, &found.types),
+                (&parameters, &types),
+                "{sql}"
+            );
+            // The result must have what was promised.
+            let value = |each: &Option<Type>| match each {
+                None => Value::Null,
+                Some(Boolean) => Value::Boolean(true),
+                Some(Integer) => Value::Integer(7),
+                Some(Real) => Value::Real(1.5),
+                Some(Text) => Value::Text("a".into()),
+                Some(Blob) => Value::Blob(vec![1]),
+            };
+            let values: Vec<_> = parameters.iter().map(value).collect();
+            let result = wait(connection.run(&prepared, &values)).unwrap();
+            assert_eq!(
+                (result.columns, result.types),
+                (found.columns, types),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn describing_uses_the_types_that_are_known() {
+        let db = accounts();
+        let mut connection = db.connect(MAIN_BRANCH);
+        let prepared = db
+            .prepare("SELECT money + $1 FROM accounts WHERE id = $2")
+            .unwrap();
+        let real = Some(Type::Real);
+        let found = wait(connection.describe(&prepared, &[real])).unwrap();
+        assert_eq!(found.parameters, [real, Some(Type::Integer)]);
+        assert_eq!(found.types, [real]);
+        let error = wait(connection.describe(&prepared, &[None, Some(Type::Text)]));
+        assert!(matches!(error, Err(Error::InvalidQuery(_))));
+        let error = wait(connection.describe(&prepared, &[None; 3]));
+        assert!(matches!(error, Err(Error::WrongParameterCount { .. })));
+    }
+
+    #[test]
+    fn describing_is_part_of_the_transaction() {
+        let db = accounts();
+        let mut connection = db.connect(MAIN_BRANCH);
+        run(&mut connection, "BEGIN");
+        run(&mut connection, "CREATE TABLE t (id INT PRIMARY KEY)");
+        let prepared = db.prepare("SELECT id FROM t").unwrap();
+        wait(connection.describe(&prepared, &[])).unwrap();
+        run(&mut connection, "INSERT INTO t VALUES (1)");
+
+        let wrong = db.prepare("INSERT INTO t VALUES (1, 2)").unwrap();
+        let error = wait(connection.describe(&wrong, &[]));
+        assert!(matches!(error, Err(Error::WrongValueCount { .. })));
+        let error = wait(connection.describe(&prepared, &[]));
+        assert!(matches!(error, Err(Error::TransactionFailed)));
+        run(&mut connection, "ROLLBACK");
+        let error = wait(connection.describe(&prepared, &[]));
+        assert!(matches!(error, Err(Error::TableNotFound(_))));
+
+        connection.fail();
+        assert!(!connection.in_transaction());
+        run(&mut connection, "BEGIN");
+        connection.fail();
+        assert!(matches!(
+            fail(&mut connection, "SELECT 1"),
+            Error::TransactionFailed
+        ));
+    }
+
+    #[test]
+    fn begin_can_ask_for_what_is_always_so() {
+        let db = accounts();
+        let mut connection = db.connect(MAIN_BRANCH);
+        for sql in [
+            "BEGIN ISOLATION LEVEL SERIALIZABLE",
+            "START TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE",
+        ] {
+            run(&mut connection, sql);
+            run(&mut connection, "COMMIT");
+        }
+        let error = fail(&mut connection, "BEGIN READ ONLY");
+        assert!(matches!(error, Error::Unsupported(_)));
+    }
+
+    #[test]
     fn begin_and_end_must_match() {
         let db = accounts();
         let mut connection = db.connect(MAIN_BRANCH);
@@ -313,6 +519,7 @@ mod tests {
         let prepared = db.prepare("SELECT 1").unwrap();
         check(db.run(MAIN_BRANCH, &prepared, &[]));
         check(connection.run(&prepared, &[]));
+        check(connection.describe(&prepared, &[]));
         check(connection.tables());
     }
 }

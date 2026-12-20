@@ -2,14 +2,15 @@
 
 use std::{
     fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpStream,
     path::PathBuf,
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
-use postgres::{Client, NoTls, SimpleQueryMessage, error::SqlState};
+use postgres::{Client, NoTls, SimpleQueryMessage, error::SqlState, types::Type};
 
 /// A running server, which is stopped at the end.
 struct Server {
@@ -242,4 +243,205 @@ fn a_killed_server_keeps_what_was_committed() {
 
     let again = Server::open(server.path.clone());
     assert_eq!(query(&mut again.connect(), "SELECT id FROM t"), "1 (1)");
+}
+
+#[test]
+fn prepared_statements_have_types() {
+    let server = Server::start("prepared");
+    let mut client = server.connect();
+    let create = "CREATE TABLE t (id INT PRIMARY KEY, name TEXT, size REAL, ok BOOLEAN, data BLOB)";
+    assert_eq!(client.execute(create, &[]).unwrap(), 0);
+    let insert = client
+        .prepare("INSERT INTO t VALUES ($1, $2, $3, $4, $5)")
+        .unwrap();
+    let all = [
+        Type::INT8,
+        Type::TEXT,
+        Type::FLOAT8,
+        Type::BOOL,
+        Type::BYTEA,
+    ];
+    assert_eq!(insert.params(), all);
+    assert!(insert.columns().is_empty());
+    let name = r"it's '\\x' សួស្តី";
+    for id in 1..=3_i64 {
+        let count = client.execute(&insert, &[&id, &name, &0.1, &true, &&[0_u8, 255][..]]);
+        assert_eq!(count.unwrap(), 1);
+    }
+    let nothing = (None::<&str>, None::<f64>, None::<bool>, None::<&[u8]>);
+    let count = client.execute(
+        &insert,
+        &[&4_i64, &nothing.0, &nothing.1, &nothing.2, &nothing.3],
+    );
+    assert_eq!(count.unwrap(), 1);
+
+    // The client gets and reads these in their binary form.
+    let select = client
+        .prepare("SELECT * FROM t WHERE id >= $1 ORDER BY id LIMIT $2")
+        .unwrap();
+    assert_eq!(select.params(), [Type::INT8, Type::INT8]);
+    let types = select.columns().iter().map(|column| column.type_().clone());
+    assert_eq!(types.collect::<Vec<_>>(), all);
+    let rows = client.query(&select, &[&3_i64, &5_i64]).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].get::<_, i64>("id"), 3);
+    assert_eq!(rows[0].get::<_, &str>("name"), name);
+    assert_eq!(rows[0].get::<_, f64>("size"), 0.1);
+    assert!(rows[0].get::<_, bool>("ok"));
+    assert_eq!(rows[0].get::<_, &[u8]>("data"), [0, 255]);
+    assert_eq!(rows[1].get::<_, Option<&[u8]>>("data"), None);
+    assert!(client.query(&select, &[&9_i64, &5_i64]).unwrap().is_empty());
+
+    // The client chooses the types.
+    let chosen = client.prepare_typed(
+        "SELECT id + $1 FROM t WHERE id = $2",
+        &[Type::FLOAT4, Type::INT4],
+    );
+    let row = client
+        .query_one(&chosen.unwrap(), &[&0.5_f32, &2_i32])
+        .unwrap();
+    assert_eq!(row.get::<_, f64>(0), 2.5);
+
+    // Many statements can be sent without waiting, and rows read in parts.
+    let mut transaction = client.transaction().unwrap();
+    let portal = transaction
+        .bind("SELECT id FROM t ORDER BY id", &[])
+        .unwrap();
+    let sizes = [3, 3].map(|rows| transaction.query_portal(&portal, rows).unwrap().len());
+    assert_eq!(sizes, [3, 1]);
+    transaction
+        .execute("DELETE FROM t WHERE id > $1", &[&1_i64])
+        .unwrap();
+    transaction.commit().unwrap();
+    let count = client.query_one("SELECT count(*) FROM t", &[]).unwrap();
+    assert_eq!(count.get::<_, i64>(0), 1);
+    assert!(client.query("", &[]).unwrap().is_empty());
+    assert!(client.query("-- nothing", &[]).unwrap().is_empty());
+}
+
+#[test]
+fn a_mistake_in_a_prepared_statement_fails_the_transaction() {
+    let server = Server::start("mistakes");
+    let mut client = server.connect();
+    query(&mut client, "CREATE TABLE t (id INT PRIMARY KEY, n INT)");
+    query(&mut client, "INSERT INTO t VALUES (1, 0)");
+    for (sql, code) in [
+        ("SELEC", SqlState::SYNTAX_ERROR),
+        ("SELECT * FROM missing", SqlState::UNDEFINED_TABLE),
+        ("SELECT 1; SELECT 2", SqlState::SYNTAX_ERROR),
+        ("SET missing = 1", SqlState::UNDEFINED_OBJECT),
+        (
+            "INSERT INTO t VALUES (2, 1), (2, 1)",
+            SqlState::UNIQUE_VIOLATION,
+        ),
+        ("SELECT 1 / 0", SqlState::DIVISION_BY_ZERO),
+    ] {
+        let found = client.execute(sql, &[]).expect_err(sql);
+        assert_eq!(found.code(), Some(&code), "{sql}");
+        // Nothing to clean up.
+        assert_eq!(query(&mut client, "SELECT 1"), "1 (1)");
+
+        client.execute("BEGIN", &[]).unwrap();
+        client.execute("DELETE FROM t", &[]).unwrap();
+        client.execute(sql, &[]).expect_err(sql);
+        let failed = client.execute("SELECT 1", &[]).unwrap_err();
+        assert_eq!(failed.code(), Some(&SqlState::IN_FAILED_SQL_TRANSACTION));
+        client.execute("COMMIT", &[]).unwrap();
+        assert_eq!(query(&mut client, "SELECT count(*) FROM t"), "1 (1)");
+    }
+
+    let mut other = server.connect();
+    let add = "UPDATE t SET n = n + $1 WHERE id = $2";
+    let parameters: &[&(dyn postgres::types::ToSql + Sync)] = &[&1_i64, &1_i64];
+    for client in [&mut client, &mut other] {
+        client.execute("BEGIN", &[]).unwrap();
+        client.execute(add, parameters).unwrap();
+    }
+    client.execute("COMMIT", &[]).unwrap();
+    let conflict = other.execute("COMMIT", &[]).unwrap_err();
+    assert_eq!(conflict.code(), Some(&SqlState::T_R_SERIALIZATION_FAILURE));
+    other.execute(add, parameters).unwrap();
+    assert_eq!(query(&mut other, "SELECT n FROM t"), "2 (1)");
+}
+
+#[test]
+fn settings_of_clients_work() {
+    let server = Server::start("settings");
+    let mut client = server.connect();
+    query(
+        &mut client,
+        "SET extra_float_digits = 3; SET application_name = 'a;b'",
+    );
+    assert_eq!(query(&mut client, "SHOW application_name"), "a;b (1)");
+    client.execute("SET application_name = 'c'", &[]).unwrap();
+    let row = client.query_one("SHOW application_name", &[]).unwrap();
+    assert_eq!(row.get::<_, &str>(0), "c");
+    assert_eq!(
+        query(&mut client, "SHOW TRANSACTION ISOLATION LEVEL"),
+        "serializable (1)"
+    );
+    let refused = error(&mut client, "SET client_encoding = 'LATIN1'");
+    assert_eq!(refused, SqlState::FEATURE_NOT_SUPPORTED);
+}
+
+#[test]
+fn deallocate_closes_prepared_statements() {
+    let server = Server::start("deallocate");
+    let mut client = server.connect();
+    let statement = client.prepare("SELECT 1").unwrap();
+    client.query(&statement, &[]).unwrap();
+    query(&mut client, "DEALLOCATE ALL");
+    let gone = client.query(&statement, &[]).unwrap_err();
+    assert_eq!(gone.code(), Some(&SqlState::INVALID_SQL_STATEMENT_NAME));
+    let missing = error(&mut client, "DEALLOCATE missing");
+    assert_eq!(missing, SqlState::INVALID_SQL_STATEMENT_NAME);
+}
+
+/// Sends messages, and returns the kind and the content of each answer until the server is
+/// ready for more.
+fn exchange(socket: &mut TcpStream, messages: &[u8]) -> Vec<(char, Vec<u8>)> {
+    socket.write_all(messages).unwrap();
+    let mut answers = Vec::new();
+    loop {
+        let mut head = [0; 5];
+        socket.read_exact(&mut head).unwrap();
+        let length = u32::from_be_bytes(head[1..].try_into().unwrap());
+        let mut content = vec![0; length as usize - 4];
+        socket.read_exact(&mut content).unwrap();
+        if head[0] == b'Z' {
+            return answers;
+        }
+        answers.push((head[0].into(), content));
+    }
+}
+
+fn message(kind: &[u8], content: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(content.len() + 4).unwrap().to_be_bytes();
+    [kind, &length, content].concat()
+}
+
+#[test]
+fn statements_without_a_result_say_so() {
+    let server = Server::start("no-result");
+    query(
+        &mut server.connect(),
+        "CREATE TABLE t (id INT PRIMARY KEY, n REAL)",
+    );
+    let mut socket = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    exchange(&mut socket, &message(b"", b"\0\x03\0\0user\0me\0\0"));
+    for (sql, answer) in [
+        ("UPDATE t SET n = $1 WHERE id = $2", 'n'),
+        ("DELETE FROM t", 'n'),
+        ("SELECT n FROM t WHERE n = $1 AND id = $2", 'T'),
+    ] {
+        let parse = message(b"P", format!("\0{sql}\0\0\0").as_bytes());
+        let messages = [parse, message(b"D", b"S\0"), message(b"S", b"")].concat();
+        let answers = exchange(&mut socket, &messages);
+        let kinds: String = answers.iter().map(|(kind, _)| kind).collect();
+        assert_eq!(kinds, format!("1t{answer}"), "{sql}");
+        if sql.contains('$') {
+            // FLOAT8 and INT8.
+            assert_eq!(answers[1].1, [0, 2, 0, 0, 2, 189, 0, 0, 0, 20], "{sql}");
+        }
+    }
 }

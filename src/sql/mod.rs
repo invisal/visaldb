@@ -15,9 +15,13 @@ mod prepared;
 mod split;
 mod syntax;
 
-use crate::{Database, Result, relational::Value, store::PageStore};
+use crate::{
+    Database, Result,
+    relational::{Type, Value},
+    store::PageStore,
+};
 pub use connection::Connection;
-pub use prepared::Prepared;
+pub use prepared::{Description, Prepared};
 pub use split::statement_end;
 use syntax::Statement;
 
@@ -26,6 +30,8 @@ use syntax::Statement;
 pub struct QueryResult {
     /// Names of the columns. Empty for statements that return no rows.
     pub columns: Vec<String>,
+    /// The type of each column. `None` if it is always NULL.
+    pub types: Vec<Option<Type>>,
     pub rows: Vec<Vec<Value>>,
     /// Number of rows that were inserted, updated or deleted.
     pub changes: u64,

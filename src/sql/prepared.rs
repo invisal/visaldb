@@ -3,11 +3,11 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use super::{parse, syntax::Statement};
+use super::{parse, plan, syntax::Statement};
 use crate::{
     Database, Error, Result,
     btree::Reader,
-    relational::{Table, Value, catalog::Definition, rows},
+    relational::{Table, Type, Value, catalog::Definition, rows},
     store::PageStore,
 };
 
@@ -57,6 +57,40 @@ impl Prepared {
         }
     }
 
+    /// Describes the statement. `types` has those that are known already, and can be
+    /// shorter than the number of parameters.
+    pub(super) async fn describe(
+        &self,
+        reader: &impl Reader,
+        types: &[Option<Type>],
+    ) -> Result<Description> {
+        if types.len() > self.parameters {
+            return Err(Error::WrongParameterCount {
+                expected: self.parameters,
+                found: types.len(),
+            });
+        }
+        let mut parameters = types.to_vec();
+        parameters.resize(self.parameters, None);
+        let (statement, is_explain) = match &self.statement {
+            Statement::Explain(statement) => (&**statement, true),
+            statement => (statement, false),
+        };
+        let outputs = plan::describe(reader, &self.known, statement, &mut parameters).await?;
+        let (columns, types) = match is_explain {
+            true => (vec!["plan".to_owned()], vec![Some(Type::Text)]),
+            false => outputs
+                .into_iter()
+                .map(|each| (each.name, each.value_type))
+                .unzip(),
+        };
+        Ok(Description {
+            parameters,
+            columns,
+            types,
+        })
+    }
+
     /// Checks that there is a value for each parameter.
     pub(super) fn check(&self, parameters: &[Value]) -> Result<()> {
         if parameters.len() != self.parameters {
@@ -67,6 +101,18 @@ impl Prepared {
         }
         Ok(())
     }
+}
+
+/// What is known about a statement before it runs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Description {
+    /// The type of each parameter. `None` if any type is possible.
+    pub parameters: Vec<Option<Type>>,
+    /// As in the result.
+    pub columns: Vec<String>,
+    /// The type of each column. `None` if it is always NULL, or if it depends on a
+    /// parameter without a type.
+    pub types: Vec<Option<Type>>,
 }
 
 /// What earlier runs of a statement found out. The result never depends on this.

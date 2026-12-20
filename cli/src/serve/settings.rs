@@ -1,0 +1,322 @@
+//! Statements about the connection and not the data, above all for the settings of
+//! PostgreSQL. Clients change some when they connect, so those statements have to work. But a value that would need us to do something else is an error.
+
+use std::collections::HashMap;
+
+use pgwire::error::PgWireResult;
+use visaldb::{relational::Type, sql::Description};
+
+use super::failure;
+
+/// Transactions are always serializable, which is more than any other level asks for.
+const ISOLATION: &str = "transaction_isolation";
+
+const LEVELS: &[&str] = &[
+    "serializable",
+    "repeatable read",
+    "read committed",
+    "read uncommitted",
+];
+
+/// The name, the value at the start, and the values that it can have. With no values, it
+/// can have any, as it changes nothing here.
+const KNOWN: &[(&str, &str, &[&str])] = &[
+    ("application_name", "", &[]),
+    ("client_encoding", "UTF8", &["utf8", "utf-8", "unicode"]),
+    ("client_min_messages", "notice", &[]),
+    // There are no types for dates yet.
+    ("datestyle", "ISO, MDY", &[]),
+    ("intervalstyle", "postgres", &[]),
+    ("timezone", "UTC", &[]),
+    ("default_transaction_isolation", "serializable", LEVELS),
+    ("default_transaction_read_only", "off", &["off", "false"]),
+    // Any of these means that a number can be read back without losing anything.
+    ("extra_float_digits", "1", &["1", "2", "3"]),
+    ("idle_in_transaction_session_timeout", "0", &["0"]),
+    ("lock_timeout", "0", &["0"]),
+    ("statement_timeout", "0", &["0"]),
+    ("search_path", "public", &["public"]),
+    ("standard_conforming_strings", "on", &["on", "true"]),
+    ("synchronous_commit", "on", &["on", "true"]),
+    (ISOLATION, "serializable", LEVELS),
+];
+
+/// The settings that a client has changed.
+#[derive(Default)]
+pub struct Settings(HashMap<&'static str, String>);
+
+#[derive(Debug, PartialEq)]
+pub enum Request {
+    Set(&'static str, String),
+    Show(&'static str),
+    /// Forget the prepared statement with this name, or all of them.
+    Deallocate(Option<String>),
+}
+
+impl Settings {
+    pub fn get(&self, name: &str) -> String {
+        let start = KNOWN.iter().find(|known| known.0 == name);
+        let start = start.map_or("", |known| known.1);
+        self.0.get(name).map_or(start, String::as_str).to_owned()
+    }
+
+    pub fn set(&mut self, name: &'static str, value: &str) {
+        // Others are only other words for what is so already.
+        if KNOWN
+            .iter()
+            .any(|known| known.0 == name && known.2.is_empty())
+        {
+            self.0.insert(name, value.to_owned());
+        }
+    }
+}
+
+impl Request {
+    /// Returns `None` if this is another statement.
+    pub fn parse(sql: &str) -> Option<PgWireResult<Self>> {
+        let sql = sql.trim_end().trim_end_matches(';');
+        let first = sql.split(|c: char| !c.is_ascii_alphabetic()).next()?;
+        let read = match first.to_ascii_uppercase().as_str() {
+            "SET" => set,
+            "SHOW" => show,
+            "DEALLOCATE" => deallocate,
+            _ => return None,
+        };
+        let Some(words) = words(&sql[first.len()..]) else {
+            return Some(Err(failure("42601", "invalid SQL: a quote has no end")));
+        };
+        Some(read(&words.iter().map(String::as_str).collect::<Vec<_>>()))
+    }
+
+    pub fn describe(&self) -> Description {
+        match self {
+            Request::Set(..) | Request::Deallocate(_) => Description::default(),
+            Request::Show(name) => Description {
+                columns: vec![(*name).to_owned()],
+                types: vec![Some(Type::Text)],
+                ..Description::default()
+            },
+        }
+    }
+}
+
+fn set(words: &[&str]) -> PgWireResult<Request> {
+    if let Some(modes) = after(words, "SESSION CHARACTERISTICS AS TRANSACTION") {
+        return isolation("default_transaction_isolation", modes);
+    }
+    if let Some(modes) = after(words, "TRANSACTION") {
+        return isolation(ISOLATION, modes);
+    }
+    let words = after(words, "SESSION").unwrap_or(words);
+    if after(words, "LOCAL").is_some() {
+        return Err(failure("0A000", "not supported: SET LOCAL"));
+    }
+    let (name, value) = if let Some(value) = after(words, "TIME ZONE") {
+        ("timezone", value)
+    } else if let Some(value) = after(words, "NAMES") {
+        ("client_encoding", value)
+    } else {
+        match words {
+            [name, sign, value @ ..] if *sign == "=" || sign.eq_ignore_ascii_case("TO") => {
+                (*name, value)
+            }
+            _ => return Err(failure("42601", "invalid SQL: expected SET name = value")),
+        }
+    };
+    let (name, start, values) = find(name)?;
+    let value = match value {
+        [] => return Err(failure("42601", "invalid SQL: SET needs a value")),
+        [value] if value.eq_ignore_ascii_case("DEFAULT") => start.to_owned(),
+        value => value.join(" ").replace(" , ", ", "),
+    };
+    let is_same = |each: &&str| each.eq_ignore_ascii_case(&value);
+    if !values.is_empty() && !values.iter().any(is_same) && !is_same(&start) {
+        return Err(failure("0A000", format!("not supported: {name} = {value}")));
+    }
+    Ok(Request::Set(name, value))
+}
+
+fn isolation(name: &'static str, modes: &[&str]) -> PgWireResult<Request> {
+    let mode = modes.join(" ").to_ascii_lowercase();
+    let level = mode.strip_prefix("isolation level ");
+    match level.filter(|level| LEVELS.contains(level)) {
+        Some(level) => Ok(Request::Set(name, level.to_owned())),
+        None if mode == "read write" => Ok(Request::Set(name, "serializable".to_owned())),
+        None => Err(failure(
+            "0A000",
+            format!("not supported: TRANSACTION {mode}"),
+        )),
+    }
+}
+
+fn show(words: &[&str]) -> PgWireResult<Request> {
+    let name = match words {
+        [name] => name,
+        _ if after(words, "TRANSACTION ISOLATION LEVEL") == Some(&[]) => ISOLATION,
+        _ if after(words, "TIME ZONE") == Some(&[]) => "timezone",
+        _ => return Err(failure("42601", "invalid SQL: expected SHOW name")),
+    };
+    Ok(Request::Show(find(name)?.0))
+}
+
+fn deallocate(words: &[&str]) -> PgWireResult<Request> {
+    match after(words, "PREPARE").unwrap_or(words) {
+        [all] if all.eq_ignore_ascii_case("ALL") => Ok(Request::Deallocate(None)),
+        [name] => Ok(Request::Deallocate(Some((*name).to_owned()))),
+        _ => Err(failure("42601", "invalid SQL: expected DEALLOCATE name")),
+    }
+}
+
+fn find(name: &str) -> PgWireResult<(&'static str, &'static str, &'static [&'static str])> {
+    let found = KNOWN
+        .iter()
+        .find(|known| known.0.eq_ignore_ascii_case(name));
+    found
+        .copied()
+        .ok_or_else(|| failure("42704", format!("setting {name:?} not found")))
+}
+
+/// Returns the words that come after these, if it starts with them.
+fn after<'a, 'b>(words: &'a [&'b str], start: &str) -> Option<&'a [&'b str]> {
+    let mut rest = words;
+    for expected in start.split(' ') {
+        let (word, after) = rest.split_first()?;
+        if !word.eq_ignore_ascii_case(expected) {
+            return None;
+        }
+        rest = after;
+    }
+    Some(rest)
+}
+
+/// Splits at spaces, and around `=` and `,`. Returns `None` if a quote has no end.
+fn words(text: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut rest = text.trim_start();
+    while let Some(first) = rest.chars().next() {
+        let length = match first {
+            '=' | ',' => 1,
+            '\'' | '"' => {
+                let mut word = String::new();
+                rest = &rest[1..];
+                loop {
+                    let (part, after) = rest.split_once(first)?;
+                    word += part;
+                    rest = after;
+                    // Two of them are one inside the text.
+                    match rest.strip_prefix(first) {
+                        Some(after) => rest = after,
+                        None => break,
+                    }
+                    word.push(first);
+                }
+                words.push(word);
+                0
+            }
+            _ => {
+                let is_end = |c: char| c.is_whitespace() || "=,'\"".contains(c);
+                rest.find(is_end).unwrap_or(rest.len())
+            }
+        };
+        if length > 0 {
+            words.push(rest[..length].to_owned());
+        }
+        rest = rest[length..].trim_start();
+    }
+    Some(words)
+}
+
+#[cfg(test)]
+mod tests {
+    use pgwire::error::ErrorInfo;
+
+    use super::*;
+
+    fn code(sql: &str) -> String {
+        let error = Request::parse(sql).expect(sql).expect_err(sql);
+        ErrorInfo::from(error).code
+    }
+
+    #[test]
+    fn reads_what_clients_send() {
+        for (sql, name, value) in [
+            ("SET extra_float_digits = 3", "extra_float_digits", "3"),
+            (
+                "set session Application_Name='it''s = me'",
+                "application_name",
+                "it's = me",
+            ),
+            ("SET application_name TO ''", "application_name", ""),
+            ("SET client_encoding TO 'UTF8';", "client_encoding", "UTF8"),
+            ("SET NAMES 'utf8'", "client_encoding", "utf8"),
+            ("SET DateStyle=ISO, DMY", "datestyle", "ISO, DMY"),
+            (
+                "SET TIME ZONE 'Asia/Phnom_Penh'",
+                "timezone",
+                "Asia/Phnom_Penh",
+            ),
+            ("SET search_path = DEFAULT", "search_path", "public"),
+            (
+                "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED",
+                "default_transaction_isolation",
+                "read committed",
+            ),
+            (
+                "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+                ISOLATION,
+                "serializable",
+            ),
+        ] {
+            let found = Request::parse(sql).unwrap().unwrap();
+            assert_eq!(found, Request::Set(name, value.to_owned()), "{sql}");
+        }
+        for (sql, name) in [
+            ("SHOW TRANSACTION ISOLATION LEVEL", ISOLATION),
+            ("show timezone", "timezone"),
+        ] {
+            assert_eq!(Request::parse(sql).unwrap().unwrap(), Request::Show(name));
+        }
+        for (sql, name) in [
+            ("DEALLOCATE ALL", None),
+            ("DEALLOCATE PREPARE \"a b\"", Some("a b".to_owned())),
+        ] {
+            let found = Request::parse(sql).unwrap().unwrap();
+            assert_eq!(found, Request::Deallocate(name));
+        }
+        for other in ["SELECT 1", "SETTLE", "", "ស"] {
+            assert!(Request::parse(other).is_none(), "{other}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_ignored() {
+        for (sql, expected) in [
+            ("SET missing = 1", "42704"),
+            ("SHOW missing", "42704"),
+            ("SET client_encoding = 'LATIN1'", "0A000"),
+            ("SET statement_timeout = 100", "0A000"),
+            ("SET synchronous_commit = off", "0A000"),
+            ("SET LOCAL application_name = 'a'", "0A000"),
+            (
+                "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+                "0A000",
+            ),
+            ("SET", "42601"),
+            ("SET application_name =", "42601"),
+            ("SET application_name = 'a", "42601"),
+            ("SHOW", "42601"),
+        ] {
+            assert_eq!(code(sql), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn shows_what_is_true() {
+        let mut settings = Settings::default();
+        settings.set("application_name", "me");
+        assert_eq!(settings.get("application_name"), "me");
+        // It is accepted, but it stays serializable.
+        settings.set(ISOLATION, "read committed");
+        assert_eq!(settings.get(ISOLATION), "serializable");
+    }
+}

@@ -8,7 +8,8 @@ use super::{
     expression::Expression,
     group::{Grouping, Groups},
     plan::{
-        Part, SelectPlan, SortKey, Source, assigned_columns, plan_delete, plan_select, plan_update,
+        Part, SelectPlan, SortKey, Source, assigned_columns, insert_positions, plan_delete,
+        plan_select, plan_update,
     },
     prepared::Known,
     syntax::{CreateIndex, CreateTable, Delete, Direction, Insert, Select, Statement, Update},
@@ -19,7 +20,7 @@ use crate::{
     Error, Result,
     btree::{Order, Reader, WriteTxn},
     relational::{
-        self, Column, Value, encode_value,
+        self, Column, Type, Value, encode_value,
         rows::{self, Change},
     },
     store::PageStore,
@@ -73,6 +74,7 @@ pub async fn explain(
     let lines = plan.describe().into_iter();
     Ok(QueryResult {
         columns: vec!["plan".to_owned()],
+        types: vec![Some(Type::Text)],
         rows: lines.map(|line| vec![Value::Text(line)]).collect(),
         changes: 0,
     })
@@ -98,9 +100,10 @@ pub async fn run_select(reader: &impl Reader, plan: &SelectPlan) -> Result<Query
     } else {
         read(reader, plan, &mut output).await?;
     }
-    let names = plan.outputs[..plan.width].iter();
+    let columns = &plan.outputs[..plan.width];
     Ok(QueryResult {
-        columns: names.map(|output| output.name.clone()).collect(),
+        columns: columns.iter().map(|output| output.name.clone()).collect(),
+        types: columns.iter().map(|output| output.value_type).collect(),
         rows: output.finish(),
         changes: 0,
     })
@@ -421,20 +424,10 @@ async fn insert<S: PageStore>(
     known: &Known,
 ) -> Result<QueryResult> {
     let table = known.table(txn, &insert.table).await?;
-    // The position in the table of each inserted value.
-    let positions = match &insert.columns {
-        Some(names) => table.positions(names)?,
-        None => (0..table.columns.len()).collect(),
-    };
+    let positions = insert_positions(&table, insert)?;
     let defaults = table.columns.iter().map(|column| column.default.clone());
     let defaults: Vec<_> = defaults.collect();
     for values in &insert.rows {
-        if values.len() != positions.len() {
-            return Err(Error::WrongValueCount {
-                expected: positions.len(),
-                found: values.len(),
-            });
-        }
         let mut row = defaults.clone();
         for (position, value) in positions.iter().zip(values) {
             row[*position] = evaluate(value, parameters)?;

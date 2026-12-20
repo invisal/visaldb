@@ -9,15 +9,16 @@
 
 mod join;
 
-use std::{cell::RefCell, cmp::Ordering, collections::HashMap, ops::Bound, sync::Arc};
+use std::{borrow::Cow, cell::RefCell, cmp::Ordering, collections::HashMap, ops::Bound, sync::Arc};
 
 use super::{
-    bind::{Output, Scope, ScopeTable},
+    bind::{Output, Parameters, Scope, ScopeTable},
     expression::Expression,
     group::Grouping,
     prepared::Known,
     syntax::{
-        self, Comparison, Delete, Direction, FromTable, Function, Select, TableReference, Update,
+        self, Comparison, Delete, Direction, FromTable, Function, Insert, Select, Statement,
+        TableReference, Update,
     },
 };
 use join::{Input, plan_joins};
@@ -233,6 +234,8 @@ fn shape(select: &Select, scope: &Scope<'_>) -> Result<Shape> {
                 name: String::new(),
                 is_alias: false,
                 expression,
+                // Nobody sees it.
+                value_type: None,
             });
         }
         sort.push(SortKey {
@@ -363,6 +366,7 @@ fn column_output(table: &Table, column: usize) -> Output {
         name: table.columns[column].name.clone(),
         is_alias: false,
         expression: Expression::Column(column),
+        value_type: Some(table.columns[column].column_type),
     }
 }
 
@@ -374,15 +378,16 @@ fn only(table: &TableReference) -> FromTable {
     }
 }
 
-async fn plan(
+/// How a table is called in the statement.
+fn name(from: &FromTable) -> String {
+    from.table.alias.clone().unwrap_or(from.table.name.clone())
+}
+
+async fn find_tables(
     reader: &impl Reader,
     known: &Known,
     from: &[FromTable],
-    filter: Option<&syntax::Expression>,
-    parameters: &[Value],
-    shape: impl FnOnce(&Scope<'_>) -> Result<Shape>,
-) -> Result<SelectPlan> {
-    let name = |from: &FromTable| from.table.alias.clone().unwrap_or(from.table.name.clone());
+) -> Result<Vec<Arc<Table>>> {
     let mut tables: Vec<Arc<Table>> = Vec::new();
     for (position, each) in from.iter().enumerate() {
         let is_same = |other: &FromTable| name(other).eq_ignore_ascii_case(&name(each));
@@ -394,35 +399,133 @@ async fn plan(
         }
         tables.push(known.table(reader, &each.table.name).await?);
     }
+    Ok(tables)
+}
 
-    let (shape, filter, on) = {
-        let names: Vec<_> = from.iter().map(name).collect();
-        let mut start = 0;
-        let all = tables.iter().zip(&names).map(|(table, name)| {
-            let first = start;
-            start += table.columns.len();
-            ScopeTable {
-                table,
-                name,
-                start: first,
-            }
-        });
-        let all: Vec<_> = all.collect();
-        let scope = |tables| Scope {
-            tables,
-            parameters,
-            aggregates: None,
-        };
-        let on = from.iter().enumerate().map(|(position, each)| {
-            let on = each.on.as_ref();
-            // This can only use the tables so far.
-            on.map(|on| scope(&all[..=position]).condition(on))
-                .transpose()
-        });
-        let on = on.collect::<Result<Vec<_>>>()?;
-        let filter = filter.map(|filter| scope(&all).condition(filter));
-        (shape(&scope(&all))?, filter.transpose()?, on)
+type BoundParts = (Shape, Option<Expression>, Vec<Option<Expression>>);
+
+/// Finds the columns for all expressions. Returns the filter, and the ON of each table.
+fn bind(
+    from: &[FromTable],
+    tables: &[Arc<Table>],
+    filter: Option<&syntax::Expression>,
+    parameters: Parameters<'_>,
+    shape: impl FnOnce(&Scope<'_>) -> Result<Shape>,
+) -> Result<BoundParts> {
+    let names: Vec<_> = from.iter().map(name).collect();
+    let mut start = 0;
+    let all = tables.iter().zip(&names).map(|(table, name)| {
+        let first = start;
+        start += table.columns.len();
+        ScopeTable {
+            table,
+            name,
+            start: first,
+        }
+    });
+    let all: Vec<_> = all.collect();
+    let scope = |tables| Scope {
+        tables,
+        parameters,
+        aggregates: None,
     };
+    let on = from.iter().enumerate().map(|(position, each)| {
+        let on = each.on.as_ref();
+        // This can only use the tables so far.
+        on.map(|on| scope(&all[..=position]).condition(on))
+            .transpose()
+    });
+    let on = on.collect::<Result<Vec<_>>>()?;
+    let filter = filter.map(|filter| scope(&all).condition(filter));
+    Ok((shape(&scope(&all))?, filter.transpose()?, on))
+}
+
+/// Finds out the types of the parameters, and returns the columns of the result.
+pub async fn describe(
+    reader: &impl Reader,
+    known: &Known,
+    statement: &Statement,
+    types: &mut Vec<Option<Type>>,
+) -> Result<Vec<Output>> {
+    let table = |table: &TableReference| Cow::Owned(vec![only(table)]);
+    let (from, filter) = match statement {
+        Statement::Select(select) => (Cow::Borrowed(&select.from), select.filter.as_ref()),
+        Statement::Update(update) => (table(&update.table), update.filter.as_ref()),
+        Statement::Delete(delete) => (table(&delete.table), delete.filter.as_ref()),
+        Statement::Insert(insert) => {
+            let table = TableReference {
+                name: insert.table.clone(),
+                alias: None,
+            };
+            (Cow::Owned(vec![only(&table)]), None)
+        }
+        _ => return Ok(Vec::new()),
+    };
+    let tables = find_tables(reader, known, &from).await?;
+    let outputs = |scope: &Scope<'_>| match (statement, &tables[..]) {
+        (Statement::Select(select), _) => shape(select, scope),
+        (Statement::Update(update), [table]) => {
+            let assigned = assigned_columns(table, update)?;
+            for (column, (_, value)) in assigned.into_iter().zip(&update.assignments) {
+                scope.assigned(value, &table.columns[column])?;
+            }
+            Ok(Shape::unsorted(Vec::new()))
+        }
+        (Statement::Insert(insert), [table]) => {
+            let positions = insert_positions(table, insert)?;
+            let scope = Scope {
+                tables: &[],
+                ..*scope
+            };
+            for row in &insert.rows {
+                for (column, value) in positions.iter().zip(row) {
+                    scope.assigned(value, &table.columns[*column])?;
+                }
+            }
+            Ok(Shape::unsorted(Vec::new()))
+        }
+        _ => Ok(Shape::unsorted(Vec::new())),
+    };
+    loop {
+        let before = types.iter().flatten().count();
+        let found = RefCell::new(std::mem::take(types));
+        let bound = bind(&from, &tables, filter, Parameters::Types(&found), outputs);
+        *types = found.into_inner();
+        let (mut shape, ..) = bound?;
+        // A type can be what it takes to find out that of something before it.
+        if types.iter().flatten().count() == before {
+            shape.outputs.truncate(shape.width);
+            return Ok(shape.outputs);
+        }
+    }
+}
+
+/// Returns the position in the table of each value of a row.
+pub fn insert_positions(table: &Table, insert: &Insert) -> Result<Vec<usize>> {
+    let positions = match &insert.columns {
+        Some(names) => table.positions(names)?,
+        None => (0..table.columns.len()).collect(),
+    };
+    match insert.rows.iter().find(|row| row.len() != positions.len()) {
+        Some(row) => Err(Error::WrongValueCount {
+            expected: positions.len(),
+            found: row.len(),
+        }),
+        None => Ok(positions),
+    }
+}
+
+async fn plan(
+    reader: &impl Reader,
+    known: &Known,
+    from: &[FromTable],
+    filter: Option<&syntax::Expression>,
+    parameters: &[Value],
+    shape: impl FnOnce(&Scope<'_>) -> Result<Shape>,
+) -> Result<SelectPlan> {
+    let mut tables = find_tables(reader, known, from).await?;
+    let parameters = Parameters::Values(parameters);
+    let (shape, filter, on) = bind(from, &tables, filter, parameters, shape)?;
     let mut plan = SelectPlan {
         source: None,
         filter,
@@ -1651,7 +1754,7 @@ mod tests {
                 name: "r",
                 start: 0,
             }],
-            parameters: &[],
+            parameters: Parameters::Values(&[]),
             aggregates: None,
         };
         let keys = select.order.iter().map(|term| {

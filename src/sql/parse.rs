@@ -293,7 +293,7 @@ impl Converter {
                 statements,
                 exception: None,
                 has_end_keyword: false,
-            } if modes.is_empty() && statements.is_empty() => Statement::Begin,
+            } if modes.iter().all(is_default_mode) && statements.is_empty() => Statement::Begin,
             ast::Statement::Commit {
                 chain: false,
                 end: _,
@@ -988,6 +988,16 @@ fn decode_hex(digits: &str) -> Result<Vec<u8>> {
     bytes.ok_or_else(|| Error::Syntax(format!("invalid blob X'{digits}'")))
 }
 
+/// Transactions are always serializable, which is more than any level asks for.
+fn is_default_mode(mode: &ast::TransactionMode) -> bool {
+    use ast::{TransactionAccessMode::ReadWrite, TransactionMode};
+
+    matches!(
+        mode,
+        TransactionMode::IsolationLevel(_) | TransactionMode::AccessMode(ReadWrite)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1101,7 +1111,7 @@ mod tests {
             "DELETE t FROM t",
             "BEGIN IMMEDIATE",
             "BEGIN READ ONLY",
-            "START TRANSACTION ISOLATION LEVEL READ COMMITTED",
+            "START TRANSACTION READ ONLY",
             "COMMIT AND CHAIN",
             "ROLLBACK TO a",
             "SAVEPOINT a",

@@ -91,7 +91,7 @@ pub struct Select {
 }
 
 /// A table in FROM. It is joined with all tables before it.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FromTable {
     pub table: TableReference,
     /// LEFT JOIN: rows without a match are returned too, with NULL for this table.

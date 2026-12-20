@@ -15,10 +15,19 @@ use crate::{
 /// What an expression can refer to.
 pub struct Scope<'a> {
     pub tables: &'a [ScopeTable<'a>],
-    pub parameters: &'a [Value],
+    pub parameters: Parameters<'a>,
     /// The aggregates that were found, if they are allowed. In an expression, they are
     /// columns after those of the table, until `of_group` puts them in their place.
     pub aggregates: Option<&'a RefCell<Vec<Aggregate>>>,
+}
+
+/// What is known about the parameters.
+#[derive(Clone, Copy)]
+pub enum Parameters<'a> {
+    Values(&'a [Value]),
+    /// Before there are values: the types, as far as they are known. Binding adds those
+    /// that it finds out, such as that of the column that a parameter is compared with.
+    Types(&'a RefCell<Vec<Option<Type>>>),
 }
 
 #[derive(Clone, Copy)]
@@ -39,6 +48,8 @@ pub struct Output {
     pub name: String,
     pub is_alias: bool,
     pub expression: Expression,
+    /// `None` if it is always NULL.
+    pub value_type: Option<Type>,
 }
 
 impl Scope<'_> {
@@ -56,6 +67,7 @@ impl Scope<'_> {
 
     pub fn condition(&self, expression: &syntax::Expression) -> Result<Expression> {
         let (bound, found) = self.bind(expression, 0)?;
+        self.learn(expression, Some(Type::Boolean));
         expect(found, Type::Boolean, "a condition")?;
         Ok(bound)
     }
@@ -67,6 +79,7 @@ impl Scope<'_> {
     /// Binds the new value for a column of the table.
     pub fn assigned(&self, expression: &syntax::Expression, column: &Column) -> Result<Expression> {
         let (bound, found) = self.bind(expression, 0)?;
+        self.learn(expression, Some(column.column_type));
         match (column.column_type, found) {
             (_, None) | (Type::Real, Some(Type::Integer)) => Ok(bound),
             (expected, Some(found)) if expected == found => Ok(bound),
@@ -96,7 +109,7 @@ impl Scope<'_> {
                     has_alias,
                 } => {
                     let mut name = name.clone();
-                    let expression = self.expression(expression)?;
+                    let (expression, value_type) = self.bind(expression, 0)?;
                     if let (Expression::Column(index), false) = (&expression, has_alias)
                         && let Some((_, column)) = self.find(*index)
                     {
@@ -106,6 +119,7 @@ impl Scope<'_> {
                         name,
                         is_alias: *has_alias,
                         expression,
+                        value_type,
                     });
                 }
             }
@@ -183,10 +197,44 @@ impl Scope<'_> {
 
     /// Returns the value of LIMIT or OFFSET.
     pub fn row_count(&self, expression: &syntax::Expression, what: &str) -> Result<usize> {
-        match evaluate(expression, self.parameters)? {
+        if let Parameters::Types(_) = self.parameters {
+            self.learn(expression, Some(Type::Integer));
+            return Ok(0);
+        }
+        match self.value(expression)? {
             // More rows than fit in memory is as good as no limit.
             Value::Integer(count @ 0..) => Ok(usize::try_from(count).unwrap_or(usize::MAX)),
             _ => invalid(&format!("{what} must be an integer that is not negative")),
+        }
+    }
+
+    /// Calculates an expression that has no row to take columns from.
+    fn value(&self, expression: &syntax::Expression) -> Result<Value> {
+        let scope = Scope {
+            tables: &[],
+            aggregates: None,
+            ..*self
+        };
+        Ok(scope.expression(expression)?.evaluate(&[])?.into_owned())
+    }
+
+    /// Remembers the type for a parameter without one, also for those in a calculation.
+    fn learn(&self, expression: &syntax::Expression, expected: Option<Type>) {
+        use syntax::Expression as Syntax;
+
+        let (Parameters::Types(types), Some(expected)) = (self.parameters, expected) else {
+            return;
+        };
+        match expression {
+            Syntax::Parameter(index) => {
+                types.borrow_mut()[*index].get_or_insert(expected);
+            }
+            Syntax::Negate(value) => self.learn(value, Some(expected)),
+            Syntax::Arithmetic(_, left, right) => {
+                self.learn(left, Some(expected));
+                self.learn(right, Some(expected));
+            }
+            _ => {}
         }
     }
 
@@ -204,15 +252,19 @@ impl Scope<'_> {
         let bind = |expression| self.bind(expression, depth + 1);
         Ok(match expression {
             Syntax::Constant(value) => constant(value),
-            Syntax::Parameter(index) => {
-                // The caller checked how many there are.
-                constant(&self.parameters[*index])
-            }
+            // The caller checked how many there are.
+            Syntax::Parameter(index) => match self.parameters {
+                Parameters::Values(values) => constant(&values[*index]),
+                Parameters::Types(types) => {
+                    (Expression::Constant(Value::Null), types.borrow()[*index])
+                }
+            },
             Syntax::Column { table, name } => self.column(table.as_deref(), name)?,
             Syntax::Not(value) => {
-                let (value, found) = bind(value)?;
+                let (bound, found) = bind(value)?;
+                self.learn(value, Some(Type::Boolean));
                 expect(found, Type::Boolean, "NOT")?;
-                (Expression::Not(Box::new(value)), Some(Type::Boolean))
+                (Expression::Not(Box::new(bound)), Some(Type::Boolean))
             }
             Syntax::Negate(value) => {
                 let (value, found) = bind(value)?;
@@ -232,14 +284,20 @@ impl Scope<'_> {
                 Some(Type::Boolean),
             ),
             Syntax::Compare(comparison, left, right) => {
-                let ((left, left_type), (right, right_type)) = (bind(left)?, bind(right)?);
+                let (bound_left, left_type) = bind(left)?;
+                let (bound_right, right_type) = bind(right)?;
+                self.learn(left, right_type);
+                self.learn(right, left_type);
                 expect_comparable(left_type, right_type)?;
-                let (left, right) = (Box::new(left), Box::new(right));
+                let (left, right) = (Box::new(bound_left), Box::new(bound_right));
                 let compare = Expression::Compare(*comparison, left, right);
                 (compare, Some(Type::Boolean))
             }
             Syntax::Arithmetic(operator, left, right) => {
-                let ((left, left_type), (right, right_type)) = (bind(left)?, bind(right)?);
+                let (bound_left, left_type) = bind(left)?;
+                let (bound_right, right_type) = bind(right)?;
+                self.learn(left, right_type);
+                self.learn(right, left_type);
                 expect_number(left_type)?;
                 expect_number(right_type)?;
                 let result = match (left_type, right_type) {
@@ -247,26 +305,32 @@ impl Scope<'_> {
                     (Some(Type::Integer), Some(Type::Integer)) => Some(Type::Integer),
                     _ => Some(Type::Real),
                 };
-                let (left, right) = (Box::new(left), Box::new(right));
+                let (left, right) = (Box::new(bound_left), Box::new(bound_right));
                 (Expression::Arithmetic(*operator, left, right), result)
             }
             Syntax::Between(value, low, high) => {
-                let (value, value_type) = bind(value)?;
-                let ((low, low_type), (high, high_type)) = (bind(low)?, bind(high)?);
+                let (bound, value_type) = bind(value)?;
+                let ((bound_low, low_type), (bound_high, high_type)) = (bind(low)?, bind(high)?);
+                self.learn(value, low_type.or(high_type));
+                self.learn(low, value_type);
+                self.learn(high, value_type);
                 expect_comparable(value_type, low_type)?;
                 expect_comparable(value_type, high_type)?;
-                let (value, low, high) = (Box::new(value), Box::new(low), Box::new(high));
+                let (low, high) = (Box::new(bound_low), Box::new(bound_high));
+                let value = Box::new(bound);
                 (Expression::Between(value, low, high), Some(Type::Boolean))
             }
             Syntax::In(value, list) => {
-                let (value, value_type) = bind(value)?;
+                let (bound, value_type) = bind(value)?;
                 let list = list.iter().map(|item| {
-                    let (item, item_type) = bind(item)?;
+                    let (bound_item, item_type) = bind(item)?;
+                    self.learn(value, item_type);
+                    self.learn(item, value_type);
                     expect_comparable(value_type, item_type)?;
-                    Ok(item)
+                    Ok(bound_item)
                 });
                 let list = list.collect::<Result<_>>()?;
-                (Expression::In(Box::new(value), list), Some(Type::Boolean))
+                (Expression::In(Box::new(bound), list), Some(Type::Boolean))
             }
             Syntax::Aggregate {
                 function,
@@ -324,6 +388,7 @@ impl Scope<'_> {
     fn conditions(&self, all: &[syntax::Expression], depth: usize) -> Result<Vec<Expression>> {
         let bound = all.iter().map(|condition| {
             let (bound, found) = self.bind(condition, depth + 1)?;
+            self.learn(condition, Some(Type::Boolean));
             expect(found, Type::Boolean, "AND and OR")?;
             Ok(bound)
         });
@@ -361,6 +426,7 @@ fn all_columns<'a>(table: &'a ScopeTable<'_>) -> impl Iterator<Item = Output> + 
         name: column.name.clone(),
         is_alias: false,
         expression: Expression::Column(table.start + index),
+        value_type: Some(column.column_type),
     })
 }
 
@@ -368,10 +434,10 @@ fn all_columns<'a>(table: &'a ScopeTable<'_>) -> impl Iterator<Item = Output> + 
 pub fn evaluate(expression: &syntax::Expression, parameters: &[Value]) -> Result<Value> {
     let scope = Scope {
         tables: &[],
-        parameters,
+        parameters: Parameters::Values(parameters),
         aggregates: None,
     };
-    Ok(scope.expression(expression)?.evaluate(&[])?.into_owned())
+    scope.value(expression)
 }
 
 /// Returns the column of the result with this number, if the expression is one.
