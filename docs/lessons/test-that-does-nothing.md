@@ -17,6 +17,16 @@ how many commits, conflicts and disk errors there were, and that enough were sav
 **Break the code on purpose** in each area that the test should cover. Four of nine mistakes were not
 noticed at first, and that is how we found most of the gaps above.
 
+## Tests that depend on timing
+
+`cli/tests/crash.rs` kills the real server at random moments. When group commit told others "saved"
+before the disk had it, the 3-second test noticed it only in 4 of 10 runs, because the bad moment is
+short. The simulation noticed it every time.
+
+So such a test is not enough for a mistake in a short moment: it needs a simulation, or a long run.
+Also make sure a failed test stops everything it started: a server left running once made the next
+command wait forever.
+
 ## Still not covered
 
 - Several threads at the same moment. The simulation runs in one thread.

@@ -16,12 +16,14 @@ use std::{
 
 use visaldb::{
     Database, Error,
-    store::{Cache, FileStore},
+    relational::check_integrity,
+    store::{Cache, FileStore, MAIN_BRANCH},
 };
 
 const HELP: &str = "\
 Usage: visaldb query [--csv] FILE [SQL]
        visaldb serve [--port PORT] FILE
+       visaldb check FILE
 
 query runs SQL statements on a database file. Without SQL, it reads statements from
 the input, or from you if that is a terminal.
@@ -29,7 +31,10 @@ the input, or from you if that is a terminal.
 serve lets PostgreSQL clients use the file, such as psql. Only programs on this
 computer can connect, and they need no password.
 
-The file is created if it does not exist.
+check reads everything, and looks for mistakes such as an index that does not match
+its table. It prints them, or nothing if there are none.
+
+query and serve create the file if it does not exist.
 
   --csv         Print rows as CSV
   --port PORT   Listen on this port instead of 5432
@@ -46,6 +51,7 @@ fn main() -> ExitCode {
     let result = match arguments.first().map(String::as_str) {
         Some("query") => query::run(&arguments[1..]),
         Some("serve") => serve::run(&arguments[1..]),
+        Some("check") => check(&arguments[1..]),
         Some("help" | "--help" | "-h") => {
             print!("{HELP}");
             Ok(())
@@ -67,6 +73,25 @@ fn main() -> ExitCode {
 fn is_closed_pipe(error: &Failure) -> bool {
     let error = error.downcast_ref::<io::Error>();
     error.is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe)
+}
+
+fn check(arguments: &[String]) -> Result<(), Failure> {
+    let [path] = arguments else {
+        return Err(HELP.into());
+    };
+    if !Path::new(path).exists() {
+        return Err(format!("{path} does not exist").into());
+    }
+    let database = open(path)?;
+    let snapshot = block_on(database.read(MAIN_BRANCH))?;
+    let problems = block_on(check_integrity(&snapshot))?;
+    if problems.is_empty() {
+        return Ok(());
+    }
+    for problem in &problems {
+        println!("{problem}");
+    }
+    Err(format!("{path} has {} problems", problems.len()).into())
 }
 
 fn open(path: &str) -> Result<Database<Cache<FileStore>>, Failure> {
