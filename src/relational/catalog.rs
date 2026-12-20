@@ -3,6 +3,7 @@
 //! ```text
 //! [0][name in lower case]  -> table definition
 //! [1]["next_id"]           -> ID for the next table or index
+//! [3][name in lower case]  -> name, query and columns of a view
 //! [2][table ID]            -> highest row number that was used, if that row was deleted
 //! ```
 
@@ -11,8 +12,8 @@ use std::sync::Arc;
 use std::{borrow::Cow, collections::HashSet, ops::Bound};
 
 use super::{
-    Column, ForeignKey, Index, Numbering, OnDelete, Row, Table, Type, Value, encode_key,
-    encode_row, prefix_range, rows,
+    Column, ForeignKey, Index, Numbering, OnDelete, Row, Table, Type, Value, decode_row,
+    encode_key, encode_row, prefix_range, rows,
 };
 use crate::{
     Error, Result,
@@ -25,6 +26,7 @@ const SETTINGS_ID: u32 = 1;
 /// Has the highest row number that was ever used in a table, by table ID. Only needed if
 /// that row was deleted.
 const NUMBERS_ID: u32 = 2;
+const VIEWS_ID: u32 = 3;
 /// Lower IDs are reserved for the database itself.
 const FIRST_TABLE_ID: u32 = 100;
 
@@ -97,7 +99,7 @@ pub async fn create_table<S: PageStore>(
 ) -> Result<Table> {
     let primary_key = check_definition(name, &mut columns, primary_key)?;
     let key = table_key(name);
-    if txn.get(&key).await?.is_some() {
+    if txn.get(&key).await?.is_some() || find_view(txn, name).await?.is_some() {
         return Err(Error::TableExists(name.to_owned()));
     }
     let table = Table {
@@ -112,6 +114,89 @@ pub async fn create_table<S: PageStore>(
     txn.reset_numbers(table.id);
     txn.put(&key, &table.encode()).await?;
     Ok(table)
+}
+
+/// A query with a name, which can be used like a table.
+#[derive(Clone, Debug, PartialEq)]
+pub struct View {
+    pub name: String,
+    /// The text of a SELECT.
+    pub query: String,
+    /// The names of its columns. If there are none, they are those of the query.
+    pub columns: Vec<String>,
+}
+
+impl View {
+    pub fn is_called(&self, name: &str) -> bool {
+        self.name.eq_ignore_ascii_case(name)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut texts = Vec::new();
+        decode_row(bytes, |value| texts.push(value))?;
+        let mut texts = texts.into_iter().map(|value| match value {
+            Value::Text(text) => Ok(text),
+            _ => Err(Error::CorruptRow("damaged view")),
+        });
+        let mut next = || {
+            texts
+                .next()
+                .unwrap_or(Err(Error::CorruptRow("damaged view")))
+        };
+        Ok(Self {
+            name: next()?,
+            query: next()?,
+            columns: texts.collect::<Result<_>>()?,
+        })
+    }
+}
+
+/// Returns the view called `name`, ignoring upper and lower case.
+pub async fn find_view(reader: &impl Reader, name: &str) -> Result<Option<View>> {
+    let found = reader.get(&view_key(name)).await?;
+    found.map(|bytes| View::decode(&bytes)).transpose()
+}
+
+/// Returns all views, sorted by name.
+pub async fn list_views(reader: &impl Reader) -> Result<Vec<View>> {
+    let range = prefix_range(encode_key(VIEWS_ID, &[]));
+    let mut cursor = reader.scan(range, Order::Ascending).await?;
+    let mut views = Vec::new();
+    while let Some(entry) = cursor.next().await? {
+        views.push(View::decode(&entry.value().await?)?);
+    }
+    Ok(views)
+}
+
+/// Stores a view. This does not check the query. With `replace`, there can be a view with
+/// this name already, but never a table.
+pub async fn create_view<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    view: &View,
+    replace: bool,
+) -> Result<()> {
+    if view.name.is_empty() {
+        return Err(Error::InvalidTable("the name is empty".into()));
+    }
+    let has_table = txn.get(&table_key(&view.name)).await?.is_some();
+    if has_table || !replace && find_view(txn, &view.name).await?.is_some() {
+        return Err(Error::TableExists(view.name.clone()));
+    }
+    let texts = [&view.name, &view.query].into_iter().chain(&view.columns);
+    let texts: Vec<_> = texts.map(|text| Value::Text(text.clone())).collect();
+    txn.put(&view_key(&view.name), &encode_row(&texts)).await
+}
+
+pub async fn drop_view<S: PageStore>(txn: &mut WriteTxn<'_, S>, name: &str) -> Result<()> {
+    if find_view(txn, name).await?.is_none() {
+        return Err(Error::ViewNotFound(name.to_owned()));
+    }
+    txn.delete(&view_key(name)).await?;
+    Ok(())
+}
+
+fn view_key(name: &str) -> Vec<u8> {
+    encode_key(VIEWS_ID, &[Value::Text(name.to_ascii_lowercase())])
 }
 
 /// Deletes a table with its rows and indexes. If this fails, the transaction may

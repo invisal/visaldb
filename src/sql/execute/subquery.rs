@@ -17,12 +17,12 @@ use super::{join::encode_keys, run_select};
 use crate::{
     Error, Result,
     btree::Reader,
-    relational::{Value, encode_value},
+    relational::{Column, Numbering, Table, Type, Value, encode_value},
     sql::{
-        bind::{Context, Found, FoundResult, Inputs},
+        bind::{Context, Found, FoundResult, Inputs, ResultColumn},
         expression::{Expression, List},
-        plan::{AllAtOnce, Apply, plan_all_at_once, plan_subquery},
-        syntax::Wanted,
+        plan::{AllAtOnce, Apply, Relation, plan_all_at_once, plan_subquery},
+        syntax::{Subquery, Wanted},
     },
 };
 
@@ -44,6 +44,7 @@ pub async fn run_subqueries(
     let mut found: Vec<Found> = Vec::new();
     for (position, info) in context.infos.iter().enumerate() {
         let result = match info.outer.is_empty() {
+            true if info.is_inline => FoundResult::Inline,
             true => {
                 let inputs = Inputs {
                     parameters,
@@ -104,6 +105,13 @@ async fn run_with_cost(
     let subquery = &context.subqueries[position];
     let plan = plan_subquery(reader, context.known, subquery, inputs).await?;
     let rows = run_select(reader, &plan, inputs).await?.rows;
+    if subquery.wanted == Wanted::Rows {
+        let relation = Relation {
+            table: Arc::new(result_table(subquery, &context.infos[position].columns)),
+            rows: Some(Arc::new(rows)),
+        };
+        return Ok((FoundResult::Rows(relation), RUN_COST + plan.rows_read()));
+    }
     let count = rows.len();
     let mut values = rows.into_iter().flatten();
     let result = match subquery.wanted {
@@ -111,8 +119,38 @@ async fn run_with_cost(
         Wanted::List => FoundResult::List(Arc::new(List::new(values.collect()))),
         Wanted::Value if count > 1 => return Err(Error::TooManyRows),
         Wanted::Value => FoundResult::Value(values.next().unwrap_or(Value::Null)),
+        Wanted::Rows => FoundResult::ForEachRow, // Returned above.
     };
     Ok((result, RUN_COST + plan.rows_read()))
+}
+
+/// Returns a definition for the rows of a query in FROM, as if it was a table. Like one
+/// without a primary key, it has a hidden last column, but with nothing in it.
+fn result_table(subquery: &Subquery, columns: &[ResultColumn]) -> Table {
+    let mut columns: Vec<_> = (columns.iter())
+        .map(|column| Column {
+            name: column.name.clone(),
+            // Any type will do if all values are NULL.
+            column_type: column.value_type.unwrap_or(Type::Text),
+            max_length: None,
+            numbering: Numbering::None,
+            not_null: false,
+            default: Value::Null,
+        })
+        .collect();
+    columns.push(Column::hidden_key());
+    Table {
+        id: 0,
+        name: match subquery.name.is_empty() {
+            true => "the query in FROM".to_owned(),
+            false => subquery.name.clone(),
+        },
+        primary_key: vec![columns.len() - 1],
+        columns,
+        indexes: Vec::new(),
+        foreign_keys: Vec::new(),
+        referenced_by: Vec::new(),
+    }
 }
 
 /// Finds the result of a subquery for each row that comes by.
@@ -321,6 +359,7 @@ impl<'p> ApplyStage<'p> {
                         lists.insert(key.clone(), vec![value]);
                     }
                 },
+                Wanted::Rows => return Ok(None),
                 Wanted::Value => {
                     let result = Some(FoundResult::Value(value));
                     if let Some(other) = results.insert(key.clone(), result) {
@@ -345,6 +384,7 @@ impl<'p> ApplyStage<'p> {
             // COUNT is 0 then, so this is not always NULL.
             Wanted::Value if all.is_aggregate => None,
             Wanted::Value => Some(FoundResult::Value(Value::Null)),
+            Wanted::Rows => return Ok(None),
         };
         Ok(Some(AllResults {
             keys: all.keys,

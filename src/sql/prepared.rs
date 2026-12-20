@@ -4,8 +4,10 @@ use std::{
 };
 
 use super::{
+    bind::Output,
     parse, plan,
     syntax::{Parsed, Statement},
+    view::{Expanded, expand},
 };
 use crate::{
     Database, Error, Result,
@@ -22,6 +24,8 @@ use crate::{
 pub struct Prepared {
     pub(super) parsed: Parsed,
     pub(super) known: Known,
+    /// The statement with the queries of all views that it uses, from an earlier run.
+    expanded: Mutex<Option<Arc<Expanded>>>,
 }
 
 impl<S: PageStore> Database<S> {
@@ -38,7 +42,34 @@ impl Prepared {
         Ok(Self {
             parsed: parse::parse(sql)?,
             known: Known::default(),
+            expanded: Mutex::default(),
         })
+    }
+
+    /// Returns the statement with the views of an earlier run, if they are still the same.
+    pub(super) async fn views(&self, reader: &impl Reader) -> Result<Option<Arc<Expanded>>> {
+        let expanded = lock(&self.expanded).clone();
+        match expanded {
+            Some(expanded) if expanded.is_valid(reader).await? => Ok(Some(expanded)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Looks for views in the statement. Only needed if a table was not found.
+    pub(super) async fn expand(&self, reader: &impl Reader) -> Result<Option<Arc<Expanded>>> {
+        let expanded = expand(reader, &self.parsed).await?;
+        lock(&self.expanded).clone_from(&expanded);
+        Ok(expanded)
+    }
+
+    /// Returns the names of all tables and views after FROM and JOIN, also those in queries
+    /// inside of the statement. The same name can be there more than once.
+    pub fn tables_read(&self) -> Vec<String> {
+        let from = plan::from_of(&self.parsed.statement);
+        let inner = self.parsed.subqueries.iter();
+        let inner = inner.flat_map(|subquery| &subquery.select.from);
+        let tables = from.iter().chain(inner).filter(|each| each.query.is_none());
+        tables.map(|each| each.table.name.clone()).collect()
     }
 
     /// Returns what kind of statement it is, such as `SELECT` or `CREATE TABLE`.
@@ -53,6 +84,8 @@ impl Prepared {
             Statement::CreateIndex(_) => "CREATE INDEX",
             Statement::DropTable(_) => "DROP TABLE",
             Statement::DropIndex(_) => "DROP INDEX",
+            Statement::CreateView(_) => "CREATE VIEW",
+            Statement::DropView(_) => "DROP VIEW",
             Statement::Begin => "BEGIN",
             Statement::Commit => "COMMIT",
             Statement::Rollback => "ROLLBACK",
@@ -74,14 +107,18 @@ impl Prepared {
         }
         let mut parameters = types.to_vec();
         parameters.resize(self.parsed.parameters, None);
-        let (statement, is_explain) = match &self.parsed.statement {
-            Statement::Explain(statement) => (&**statement, true),
-            statement => (statement, false),
-        };
-        let subqueries = &self.parsed.subqueries;
-        let described = plan::describe(reader, &self.known, statement, subqueries, &mut parameters);
-        let outputs = described.await?;
-        let (columns, types) = match is_explain {
+        let views = self.views(reader).await?;
+        let parsed = views.as_ref().map_or(&self.parsed, |with| &with.parsed);
+        let mut types = parameters.clone();
+        let mut outputs = describe(reader, parsed, &self.known, &mut types).await;
+        if let (None, Err(Error::TableNotFound(_))) = (&views, &outputs)
+            && let Some(expanded) = self.expand(reader).await?
+        {
+            types.clone_from(&parameters);
+            outputs = describe(reader, &expanded.parsed, &self.known, &mut types).await;
+        }
+        let (parameters, outputs) = (types, outputs?);
+        let (columns, types) = match matches!(parsed.statement, Statement::Explain(_)) {
             true => (vec!["plan".to_owned()], vec![Some(Type::Text)]),
             false => outputs
                 .into_iter()
@@ -105,6 +142,19 @@ impl Prepared {
         }
         Ok(())
     }
+}
+
+async fn describe(
+    reader: &impl Reader,
+    parsed: &Parsed,
+    known: &Known,
+    types: &mut Vec<Option<Type>>,
+) -> Result<Vec<Output>> {
+    let statement = match &parsed.statement {
+        Statement::Explain(statement) => statement,
+        statement => statement,
+    };
+    plan::describe(reader, known, statement, &parsed.subqueries, types).await
 }
 
 /// What is known about a statement before it runs.

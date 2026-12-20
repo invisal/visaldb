@@ -14,6 +14,7 @@ mod plan;
 mod prepared;
 mod split;
 mod syntax;
+mod view;
 
 use crate::{
     Database, Result,

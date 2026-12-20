@@ -1,7 +1,7 @@
 use super::{Description, Prepared, QueryResult, execute, syntax::Statement};
 use crate::{
     Database, Error, Result, Writer,
-    relational::{Table, Type, Value, list_tables},
+    relational::{Table, Type, Value, View, list_tables, list_views},
     store::PageStore,
 };
 
@@ -147,6 +147,15 @@ impl<'a, S: PageStore> Connection<'a, S> {
         match &self.transaction {
             Transaction::Open(txn) => list_tables(&***txn).await,
             Transaction::None => list_tables(&self.database.read(&self.branch).await?).await,
+            Transaction::Failed => Err(Error::TransactionFailed),
+        }
+    }
+
+    /// Returns all views, like `tables`.
+    pub async fn views(&self) -> Result<Vec<View>> {
+        match &self.transaction {
+            Transaction::Open(txn) => list_views(&***txn).await,
+            Transaction::None => list_views(&self.database.read(&self.branch).await?).await,
             Transaction::Failed => Err(Error::TransactionFailed),
         }
     }

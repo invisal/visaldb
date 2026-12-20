@@ -7,7 +7,7 @@ use std::{
 
 use unicode_width::UnicodeWidthStr;
 use visaldb::{
-    relational::{Numbering, OnDelete, Table, Value},
+    relational::{Numbering, OnDelete, Table, Value, View},
     sql::QueryResult,
 };
 
@@ -144,16 +144,52 @@ pub fn parents_first(mut tables: Vec<Table>) -> Vec<Table> {
     sorted
 }
 
+/// Sorts views so that each one comes after those that it uses. `used` returns the names of
+/// the tables and views in a query.
+pub fn used_first(mut views: Vec<View>, used: &impl Fn(&str) -> Vec<String>) -> Vec<View> {
+    let mut sorted: Vec<View> = Vec::new();
+    while !views.is_empty() {
+        let is_ready = |view: &View| {
+            let used = used(&view.query);
+            !(views.iter()).any(|other| used.iter().any(|name| other.is_called(name)))
+        };
+        // There always is one, as a view cannot use itself, also not through others.
+        let next = views.iter().position(is_ready).unwrap_or(0);
+        sorted.push(views.remove(next));
+    }
+    sorted
+}
+
+/// Returns a name as it can be in a statement.
+fn quote(name: &str, is_name: &impl Fn(&str) -> bool) -> String {
+    let is_simple = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    match name.chars().all(is_simple) && is_name(name) {
+        true => name.to_owned(),
+        false => format!("\"{}\"", name.replace('"', "\"\"")),
+    }
+}
+
+/// Returns the statement that creates the view.
+pub fn show_view(view: &View, is_name: &impl Fn(&str) -> bool) -> String {
+    let columns = view.columns.iter().map(|column| quote(column, is_name));
+    let columns = match view.columns.is_empty() {
+        true => String::new(),
+        false => format!(" ({})", columns.collect::<Vec<_>>().join(", ")),
+    };
+    // The text can end with a comment.
+    let end = if view.query.contains("--") {
+        "\n;\n"
+    } else {
+        ";\n"
+    };
+    let name = quote(&view.name, is_name);
+    format!("CREATE VIEW {name}{columns} AS {}{end}", view.query)
+}
+
 /// Returns the statements that create the table. `is_name` says whether a word can be a
 /// name without quotes. `parents` has the tables that it has foreign keys to.
 pub fn show_schema(table: &Table, parents: &[Table], is_name: &impl Fn(&str) -> bool) -> String {
-    let quote = |name: &str| {
-        let is_simple = |c: char| c.is_ascii_alphanumeric() || c == '_';
-        match name.chars().all(is_simple) && is_name(name) {
-            true => name.to_owned(),
-            false => format!("\"{}\"", name.replace('"', "\"\"")),
-        }
-    };
+    let quote = |name: &str| quote(name, is_name);
     let list_of = |table: &Table, columns: &[usize]| {
         let names = columns
             .iter()
@@ -231,6 +267,43 @@ mod tests {
 
     use super::*;
     use crate::block_on;
+
+    #[test]
+    fn views_can_be_created_again() {
+        let statements = "CREATE TABLE t (a INT);
+            CREATE VIEW z AS SELECT a FROM t -- all; of them
+            ; CREATE VIEW b (\"two words\") AS SELECT a + 1 FROM z;
+            CREATE VIEW a AS SELECT * FROM b";
+        let create = |statements: &str| {
+            let database = Database::new(MemoryStore::new());
+            let mut rest = statements.to_owned();
+            while let Some(end) = visaldb::sql::statement_end(&rest) {
+                let next = rest.split_off(end);
+                block_on(database.execute(MAIN_BRANCH, &rest, &[])).unwrap();
+                rest = next;
+            }
+            if !rest.trim().is_empty() {
+                block_on(database.execute(MAIN_BRANCH, &rest, &[])).unwrap();
+            }
+            let connection = database.connect(MAIN_BRANCH);
+            let mut tables = parents_first(block_on(connection.tables()).unwrap());
+            let used = |query: &str| database.prepare(query).unwrap().tables_read();
+            let views = used_first(block_on(connection.views()).unwrap(), &used);
+            let is_name = |_: &str| true;
+            let table = show_schema(&tables.remove(0), &[], &is_name);
+            table
+                + &views
+                    .iter()
+                    .map(|view| show_view(view, &is_name))
+                    .collect::<String>()
+        };
+        let first = create(statements);
+        assert!(
+            first.contains("CREATE VIEW b (\"two words\") AS SELECT a + 1 FROM z;\n"),
+            "{first}"
+        );
+        assert_eq!(create(&first), first);
+    }
 
     #[test]
     fn the_schema_creates_the_same_table() {

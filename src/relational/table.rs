@@ -315,7 +315,7 @@ impl Table {
 
 impl Column {
     /// The key of a table without a primary key.
-    pub(super) fn hidden_key() -> Self {
+    pub(crate) fn hidden_key() -> Self {
         Self {
             name: String::new(),
             column_type: Type::Integer,

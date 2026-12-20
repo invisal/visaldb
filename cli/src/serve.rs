@@ -616,7 +616,7 @@ fn error_code(error: &Error) -> &'static str {
         Error::Syntax(_) | Error::WrongValueCount { .. } => "42601",
         Error::Unsupported(_) => "0A000",
         Error::InvalidQuery(_) => "42000",
-        Error::TableNotFound(_) => "42P01",
+        Error::TableNotFound(_) | Error::ViewNotFound(_) => "42P01",
         Error::ColumnNotFound(_) => "42703",
         Error::IndexNotFound(_) => "42704",
         Error::TableExists(_) | Error::IndexExists(_) => "42P07",

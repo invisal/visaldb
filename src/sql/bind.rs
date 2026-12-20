@@ -5,7 +5,7 @@ use std::{cell::RefCell, sync::Arc};
 use super::{
     expression::{Case, Expression, List, can_cast},
     group::Aggregate,
-    plan::Applied,
+    plan::{Applied, Relation},
     prepared::Known,
     syntax::{self, Function, MAX_DEPTH, SelectItem},
 };
@@ -61,7 +61,7 @@ impl Inputs<'_> {
             Some(values) => Expression::Constant(values[position].clone()),
             None => Expression::Outer(position),
         };
-        Some((expression, Some(self.outer[position].column_type)))
+        Some((expression, self.outer[position].column_type))
     }
 
     /// Returns the value of a column that a subquery of this one uses, but that is from
@@ -88,6 +88,10 @@ pub struct SubqueryInfo {
     /// The columns of the queries around it that it uses, also for others inside of it.
     /// Without any, it has to run only once.
     pub outer: Vec<OuterColumn>,
+    /// The columns of a query in FROM.
+    pub columns: Vec<ResultColumn>,
+    /// This query in FROM becomes a part of the one around it.
+    pub is_inline: bool,
 }
 
 #[derive(Clone)]
@@ -97,20 +101,21 @@ pub struct OuterColumn {
     name: String,
     /// Which query it belongs to: 0 is the one directly around the subquery.
     pub level: usize,
-    /// The position in the row of that query.
-    column: usize,
-    column_type: Type,
+    /// The positions of the table in that query, and of the column in the table.
+    position: (usize, usize),
+    column_type: Option<Type>,
 }
 
 impl OuterColumn {
     /// Returns a value that the column could have.
     pub fn example(&self) -> Value {
         match self.column_type {
-            Type::Boolean => Value::Boolean(true),
-            Type::Integer => Value::Integer(0),
-            Type::Real => Value::Real(0.0),
-            Type::Text => Value::Text(String::new()),
-            Type::Blob => Value::Blob(Vec::new()),
+            None => Value::Null,
+            Some(Type::Boolean) => Value::Boolean(true),
+            Some(Type::Integer) => Value::Integer(0),
+            Some(Type::Real) => Value::Real(0.0),
+            Some(Type::Text) => Value::Text(String::new()),
+            Some(Type::Blob) => Value::Blob(Vec::new()),
         }
     }
 
@@ -146,17 +151,92 @@ pub struct Found {
 pub enum FoundResult {
     Value(Value),
     List(Arc<List>),
+    /// The result of a query in FROM.
+    Rows(Relation),
+    /// It became a part of the query around it.
+    Inline,
     /// It depends on the row of the query around it.
     ForEachRow,
 }
 
 #[derive(Clone, Copy)]
 pub struct ScopeTable<'a> {
-    pub table: &'a Table,
     /// How it is called in the statement.
     pub name: &'a str,
-    /// Where its columns start in a row that has those of all tables.
+    /// Where its columns start in a row that has those of all tables, and how many it has
+    /// there.
     pub start: usize,
+    pub width: usize,
+    pub columns: ScopeColumns<'a>,
+}
+
+#[derive(Clone, Copy)]
+pub enum ScopeColumns<'a> {
+    Table(&'a Table),
+    /// A query that has run before.
+    Rows(&'a [ResultColumn]),
+    /// A query that is a part of this one. These calculate its columns from the row of all
+    /// tables.
+    Inline(&'a [Output]),
+}
+
+/// A column of a query in FROM.
+pub struct ResultColumn {
+    pub name: String,
+    pub value_type: Option<Type>,
+}
+
+impl<'a> ScopeTable<'a> {
+    /// Returns the table, if it is not a query.
+    pub fn table(&self) -> Option<&'a Table> {
+        match self.columns {
+            ScopeColumns::Table(table) => Some(table),
+            _ => None,
+        }
+    }
+
+    /// Returns the names of all columns that a user can see.
+    fn names(&self) -> Vec<&'a str> {
+        match self.columns {
+            ScopeColumns::Table(table) => {
+                let columns = table.visible_columns().iter();
+                columns.map(|column| column.name.as_str()).collect()
+            }
+            ScopeColumns::Rows(columns) => columns.iter().map(|each| each.name.as_str()).collect(),
+            ScopeColumns::Inline(outputs) => {
+                outputs.iter().map(|each| each.name.as_str()).collect()
+            }
+        }
+    }
+
+    fn column(&self, position: usize) -> Typed {
+        let column = Expression::Column(self.start + position);
+        match self.columns {
+            ScopeColumns::Table(table) => (column, Some(table.columns[position].column_type)),
+            ScopeColumns::Rows(columns) => (column, columns[position].value_type),
+            ScopeColumns::Inline(outputs) => {
+                let output = &outputs[position];
+                (output.expression.clone(), output.value_type)
+            }
+        }
+    }
+
+    /// Returns the position of a column by its name.
+    fn find(&self, name: &str) -> Result<Option<usize>> {
+        if let ScopeColumns::Table(table) = self.columns {
+            return Ok(table
+                .columns
+                .iter()
+                .position(|column| column.is_called(name)));
+        }
+        let names = self.names().into_iter().enumerate();
+        let mut found = names.filter(|(_, each)| each.eq_ignore_ascii_case(name));
+        let first = found.next();
+        match found.next() {
+            Some(_) => invalid(&format!("there are two columns called {name}")),
+            None => Ok(first.map(|(position, _)| position)),
+        }
+    }
 }
 
 /// An expression with its type. `None` means that it is always NULL, which fits
@@ -176,13 +256,22 @@ impl Scope<'_> {
     /// Returns the number of columns of all tables.
     fn width(&self) -> usize {
         let last = self.tables.last();
-        last.map_or(0, |last| last.start + last.table.columns.len())
+        last.map_or(0, |last| last.start + last.width)
     }
 
-    /// Returns the table that a column belongs to, and the column.
-    fn find(&self, index: usize) -> Option<(&ScopeTable<'_>, &Column)> {
-        let found = self.tables.iter().rfind(|table| table.start <= index)?;
-        Some((found, found.table.columns.get(index - found.start)?))
+    /// Returns the name of a column.
+    fn name_of(&self, expression: &Expression) -> String {
+        for table in self.tables {
+            for (position, name) in table.names().into_iter().enumerate() {
+                if table.column(position).0 == *expression {
+                    return match self.tables.len() > 1 {
+                        true => format!("{}.{name}", table.name),
+                        false => name.to_owned(),
+                    };
+                }
+            }
+        }
+        String::new()
     }
 
     pub fn condition(&self, expression: &syntax::Expression) -> Result<Expression> {
@@ -226,12 +315,20 @@ impl Scope<'_> {
                     has_alias,
                 } => {
                     let mut name = name.clone();
-                    let (expression, value_type) = self.bind(expression, 0)?;
-                    if let (Expression::Column(index), false) = (&expression, has_alias)
-                        && let Some((_, column)) = self.find(*index)
+                    if let (
+                        syntax::Expression::Column {
+                            table,
+                            name: column,
+                        },
+                        false,
+                    ) = (expression, has_alias)
                     {
-                        name = column.name.clone();
+                        // As in the definition, with upper and lower case.
+                        let found = find_column(self.tables, table.as_deref(), column)?;
+                        let found = found.map(|(table, column)| self.tables[table].names()[column]);
+                        name = found.unwrap_or(column).to_owned();
                     }
+                    let (expression, value_type) = self.bind(expression, 0)?;
                     outputs.push(Output {
                         name,
                         is_alias: *has_alias,
@@ -326,14 +423,8 @@ impl Scope<'_> {
             Expression::Column(column) if column >= self.width() => {
                 Ok(Expression::Column(keys.len() + column - self.width()))
             }
-            Expression::Column(column) => {
-                let name = match self.find(column) {
-                    Some((table, column)) if self.tables.len() > 1 => {
-                        format!("{}.{}", table.name, column.name)
-                    }
-                    Some((_, column)) => column.name.clone(),
-                    None => String::new(),
-                };
+            Expression::Column(_) => {
+                let name = self.name_of(&expression);
                 invalid(&format!(
                     "column {name} must be in GROUP BY, or inside COUNT, SUM and so on"
                 ))
@@ -631,7 +722,10 @@ impl Scope<'_> {
         let infos = inputs.context.map_or(&[][..], |context| context.infos);
         let arguments = infos[subquery].outer.iter().map(|column| {
             if column.level == 0 {
-                return Ok(Expression::Column(column.column));
+                let (table, position) = column.position;
+                let table = self.tables.get(table).map(|table| table.column(position).0);
+                // ON can only use the tables before it.
+                return table.ok_or_else(|| Error::ColumnNotFound(column.name.clone()));
             }
             let table = column.table.as_deref();
             match inputs.outer_column(table, &column.name) {
@@ -737,15 +831,15 @@ impl Scope<'_> {
     }
 
     fn column(&self, table: Option<&str>, name: &str) -> Result<Typed> {
-        if let Some((index, column)) = find_column(self.tables, table, name)? {
-            return Ok((Expression::Column(index), Some(column.column_type)));
+        if let Some((table, column)) = find_column(self.tables, table, name)? {
+            return Ok(self.tables[table].column(column));
         }
         let outer = match self.parameters {
             Parameters::Values(inputs) => inputs.outer_column(table, name),
             Parameters::Types { outside, .. } => {
                 let found = outside.map(|outside| outside.find(table, name));
                 let column_type = found.transpose()?.flatten();
-                column_type.map(|found| (Expression::Constant(Value::Null), Some(found)))
+                column_type.map(|found| (Expression::Constant(Value::Null), found))
             }
         };
         outer.ok_or_else(|| {
@@ -757,46 +851,46 @@ impl Scope<'_> {
 
 impl Outside<'_> {
     /// Returns the type of a column of the closest query that has it.
-    fn find(&self, table: Option<&str>, name: &str) -> Result<Option<Type>> {
+    fn find(&self, table: Option<&str>, name: &str) -> Result<Option<Option<Type>>> {
         for (level, tables) in self.around.iter().enumerate() {
-            let Some((index, column)) = find_column(tables, table, name)? else {
+            let Some(position) = find_column(tables, table, name)? else {
                 continue;
             };
+            let column_type = tables[position.0].column(position.1).1;
             let mut used = self.used.borrow_mut();
             if !used.iter().any(|known| known.is_called(table, name)) {
                 used.push(OuterColumn {
                     table: table.map(str::to_owned),
                     name: name.to_owned(),
                     level,
-                    column: index,
-                    column_type: column.column_type,
+                    position,
+                    column_type,
                 });
             }
-            return Ok(Some(column.column_type));
+            return Ok(Some(column_type));
         }
         Ok(None)
     }
 }
 
-/// Returns a column and its position in a row that has those of all tables.
-fn find_column<'a>(
-    tables: &[ScopeTable<'a>],
+/// Returns the positions of a table, and of a column in it.
+fn find_column(
+    tables: &[ScopeTable<'_>],
     table: Option<&str>,
     name: &str,
-) -> Result<Option<(usize, &'a Column)>> {
-    let is_meant =
-        |each: &&ScopeTable<'_>| table.is_none_or(|table| table.eq_ignore_ascii_case(each.name));
-    let found = tables.iter().filter(is_meant).filter_map(|table| {
-        let mut columns = table.table.columns.iter().enumerate();
-        let found = columns.find(|(_, column)| column.is_called(name));
-        found.map(|(index, column)| (table.start + index, column))
-    });
-    let mut found = found.fuse();
-    let first = found.next();
-    if found.next().is_some() {
-        return invalid(&format!("column {name} is in more than one table"));
+) -> Result<Option<(usize, usize)>> {
+    let mut found = None;
+    for (position, each) in tables.iter().enumerate() {
+        if table.is_some_and(|table| !table.eq_ignore_ascii_case(each.name)) {
+            continue;
+        }
+        if let Some(column) = each.find(name)?
+            && found.replace((position, column)).is_some()
+        {
+            return invalid(&format!("column {name} is in more than one table"));
+        }
     }
-    Ok(first)
+    Ok(found)
 }
 
 /// Checks that values of type `found` can be stored in the column.
@@ -809,12 +903,15 @@ pub fn expect_type_of(column: &Column, found: Option<Type>) -> Result<()> {
 }
 
 fn all_columns<'a>(table: &'a ScopeTable<'_>) -> impl Iterator<Item = Output> + 'a {
-    let columns = table.table.visible_columns().iter().enumerate();
-    columns.map(|(index, column)| Output {
-        name: column.name.clone(),
-        is_alias: false,
-        expression: Expression::Column(table.start + index),
-        value_type: Some(column.column_type),
+    let names = table.names().into_iter().enumerate();
+    names.map(|(position, name)| {
+        let (expression, value_type) = table.column(position);
+        Output {
+            name: name.to_owned(),
+            is_alias: false,
+            expression,
+            value_type,
+        }
     })
 }
 

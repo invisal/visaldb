@@ -78,6 +78,7 @@ pub enum Error {
         found: usize,
     },
     TableNotFound(String),
+    ViewNotFound(String),
     TableExists(String),
     IndexNotFound(String),
     IndexExists(String),
@@ -162,6 +163,7 @@ impl fmt::Display for Error {
             Error::WrongValueCount { expected, found } => {
                 write!(f, "expected {expected} values, found {found}")
             }
+            Error::ViewNotFound(name) => write!(f, "view {name:?} not found"),
             Error::TableNotFound(name) => write!(f, "table {name:?} not found"),
             Error::TableExists(name) => write!(f, "table {name:?} already exists"),
             Error::IndexNotFound(name) => write!(f, "index {name:?} not found"),

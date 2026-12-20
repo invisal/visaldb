@@ -8,14 +8,14 @@ use std::{
 use rustyline::{DefaultEditor, error::ReadlineError};
 use visaldb::{
     Database,
-    relational::Table,
+    relational::{Table, View},
     sql::{Connection, statement_end},
     store::{Cache, FileStore, MAIN_BRANCH},
 };
 
 use crate::{
     Failure, HELP, block_on, is_empty, open,
-    output::{parents_first, print_rows, show_schema, write},
+    output::{parents_first, print_rows, show_schema, show_view, used_first, write},
 };
 
 const SHELL_HELP: &str = "\
@@ -175,11 +175,17 @@ impl Session<'_> {
         Ok(())
     }
 
+    fn tables_and_views(&self) -> visaldb::Result<(Vec<Table>, Vec<View>)> {
+        let tables = block_on(self.connection.tables())?;
+        Ok((tables, block_on(self.connection.views())?))
+    }
+
     fn tables(&self) -> Result<(), Failure> {
-        match block_on(self.connection.tables()) {
-            Ok(tables) => {
+        match self.tables_and_views() {
+            Ok((tables, views)) => {
                 let names = tables.iter().map(|table| format!("{}\n", table.name));
-                write(&names.collect::<String>())?;
+                let views = views.iter().map(|view| format!("{} (view)\n", view.name));
+                write(&names.chain(views).collect::<String>())?;
             }
             Err(error) => eprintln!("error: {error}"),
         }
@@ -192,17 +198,24 @@ impl Session<'_> {
             let sql = format!("CREATE TABLE {name} ({name} INTEGER PRIMARY KEY)");
             self.database.prepare(&sql).is_ok()
         };
-        match block_on(self.connection.tables()) {
-            Ok(tables) => {
+        match self.tables_and_views() {
+            Ok((tables, views)) => {
                 let is_shown =
                     |table: &&Table| name.is_none_or(|name| table.name.eq_ignore_ascii_case(name));
                 let all = parents_first(tables);
                 let shown: Vec<_> = all.iter().filter(is_shown).collect();
-                if shown.is_empty() && name.is_some() {
+                let used = |query: &str| {
+                    let prepared = self.database.prepare(query);
+                    prepared.map_or(Vec::new(), |prepared| prepared.tables_read())
+                };
+                let mut views = used_first(views, &used);
+                views.retain(|view| name.is_none_or(|name| view.is_called(name)));
+                if shown.is_empty() && views.is_empty() && name.is_some() {
                     eprintln!("error: no such table");
                 }
                 let all = shown.iter().map(|table| show_schema(table, &all, &is_name));
-                write(&all.collect::<String>())?;
+                let views = views.iter().map(|view| show_view(view, &is_name));
+                write(&all.chain(views).collect::<String>())?;
             }
             Err(error) => eprintln!("error: {error}"),
         }

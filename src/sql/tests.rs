@@ -2563,3 +2563,282 @@ fn parameters_in_queries_that_use_the_outer_row() {
     let result = wait(db.run(MAIN_BRANCH, &prepared, &parameters)).unwrap();
     assert_eq!(result.rows, [[Value::Integer(2)]]);
 }
+
+#[test]
+fn queries_can_be_in_from() {
+    let db = users_and_visits();
+    for (sql, expected) in [
+        (
+            "SELECT x, name FROM (SELECT id + 1 AS x, name FROM users WHERE id > 1) AS t WHERE x < 5",
+            "3|bob, 4|cat",
+        ),
+        (
+            "SELECT * FROM (SELECT name, id FROM users) WHERE id = 2",
+            "bob|2",
+        ),
+        (
+            "SELECT t.b, a FROM (SELECT id, name FROM users) AS t (a, b) WHERE a = 1",
+            "ann|1",
+        ),
+        (
+            "SELECT t.b, id FROM (SELECT name, id FROM users) t (b) WHERE id = 1",
+            "ann|1",
+        ),
+        (
+            "SELECT who, n FROM (SELECT who, COUNT(*) AS n FROM visits GROUP BY who) t WHERE n > 1",
+            "3|2",
+        ),
+        (
+            "SELECT MAX(n) FROM (SELECT COUNT(*) AS n FROM visits GROUP BY who) t",
+            "2",
+        ),
+        (
+            "SELECT COUNT(*) FROM (SELECT DISTINCT who FROM visits) t",
+            "3",
+        ),
+        (
+            "SELECT name FROM (SELECT * FROM users ORDER BY id DESC LIMIT 2) t ORDER BY name",
+            "cat, dan",
+        ),
+        (
+            "SELECT name FROM (SELECT * FROM users ORDER BY id LIMIT 3) t LIMIT 1 OFFSET 1",
+            "bob",
+        ),
+        (
+            "SELECT x FROM (SELECT x * 2 AS x FROM (SELECT id + 1 AS x FROM users) a WHERE x > 3) b WHERE x < 10",
+            "8",
+        ),
+        (
+            "SELECT a.x, b.x FROM (SELECT 1 AS x) a, (SELECT 2 AS x) b",
+            "1|2",
+        ),
+        ("SELECT x IS NULL FROM (SELECT NULL AS x) t", "true"),
+        // Joins, where the columns must be NULL without a match.
+        (
+            "SELECT u.name, t.n FROM users u JOIN (SELECT who, COUNT(*) AS n FROM visits GROUP BY who) t ON t.who = u.id",
+            "ann|1, cat|2",
+        ),
+        (
+            "SELECT u.id, t.day FROM users u LEFT JOIN (SELECT who, day FROM visits WHERE day > 11) t ON t.who = u.id",
+            "1|NULL, 2|NULL, 3|12, 4|NULL",
+        ),
+        (
+            "SELECT u.id, t.x FROM users u LEFT JOIN (SELECT who, 7 AS x FROM visits) t ON t.who = u.id AND t.who < 3 ORDER BY u.id",
+            "1|7, 2|NULL, 3|NULL, 4|NULL",
+        ),
+        (
+            "SELECT t.id, n.id FROM (SELECT u.id, v.day FROM users u LEFT JOIN visits v ON v.who = u.id) t JOIN users n ON n.id = t.id + 1 AND t.day IS NULL",
+            "2|3",
+        ),
+        (
+            "SELECT n.id, t.id FROM users n JOIN (SELECT u.id, v.day FROM users u LEFT JOIN visits v ON v.who = u.id) t ON n.id = t.id + 1 AND t.day IS NULL",
+            "3|2",
+        ),
+        ("SELECT COUNT(*) FROM (users CROSS JOIN visits)", "16"),
+        (
+            "SELECT u.id FROM users u JOIN (visits v JOIN users w ON v.who = w.id) ON u.id = w.id + 1 ORDER BY u.id",
+            "2, 4, 4",
+        ),
+        // With subqueries on both sides.
+        (
+            "SELECT x FROM (SELECT id AS x FROM users WHERE id IN (SELECT who FROM visits)) t WHERE EXISTS (SELECT 1 FROM visits WHERE who = x AND day > 10)",
+            "3",
+        ),
+        (
+            "SELECT (SELECT COUNT(*) FROM visits WHERE who = t.x) FROM (SELECT id AS x FROM users) t",
+            "1, 0, 2, 0",
+        ),
+        (
+            "SELECT x, n FROM (SELECT id AS x, (SELECT COUNT(*) FROM visits WHERE who = id) AS n FROM users) t WHERE n > 0",
+            "1|1, 3|2",
+        ),
+        (
+            "SELECT id, (SELECT SUM(d) FROM (SELECT day - 10 AS d FROM visits WHERE who = users.id) t) FROM users",
+            "1|0, 2|NULL, 3|3, 4|NULL",
+        ),
+        (
+            "SELECT n, COUNT(*) FROM (SELECT LENGTHS.n FROM (SELECT id % 2 AS n FROM users) LENGTHS) t GROUP BY n ORDER BY n",
+            "0|2, 1|2",
+        ),
+    ] {
+        let sql = sql.replace("LENGTHS", "l");
+        assert_eq!(rows(&db, &sql), expected, "{sql}");
+    }
+    for (sql, expected) in [
+        (
+            "SELECT * FROM users u, (SELECT * FROM visits WHERE who = u.id) t",
+            "u.id",
+        ),
+        (
+            "SELECT a FROM (SELECT 1 AS a, 2 AS a) t",
+            "two columns called a",
+        ),
+        ("SELECT id FROM (SELECT name FROM users) t", "\"id\""),
+        ("SELECT * FROM (SELECT 1) t (a, b)", "names for 2"),
+        (
+            "SELECT t.id FROM (SELECT id FROM users) t GROUP BY t.id + 1",
+            "column id must be in GROUP BY",
+        ),
+        (
+            "SELECT * FROM (SELECT 1 AS x) t, (SELECT 2 AS y) t",
+            "twice",
+        ),
+    ] {
+        let error = error(&db, sql);
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
+    let result = run(
+        &db,
+        "SELECT *, t.A, a + 1 FROM (SELECT id AS a, name AS Who FROM users) t",
+    )
+    .unwrap();
+    assert_eq!(result.columns, ["a", "Who", "a", "a + 1"]);
+
+    let sql = "SELECT ?, x FROM (SELECT id + ? AS x FROM users WHERE name = ?) t WHERE x = ?";
+    let prepared = db.prepare(sql).unwrap();
+    let described = wait(db.connect(MAIN_BRANCH).describe(&prepared, &[])).unwrap();
+    let integer = Some(Type::Integer);
+    assert_eq!(
+        described.parameters,
+        [None, integer, Some(Type::Text), integer]
+    );
+    let parameters = [
+        Value::Integer(9),
+        Value::Integer(1),
+        Value::Text("bob".into()),
+        Value::Integer(3),
+    ];
+    let result = wait(db.run(MAIN_BRANCH, &prepared, &parameters)).unwrap();
+    assert_eq!(result.rows, [[Value::Integer(9), Value::Integer(3)]]);
+}
+
+#[test]
+fn views_are_used_like_tables() {
+    let db = users_and_visits();
+    for sql in [
+        "CREATE VIEW Busy (who, visits) AS SELECT who, COUNT(*) FROM visits GROUP BY who;",
+        "CREATE VIEW named AS\n  SELECT id, name || 'x' AS n FROM users",
+        "CREATE VIEW small AS SELECT id, name, score FROM users WHERE id < 3 -- it's ; here",
+        "CREATE VIEW smaller AS SELECT * FROM small WHERE id IN (SELECT who FROM busy) OR EXISTS (SELECT 1 FROM busy WHERE who = small.id)",
+        "CREATE VIEW IF NOT EXISTS small AS SELECT 1 AS one",
+    ] {
+        let result = run(&db, sql);
+        if sql.contains("||") {
+            result.unwrap_err();
+        } else {
+            result.unwrap();
+        }
+    }
+    for (sql, expected) in [
+        ("SELECT * FROM busy WHERE visits = 2", "3|2"),
+        ("SELECT name FROM SMALL", "ann, bob"),
+        (
+            "SELECT s.name, b.visits FROM small s LEFT JOIN busy b ON b.who = s.id",
+            "ann|1, bob|NULL",
+        ),
+        (
+            "SELECT a.id, b.id FROM small a JOIN small b ON a.id < b.id",
+            "1|2",
+        ),
+        ("SELECT name FROM smaller", "ann"),
+        ("SELECT (SELECT MAX(visits) FROM busy)", "2"),
+        (
+            "INSERT INTO visits SELECT id, 50 FROM smaller RETURNING *",
+            "1|50",
+        ),
+        // It is always up to date.
+        ("SELECT visits FROM busy WHERE who = 1", "2"),
+        (
+            "UPDATE users SET score = (SELECT visits FROM busy WHERE who = id) WHERE id IN (SELECT id FROM smaller)",
+            "",
+        ),
+        ("SELECT id, score FROM small WHERE id = 1", "1|2.0"),
+    ] {
+        assert_eq!(rows(&db, sql), expected, "{sql}");
+    }
+    // A simple one is only another way to write the same.
+    let plan = rows(&db, "EXPLAIN SELECT name FROM small WHERE id = 1");
+    assert_eq!(
+        plan,
+        rows(&db, "EXPLAIN SELECT name FROM users WHERE id = 1")
+    );
+
+    for (sql, expected) in [
+        ("CREATE VIEW SMALL AS SELECT 1 AS a", "exists"),
+        ("CREATE VIEW users AS SELECT 1 AS a", "exists"),
+        ("CREATE TABLE small (id INT)", "exists"),
+        ("CREATE VIEW x AS SELECT id, id FROM users", "two columns"),
+        ("CREATE VIEW x (a, b) AS SELECT 1", "more names"),
+        ("CREATE VIEW x AS SELECT nothing FROM users", "nothing"),
+        ("CREATE VIEW x AS SELECT * FROM missing", "missing"),
+        (
+            "CREATE OR REPLACE VIEW small AS SELECT * FROM smaller",
+            "uses itself",
+        ),
+        ("INSERT INTO small VALUES (1)", "which is a view"),
+        ("DELETE FROM small", "which is a view"),
+        ("UPDATE small SET id = 1", "which is a view"),
+        ("DROP TABLE small", "not found"),
+        ("DROP VIEW users", "not found"),
+        (
+            "SELECT (SELECT name FROM small WHERE id = day) FROM users",
+            "day",
+        ),
+    ] {
+        let error = error(&db, sql);
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
+    let connection = db.connect(MAIN_BRANCH);
+    let names = wait(connection.views())
+        .unwrap()
+        .into_iter()
+        .map(|view| view.name);
+    assert_eq!(names.collect::<Vec<_>>(), ["Busy", "small", "smaller"]);
+}
+
+#[test]
+fn prepared_statements_notice_changes_of_views() {
+    let db = users_and_visits();
+    run(&db, "CREATE VIEW v AS SELECT id FROM users WHERE id < 3").unwrap();
+    let prepared = db.prepare("SELECT COUNT(*) FROM v").unwrap();
+    let count =
+        || wait(db.run(MAIN_BRANCH, &prepared, &[])).map(|result| result.rows[0][0].clone());
+    assert_eq!(count().unwrap(), Value::Integer(2));
+    assert_eq!(count().unwrap(), Value::Integer(2));
+    run(
+        &db,
+        "CREATE OR REPLACE VIEW v AS SELECT id FROM users WHERE id < 4",
+    )
+    .unwrap();
+    assert_eq!(count().unwrap(), Value::Integer(3));
+    run(&db, "DROP VIEW v").unwrap();
+    assert!(matches!(count(), Err(Error::TableNotFound(_))));
+    run(&db, "DROP VIEW IF EXISTS v").unwrap();
+    run(&db, "CREATE TABLE v (id INT)").unwrap();
+    assert_eq!(count().unwrap(), Value::Integer(0));
+    // The view stays if its table is dropped, but it cannot be used until there is another.
+    run(&db, "CREATE VIEW w AS SELECT id FROM v").unwrap();
+    run(&db, "DROP TABLE v").unwrap();
+    assert!(error(&db, "SELECT * FROM w").contains("\"v\""));
+}
+
+#[test]
+fn views_of_views_cannot_take_forever() {
+    let db = users();
+    run(&db, "CREATE VIEW v0 AS SELECT id FROM users WHERE id = 1").unwrap();
+    let mut made = 0;
+    for level in 1..20 {
+        let below = level - 1;
+        let sql = format!(
+            "CREATE VIEW v{level} AS SELECT a.id FROM v{below} a JOIN v{below} b ON a.id = b.id"
+        );
+        match run(&db, &sql) {
+            Ok(_) => made = level,
+            Err(error) => {
+                assert!(error.to_string().contains("more than"), "{error}");
+                break;
+            }
+        }
+    }
+    assert!((5..12).contains(&made), "{made}");
+}

@@ -3,18 +3,23 @@
 //! Such a subquery adds a column with its result to each row of the query around it, after
 //! all joins. From there on, that is a column like any other.
 
-use std::{cell::RefCell, sync::Arc};
+use std::cell::{Cell, RefCell};
 
-use super::{SelectPlan, Shape, bind, find_tables, infer_types, plan_bound, scope_tables, shape};
+use super::{
+    BoundParts, SelectPlan, Shape, Tables, all_of, bind, described, find_tables, infer_types,
+    plan_bound, read_tables, shape,
+};
 use crate::{
     Error, Result,
     btree::Reader,
-    relational::{Table, Type},
+    relational::Type,
     sql::{
-        bind::{Inputs, OuterColumn, Output, Outside, Parameters, Scope, SubqueryInfo},
+        bind::{
+            Inputs, OuterColumn, Output, Outside, Parameters, ResultColumn, Scope, SubqueryInfo,
+        },
         expression::Expression,
         prepared::Known,
-        syntax::{Comparison, FromTable, Subquery, Wanted},
+        syntax::{self, Comparison, FromTable, Select, SelectItem, Subquery, Wanted},
     },
 };
 
@@ -51,24 +56,32 @@ pub async fn analyze(
     if subqueries.is_empty() {
         return Ok(Vec::new());
     }
-    let root: Vec<Arc<Table>> = find_tables(reader, known, from).await?;
+    let root = read_tables(reader, known, from).await?;
     let mut tables = Vec::new();
     for subquery in subqueries {
-        tables.push(find_tables(reader, known, &subquery.select.from).await?);
+        tables.push(read_tables(reader, known, &subquery.select.from).await?);
     }
 
     let mut infos: Vec<SubqueryInfo> = Vec::new();
     for (position, subquery) in subqueries.iter().enumerate() {
-        let mut around = Vec::new();
-        let mut parent = subquery.parent;
-        while let Some(position) = parent {
-            around.push(scope_tables(
-                &subqueries[position].select.from,
-                &tables[position],
-            ));
-            parent = subqueries[position].parent;
+        let mut outer_tables = Vec::new();
+        let mut inner = subquery;
+        // A view only knows its own tables, wherever it is used.
+        while !inner.is_view {
+            outer_tables.push(match (inner.wanted, inner.parent) {
+                // A query in FROM does not know the tables next to it.
+                (Wanted::Rows, _) => described(&[], &[], &infos),
+                (_, Some(parent)) => {
+                    described(&subqueries[parent].select.from, &tables[parent], &infos)
+                }
+                (_, None) => described(from, &root, &infos),
+            });
+            match inner.parent {
+                Some(parent) => inner = &subqueries[parent],
+                None => break,
+            }
         }
-        around.push(scope_tables(from, &root));
+        let around: Vec<_> = outer_tables.iter().map(Tables::scope).collect();
 
         // What the subqueries inside of this one need from further out.
         let mut outer: Vec<OuterColumn> = Vec::new();
@@ -90,28 +103,92 @@ pub async fn analyze(
             used: &outer,
         };
         let select = &subquery.select;
+        let is_group = Cell::new(false);
         let outputs = infer_types(
             &select.from,
-            &tables[position],
+            &described(&select.from, &tables[position], &infos),
             select.filter.as_ref(),
             types,
             &infos,
             Some(outside),
-            |scope| shape(select, scope),
+            |scope| {
+                let shape = shape(select, scope)?;
+                is_group.set(shape.group.is_some());
+                Ok(shape)
+            },
         )?;
         let columns: Vec<_> = outputs.iter().map(|output| output.value_type).collect();
+        let outer = outer.into_inner();
+        let is_table = subquery.wanted == Wanted::Rows;
+        let mut inside = infos.iter().zip(subqueries);
+        let is_inline = is_table
+            && !is_group.get()
+            && !select.distinct
+            && select.order.is_empty()
+            && select.limit.is_none()
+            && select.offset.is_none()
+            && !select.from.is_empty()
+            && outer.is_empty()
+            && inside.all(|(info, each)| each.parent != Some(position) || info.outer.is_empty())
+            // Without a match, all columns must be NULL, also those that are calculated.
+            && (!is_left(from, subqueries, position) || has_only_columns(select));
         infos.push(SubqueryInfo {
             value_type: result_type(subquery.wanted, &columns)?,
-            outer: outer.into_inner(),
+            outer,
+            columns: match is_table {
+                true => result_columns(subquery, outputs)?,
+                false => Vec::new(),
+            },
+            is_inline,
         });
     }
     Ok(infos)
+}
+
+/// Returns whether this query in FROM comes after LEFT JOIN.
+fn is_left(from: &[FromTable], subqueries: &[Subquery], position: usize) -> bool {
+    let from = match subqueries[position].parent {
+        Some(parent) => &subqueries[parent].select.from,
+        None => from,
+    };
+    let mut from = from.iter();
+    from.any(|each| each.query == Some(position) && each.is_left)
+}
+
+/// Returns whether a query returns columns of one table as they are.
+fn has_only_columns(select: &Select) -> bool {
+    let is_column = |item: &SelectItem| match item {
+        SelectItem::All | SelectItem::AllOf(_) => true,
+        SelectItem::Expression { expression, .. } => {
+            matches!(expression, syntax::Expression::Column { .. })
+        }
+    };
+    matches!(&select.from[..], [only] if only.query.is_none()) && select.items.iter().all(is_column)
+}
+
+/// Returns the columns of a query in FROM, with the names that it gives them.
+fn result_columns(subquery: &Subquery, outputs: Vec<Output>) -> Result<Vec<ResultColumn>> {
+    if subquery.columns.len() > outputs.len() {
+        return Err(Error::InvalidQuery(format!(
+            "{} has {} columns, but names for {}",
+            subquery.name,
+            outputs.len(),
+            subquery.columns.len()
+        )));
+    }
+    let mut names = subquery.columns.iter().cloned();
+    let columns = outputs.into_iter().map(|output| ResultColumn {
+        name: names.next().unwrap_or(output.name),
+        value_type: output.value_type,
+    });
+    Ok(columns.collect())
 }
 
 /// Returns the type of what a subquery finds. `columns` are the types of its result.
 fn result_type(wanted: Wanted, columns: &[Option<Type>]) -> Result<Option<Type>> {
     match (wanted, columns) {
         (Wanted::Exists, _) => Ok(Some(Type::Boolean)),
+        (Wanted::Rows, _) => Ok(None),
         (_, [column]) => Ok(*column),
         _ => {
             let reason = "a query inside an expression must have one column";
@@ -134,7 +211,7 @@ pub async fn plan_subquery(
         shape.limit.count = shape.limit.count.or(match subquery.wanted {
             Wanted::Exists => Some(1),
             Wanted::Value => Some(2),
-            Wanted::List => None,
+            Wanted::List | Wanted::Rows => None,
         });
         Ok(shape)
     };
@@ -168,13 +245,17 @@ pub async fn plan_all_at_once(
         values: None,
         ..inputs
     };
-    let tables = find_tables(reader, known, &select.from).await?;
+    let tables = find_tables(reader, known, &select.from, inputs).await?;
     let applied = RefCell::new(Vec::new());
     let parameters = Parameters::Values(inputs);
     let outputs = |scope: &Scope<'_>| shape(select, scope);
     let filter = select.filter.as_ref();
     let bound = bind(&select.from, &tables, filter, parameters, &applied, outputs)?;
-    let (mut shape, filter, mut on) = bound;
+    let BoundParts {
+        mut shape,
+        filter,
+        mut on,
+    } = bound;
     if !applied.borrow().is_empty() {
         return Ok(None);
     }
@@ -183,8 +264,8 @@ pub async fn plan_all_at_once(
     filter
         .into_iter()
         .for_each(|filter| split_and(filter, &mut conditions));
-    for (on, from) in on.iter_mut().zip(&select.from) {
-        if !from.is_left {
+    for (on, joined) in on.iter_mut().zip(&tables.joined) {
+        if !joined.is_left {
             on.take()
                 .into_iter()
                 .for_each(|on| split_and(on, &mut conditions));
@@ -259,9 +340,12 @@ pub async fn plan_all_at_once(
         outputs,
         ..shape
     };
-    let from = &select.from;
-    let filter = all_of(others);
-    let plan = plan_bound(reader, known, from, tables, (shape, filter, on), Vec::new()).await?;
+    let bound = BoundParts {
+        shape,
+        filter: all_of(others),
+        on,
+    };
+    let plan = plan_bound(reader, known, tables, bound, Vec::new()).await?;
     Ok(Some(AllAtOnce {
         plan,
         keys,
@@ -274,13 +358,6 @@ fn split_and(expression: Expression, list: &mut Vec<Expression>) {
     match expression {
         Expression::And(all) => all.into_iter().for_each(|part| split_and(part, list)),
         expression => list.push(expression),
-    }
-}
-
-fn all_of(mut conditions: Vec<Expression>) -> Option<Expression> {
-    match conditions.len() {
-        0 | 1 => conditions.pop(),
-        _ => Some(Expression::And(conditions)),
     }
 }
 

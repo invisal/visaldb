@@ -16,8 +16,8 @@ use super::{
     },
     prepared::{Known, Prepared},
     syntax::{
-        CreateIndex, CreateTable, Delete, Direction, Insert, InsertSource, Select, Statement,
-        Update,
+        CreateIndex, CreateTable, CreateView, Delete, Direction, Insert, InsertSource, Parsed,
+        Select, Statement, Update,
     },
 };
 use join::read_joined;
@@ -40,10 +40,27 @@ pub async fn run<S: PageStore>(
     prepared: &Prepared,
     parameters: &[Value],
 ) -> Result<QueryResult> {
-    let known = &prepared.known;
+    let views = prepared.views(txn).await?;
+    let parsed = views.as_ref().map_or(&prepared.parsed, |with| &with.parsed);
+    let result = run_parsed(txn, parsed, &prepared.known, parameters).await;
+    // A statement finds all its tables before it changes anything.
+    if let (None, Err(Error::TableNotFound(_))) = (&views, &result)
+        && let Some(expanded) = prepared.expand(txn).await?
+    {
+        return run_parsed(txn, &expanded.parsed, &prepared.known, parameters).await;
+    }
+    result
+}
+
+async fn run_parsed<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    parsed: &Parsed,
+    known: &Known,
+    parameters: &[Value],
+) -> Result<QueryResult> {
     // These are all read before the statement changes anything.
-    let infos = analyze_subqueries(txn, prepared, parameters).await?;
-    let context = context(prepared, &infos);
+    let infos = analyze_subqueries(txn, parsed, known, parameters).await?;
+    let context = context(parsed, known, &infos);
     let subqueries = run_subqueries(txn, &context, parameters).await?;
     let inputs = Inputs {
         parameters,
@@ -51,8 +68,11 @@ pub async fn run<S: PageStore>(
         context: Some(&context),
         ..Inputs::default()
     };
-    match &prepared.parsed.statement {
-        Statement::Select(_) | Statement::Explain(_) => read_statement(txn, prepared, inputs).await,
+    match &parsed.statement {
+        Statement::Select(_) | Statement::Explain(_) => {
+            read_statement(txn, parsed, known, inputs).await
+        }
+        Statement::CreateView(create) => create_view(txn, create).await,
         Statement::Insert(statement) => insert(txn, statement, inputs, known).await,
         Statement::Update(statement) => update(txn, statement, inputs, known).await,
         Statement::Delete(statement) => delete(txn, statement, inputs, known).await,
@@ -70,6 +90,15 @@ pub async fn run<S: PageStore>(
                 }
             }
             relational::drop_tables(txn, &tables, drop.cascade).await?;
+            Ok(QueryResult::default())
+        }
+        Statement::DropView(drop) => {
+            for name in &drop.names {
+                match relational::drop_view(txn, name).await {
+                    Err(Error::ViewNotFound(_)) if drop.if_exists => {}
+                    result => result?,
+                }
+            }
             Ok(QueryResult::default())
         }
         Statement::DropIndex(drop) => {
@@ -93,8 +122,25 @@ pub async fn run_read_only(
     prepared: &Prepared,
     parameters: &[Value],
 ) -> Result<QueryResult> {
-    let infos = analyze_subqueries(reader, prepared, parameters).await?;
-    let context = context(prepared, &infos);
+    let views = prepared.views(reader).await?;
+    let parsed = views.as_ref().map_or(&prepared.parsed, |with| &with.parsed);
+    let result = read_parsed(reader, parsed, &prepared.known, parameters).await;
+    if let (None, Err(Error::TableNotFound(_))) = (&views, &result)
+        && let Some(expanded) = prepared.expand(reader).await?
+    {
+        return read_parsed(reader, &expanded.parsed, &prepared.known, parameters).await;
+    }
+    result
+}
+
+async fn read_parsed(
+    reader: &impl Reader,
+    parsed: &Parsed,
+    known: &Known,
+    parameters: &[Value],
+) -> Result<QueryResult> {
+    let infos = analyze_subqueries(reader, parsed, known, parameters).await?;
+    let context = context(parsed, known, &infos);
     let subqueries = run_subqueries(reader, &context, parameters).await?;
     let inputs = Inputs {
         parameters,
@@ -102,36 +148,37 @@ pub async fn run_read_only(
         context: Some(&context),
         ..Inputs::default()
     };
-    read_statement(reader, prepared, inputs).await
+    read_statement(reader, parsed, known, inputs).await
 }
 
 async fn analyze_subqueries(
     reader: &impl Reader,
-    prepared: &Prepared,
+    parsed: &Parsed,
+    known: &Known,
     parameters: &[Value],
 ) -> Result<Vec<SubqueryInfo>> {
-    let (known, parsed) = (&prepared.known, &prepared.parsed);
     let from = from_of(&parsed.statement);
     let mut types: Vec<_> = parameters.iter().map(Value::value_type).collect();
     analyze(reader, known, &from, &parsed.subqueries, &mut types).await
 }
 
-fn context<'a>(prepared: &'a Prepared, infos: &'a [SubqueryInfo]) -> Context<'a> {
+fn context<'a>(parsed: &'a Parsed, known: &'a Known, infos: &'a [SubqueryInfo]) -> Context<'a> {
     Context {
-        known: &prepared.known,
-        subqueries: &prepared.parsed.subqueries,
+        known,
+        subqueries: &parsed.subqueries,
         infos,
     }
 }
 
 async fn read_statement(
     reader: &impl Reader,
-    prepared: &Prepared,
+    parsed: &Parsed,
+    known: &Known,
     inputs: Inputs<'_>,
 ) -> Result<QueryResult> {
-    match &prepared.parsed.statement {
-        Statement::Select(query) => select(reader, query, inputs, &prepared.known).await,
-        Statement::Explain(statement) => explain(reader, statement, prepared, inputs).await,
+    match &parsed.statement {
+        Statement::Select(query) => select(reader, query, inputs, known).await,
+        Statement::Explain(statement) => explain(reader, statement, known, inputs).await,
         _ => Err(Error::Unsupported("this statement without changes".into())),
     }
 }
@@ -151,12 +198,11 @@ async fn select(
 async fn explain(
     reader: &impl Reader,
     statement: &Statement,
-    prepared: &Prepared,
+    known: &Known,
     inputs: Inputs<'_>,
 ) -> Result<QueryResult> {
-    let known = &prepared.known;
     let mut lines = Vec::new();
-    for position in 0..prepared.parsed.subqueries.len() {
+    for position in 0..inputs.subqueries.len() {
         lines.extend(explain_subquery(reader, position, inputs).await?);
     }
     let plan = match statement {
@@ -184,6 +230,9 @@ async fn explain_subquery(
     let Some(context) = inputs.context else {
         return Ok(Vec::new());
     };
+    if context.infos[position].is_inline {
+        return Ok(Vec::new()); // The plan of the query around it has this.
+    }
     let subquery = &context.subqueries[position];
     let outer = &context.infos[position].outer;
     let number = position + 1;
@@ -329,6 +378,28 @@ async fn read_source(
     // Then all rows in the ranges match.
     let is_exact = matches!(&parts[..], [part] if part.is_exact());
     let mut row = vec![Value::Null; table.columns.len()];
+    if let Some(rows) = &table.rows {
+        // Without ranges, the condition is never true.
+        let is_possible = parts.iter().any(|part| !part.access.ranges.is_empty());
+        for found in rows.iter().filter(|_| is_possible) {
+            if !matches(filter, found)? {
+                continue;
+            }
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            row[..found.len()].clone_from_slice(found);
+            output.add(&mut row)?;
+            if output.is_full() {
+                output.flush().await?;
+                if output.is_done() {
+                    return Ok(());
+                }
+            }
+        }
+        return Ok(());
+    }
     for (position, part) in parts.iter().enumerate() {
         // Each row is returned by the first part that it belongs to. The ranges of a part
         // can have rows that belong only to other parts.
@@ -633,7 +704,7 @@ async fn update<S: PageStore>(
         true => Vec::new(),
         false => changes.iter().map(|change| change.new.clone()).collect(),
     };
-    let updated = foreign::before_update(txn, known, table, &assigned, &changes).await?;
+    let updated = foreign::before_update(txn, known, &table.table, &assigned, &changes).await?;
     rows::update_all(txn, table, &assigned, changes).await?;
     foreign::check_parents(txn, known, table, Some(&assigned), &new_rows).await?;
     foreign::after_update(txn, updated).await?;
@@ -654,13 +725,56 @@ async fn delete<S: PageStore>(
     let count = found.len() as u64;
     if let Some(Source { table, .. }) = &plan.source {
         rows::delete_all(txn, table, &found).await?;
-        foreign::after_delete(txn, known, table, found).await?;
+        foreign::after_delete(txn, known, &table.table, found).await?;
     }
     Ok(QueryResult {
         // Without those that were deleted since they needed one of these.
         changes: count,
         ..QueryResult::default()
     })
+}
+
+async fn create_view<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    create: &CreateView,
+) -> Result<QueryResult> {
+    let view = relational::View {
+        name: create.name.clone(),
+        query: create.query.clone(),
+        columns: create.columns.clone(),
+    };
+    if create.if_not_exists && relational::find_view(txn, &view.name).await?.is_some() {
+        return Ok(QueryResult::default());
+    }
+    // Finds mistakes now, and not only when someone uses it.
+    let prepared = Prepared::new(&view.query)?;
+    let invalid = |reason| {
+        Err(Error::InvalidTable(format!(
+            "view {:?} {reason}",
+            view.name
+        )))
+    };
+    let mut names = prepared.describe(txn, &[]).await?.columns;
+    if view.columns.len() > names.len() {
+        return invalid("has more names than columns");
+    }
+    for (name, new) in names.iter_mut().zip(&view.columns) {
+        name.clone_from(new);
+    }
+    let mut seen = HashSet::new();
+    if !names
+        .iter()
+        .all(|name| seen.insert(name.to_ascii_lowercase()))
+    {
+        return invalid("has two columns with the same name");
+    }
+    if let Some(expanded) = prepared.expand(txn).await?
+        && expanded.views.iter().any(|used| used.is_called(&view.name))
+    {
+        return invalid("uses itself");
+    }
+    relational::create_view(txn, &view, create.or_replace).await?;
+    Ok(QueryResult::default())
 }
 
 async fn create_table<S: PageStore>(

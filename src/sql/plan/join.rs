@@ -4,17 +4,15 @@
 //! one after the other, and can become several rows or none. Every table is tried as
 //! the first one, and from there the cheapest table is added until all are joined.
 
-use std::sync::Arc;
-
 use super::{
-    Choice, Goal, INDEX_ROW_COST, Limits, Needed, SORT_ROW_COST, SelectPlan, Source,
+    Choice, Goal, INDEX_ROW_COST, Limits, Needed, Relation, SORT_ROW_COST, SelectPlan, Source,
     UNKNOWN_SELECTIVITY, choose, convert,
 };
 use crate::{
     Error, Result,
     btree::Reader,
     relational::{
-        Table, Type, Value,
+        Type, Value,
         rows::{self, Columns},
     },
     sql::{expression::Expression, prepared::Known, syntax::Comparison},
@@ -93,7 +91,7 @@ impl Lookup {
 
 /// A table to join, with the condition after ON.
 pub struct Input {
-    pub table: Arc<Table>,
+    pub table: Relation,
     pub start: usize,
     pub is_left: bool,
     pub on: Option<Expression>,
@@ -434,7 +432,10 @@ async fn best_order(
         // Without a filter, all rows were counted already.
         if candidate.filter.is_some() && single != Some(position) {
             let (table, all) = (&candidate.input.table, std::ops::Bound::Unbounded);
-            candidate.total = rows::estimate(reader, table, None, all, all).await? as f64;
+            candidate.total = match &table.rows {
+                Some(rows) => rows.len() as f64,
+                None => rows::estimate(reader, table, None, all, all).await? as f64,
+            };
         }
         candidate.total = candidate.total.max(1.0);
     }

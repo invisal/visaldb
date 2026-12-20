@@ -16,10 +16,10 @@ use sqlparser::{
 };
 
 use super::syntax::{
-    Arithmetic, ColumnDefinition, Comparison, CreateIndex, CreateTable, Delete, Direction, Drop,
-    Expression, ForeignKeyDefinition, FromTable, Function, Insert, InsertSource, MAX_DEPTH,
-    OrderTerm, Parsed, Select, SelectItem, Statement, Subquery, TableReference, Unique, Update,
-    Wanted,
+    Arithmetic, ColumnDefinition, Comparison, CreateIndex, CreateTable, CreateView, Delete,
+    Direction, Drop, Expression, ForeignKeyDefinition, FromTable, Function, Insert, InsertSource,
+    MAX_DEPTH, OrderTerm, Parsed, Select, SelectItem, Statement, Subquery, TableReference, Unique,
+    Update, Wanted,
 };
 use crate::{
     Error, Result,
@@ -36,10 +36,12 @@ const MAX_TOKENS: usize = 4_000;
 /// This needs so much stack for each level that it can overflow.
 pub fn parse(sql: &str) -> Result<Parsed> {
     let tokens = tokenize(sql)?;
+    let view_query = view_query(sql, &tokens);
     let mut converter = Converter {
         item_names: returned_names(&tokens).into_iter(),
         queries: query_texts(&tokens).into_iter(),
         start: start(&tokens),
+        view_query,
         ..Converter::default()
     };
     let mut statements = parse_tokens(tokens)?.into_iter();
@@ -50,11 +52,19 @@ pub fn parse(sql: &str) -> Result<Parsed> {
     if let (Statement::CreateTable(_), [_, ..]) = (&statement, &converter.subqueries[..]) {
         return unsupported("a query inside CREATE TABLE");
     }
-    Ok(Parsed {
+    let mut parsed = Parsed {
         statement,
         subqueries: converter.subqueries,
         parameters: converter.parameters,
-    })
+    };
+    if parsed
+        .subqueries
+        .iter()
+        .any(|each| each.wanted == Wanted::Rows)
+    {
+        parsed.arrange();
+    }
+    Ok(parsed)
 }
 
 /// The parser counts more than one level for each expression in parentheses. It gets more
@@ -103,6 +113,41 @@ fn start(tokens: &[TokenWithSpan]) -> String {
         _ => None,
     });
     words.take(2).collect::<Vec<_>>().join(" ")
+}
+
+/// Returns the text of the query in CREATE VIEW, or nothing for other statements.
+fn view_query(sql: &str, tokens: &[TokenWithSpan]) -> String {
+    let words = tokens.iter().filter_map(|token| match &token.token {
+        Token::Word(word) => Some(word.keyword),
+        _ => None,
+    });
+    let mut words = words.take(5);
+    if words.next() != Some(Keyword::CREATE) || !words.any(|word| word == Keyword::VIEW) {
+        return String::new();
+    }
+    let is_query = |token: &&TokenWithSpan| is_keyword(&token.token, Keyword::SELECT);
+    let is_end = |token: &&TokenWithSpan| matches!(token.token, Token::SemiColon);
+    let Some(start) = tokens.iter().find(is_query) else {
+        return String::new();
+    };
+    let end = tokens.iter().find(is_end);
+    // Tokens only know their line and their position in it, both counted from 1.
+    let offset = |token: &TokenWithSpan| {
+        let (mut line, mut column) = (1, 1);
+        let wanted = (token.span.start.line, token.span.start.column);
+        let found = sql.char_indices().find(|(_, character)| {
+            let is_found = (line, column) == wanted;
+            match character {
+                '\n' => (line, column) = (line + 1, 1),
+                _ => column += 1,
+            }
+            is_found
+        });
+        found.map_or(sql.len(), |(offset, _)| offset)
+    };
+    sql[offset(start)..end.map_or(sql.len(), offset)]
+        .trim()
+        .to_owned()
 }
 
 /// What the syntax tree does not tell about a query.
@@ -338,6 +383,8 @@ struct Converter {
     /// OFFSET is before LIMIT in the text of the current query.
     offset_first: bool,
     subqueries: Vec<Subquery>,
+    /// For CREATE VIEW, the text of the query.
+    view_query: String,
     /// Number of parameters found so far.
     parameters: usize,
     /// Set by the first parameter: whether they have numbers.
@@ -353,6 +400,7 @@ impl Converter {
                 Statement::CreateTable(self.create_table(create)?)
             }
             ast::Statement::CreateIndex(create) => Statement::CreateIndex(create_index(create)?),
+            ast::Statement::CreateView(create) => Statement::CreateView(self.create_view(create)?),
             ast::Statement::Drop {
                 object_type,
                 if_exists,
@@ -372,6 +420,7 @@ impl Converter {
                 match object_type {
                     ast::ObjectType::Table => Statement::DropTable(drop),
                     ast::ObjectType::Index if !cascade => Statement::DropIndex(drop),
+                    ast::ObjectType::View if !cascade => Statement::DropView(drop),
                     _ => return unsupported(&self.start),
                 }
             }
@@ -414,6 +463,41 @@ impl Converter {
                 savepoint: None,
             } => Statement::Rollback,
             _ => return unsupported(&self.start),
+        })
+    }
+
+    fn create_view(&mut self, create: ast::CreateView) -> Result<CreateView> {
+        let is_plain = !create.or_alter
+            && !create.materialized
+            && !create.secure
+            && !create.with_no_schema_binding
+            && !create.temporary
+            && !create.copy_grants
+            && create.options == ast::CreateTableOptions::None
+            && create.cluster_by.is_empty()
+            && create.comment.is_none()
+            && create.to.is_none()
+            && create.params.is_none()
+            && (create.columns.iter())
+                .all(|column| column.data_type.is_none() && column.options.is_none());
+        if !is_plain {
+            return unsupported("a part of this CREATE VIEW");
+        }
+        let query = std::mem::take(&mut self.view_query);
+        let parsed = parse(&query)?;
+        if !matches!(parsed.statement, Statement::Select(_)) {
+            return unsupported("a view without SELECT");
+        }
+        if parsed.parameters > 0 {
+            return unsupported("a parameter in a view");
+        }
+        let columns = create.columns.into_iter();
+        Ok(CreateView {
+            name: single_name(create.name)?,
+            columns: columns.map(|column| column.name.value).collect(),
+            query,
+            if_not_exists: create.if_not_exists,
+            or_replace: create.or_replace,
         })
     }
 
@@ -642,6 +726,9 @@ impl Converter {
             select,
             wanted,
             parent: None,
+            name: String::new(),
+            columns: Vec::new(),
+            is_view: false,
         });
         Ok(position)
     }
@@ -762,19 +849,78 @@ impl Converter {
     fn from(&mut self, from: Vec<ast::TableWithJoins>) -> Result<Vec<FromTable>> {
         let mut tables = Vec::new();
         for first in from {
-            tables.push(FromTable {
-                table: table_reference(first.relation)?,
-                is_left: false,
-                on: None,
-            });
-            for join in first.joins {
-                tables.push(self.join(join)?);
-            }
+            self.joined_tables(first, &mut tables)?;
         }
         Ok(tables)
     }
 
-    fn join(&mut self, join: ast::Join) -> Result<FromTable> {
+    fn joined_tables(
+        &mut self,
+        first: ast::TableWithJoins,
+        tables: &mut Vec<FromTable>,
+    ) -> Result<()> {
+        self.table_or_query(first.relation, tables)?;
+        for join in first.joins {
+            self.join(join, tables)?;
+        }
+        Ok(())
+    }
+
+    /// Adds one table, or all that are in parentheses.
+    fn table_or_query(
+        &mut self,
+        relation: ast::TableFactor,
+        tables: &mut Vec<FromTable>,
+    ) -> Result<()> {
+        let (table, query) = match relation {
+            ast::TableFactor::NestedJoin {
+                table_with_joins,
+                alias: None,
+            } => {
+                self.depth += 1;
+                if self.depth > MAX_DEPTH {
+                    return Err(Error::InvalidQuery("FROM is nested too deeply".into()));
+                }
+                self.joined_tables(*table_with_joins, tables)?;
+                self.depth -= 1;
+                return Ok(());
+            }
+            ast::TableFactor::Derived {
+                lateral: false,
+                subquery,
+                alias,
+                sample: None,
+            } => {
+                let query = self.subquery(*subquery, Wanted::Rows)?;
+                let mut name = None;
+                if let Some(alias) = alias {
+                    let mut columns = alias.columns.into_iter();
+                    if alias.at.is_some() || columns.clone().any(|each| each.data_type.is_some()) {
+                        return unsupported("this kind of alias");
+                    }
+                    let subquery = &mut self.subqueries[query];
+                    subquery.columns = columns.by_ref().map(|each| each.name.value).collect();
+                    subquery.name.clone_from(&alias.name.value);
+                    name = Some(alias.name.value);
+                }
+                let table = TableReference {
+                    name: String::new(),
+                    alias: name,
+                };
+                (table, Some(query))
+            }
+            relation => (table_reference(relation)?, None),
+        };
+        tables.push(FromTable {
+            table,
+            query,
+            is_left: false,
+            on: None,
+        });
+        Ok(())
+    }
+
+    fn join(&mut self, join: ast::Join, tables: &mut Vec<FromTable>) -> Result<()> {
         use ast::{JoinConstraint, JoinOperator};
 
         let (is_left, constraint) = match join.join_operator {
@@ -791,6 +937,8 @@ impl Converter {
         if join.global {
             return unsupported("GLOBAL JOIN");
         }
+        let first = tables.len();
+        self.table_or_query(join.relation, tables)?;
         let on = match constraint {
             JoinConstraint::On(on) => Some(self.expression(on)?),
             JoinConstraint::None if is_left => {
@@ -800,11 +948,24 @@ impl Converter {
             JoinConstraint::Natural => return unsupported("NATURAL JOIN"),
             _ => return unsupported("JOIN with USING"),
         };
-        Ok(FromTable {
-            table: table_reference(join.relation)?,
-            is_left,
-            on,
-        })
+        match &mut tables[first..] {
+            [table] => {
+                table.is_left = is_left;
+                table.on = on;
+            }
+            _ if is_left => return unsupported("LEFT JOIN with several tables in parentheses"),
+            [.., last] => match (last.on.take(), on) {
+                (inner, None) => last.on = inner,
+                // That ON only decides which rows match.
+                (Some(_), Some(_)) if last.is_left => {
+                    return unsupported("ON after a LEFT JOIN in parentheses");
+                }
+                (None, on) => last.on = on,
+                (Some(inner), Some(on)) => last.on = Some(Expression::And(vec![inner, on])),
+            },
+            [] => {}
+        }
+        Ok(())
     }
 
     fn select_item(&mut self, item: ast::SelectItem) -> Result<SelectItem> {
@@ -1395,9 +1556,6 @@ mod tests {
             "SELECT a FROM t NATURAL JOIN u",
             "SELECT a FROM t JOIN u USING (a)",
             "SELECT a FROM t LEFT JOIN u",
-            "SELECT a FROM t JOIN (u JOIN v ON u.a = v.a) ON t.a = u.a",
-            "SELECT a FROM t JOIN (SELECT 1) ON true",
-            "SELECT a FROM (SELECT 1)",
             "SELECT a FROM main.t",
             "SELECT a FROM t AS x (b)",
             "SELECT a FROM t INDEXED BY i",
@@ -1448,7 +1606,11 @@ mod tests {
             "CREATE INDEX i ON t (a) WHERE a > 1",
             "CREATE INDEX i ON t (a DESC)",
             "CREATE INDEX i ON t (a + 1)",
-            "DROP VIEW t",
+            "DROP VIEW t CASCADE",
+            "CREATE VIEW v AS SELECT ?",
+            "CREATE TEMP VIEW v AS SELECT 1",
+            "SELECT 1 FROM LATERAL (SELECT 1) t",
+            "SELECT 1 FROM t LEFT JOIN (u JOIN v) ON 1 = 1",
             "DROP TABLE s.t",
             "DROP TEMPORARY TABLE t",
             "EXPLAIN ANALYZE SELECT 1",
@@ -1490,7 +1652,7 @@ mod tests {
     #[test]
     fn errors_say_what_is_not_supported() {
         for (sql, expected) in [
-            ("drop view t", "DROP VIEW"),
+            ("drop schema t", "DROP SCHEMA"),
             ("SELECT lower(a)", "function lower"),
             ("SELECT a LIKE 'x'", "LIKE"),
             ("SELECT a || b", "operator ||"),

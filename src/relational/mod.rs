@@ -8,8 +8,8 @@ mod table;
 mod value;
 
 pub use catalog::{
-    NewForeignKey, add_foreign_key, create_index, create_table, drop_index, drop_table,
-    drop_tables, find_table, list_tables,
+    NewForeignKey, View, add_foreign_key, create_index, create_table, create_view, drop_index,
+    drop_table, drop_tables, drop_view, find_table, find_view, list_tables, list_views,
 };
 pub(crate) use key::encode_value;
 pub use key::{decode_key, encode_key, prefix_range};

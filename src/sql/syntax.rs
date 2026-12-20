@@ -6,12 +6,14 @@ use crate::relational::{Numbering, OnDelete, Type, Value};
 /// each level, and threads usually have 2 MB.
 pub const MAX_DEPTH: usize = 100;
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
     CreateTable(CreateTable),
     CreateIndex(CreateIndex),
     DropTable(Drop),
     DropIndex(Drop),
+    CreateView(CreateView),
+    DropView(Drop),
     Insert(Insert),
     Update(Update),
     Delete(Delete),
@@ -23,7 +25,7 @@ pub enum Statement {
     Rollback,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Parsed {
     pub statement: Statement,
     /// All queries inside expressions. Each one comes after those inside of it.
@@ -32,12 +34,18 @@ pub struct Parsed {
     pub parameters: usize,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Subquery {
     pub select: Select,
     pub wanted: Wanted,
     /// The subquery around this one, if it is not directly in the statement.
     pub parent: Option<usize>,
+    /// How a query in FROM is called. Can be empty.
+    pub name: String,
+    /// Other names for the first columns of a query in FROM.
+    pub columns: Vec<String>,
+    /// This is the query of a view, which can only use its own tables.
+    pub is_view: bool,
 }
 
 /// What a statement needs from a subquery.
@@ -49,9 +57,11 @@ pub enum Wanted {
     List,
     /// Whether there is a row.
     Exists,
+    /// All rows, for a query in FROM.
+    Rows,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CreateTable {
     pub name: String,
     pub if_not_exists: bool,
@@ -62,7 +72,7 @@ pub struct CreateTable {
     pub foreign_keys: Vec<ForeignKeyDefinition>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ForeignKeyDefinition {
     pub name: Option<String>,
     pub columns: Vec<String>,
@@ -72,7 +82,7 @@ pub struct ForeignKeyDefinition {
     pub on_delete: OnDelete,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ColumnDefinition {
     pub name: String,
     pub column_type: Type,
@@ -82,13 +92,13 @@ pub struct ColumnDefinition {
     pub numbering: Numbering,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Unique {
     pub name: Option<String>,
     pub columns: Vec<String>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CreateIndex {
     pub name: String,
     pub table: String,
@@ -97,7 +107,7 @@ pub struct CreateIndex {
     pub if_not_exists: bool,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Drop {
     pub names: Vec<String>,
     pub if_exists: bool,
@@ -105,7 +115,18 @@ pub struct Drop {
     pub cascade: bool,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateView {
+    pub name: String,
+    /// The names of its columns. If there are none, they are those of the query.
+    pub columns: Vec<String>,
+    /// The text of the query.
+    pub query: String,
+    pub if_not_exists: bool,
+    pub or_replace: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Insert {
     pub table: String,
     /// `None` means all columns, in the order of the table.
@@ -115,13 +136,13 @@ pub struct Insert {
     pub returning: Vec<SelectItem>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum InsertSource {
     Values(Vec<Vec<Expression>>),
     Query(Box<Select>),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Update {
     pub table: TableReference,
     /// The new value for each column that changes.
@@ -129,13 +150,13 @@ pub struct Update {
     pub filter: Option<Expression>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Delete {
     pub table: TableReference,
     pub filter: Option<Expression>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Select {
     /// Return equal rows only once.
     pub distinct: bool,
@@ -153,13 +174,16 @@ pub struct Select {
 /// A table in FROM. It is joined with all tables before it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FromTable {
+    /// For a query, this only has the alias.
     pub table: TableReference,
+    /// The position of the query in `Parsed::subqueries`, if it is not a table.
+    pub query: Option<usize>,
     /// LEFT JOIN: rows without a match are returned too, with NULL for this table.
     pub is_left: bool,
     pub on: Option<Expression>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OrderTerm {
     pub expression: Expression,
     pub direction: Direction,
@@ -171,7 +195,7 @@ pub struct Direction {
     pub nulls_first: bool,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SelectItem {
     All,
     /// All columns of the table with this name.
@@ -267,4 +291,162 @@ pub enum Arithmetic {
     Multiply,
     Divide,
     Remainder,
+}
+
+impl Expression {
+    /// Calls `visit` for the position of each subquery.
+    fn for_each_query(&mut self, visit: &mut dyn FnMut(&mut usize)) {
+        match self {
+            Expression::Constant(_) | Expression::Parameter(_) | Expression::Column { .. } => {}
+            Expression::Subquery(query) => visit(query),
+            Expression::InSubquery(value, query) => {
+                value.for_each_query(visit);
+                visit(query);
+            }
+            Expression::Not(value)
+            | Expression::Plus(value)
+            | Expression::Negate(value)
+            | Expression::IsNull(value)
+            | Expression::Absolute(value)
+            | Expression::Cast(value, ..) => value.for_each_query(visit),
+            Expression::And(all) | Expression::Or(all) | Expression::Coalesce(all) => {
+                all.iter_mut().for_each(|each| each.for_each_query(visit));
+            }
+            Expression::Compare(_, left, right)
+            | Expression::Arithmetic(_, left, right)
+            | Expression::NullIf(left, right) => {
+                left.for_each_query(visit);
+                right.for_each_query(visit);
+            }
+            Expression::Between(value, low, high) => {
+                for each in [value, low, high] {
+                    each.for_each_query(visit);
+                }
+            }
+            Expression::In(value, list) => {
+                value.for_each_query(visit);
+                list.iter_mut().for_each(|each| each.for_each_query(visit));
+            }
+            Expression::Case {
+                operand,
+                branches,
+                otherwise,
+            } => {
+                for each in operand.iter_mut().chain(otherwise) {
+                    each.for_each_query(visit);
+                }
+                for (when, then) in branches {
+                    when.for_each_query(visit);
+                    then.for_each_query(visit);
+                }
+            }
+            Expression::Aggregate { argument, .. } => {
+                if let Some(each) = argument {
+                    each.for_each_query(visit);
+                }
+            }
+        }
+    }
+}
+
+impl SelectItem {
+    fn for_each_query(&mut self, visit: &mut dyn FnMut(&mut usize)) {
+        if let SelectItem::Expression { expression, .. } = self {
+            expression.for_each_query(visit);
+        }
+    }
+}
+
+impl Select {
+    /// Calls `visit` for the position of each query directly in this one.
+    pub fn for_each_query(&mut self, visit: &mut dyn FnMut(&mut usize)) {
+        for item in &mut self.items {
+            item.for_each_query(visit);
+        }
+        for from in &mut self.from {
+            from.query.iter_mut().for_each(&mut *visit);
+            from.on.iter_mut().for_each(|on| on.for_each_query(visit));
+        }
+        let order = self.order.iter_mut().map(|term| &mut term.expression);
+        let parts = self.filter.iter_mut().chain(&mut self.group);
+        let parts = parts.chain(&mut self.having).chain(order);
+        for part in parts.chain(&mut self.limit).chain(&mut self.offset) {
+            part.for_each_query(visit);
+        }
+    }
+}
+
+impl Statement {
+    fn for_each_query(&mut self, visit: &mut dyn FnMut(&mut usize)) {
+        match self {
+            Statement::Select(select) => select.for_each_query(visit),
+            Statement::Explain(statement) => statement.for_each_query(visit),
+            Statement::Insert(insert) => {
+                match &mut insert.source {
+                    InsertSource::Query(select) => select.for_each_query(visit),
+                    InsertSource::Values(rows) => {
+                        let values = rows.iter_mut().flatten();
+                        values.for_each(|value| value.for_each_query(visit));
+                    }
+                }
+                let returning = insert.returning.iter_mut();
+                returning.for_each(|item| item.for_each_query(visit));
+            }
+            Statement::Update(update) => {
+                let values = update.assignments.iter_mut().map(|(_, value)| value);
+                let values = values.chain(&mut update.filter);
+                values.for_each(|value| value.for_each_query(visit));
+            }
+            Statement::Delete(delete) => {
+                let filter = delete.filter.iter_mut();
+                filter.for_each(|filter| filter.for_each_query(visit));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Parsed {
+    /// Sorts the subqueries so that each one comes after all that have to be known before:
+    /// those inside of it, and the queries in FROM of the queries around it.
+    pub fn arrange(&mut self) {
+        let count = self.subqueries.len();
+        // The queries in each one, and at the end those directly in the statement.
+        let mut inside = vec![Vec::new(); count + 1];
+        for is_table in [true, false] {
+            for (position, subquery) in self.subqueries.iter().enumerate() {
+                if (subquery.wanted == Wanted::Rows) == is_table {
+                    inside[subquery.parent.unwrap_or(count)].push(position);
+                }
+            }
+        }
+        let mut new_positions = vec![0; count];
+        let mut next = 0;
+        let mut open = vec![(count, 0)];
+        while let Some((query, done)) = open.last_mut() {
+            match inside[*query].get(*done) {
+                Some(inner) => {
+                    *done += 1;
+                    open.push((*inner, 0));
+                }
+                None => {
+                    if let Some(position) = new_positions.get_mut(*query) {
+                        *position = next;
+                        next += 1;
+                    }
+                    open.pop();
+                }
+            }
+        }
+
+        let renumber = &mut |query: &mut usize| *query = new_positions[*query];
+        self.statement.for_each_query(renumber);
+        let mut arranged: Vec<_> = self.subqueries.drain(..).enumerate().collect();
+        arranged.sort_by_key(|(position, _)| new_positions[*position]);
+        for (_, mut subquery) in arranged {
+            subquery.select.for_each_query(renumber);
+            subquery.parent.iter_mut().for_each(&mut *renumber);
+            self.subqueries.push(subquery);
+        }
+    }
 }

@@ -7,13 +7,17 @@
 //! Ranges may have rows that do not match, so the whole condition is still checked
 //! for each row. A wrong choice is slow, but the result is always correct.
 
+mod from;
 mod join;
 mod subquery;
 
-use std::{borrow::Cow, cell::RefCell, cmp::Ordering, collections::HashMap, ops::Bound, sync::Arc};
+use std::{borrow::Cow, cell::RefCell, cmp::Ordering, collections::HashMap, ops::Bound};
 
 use super::{
-    bind::{Inputs, Output, Outside, Parameters, Scope, ScopeTable, SubqueryInfo, expect_type_of},
+    bind::{
+        Inputs, Output, Outside, Parameters, Scope, ScopeColumns, ScopeTable, SubqueryInfo,
+        expect_type_of,
+    },
     expression::Expression,
     group::Grouping,
     prepared::Known,
@@ -22,6 +26,8 @@ use super::{
         Statement, Subquery, TableReference, Update,
     },
 };
+pub use from::Relation;
+use from::{Conditions, Tables, bind_from, described, find_tables, read_tables};
 use join::{Input, plan_joins};
 pub use join::{Join, Method};
 use subquery::take_conditions;
@@ -145,7 +151,7 @@ impl Shape {
 
 /// The rows of all parts together.
 pub struct Source {
-    pub table: Arc<Table>,
+    pub table: Relation,
     /// Usually one. For `a = 1 OR b = 2` there can be one for each side.
     pub parts: Vec<Part>,
 }
@@ -299,7 +305,7 @@ pub async fn plan_delete(
     inputs: Inputs<'_>,
 ) -> Result<SelectPlan> {
     let outputs = |scope: &Scope<'_>| {
-        let table = scope.tables.first().map(|first| first.table);
+        let table = scope.tables.first().and_then(ScopeTable::table);
         let every = |table: &Table| (0..table.columns.len()).collect::<Vec<_>>();
         let outputs = table.map_or(Vec::new(), |table| old_row(table, &every(table)));
         Ok(Shape::unsorted(outputs))
@@ -325,7 +331,7 @@ pub async fn plan_update(
     inputs: Inputs<'_>,
 ) -> Result<SelectPlan> {
     let outputs = |scope: &Scope<'_>| {
-        let Some(table) = scope.tables.first().map(|first| first.table) else {
+        let Some(table) = scope.tables.first().and_then(ScopeTable::table) else {
             return Ok(Shape::unsorted(Vec::new()));
         };
         let assigned = assigned_columns(table, update)?;
@@ -371,9 +377,10 @@ fn check_numbers(table: &Table, positions: &[usize]) -> Result<()> {
 /// Returns what an INSERT returns for each new row.
 pub fn returning(table: &Table, insert: &Insert, inputs: Inputs<'_>) -> Result<Vec<Output>> {
     let tables = [ScopeTable {
-        table,
         name: &table.name,
         start: 0,
+        width: table.columns.len(),
+        columns: ScopeColumns::Table(table),
     }];
     let scope = Scope {
         tables: &tables,
@@ -410,6 +417,7 @@ fn column_output(table: &Table, column: usize) -> Output {
 fn only(table: &TableReference) -> FromTable {
     FromTable {
         table: table.clone(),
+        query: None,
         is_left: false,
         on: None,
     }
@@ -420,67 +428,46 @@ fn name(from: &FromTable) -> &str {
     from.table.alias.as_ref().unwrap_or(&from.table.name)
 }
 
-async fn find_tables(
-    reader: &impl Reader,
-    known: &Known,
-    from: &[FromTable],
-) -> Result<Vec<Arc<Table>>> {
-    let mut tables: Vec<Arc<Table>> = Vec::new();
-    for (position, each) in from.iter().enumerate() {
-        let is_same = |other: &FromTable| name(other).eq_ignore_ascii_case(name(each));
-        if from[..position].iter().any(is_same) {
-            let name = name(each);
-            let reason =
-                format!("{name} is in FROM twice, and needs another name, such as {name} AS b");
-            return Err(Error::InvalidQuery(reason));
-        }
-        tables.push(known.table(reader, &each.table.name).await?);
-    }
-    Ok(tables)
+struct BoundParts {
+    shape: Shape,
+    filter: Option<Expression>,
+    /// For each table that is joined.
+    on: Vec<Option<Expression>>,
 }
 
-/// Returns the tables of a query as an expression can refer to them.
-fn scope_tables<'a>(from: &'a [FromTable], tables: &'a [Arc<Table>]) -> Vec<ScopeTable<'a>> {
-    let mut start = 0;
-    let all = tables.iter().zip(from).map(|(table, from)| {
-        let first = start;
-        start += table.columns.len();
-        ScopeTable {
-            table,
-            name: name(from),
-            start: first,
-        }
-    });
-    all.collect()
-}
-
-type BoundParts = (Shape, Option<Expression>, Vec<Option<Expression>>);
-
-/// Finds the columns for all expressions. Returns the filter, and the ON of each table.
+/// Finds the columns for all expressions.
 fn bind(
     from: &[FromTable],
-    tables: &[Arc<Table>],
+    tables: &Tables<'_>,
     filter: Option<&syntax::Expression>,
     parameters: Parameters<'_>,
     applied: &RefCell<Vec<Applied>>,
     shape: impl FnOnce(&Scope<'_>) -> Result<Shape>,
 ) -> Result<BoundParts> {
-    let all = scope_tables(from, tables);
-    let scope = |tables| Scope {
-        tables,
+    let scope = Scope {
+        tables: &[],
         parameters,
         aggregates: None,
         applied: Some(applied),
     };
-    let on = from.iter().enumerate().map(|(position, each)| {
-        let on = each.on.as_ref();
-        // This can only use the tables so far.
-        on.map(|on| scope(&all[..=position]).condition(on))
-            .transpose()
-    });
-    let on = on.collect::<Result<Vec<_>>>()?;
-    let filter = filter.map(|filter| scope(&all).condition(filter));
-    Ok((shape(&scope(&all))?, filter.transpose()?, on))
+    let mut conditions = Conditions::new();
+    let bind = |scope: &Scope<'_>| {
+        let filter = filter.map(|filter| scope.condition(filter));
+        Ok((shape(scope)?, filter.transpose()?))
+    };
+    let (shape, filter) = bind_from(from, tables, &scope, &mut conditions, bind)?;
+    Ok(BoundParts {
+        shape,
+        filter: all_of(filter.into_iter().chain(conditions.filters).collect()),
+        on: conditions.on,
+    })
+}
+
+fn all_of(mut conditions: Vec<Expression>) -> Option<Expression> {
+    match conditions.len() {
+        0 | 1 => conditions.pop(),
+        _ => Some(Expression::And(conditions)),
+    }
 }
 
 /// Finds out the types of the parameters, and returns the columns of the result.
@@ -506,11 +493,12 @@ pub async fn describe(
         }
         _ => return Ok(Vec::new()),
     };
-    let tables = find_tables(reader, known, &from).await?;
-    if let (Statement::Insert(insert), [table]) = (statement, &tables[..])
+    let tables = read_tables(reader, known, &from).await?;
+    if let (Statement::Insert(insert), [Some(table)]) = (statement, &tables[..])
         && let InsertSource::Query(select) = &insert.source
     {
-        let tables = find_tables(reader, known, &select.from).await?;
+        let tables = read_tables(reader, known, &select.from).await?;
+        let tables = described(&select.from, &tables, &found);
         let outputs = |scope: &Scope<'_>| shape(select, scope);
         let filter = select.filter.as_ref();
         let outputs = infer_types(&select.from, &tables, filter, types, &found, None, outputs)?;
@@ -519,14 +507,14 @@ pub async fn describe(
     }
     let outputs = |scope: &Scope<'_>| match (statement, &tables[..]) {
         (Statement::Select(select), _) => shape(select, scope),
-        (Statement::Update(update), [table]) => {
+        (Statement::Update(update), [Some(table)]) => {
             let assigned = assigned_columns(table, update)?;
             for (column, (_, value)) in assigned.into_iter().zip(&update.assignments) {
                 scope.assigned(value, &table.columns[column])?;
             }
             Ok(Shape::unsorted(Vec::new()))
         }
-        (Statement::Insert(insert), [table]) => {
+        (Statement::Insert(insert), [Some(table)]) => {
             let positions = insert_positions(table, insert)?;
             let returning = scope.outputs(&insert.returning)?;
             let scope = Scope {
@@ -544,7 +532,8 @@ pub async fn describe(
         }
         _ => Ok(Shape::unsorted(Vec::new())),
     };
-    infer_types(&from, &tables, filter, types, &found, None, outputs)
+    let described = described(&from, &tables, &found);
+    infer_types(&from, &described, filter, types, &found, None, outputs)
 }
 
 /// Returns the tables that subqueries directly in a statement can refer to.
@@ -566,7 +555,7 @@ pub fn from_of(statement: &Statement) -> Cow<'_, [FromTable]> {
 /// the result.
 fn infer_types(
     from: &[FromTable],
-    tables: &[Arc<Table>],
+    tables: &Tables<'_>,
     filter: Option<&syntax::Expression>,
     types: &mut Vec<Option<Type>>,
     subqueries: &[SubqueryInfo],
@@ -584,7 +573,7 @@ fn infer_types(
         let applied = RefCell::default();
         let bound = bind(from, tables, filter, parameters, &applied, &outputs);
         *types = found.into_inner();
-        let (mut shape, ..) = bound?;
+        let mut shape = bound?.shape;
         // A type can be what it takes to find out that of something before it.
         if types.iter().flatten().count() == before {
             shape.outputs.truncate(shape.width);
@@ -632,24 +621,29 @@ async fn plan(
     inputs: Inputs<'_>,
     shape: impl FnOnce(&Scope<'_>) -> Result<Shape>,
 ) -> Result<SelectPlan> {
-    let tables = find_tables(reader, known, from).await?;
+    let tables = find_tables(reader, known, from, inputs).await?;
     let parameters = Parameters::Values(inputs);
     let applied = RefCell::default();
     let bound = bind(from, &tables, filter, parameters, &applied, shape)?;
-    plan_bound(reader, known, from, tables, bound, applied.into_inner()).await
+    plan_bound(reader, known, tables, bound, applied.into_inner()).await
 }
 
 async fn plan_bound(
     reader: &impl Reader,
     known: &Known,
-    from: &[FromTable],
-    mut tables: Vec<Arc<Table>>,
-    (shape, mut filter, mut on): BoundParts,
+    tables: Tables<'_>,
+    bound: BoundParts,
     applied: Vec<Applied>,
 ) -> Result<SelectPlan> {
+    let BoundParts {
+        shape,
+        mut filter,
+        mut on,
+    } = bound;
+    let mut tables = tables.joined;
     let mut conditions = Vec::new();
     take_conditions(&mut filter, &mut conditions);
-    for (on, from) in on.iter_mut().zip(from) {
+    for (on, from) in on.iter_mut().zip(&tables) {
         if !from.is_left {
             take_conditions(on, &mut conditions);
         } else if on.as_ref().is_some_and(Expression::has_subquery) {
@@ -673,25 +667,21 @@ async fn plan_bound(
     };
     if tables.len() > 1 {
         let mut start = 0;
-        let inputs = tables
-            .into_iter()
-            .zip(from)
-            .zip(on)
-            .map(|((table, from), on)| {
-                let first = start;
-                start += table.columns.len();
-                Input {
-                    table,
-                    start: first,
-                    is_left: from.is_left,
-                    on,
-                }
-            });
+        let inputs = tables.into_iter().zip(on).map(|(joined, on)| {
+            let first = start;
+            start += joined.relation.columns.len();
+            Input {
+                table: joined.relation,
+                start: first,
+                is_left: joined.is_left,
+                on,
+            }
+        });
         let mut plan = plan_joins(reader, known, inputs.collect(), plan).await?;
         plan.place_subqueries();
         return Ok(plan);
     }
-    if let Some(table) = tables.pop() {
+    if let Some(table) = tables.pop().map(|joined| joined.relation) {
         plan.row_width = table.columns.len();
         let (needed, goal) = (plan.needed(&table), plan.goal());
         let choice = choose(reader, &table, plan.filter.as_ref(), &needed, &goal).await?;
@@ -943,7 +933,7 @@ impl Choice {
 /// Returns the cheapest way to read the rows.
 async fn choose(
     reader: &impl Reader,
-    table: &Table,
+    table: &Relation,
     filter: Option<&Expression>,
     needed: &Needed,
     goal: &Goal,
@@ -951,6 +941,22 @@ async fn choose(
     let mut limits = Limits::none(table);
     if let Some(filter) = filter {
         limits.add(filter);
+    }
+    if let Some(rows) = &table.rows {
+        let mut access = ways(&limits, needed, goal).swap_remove(0);
+        access.rows = match access.ranges.is_empty() {
+            true => 0,
+            false => rows.len() as u64,
+        };
+        return Ok(Choice {
+            cost: access.rows,
+            matching: access.rows,
+            is_sorted: !goal.has_order(),
+            parts: vec![Part {
+                access,
+                condition: None,
+            }],
+        });
     }
     let mut best_split: Option<(u64, Vec<Part>)> = None;
     let mut at_most = u64::MAX;
@@ -1944,9 +1950,10 @@ mod tests {
         let table = &plan.source.as_ref().unwrap().table;
         let scope = Scope {
             tables: &[ScopeTable {
-                table,
                 name: "r",
                 start: 0,
+                width: table.columns.len(),
+                columns: ScopeColumns::Table(table),
             }],
             parameters: Parameters::Values(Inputs::default()),
             aggregates: None,
