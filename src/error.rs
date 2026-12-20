@@ -41,6 +41,11 @@ pub enum Error {
     ColumnNotFound(String),
     /// The value does not fit the type of the column with this name.
     WrongType(String),
+    /// The text has more characters than the column allows.
+    TextTooLong {
+        column: String,
+        max: u32,
+    },
     /// The column with this name cannot be NULL.
     NullNotAllowed(String),
     WrongValueCount {
@@ -101,6 +106,12 @@ impl fmt::Display for Error {
             }
             Error::ColumnNotFound(name) => write!(f, "column {name:?} not found"),
             Error::WrongType(column) => write!(f, "wrong type for column {column:?}"),
+            Error::TextTooLong { column, max } => {
+                write!(
+                    f,
+                    "text for column {column:?} has more than {max} characters"
+                )
+            }
             Error::NullNotAllowed(column) => write!(f, "column {column:?} cannot be NULL"),
             Error::WrongValueCount { expected, found } => {
                 write!(f, "expected {expected} values, found {found}")

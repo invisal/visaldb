@@ -514,6 +514,7 @@ async fn create_table<S: PageStore>(
         Ok(Column {
             name: column.name.clone(),
             column_type: column.column_type,
+            max_length: column.max_length,
             not_null: column.not_null,
             default,
         })

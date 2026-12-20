@@ -599,6 +599,7 @@ mod tests {
         let column = |name: &str, column_type| Column {
             name: name.to_owned(),
             column_type,
+            max_length: None,
             not_null: false,
             default: Value::Null,
         };

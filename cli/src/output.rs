@@ -145,7 +145,7 @@ pub fn show_schema(table: &Table, is_name: &impl Fn(&str) -> bool) -> String {
     };
     let mut text = format!("CREATE TABLE {} (\n", quote(&table.name));
     for (position, column) in table.columns.iter().enumerate() {
-        let _ = write!(text, "    {} {}", quote(&column.name), column.column_type);
+        let _ = write!(text, "    {} {}", quote(&column.name), column.type_name());
         // The primary key is never NULL anyway.
         if column.not_null && !table.primary_key.contains(&position) {
             text.push_str(" NOT NULL");
@@ -194,7 +194,7 @@ mod tests {
         };
         let create = r#"
             CREATE TABLE "odd ""name" ("select" INT, b TEXT DEFAULT 'it''s', "ü" REAL NOT NULL DEFAULT -1.5,
-                c BOOLEAN DEFAULT true, d BLOB DEFAULT x'00ff', e INT DEFAULT -3, PRIMARY KEY (b, "select"))"#;
+                c BOOLEAN DEFAULT true, d BLOB DEFAULT x'00ff', f VARCHAR(7) DEFAULT 'a', e INT DEFAULT -3, PRIMARY KEY (b, "select"))"#;
         let index = r#"CREATE UNIQUE INDEX "by c" ON "odd ""name" (c, "ü")"#;
         let schema = |database: &Database<_>| {
             let tables = block_on(database.connect(MAIN_BRANCH).tables()).unwrap();

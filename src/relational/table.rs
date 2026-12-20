@@ -16,6 +16,8 @@ pub enum Type {
 pub struct Column {
     pub name: String,
     pub column_type: Type,
+    /// The most characters that a text can have, if there is a limit.
+    pub max_length: Option<u32>,
     pub not_null: bool,
     /// Used when a row has no value for this column.
     pub default: Value,
@@ -101,7 +103,7 @@ impl Type {
 /// ```text
 /// Table:    ID | name | list of columns | list of primary key column numbers
 ///           | list of indexes
-/// Column:   name | type | not null | default
+/// Column:   name | type | not null | default | most characters, or NULL
 /// Index:    ID | name | list of column numbers | unique
 /// ```
 impl Table {
@@ -187,12 +189,44 @@ impl Table {
 }
 
 impl Column {
+    /// Returns the type as in CREATE TABLE.
+    pub fn type_name(&self) -> String {
+        match self.max_length {
+            Some(max) => format!("VARCHAR({max})"),
+            None => self.column_type.to_string(),
+        }
+    }
+
+    /// Checks the length of a text. As the SQL standard says, spaces at the end that are
+    /// too many are removed.
+    pub(super) fn limit_length(&self, value: &mut Value) -> Result<()> {
+        let (Some(max), Value::Text(text)) = (self.max_length, value) else {
+            return Ok(());
+        };
+        // Each character has at least one byte, so most texts need no counting.
+        if text.len() <= max as usize {
+            return Ok(());
+        }
+        if let Some((end, _)) = text.char_indices().nth(max as usize) {
+            if text[end..].contains(|c| c != ' ') {
+                return Err(Error::TextTooLong {
+                    column: self.name.clone(),
+                    max,
+                });
+            }
+            text.truncate(end);
+        }
+        Ok(())
+    }
+
     fn encode(&self) -> Value {
         Value::Blob(encode_row(&[
             Value::Text(self.name.clone()),
             Value::Integer(self.column_type.code()),
             Value::Boolean(self.not_null),
             self.default.clone(),
+            self.max_length
+                .map_or(Value::Null, |max| Value::Integer(max.into())),
         ]))
     }
 
@@ -207,9 +241,19 @@ impl Column {
         else {
             return Ok(None);
         };
+        let max_length = match row.get(4)? {
+            // Tables from before there was a limit do not have this field.
+            None | Some(Value::Null) => None,
+            Some(Value::Integer(max)) => match u32::try_from(max) {
+                Ok(max) => Some(max),
+                Err(_) => return Ok(None),
+            },
+            Some(_) => return Ok(None),
+        };
         Ok(Type::from_code(code).map(|column_type| Self {
             name,
             column_type,
+            max_length,
             not_null,
             default,
         }))
@@ -269,4 +313,26 @@ fn decode_numbers(bytes: &[u8], limit: usize) -> Result<Option<Vec<usize>>> {
         }
     }
     Ok(Some(numbers))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_from_before_there_was_a_limit_can_be_read() {
+        let old = [
+            Value::Text("name".into()),
+            Value::Integer(Type::Text.code()),
+            Value::Boolean(true),
+            Value::Null,
+        ];
+        let mut column = Column::try_decode(&encode_row(&old)).unwrap().unwrap();
+        assert_eq!((&*column.name, column.max_length), ("name", None));
+        column.max_length = Some(64);
+        let Value::Blob(new) = column.encode() else {
+            panic!("not a blob");
+        };
+        assert_eq!(Column::try_decode(&new).unwrap(), Some(column));
+    }
 }

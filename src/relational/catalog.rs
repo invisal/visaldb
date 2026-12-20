@@ -266,6 +266,9 @@ fn check_definition(
                 ));
             }
         }
+        let mut default = std::mem::replace(&mut column.default, Value::Null);
+        column.limit_length(&mut default)?;
+        column.default = default;
     }
 
     if primary_key.is_empty() {
@@ -309,6 +312,7 @@ mod tests {
         Column {
             name: name.to_owned(),
             column_type,
+            max_length: None,
             not_null: false,
             default: Value::Null,
         }

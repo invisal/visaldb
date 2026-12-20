@@ -1290,3 +1290,45 @@ fn rows_read_for_update_cannot_change_before_commit() {
     let result = wait(first.execute("COMMIT", &[]));
     assert!(matches!(result, Err(Error::Conflict { .. })));
 }
+
+#[test]
+fn the_length_of_text_can_have_a_limit() {
+    let db = Database::new(MemoryStore::new());
+    run(
+        &db,
+        "CREATE TABLE t (id INT, name VARCHAR(4) DEFAULT 'none', code CHARACTER VARYING(2),
+         CONSTRAINT pk_t PRIMARY KEY (id), CONSTRAINT one_code UNIQUE (code))",
+    )
+    .unwrap();
+    // The limit counts characters, not bytes. Only spaces can be too many.
+    let insert = "INSERT INTO t VALUES (1, 'កខគឃ', NULL), (2, 'abc    ', 'ab  ')";
+    run(&db, insert).unwrap();
+    run(&db, "INSERT INTO t (id) VALUES (3)").unwrap();
+    let all = "1|កខគឃ|NULL, 2|abc |ab, 3|none|NULL";
+    assert_eq!(rows(&db, "SELECT * FROM t"), all);
+
+    let expected = "text for column \"name\" has more than 4 characters";
+    for sql in [
+        "INSERT INTO t VALUES (4, 'abcde', NULL)",
+        "UPDATE t SET name = 'abcde' WHERE id = 1",
+        "INSERT INTO t VALUES (4, '     x', NULL)",
+    ] {
+        assert_eq!(error(&db, sql), expected, "{sql}");
+    }
+    let found = error(&db, "INSERT INTO t VALUES (4, 'a', 'ab ')");
+    assert!(found.contains("one_code"), "{found}");
+    // Searching for a longer text is not a mistake, and does not cut it.
+    for text in ["abc", "ab ", "abcde"] {
+        let sql = format!("SELECT id FROM t WHERE code = '{text}' OR name = '{text}'");
+        assert_eq!(rows(&db, &sql), "", "{text}");
+    }
+    assert_eq!(rows(&db, "SELECT id FROM t WHERE code = 'ab'"), "2");
+
+    for sql in [
+        "CREATE TABLE u (id INT PRIMARY KEY, a VARCHAR(0))",
+        "CREATE TABLE u (id INT PRIMARY KEY, a VARCHAR(10485761))",
+        "CREATE TABLE u (id INT PRIMARY KEY, a VARCHAR(2) DEFAULT 'abc')",
+    ] {
+        error(&db, sql);
+    }
+}

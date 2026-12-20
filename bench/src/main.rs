@@ -176,6 +176,7 @@ impl Ours {
         let columns = columns.map(|(name, column_type)| Column {
             name: name.to_owned(),
             column_type,
+            max_length: None,
             not_null: true,
             default: Value::Null,
         });

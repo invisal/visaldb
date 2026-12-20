@@ -690,6 +690,7 @@ fn encode_record(table: &Table, mut row: Vec<Value>) -> Result<(Vec<u8>, Vec<u8>
                 return Err(Error::NullNotAllowed(column.name.clone()));
             }
         }
+        column.limit_length(value)?;
     }
 
     let key = encode_key(table.id, table.primary_key.iter().map(|i| &row[*i]));
@@ -822,6 +823,7 @@ mod tests {
         let column = |name: &str, column_type, not_null, default| Column {
             name: name.to_owned(),
             column_type,
+            max_length: None,
             not_null,
             default,
         };
@@ -1208,6 +1210,7 @@ mod tests {
         table.columns.push(Column {
             name: "age".to_owned(),
             column_type: Type::Integer,
+            max_length: None,
             not_null: true,
             default: integer(18),
         });
@@ -1283,6 +1286,7 @@ mod tests {
         table.columns.push(Column {
             name: "level".to_owned(),
             column_type: Type::Integer,
+            max_length: None,
             not_null: false,
             default: integer(7),
         });

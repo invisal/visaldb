@@ -36,6 +36,7 @@ pub struct CreateTable {
 pub struct ColumnDefinition {
     pub name: String,
     pub column_type: Type,
+    pub max_length: Option<u32>,
     pub not_null: bool,
     pub default: Option<Expression>,
 }
