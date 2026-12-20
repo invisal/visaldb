@@ -237,7 +237,7 @@ impl<'a, S: PageStore> Cursor<'a, S> {
     pub async fn next(&mut self) -> Result<Option<Entry<'_, S>>> {
         // Most calls stay in the same leaf.
         if self.leaf.as_ref().is_none_or(|leaf| leaf.left() == 0) {
-            self.find_leaf().await?;
+            self.find_leaf(0).await?;
         }
         let Some(leaf) = &mut self.leaf else {
             return Ok(None);
@@ -254,18 +254,21 @@ impl<'a, S: PageStore> Cursor<'a, S> {
         }))
     }
 
-    /// Skips up to `count` records, without looking at them. Returns how many, which is
-    /// less only at the end of the range.
+    /// Skips up to `count` records. Returns how many, which is less only at the end of
+    /// the range. This is fast, as most pages with only skipped records are not read.
     pub async fn skip(&mut self, count: usize) -> Result<usize> {
         let mut skipped = 0;
         while skipped < count {
             if self.leaf.as_ref().is_none_or(|leaf| leaf.left() == 0) {
-                self.find_leaf().await?;
+                skipped += self.find_leaf(count - skipped).await?;
             }
             let Some(leaf) = &mut self.leaf else {
                 break;
             };
             let step = leaf.left().min(count - skipped);
+            if step == 0 {
+                break; // Whole pages were enough.
+            }
             leaf.advance(self.order, step);
             skipped += step;
         }
@@ -274,20 +277,24 @@ impl<'a, S: PageStore> Cursor<'a, S> {
 
     /// Moves to the next leaf if the current one has no records left. After the
     /// last leaf in the range, `self.leaf` is `None`.
-    async fn find_leaf(&mut self) -> Result<()> {
+    ///
+    /// On the way, skips up to `skip` records where this needs no reading, and returns
+    /// how many.
+    async fn find_leaf(&mut self, skip: usize) -> Result<usize> {
         if let Some(scan) = &self.scan {
             scan.tracker.check_time()?;
         }
+        let mut skipped = 0;
         loop {
             if let Some(leaf) = &self.leaf {
                 if leaf.left() > 0 {
-                    return Ok(());
+                    return Ok(skipped);
                 }
                 self.leaf = None;
             }
 
             let Some((node, index)) = self.path.last_mut() else {
-                return Ok(());
+                return Ok(skipped);
             };
             let children = node.view();
             let (next, is_outside) = match self.order {
@@ -310,9 +317,26 @@ impl<'a, S: PageStore> Cursor<'a, S> {
             if is_outside {
                 // Nothing from here on can be in the range.
                 self.path.clear();
-                return Ok(());
+                return Ok(skipped);
             }
             let page = children.page(next);
+            let is_changed = self
+                .changes
+                .is_some_and(|changes| changes.node(page).is_some());
+            if skip > skipped
+                && !is_changed
+                && has_whole_child(&self.start, &self.end, self.order, children, next)
+            {
+                let count = children.get(next).1.summary.count;
+                if count <= (skip - skipped) as u64 {
+                    skipped += count as usize;
+                    match self.order {
+                        Order::Ascending => *index += 1,
+                        Order::Descending => *index -= 1,
+                    }
+                    continue;
+                }
+            }
             let level = Some(children.level() - 1);
             let opened = open_node(self.store, self.changes, page, level).await?;
             // Only move on once the page is loaded, so an error skips nothing. The leaf
@@ -359,6 +383,32 @@ impl<S> Drop for Cursor<'_, S> {
             }
         }
         scan.tracker.scanned(start, end);
+    }
+}
+
+/// Returns whether all keys under the child at `index` are in the range, as far as the
+/// node can tell. The range must not end before this child.
+fn has_whole_child(
+    start: &Bound<Vec<u8>>,
+    end: &Bound<Vec<u8>>,
+    order: Order,
+    node: InternalRef<'_>,
+    index: usize,
+) -> bool {
+    match (order, start, end) {
+        (Order::Ascending, _, Bound::Unbounded) => true,
+        // The keys are smaller than the first one of the next child.
+        (Order::Ascending, _, Bound::Included(end) | Bound::Excluded(end)) => {
+            index + 1 < node.len() && node.get(index + 1).0 <= end.as_slice()
+        }
+        (Order::Descending, Bound::Unbounded, _) => true,
+        // The first child of a node can have smaller keys than the node says.
+        (Order::Descending, Bound::Included(start), _) => {
+            index > 0 && node.get(index).0 >= start.as_slice()
+        }
+        (Order::Descending, Bound::Excluded(start), _) => {
+            index > 0 && node.get(index).0 > start.as_slice()
+        }
     }
 }
 
@@ -484,7 +534,8 @@ mod tests {
                 assert!(run(read_to_end(cursor)).unwrap() == backwards);
 
                 // Skip some, after reading a few.
-                let (few, count) = (random.below(3), random.below(400));
+                let few = random.below(3);
+                let count = [random.below(400), random.below(3_000), usize::MAX][random.below(3)];
                 for (mut records, is_back) in [(expected(&model), false), (backwards, true)] {
                     let mut cursor = match is_back {
                         false => run(txn.scan(range.clone())).unwrap(),
@@ -555,6 +606,25 @@ mod tests {
             assert_eq!(run(cursor.skip(100)).unwrap() as u64, 40 - from);
             assert_eq!(store.take_reads(), expected, "{from}");
         }
+
+        // Skipping many reads only the pages at both ends.
+        for (range, expected) in [(key(0)..key(9_990), 7), (key(50)..key(9_000), 7)] {
+            let count = u64::from_be_bytes(range.end[..].try_into().unwrap())
+                - u64::from_be_bytes(range.start[..].try_into().unwrap());
+            for is_back in [false, true] {
+                let mut cursor = match is_back {
+                    false => run(snapshot.scan(range.clone())).unwrap(),
+                    true => run(snapshot.scan_back(range.clone())).unwrap(),
+                };
+                assert_eq!(run(cursor.skip(usize::MAX)).unwrap() as u64, count);
+                let reads = store.take_reads();
+                assert!(reads <= expected, "{range:?} {is_back} {reads}");
+            }
+        }
+        let mut cursor = run(snapshot.scan(..)).unwrap();
+        assert_eq!(run(cursor.skip(7_777)).unwrap(), 7_777);
+        assert_eq!(run(cursor.next()).unwrap().unwrap().key(), key(7_777));
+        assert!(store.take_reads() <= 5);
     }
 
     #[test]

@@ -17,8 +17,8 @@ use sqlparser::{
 
 use super::syntax::{
     Arithmetic, ColumnDefinition, Comparison, CreateIndex, CreateTable, Delete, Direction,
-    Expression, Insert, MAX_DEPTH, OrderTerm, Select, SelectItem, Statement, TableReference,
-    Unique, Update,
+    Expression, Function, Insert, MAX_DEPTH, OrderTerm, Select, SelectItem, Statement,
+    TableReference, Unique, Update,
 };
 use crate::{
     Error, Result,
@@ -83,9 +83,11 @@ fn is_offset_first(tokens: &[TokenWithSpan]) -> bool {
 /// Returns the text of everything that is selected, to name the result columns.
 fn item_names(tokens: &[TokenWithSpan]) -> Vec<String> {
     /// What can come after the items.
-    const END: [Keyword; 4] = [
+    const END: [Keyword; 6] = [
         Keyword::FROM,
         Keyword::WHERE,
+        Keyword::GROUP,
+        Keyword::HAVING,
         Keyword::ORDER,
         Keyword::LIMIT,
     ];
@@ -104,6 +106,12 @@ fn item_names(tokens: &[TokenWithSpan]) -> Vec<String> {
             }
             Token::SemiColon | Token::EOF => break,
             Token::Word(word) if depth == 0 && END.contains(&word.keyword) => break,
+            // This belongs to SELECT, and not to the first item.
+            Token::Word(word)
+                if matches!(word.keyword, Keyword::DISTINCT | Keyword::ALL) && names == [""] =>
+            {
+                continue;
+            }
             _ => {}
         }
         if let Some(name) = names.last_mut() {
@@ -529,23 +537,30 @@ impl Converter {
         let items = std::mem::take(&mut select.projection);
         let from = std::mem::take(&mut select.from);
         let filter = select.selection.take();
-        for (is_used, name) in [
-            (select.distinct.is_some(), "DISTINCT"),
-            (select.group_by != EMPTY.select.group_by, "GROUP BY"),
-            (select.having.is_some(), "HAVING"),
-        ] {
-            if is_used {
-                return unsupported(name);
-            }
-        }
+        let distinct = match select.distinct.take() {
+            None | Some(ast::Distinct::All) => false,
+            Some(ast::Distinct::Distinct) => true,
+            Some(ast::Distinct::On(_)) => return unsupported("DISTINCT ON"),
+        };
+        let no_group = EMPTY.select.group_by.clone();
+        let group = match std::mem::replace(&mut select.group_by, no_group) {
+            ast::GroupByExpr::Expressions(group, modifiers) if modifiers.is_empty() => group,
+            _ => return unsupported("this kind of GROUP BY"),
+        };
+        let having = select.having.take();
         check_rest(&select, &EMPTY.select, "SELECT")?;
 
         // In the order of the text, as this also numbers the parameters.
         let items = items.into_iter().map(|item| self.select_item(item));
         Ok(Select {
+            distinct,
             items: items.collect::<Result<_>>()?,
             from: single_table(from)?,
             filter: filter.map(|filter| self.expression(filter)).transpose()?,
+            group: (group.into_iter())
+                .map(|key| self.expression(key))
+                .collect::<Result<_>>()?,
+            having: having.map(|having| self.expression(having)).transpose()?,
             order: Vec::new(),
             limit: None,
             offset: None,
@@ -647,13 +662,60 @@ impl Converter {
             Expr::Case { .. } => return unsupported("CASE"),
             Expr::Cast { .. } => return unsupported("CAST"),
             Expr::Collate { .. } => return unsupported("COLLATE"),
-            Expr::Function(function) => {
-                return unsupported(format!("function {}", function.name));
-            }
+            Expr::Function(function) => self.function(function)?,
             Expr::Subquery(_) | Expr::Exists { .. } | Expr::In { .. } => {
                 return unsupported("a query inside an expression");
             }
             _ => return unsupported("this kind of expression"),
+        })
+    }
+
+    fn function(&mut self, function: ast::Function) -> Result<Expression> {
+        use ast::{DuplicateTreatment, FunctionArg, FunctionArgExpr, FunctionArguments};
+
+        let name = function.name.to_string();
+        let found = match name.to_ascii_lowercase().as_str() {
+            "count" => Function::Count,
+            "sum" => Function::Sum,
+            "avg" => Function::Average,
+            "min" => Function::Min,
+            "max" => Function::Max,
+            _ => return unsupported(format!("function {name}")),
+        };
+        let ast::Function {
+            name: _,
+            uses_odbc_syntax: false,
+            parameters: FunctionArguments::None,
+            args: FunctionArguments::List(mut list),
+            filter: None,
+            null_treatment: None,
+            over: None,
+            within_group,
+        } = function
+        else {
+            return unsupported(format!("this use of {name}"));
+        };
+        let argument = match (list.args.pop(), list.args.is_empty()) {
+            (Some(FunctionArg::Unnamed(argument)), true) => argument,
+            _ => return unsupported(format!("{name} without exactly one argument")),
+        };
+        if !within_group.is_empty() || !list.clauses.is_empty() {
+            return unsupported(format!("this use of {name}"));
+        }
+        let distinct = list.duplicate_treatment == Some(DuplicateTreatment::Distinct);
+        let argument = match argument {
+            FunctionArgExpr::Expr(argument) => Some(Box::new(self.expression(argument)?)),
+            FunctionArgExpr::Wildcard
+                if found == Function::Count && list.duplicate_treatment.is_none() =>
+            {
+                None
+            }
+            _ => return unsupported(format!("this argument of {name}")),
+        };
+        Ok(Expression::Aggregate {
+            function: found,
+            argument,
+            distinct,
         })
     }
 
@@ -889,7 +951,6 @@ mod tests {
     #[test]
     fn unknown_parts_are_never_ignored() {
         for sql in [
-            "SELECT DISTINCT a FROM t",
             "SELECT a FROM t ORDER BY a COLLATE nocase",
             "SELECT a FROM t ORDER BY a USING <",
             "SELECT a FROM t LIMIT 1 BY a",
@@ -897,8 +958,21 @@ mod tests {
             "SELECT a FROM t FETCH FIRST 1 ROW ONLY",
             "VALUES (1) ORDER BY 1",
             "INSERT INTO t VALUES (1) ORDER BY 1",
-            "SELECT a FROM t GROUP BY a",
-            "SELECT a FROM t HAVING a > 1",
+            "SELECT DISTINCT ON (a) a FROM t",
+            "SELECT a FROM t GROUP BY a WITH ROLLUP",
+            "SELECT a FROM t GROUP BY ROLLUP (a)",
+            "SELECT a FROM t GROUP BY GROUPING SETS (a)",
+            "SELECT count() FROM t",
+            "SELECT count(DISTINCT *) FROM t",
+            "SELECT count(t.*) FROM t",
+            "SELECT count(a, b) FROM t",
+            "SELECT sum(*) FROM t",
+            "SELECT max(a, b) FROM t",
+            "SELECT max(a ORDER BY b) FROM t",
+            "SELECT count(*) FILTER (WHERE a > 1) FROM t",
+            "SELECT count(*) OVER () FROM t",
+            "SELECT main.count(*) FROM t",
+            "SELECT lower(a) FROM t",
             "SELECT a FROM t, u",
             "SELECT a FROM t JOIN u ON t.a = u.a",
             "SELECT a FROM (SELECT 1)",
@@ -907,7 +981,6 @@ mod tests {
             "SELECT a FROM t INDEXED BY i",
             "SELECT a FROM t FOR UPDATE",
             "SELECT t.* FROM t",
-            "SELECT count(*) FROM t",
             "SELECT a FROM t UNION SELECT 1",
             "WITH x AS (SELECT 1) SELECT a FROM x",
             "VALUES (1)",
@@ -975,8 +1048,8 @@ mod tests {
             assert!(is_rejected, "{sql}: {error}");
         }
         assert_eq!(
-            error("SELECT a FROM t GROUP BY a"),
-            "not supported: GROUP BY"
+            error("SELECT lower(a) FROM t"),
+            "not supported: function lower"
         );
     }
 
@@ -984,7 +1057,7 @@ mod tests {
     fn errors_say_what_is_not_supported() {
         for (sql, expected) in [
             ("drop table t", "DROP TABLE"),
-            ("SELECT count(a)", "function count"),
+            ("SELECT lower(a)", "function lower"),
             ("SELECT a LIKE 'x'", "LIKE"),
             ("SELECT a || b", "operator ||"),
             (

@@ -8,6 +8,7 @@ mod bind;
 mod connection;
 mod execute;
 mod expression;
+mod group;
 mod parse;
 mod plan;
 mod syntax;

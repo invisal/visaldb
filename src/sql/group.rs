@@ -1,0 +1,290 @@
+//! Puts rows into groups, and calculates COUNT, SUM and so on for each one.
+
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, HashSet},
+};
+
+use super::{expression::Expression, syntax::Function};
+use crate::{
+    Error, Result,
+    relational::{Value, encode_value},
+};
+
+/// How to turn rows into groups. The result has a row for each group, with the keys
+/// and then the aggregates.
+pub struct Grouping {
+    /// Rows are in the same group if these are equal. Without any, all rows are one
+    /// group, even if there are no rows.
+    pub keys: Vec<Expression>,
+    pub aggregates: Vec<Aggregate>,
+    /// Which groups to keep, calculated from the row of the group.
+    pub having: Option<Expression>,
+    /// The rows come in such an order that nothing after the first value matters.
+    pub only_first: bool,
+    /// The rows of each group come one after the other.
+    pub is_sorted: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Aggregate {
+    pub function: Function,
+    /// `None` for `COUNT(*)`.
+    pub argument: Option<Expression>,
+    /// Use equal values only once.
+    pub distinct: bool,
+}
+
+impl Grouping {
+    pub fn width(&self) -> usize {
+        self.keys.len() + self.aggregates.len()
+    }
+
+    /// Returns whether only the number of rows matters, and not what is in them.
+    pub fn only_counts(&self) -> bool {
+        let mut aggregates = self.aggregates.iter();
+        self.keys.is_empty() && aggregates.all(|aggregate| aggregate.argument.is_none())
+    }
+}
+
+/// The groups of the rows so far.
+pub struct Groups<'p> {
+    grouping: &'p Grouping,
+    /// The number of each group, by its encoded keys. Not needed for sorted rows.
+    numbers: HashMap<Vec<u8>, usize>,
+    /// The group of the last row, as the next one is often in the same.
+    last: Option<(Vec<u8>, usize)>,
+    /// The encoded keys of the current row.
+    encoded: Vec<u8>,
+    count: usize,
+    /// The keys of all groups, one after the other.
+    keys: Vec<Value>,
+    /// The aggregates of all groups, one after the other.
+    states: Vec<State>,
+}
+
+struct State {
+    result: Partial,
+    /// The encoded values so far, if equal ones count only once.
+    seen: Option<HashSet<Vec<u8>>>,
+}
+
+impl<'p> Groups<'p> {
+    pub fn new(grouping: &'p Grouping) -> Self {
+        let mut groups = Self {
+            grouping,
+            numbers: HashMap::new(),
+            last: None,
+            encoded: Vec::new(),
+            count: 0,
+            keys: Vec::new(),
+            states: Vec::new(),
+        };
+        if grouping.keys.is_empty() {
+            groups.start_group();
+        }
+        groups
+    }
+
+    pub fn add(&mut self, row: &[Value]) -> Result<()> {
+        let width = self.grouping.aggregates.len();
+        let start = self.find_group(row)? * width;
+        let states = &mut self.states[start..start + width];
+        for (aggregate, state) in self.grouping.aggregates.iter().zip(states) {
+            let Some(argument) = &aggregate.argument else {
+                state.result.add_rows(1);
+                continue;
+            };
+            let value = argument.evaluate(row)?;
+            if *value == Value::Null {
+                continue;
+            }
+            if let Some(seen) = &mut state.seen {
+                let mut encoded = Vec::new();
+                encode_value(&mut encoded, &value);
+                if !seen.insert(encoded) {
+                    continue;
+                }
+            }
+            state.result.add(&value);
+        }
+        Ok(())
+    }
+
+    pub fn only_counts(&self) -> bool {
+        self.grouping.only_counts()
+    }
+
+    /// Adds rows of which only the number matters.
+    pub fn add_rows(&mut self, count: usize) {
+        for state in &mut self.states {
+            state.result.add_rows(count);
+        }
+    }
+
+    /// Returns whether more rows would change nothing.
+    pub fn is_done(&self) -> bool {
+        let has_value = |state: &State| !matches!(state.result, Partial::Extreme(_, None));
+        self.grouping.only_first && self.states.iter().all(has_value)
+    }
+
+    /// Returns the number of the group that the row belongs to.
+    fn find_group(&mut self, row: &[Value]) -> Result<usize> {
+        if self.grouping.keys.is_empty() {
+            return Ok(0);
+        }
+        self.encoded.clear();
+        for key in &self.grouping.keys {
+            encode_value(&mut self.encoded, &*key.evaluate(row)?);
+        }
+        if let Some((encoded, number)) = &self.last
+            && *encoded == self.encoded
+        {
+            return Ok(*number);
+        }
+        let known = match self.grouping.is_sorted {
+            true => None,
+            false => self.numbers.get(&self.encoded),
+        };
+        let number = match known {
+            Some(number) => *number,
+            None => {
+                for key in &self.grouping.keys {
+                    self.keys.push(key.evaluate(row)?.into_owned());
+                }
+                if !self.grouping.is_sorted {
+                    self.numbers.insert(self.encoded.clone(), self.count);
+                }
+                self.start_group()
+            }
+        };
+        let (encoded, last) = self.last.get_or_insert_default();
+        std::mem::swap(encoded, &mut self.encoded);
+        *last = number;
+        Ok(number)
+    }
+
+    fn start_group(&mut self) -> usize {
+        let states = self.grouping.aggregates.iter().map(|aggregate| State {
+            result: Partial::new(aggregate.function),
+            seen: aggregate.distinct.then(HashSet::new),
+        });
+        self.states.extend(states);
+        self.count += 1;
+        self.count - 1
+    }
+
+    /// Returns a row for each group, in the order of their first rows.
+    pub fn finish(self) -> impl Iterator<Item = Result<Vec<Value>>> {
+        let (keys, aggregates) = (self.grouping.keys.len(), self.grouping.aggregates.len());
+        let mut all_keys = self.keys.into_iter();
+        let mut states = self.states.into_iter();
+        (0..self.count).map(move |_| {
+            let mut row = Vec::with_capacity(keys + aggregates);
+            row.extend(all_keys.by_ref().take(keys));
+            for state in states.by_ref().take(aggregates) {
+                row.push(state.result.finish()?);
+            }
+            Ok(row)
+        })
+    }
+}
+
+/// The result of an aggregate for the values so far.
+enum Partial {
+    Count(i64),
+    Sum(Sum),
+    Average(Sum, i64),
+    /// The smallest or largest value, if it compares like this with all others.
+    Extreme(Ordering, Option<Value>),
+}
+
+impl Partial {
+    fn new(function: Function) -> Self {
+        match function {
+            Function::Count => Partial::Count(0),
+            Function::Sum => Partial::Sum(Sum::Nothing),
+            Function::Average => Partial::Average(Sum::Nothing, 0),
+            Function::Min => Partial::Extreme(Ordering::Less, None),
+            Function::Max => Partial::Extreme(Ordering::Greater, None),
+        }
+    }
+
+    /// Adds a value that is not NULL.
+    fn add(&mut self, value: &Value) {
+        match self {
+            Partial::Count(count) => *count += 1,
+            Partial::Sum(sum) => sum.add(value),
+            Partial::Average(sum, count) => {
+                sum.add(value);
+                *count += 1;
+            }
+            Partial::Extreme(wanted, best) => {
+                let is_better = |best: &Value| value.compare(best) == Some(*wanted);
+                if best.as_ref().is_none_or(is_better) {
+                    *best = Some(value.clone());
+                }
+            }
+        }
+    }
+
+    fn add_rows(&mut self, rows: usize) {
+        if let Partial::Count(count) = self {
+            *count += rows as i64;
+        }
+    }
+
+    fn finish(self) -> Result<Value> {
+        Ok(match self {
+            Partial::Count(count) => Value::Integer(count),
+            Partial::Sum(Sum::Nothing) | Partial::Average(Sum::Nothing, _) => Value::Null,
+            Partial::Sum(Sum::Integer(sum)) => {
+                let sum = i64::try_from(sum);
+                let too_large = Error::Calculation("SUM is too large for an integer");
+                Value::Integer(sum.map_err(|_| too_large)?)
+            }
+            Partial::Sum(sum) => Value::Real(sum.total()),
+            Partial::Average(sum, count) => Value::Real(sum.total() / count as f64),
+            Partial::Extreme(_, best) => best.unwrap_or(Value::Null),
+        })
+    }
+}
+
+enum Sum {
+    Nothing,
+    /// Large enough for any number of rows, so only the result has to fit.
+    Integer(i128),
+    /// The sum, and what was lost by rounding it. Without this, adding the same numbers
+    /// in another order could give quite another result.
+    Real(f64, f64),
+}
+
+impl Sum {
+    fn add(&mut self, value: &Value) {
+        match (&mut *self, value) {
+            (Sum::Nothing, Value::Integer(value)) => *self = Sum::Integer(i128::from(*value)),
+            (Sum::Nothing, Value::Real(value)) => *self = Sum::Real(*value, 0.0),
+            (Sum::Integer(sum), Value::Integer(value)) => *sum += i128::from(*value),
+            (Sum::Real(sum, lost), Value::Real(value)) => {
+                let total = *sum + value;
+                *lost += match sum.abs() >= value.abs() {
+                    true => (*sum - total) + value,
+                    false => (value - total) + *sum,
+                };
+                *sum = total;
+            }
+            // All values of an expression have the same type.
+            _ => {}
+        }
+    }
+
+    fn total(&self) -> f64 {
+        match self {
+            Sum::Nothing => 0.0,
+            Sum::Integer(sum) => *sum as f64,
+            // After an infinite value, the lost part makes no sense.
+            Sum::Real(sum, _) if !sum.is_finite() => *sum,
+            Sum::Real(sum, lost) => sum + lost,
+        }
+    }
+}

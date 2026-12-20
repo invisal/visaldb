@@ -1,8 +1,11 @@
 //! Finds the columns that a statement refers to, and checks all types.
 
+use std::cell::RefCell;
+
 use super::{
     expression::Expression,
-    syntax::{self, MAX_DEPTH, SelectItem},
+    group::Aggregate,
+    syntax::{self, Function, MAX_DEPTH, SelectItem},
 };
 use crate::{
     Error, Result,
@@ -14,6 +17,9 @@ pub struct Scope<'a> {
     /// A table, and how it is called in the statement.
     pub table: Option<(&'a Table, &'a str)>,
     pub parameters: &'a [Value],
+    /// The aggregates that were found, if they are allowed. In an expression, they are
+    /// columns after those of the table, until `of_group` puts them in their place.
+    pub aggregates: Option<&'a RefCell<Vec<Aggregate>>>,
 }
 
 /// An expression with its type. `None` means that it is always NULL, which fits
@@ -28,6 +34,11 @@ pub struct Output {
 }
 
 impl Scope<'_> {
+    /// Returns the number of columns of the table.
+    fn width(&self) -> usize {
+        self.table.map_or(0, |(table, _)| table.columns.len())
+    }
+
     pub fn condition(&self, expression: &syntax::Expression) -> Result<Expression> {
         let (bound, found) = self.bind(expression, 0)?;
         expect(found, Type::Boolean, "a condition")?;
@@ -72,8 +83,9 @@ impl Scope<'_> {
                     let expression = self.expression(expression)?;
                     if let (Expression::Column(index), false) = (&expression, has_alias)
                         && let Some((table, _)) = self.table
+                        && let Some(column) = table.columns.get(*index)
                     {
-                        name = table.columns[*index].name.clone();
+                        name = column.name.clone();
                     }
                     outputs.push(Output {
                         name,
@@ -93,34 +105,65 @@ impl Scope<'_> {
         expression: &syntax::Expression,
         outputs: &[Output],
     ) -> Result<Expression> {
-        match expression {
-            syntax::Expression::Constant(Value::Integer(number)) => {
-                let index = usize::try_from(*number).ok().and_then(|n| n.checked_sub(1));
-                let output = index.and_then(|index| outputs.get(index));
-                let output = output.ok_or_else(|| {
-                    let reason = format!("ORDER BY {number} is not a column of the result");
-                    Error::InvalidQuery(reason)
-                })?;
-                return Ok(output.expression.clone());
-            }
-            syntax::Expression::Column { table: None, name } => {
-                let mut aliases = outputs.iter().filter(|output| output.is_alias);
-                if let Some(output) = aliases.find(|each| each.name.eq_ignore_ascii_case(name)) {
-                    return Ok(output.expression.clone());
-                }
-            }
-            _ => {}
+        if let Some(output) = by_number(expression, outputs, "ORDER BY")? {
+            return Ok(output);
         }
-        self.expression(expression)
+        match by_alias(expression, outputs) {
+            Some(output) => Ok(output),
+            None => self.expression(expression),
+        }
+    }
+
+    /// Binds a term of GROUP BY. Like `order_term`, but here a column of the table comes
+    /// before an alias with the same name.
+    pub fn group_key(
+        &self,
+        expression: &syntax::Expression,
+        outputs: &[Output],
+    ) -> Result<Expression> {
+        let key = match by_number(expression, outputs, "GROUP BY")? {
+            Some(output) => output,
+            None => match (self.expression(expression), by_alias(expression, outputs)) {
+                (Err(Error::ColumnNotFound(_)), Some(output)) => output,
+                (result, _) => result?,
+            },
+        };
+        let mut used = vec![false; self.width() + self.aggregate_count()];
+        key.find_columns(&mut used);
+        match used[self.width()..].contains(&true) {
+            true => invalid("GROUP BY cannot use COUNT, SUM and so on"),
+            false => Ok(key),
+        }
+    }
+
+    fn aggregate_count(&self) -> usize {
+        self.aggregates.map_or(0, |found| found.borrow().len())
+    }
+
+    /// Turns an expression for a row of the table into one for the row of a group, which
+    /// has the keys and then the aggregates.
+    pub fn of_group(&self, expression: Expression, keys: &[Expression]) -> Result<Expression> {
+        if let Some(key) = keys.iter().position(|key| *key == expression) {
+            return Ok(Expression::Column(key));
+        }
+        match expression {
+            Expression::Column(column) if column >= self.width() => {
+                Ok(Expression::Column(keys.len() + column - self.width()))
+            }
+            Expression::Column(column) => {
+                let table = self.table.map(|(table, _)| table);
+                let name = table.map_or("", |table| &table.columns[column].name);
+                invalid(&format!(
+                    "column {name} must be in GROUP BY, or inside COUNT, SUM and so on"
+                ))
+            }
+            _ => expression.map_parts(&mut |part| self.of_group(part, keys)),
+        }
     }
 
     /// Returns the value of LIMIT or OFFSET.
     pub fn row_count(&self, expression: &syntax::Expression, what: &str) -> Result<usize> {
-        let no_row = Scope {
-            table: None,
-            parameters: self.parameters,
-        };
-        match *no_row.expression(expression)?.evaluate(&[])? {
+        match evaluate(expression, self.parameters)? {
             // More rows than fit in memory is as good as no limit.
             Value::Integer(count @ 0..) => Ok(usize::try_from(count).unwrap_or(usize::MAX)),
             _ => invalid(&format!("{what} must be an integer that is not negative")),
@@ -205,7 +248,57 @@ impl Scope<'_> {
                 let list = list.collect::<Result<_>>()?;
                 (Expression::In(Box::new(value), list), Some(Type::Boolean))
             }
+            Syntax::Aggregate {
+                function,
+                argument,
+                distinct,
+            } => {
+                let argument = argument.as_deref();
+                return self.aggregate(*function, argument, *distinct, depth);
+            }
         })
+    }
+
+    fn aggregate(
+        &self,
+        function: Function,
+        argument: Option<&syntax::Expression>,
+        distinct: bool,
+        depth: usize,
+    ) -> Result<Typed> {
+        let Some(aggregates) = self.aggregates else {
+            return invalid("COUNT, SUM and so on cannot be used here");
+        };
+        let inner = Scope {
+            aggregates: None,
+            ..*self
+        };
+        let argument = argument.map(|argument| inner.bind(argument, depth + 1));
+        let (argument, found) = argument.transpose()?.unzip();
+        let found = found.flatten();
+        let result = match function {
+            Function::Count => Some(Type::Integer),
+            Function::Min | Function::Max => found,
+            Function::Sum | Function::Average => {
+                expect_number(found)?;
+                match function {
+                    Function::Average => Some(Type::Real),
+                    _ => found,
+                }
+            }
+        };
+        let aggregate = Aggregate {
+            function,
+            argument,
+            distinct,
+        };
+        let mut aggregates = aggregates.borrow_mut();
+        let same = aggregates.iter().position(|each| *each == aggregate);
+        let index = same.unwrap_or(aggregates.len());
+        if index == aggregates.len() {
+            aggregates.push(aggregate);
+        }
+        Ok((Expression::Column(self.width() + index), result))
     }
 
     fn conditions(&self, all: &[syntax::Expression], depth: usize) -> Result<Vec<Expression>> {
@@ -232,6 +325,41 @@ impl Scope<'_> {
             }
         }
     }
+}
+
+/// Calculates an expression that has no row to take columns from.
+pub fn evaluate(expression: &syntax::Expression, parameters: &[Value]) -> Result<Value> {
+    let scope = Scope {
+        table: None,
+        parameters,
+        aggregates: None,
+    };
+    Ok(scope.expression(expression)?.evaluate(&[])?.into_owned())
+}
+
+/// Returns the column of the result with this number, if the expression is one.
+fn by_number(
+    expression: &syntax::Expression,
+    outputs: &[Output],
+    what: &str,
+) -> Result<Option<Expression>> {
+    let syntax::Expression::Constant(Value::Integer(number)) = expression else {
+        return Ok(None);
+    };
+    let index = usize::try_from(*number).ok().and_then(|n| n.checked_sub(1));
+    match index.and_then(|index| outputs.get(index)) {
+        Some(output) => Ok(Some(output.expression.clone())),
+        None => invalid(&format!("{what} {number} is not a column of the result")),
+    }
+}
+
+fn by_alias(expression: &syntax::Expression, outputs: &[Output]) -> Option<Expression> {
+    let syntax::Expression::Column { table: None, name } = expression else {
+        return None;
+    };
+    let mut aliases = outputs.iter().filter(|output| output.is_alias);
+    let found = aliases.find(|output| output.name.eq_ignore_ascii_case(name));
+    found.map(|output| output.expression.clone())
 }
 
 fn constant(value: &Value) -> Typed {

@@ -39,7 +39,7 @@ pub fn encode_key<'v>(id: u32, values: impl IntoIterator<Item = &'v Value>) -> V
 }
 
 /// Adds a value to the end of a key.
-pub(super) fn encode_value(key: &mut Vec<u8>, value: &Value) {
+pub(crate) fn encode_value(key: &mut Vec<u8>, value: &Value) {
     match value {
         Value::Null => key.push(NULL),
         Value::Boolean(value) => key.extend_from_slice(&[BOOLEAN, u8::from(*value)]),

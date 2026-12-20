@@ -101,6 +101,36 @@ impl Expression {
         }
     }
 
+    /// Replaces the parts that this expression directly consists of.
+    pub fn map_parts(self, replace: &mut impl FnMut(Self) -> Result<Self>) -> Result<Self> {
+        let mut one = |part: Box<Self>| replace(*part).map(Box::new);
+        Ok(match self {
+            Expression::Constant(_) | Expression::Column(_) => self,
+            Expression::Not(value) => Expression::Not(one(value)?),
+            Expression::Negate(value) => Expression::Negate(one(value)?),
+            Expression::IsNull(value) => Expression::IsNull(one(value)?),
+            Expression::And(all) => {
+                Expression::And(all.into_iter().map(replace).collect::<Result<_>>()?)
+            }
+            Expression::Or(all) => {
+                Expression::Or(all.into_iter().map(replace).collect::<Result<_>>()?)
+            }
+            Expression::Compare(comparison, left, right) => {
+                Expression::Compare(comparison, one(left)?, one(right)?)
+            }
+            Expression::Arithmetic(operator, left, right) => {
+                Expression::Arithmetic(operator, one(left)?, one(right)?)
+            }
+            Expression::Between(value, low, high) => {
+                Expression::Between(one(value)?, one(low)?, one(high)?)
+            }
+            Expression::In(value, list) => {
+                let value = one(value)?;
+                Expression::In(value, list.into_iter().map(replace).collect::<Result<_>>()?)
+            }
+        })
+    }
+
     /// Replaces an expression that only has constants with its value. If it has none,
     /// as in `1 / 0`, the error should only happen when a row needs it.
     pub fn fold(self) -> Self {

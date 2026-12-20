@@ -594,3 +594,261 @@ fn limit_returns_some_of_the_rows() {
     // Nothing after the last row that is needed is read.
     assert_eq!(rows(&db, "SELECT 1 / (id - 3) FROM users LIMIT 1"), "0");
 }
+
+fn sales() -> Db {
+    let db = Database::new(MemoryStore::new());
+    for sql in [
+        "CREATE TABLE sales (id INT PRIMARY KEY, shop TEXT, item INT, price REAL)",
+        "CREATE INDEX by_item ON sales (item)",
+        "INSERT INTO sales VALUES
+             (1, 'b', 7, 1.5), (2, 'a', 7, 2.0), (3, 'b', NULL, 0.5), (4, NULL, 8, NULL),
+             (5, 'a', 8, 4.0), (6, NULL, 7, 1.0)",
+    ] {
+        run(&db, sql).unwrap();
+    }
+    db
+}
+
+#[test]
+fn group_by_makes_one_row_of_each_group() {
+    let db = sales();
+    for (sql, expected) in [
+        // All rows are one group, also if there are none.
+        (
+            "SELECT count(*), count(item), sum(item), avg(item), min(shop), max(price) FROM sales",
+            "6|5|37|7.4|a|4.0",
+        ),
+        (
+            "SELECT count(*), count(item), sum(item), avg(item), min(shop), max(price) FROM sales WHERE id > 9",
+            "0|0|NULL|NULL|NULL|NULL",
+        ),
+        ("SELECT count(*) FROM sales WHERE id > 9 GROUP BY shop", ""),
+        ("SELECT count(*) + 1, 5", "2|5"),
+        ("SELECT count(*) WHERE false", "0"),
+        // NULL is a group like any other.
+        (
+            "SELECT shop, count(*), sum(price) FROM sales GROUP BY shop ORDER BY shop",
+            "NULL|2|1.0, a|2|6.0, b|2|2.0",
+        ),
+        (
+            "SELECT item, shop, count(*) FROM sales GROUP BY shop, item ORDER BY shop, item",
+            "7|NULL|1, 8|NULL|1, 7|a|1, 8|a|1, NULL|b|1, 7|b|1",
+        ),
+        (
+            "SELECT count(DISTINCT item), sum(DISTINCT item), count(DISTINCT shop), avg(DISTINCT item) FROM sales",
+            "2|15|2|7.5",
+        ),
+        ("SELECT count(ALL shop) FROM sales", "4"),
+        // Expressions of keys, and keys that are expressions.
+        (
+            "SELECT id % 2 + 1, (id % 2) * 10, sum(id) FROM sales GROUP BY id % 2 ORDER BY 1",
+            "1|0|12, 2|10|9",
+        ),
+        (
+            "SELECT id % 2 AS odd, count(*) FROM sales GROUP BY odd ORDER BY odd DESC",
+            "1|3, 0|3",
+        ),
+        (
+            "SELECT id % 2, count(*) FROM sales GROUP BY 1 ORDER BY 1",
+            "0|3, 1|3",
+        ),
+        // The column of the table comes before the alias.
+        (
+            "SELECT -item AS id, count(*) FROM sales GROUP BY id, item LIMIT 1",
+            "-7|1",
+        ),
+        ("SELECT sum(id * 2) / count(*) FROM sales", "7"),
+        // HAVING and ORDER BY can have aggregates that are not returned.
+        (
+            "SELECT shop FROM sales GROUP BY shop HAVING sum(price) > 1 ORDER BY max(id) DESC",
+            "a, b",
+        ),
+        (
+            "SELECT shop FROM sales GROUP BY shop HAVING shop IS NOT NULL ORDER BY shop LIMIT 1 OFFSET 1",
+            "b",
+        ),
+        ("SELECT shop FROM sales GROUP BY shop LIMIT 1 OFFSET 1", "a"),
+        ("SELECT 1 FROM sales HAVING count(*) > 6", ""),
+        ("SELECT 1 FROM sales HAVING count(*) > 5", "1"),
+        ("SELECT shop FROM sales GROUP BY shop LIMIT 0", ""),
+        // The order of an index gives these.
+        ("SELECT min(item) FROM sales", "7"),
+        ("SELECT max(item) FROM sales", "8"),
+        ("SELECT min(id), min(id) + 1 FROM sales WHERE id > 2", "3|4"),
+        ("SELECT max(item) FROM sales WHERE item IS NULL", "NULL"),
+        ("SELECT count(*) FROM sales WHERE item IN (7, 9, 8)", "5"),
+        ("SELECT count(*) FROM sales WHERE item < 8", "3"),
+        (
+            "SELECT count(*) FROM sales WHERE item < 8 OR id = 5 OR id = 1",
+            "4",
+        ),
+        ("SELECT count(*) FROM sales LIMIT 1 OFFSET 1", ""),
+    ] {
+        assert_eq!(rows(&db, sql), expected, "{sql}");
+    }
+    let names = run(
+        &db,
+        "SELECT DISTINCT count(*), Sum( id ) AS total, shop FROM sales GROUP BY shop",
+    );
+    assert_eq!(names.unwrap().columns, ["count(*)", "total", "shop"]);
+
+    let outside = "cannot be used here";
+    for (sql, expected) in [
+        (
+            "SELECT shop, count(*) FROM sales",
+            "column shop must be in GROUP BY",
+        ),
+        (
+            "SELECT * FROM sales GROUP BY shop",
+            "column id must be in GROUP BY",
+        ),
+        (
+            "SELECT shop FROM sales GROUP BY shop ORDER BY id",
+            "column id must be in GROUP BY",
+        ),
+        (
+            "SELECT shop FROM sales GROUP BY shop HAVING id > 1",
+            "column id must be in GROUP BY",
+        ),
+        ("SELECT id FROM sales WHERE count(*) > 1", outside),
+        ("SELECT sum(count(*)) FROM sales", outside),
+        ("SELECT id FROM sales LIMIT count(*)", outside),
+        ("UPDATE sales SET item = count(*)", outside),
+        ("INSERT INTO sales (id) VALUES (count(*))", outside),
+        (
+            "SELECT count(*) FROM sales GROUP BY count(*)",
+            "GROUP BY cannot use",
+        ),
+        (
+            "SELECT count(*) FROM sales GROUP BY 1",
+            "GROUP BY cannot use",
+        ),
+        (
+            "SELECT shop FROM sales GROUP BY 2",
+            "GROUP BY 2 is not a column of the result",
+        ),
+        ("SELECT sum(shop) FROM sales", "cannot calculate with TEXT"),
+        (
+            "SELECT sum(id + 9223372036854775800) FROM sales",
+            "too large",
+        ),
+    ] {
+        let error = error(&db, sql);
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
+    // Only the result has to fit.
+    let sql = "SELECT sum(x) FROM big";
+    run(&db, "CREATE TABLE big (id INT PRIMARY KEY, x INT)").unwrap();
+    run(
+        &db,
+        "INSERT INTO big VALUES (1, 9223372036854775807), (2, 5), (3, -6)",
+    )
+    .unwrap();
+    assert_eq!(rows(&db, sql), "9223372036854775806");
+}
+
+#[test]
+fn real_sums_do_not_depend_on_the_order() {
+    let db = Database::new(MemoryStore::new());
+    run(&db, "CREATE TABLE r (id INT PRIMARY KEY, x REAL)").unwrap();
+    run(
+        &db,
+        "INSERT INTO r VALUES (1, 1e100), (2, 1), (3, -1e100), (4, 1e300), (5, -0.0), (6, 0.0)",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&db, "SELECT sum(x), avg(x) FROM r WHERE id < 4"),
+        "1.0|0.3333333333333333"
+    );
+    assert_eq!(
+        rows(&db, "SELECT sum(x * 1e200) FROM r WHERE id IN (2, 4)"),
+        "inf"
+    );
+    assert_eq!(
+        rows(&db, "SELECT count(*) FROM r WHERE id > 4 GROUP BY x"),
+        "2"
+    );
+}
+
+#[test]
+fn distinct_returns_equal_rows_once() {
+    let db = sales();
+    for (sql, expected) in [
+        ("SELECT DISTINCT shop FROM sales", "b, a, NULL"),
+        (
+            "SELECT DISTINCT shop FROM sales ORDER BY shop DESC",
+            "b, a, NULL",
+        ),
+        (
+            "SELECT DISTINCT shop, item FROM sales ORDER BY 2, 1 LIMIT 3",
+            "b|NULL, NULL|7, a|7",
+        ),
+        // These count rows of the result.
+        ("SELECT DISTINCT shop FROM sales LIMIT 2", "b, a"),
+        (
+            "SELECT DISTINCT shop FROM sales LIMIT 2 OFFSET 1",
+            "a, NULL",
+        ),
+        (
+            "SELECT DISTINCT shop FROM sales ORDER BY shop LIMIT 1 OFFSET 1",
+            "a",
+        ),
+        ("SELECT DISTINCT count(*) FROM sales GROUP BY shop", "2"),
+        ("SELECT ALL item FROM sales WHERE id < 3", "7, 7"),
+    ] {
+        assert_eq!(rows(&db, sql), expected, "{sql}");
+    }
+    let error = error(&db, "SELECT DISTINCT shop FROM sales ORDER BY id");
+    assert!(error.contains("with DISTINCT"), "{error}");
+}
+
+#[test]
+fn counting_sees_the_changes_of_the_transaction() {
+    let db = Database::new(MemoryStore::new());
+    run(&db, "CREATE TABLE n (id INT PRIMARY KEY, x INT)").unwrap();
+    run(&db, "CREATE INDEX by_x ON n (x)").unwrap();
+    let values: Vec<_> = (0..20_000).map(|i| format!("({i}, {i})")).collect();
+    run(&db, &format!("INSERT INTO n VALUES {}", values.join(", "))).unwrap();
+
+    let mut connection = db.connect(MAIN_BRANCH);
+    let mut execute = |sql: &str| wait(connection.execute(sql, &[])).unwrap().rows;
+    execute("BEGIN");
+    for sql in [
+        "DELETE FROM n WHERE id >= 5000 AND id < 9000",
+        "DELETE FROM n WHERE id = 15000",
+        "INSERT INTO n VALUES (-1, -1), (30000, 3)",
+        "UPDATE n SET x = x + 10000 WHERE id < 50",
+    ] {
+        execute(sql);
+        // The condition that is always true makes it look at every row.
+        for condition in [
+            "id >= 0",
+            "x < 12000",
+            "id > 100 AND id <= 16000",
+            "x >= 4000",
+        ] {
+            let sql = format!("SELECT count(*) FROM n WHERE {condition}");
+            assert_eq!(
+                execute(&sql),
+                execute(&format!("{sql} AND id = id + 0")),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            execute("SELECT count(*) FROM n"),
+            execute("SELECT count(id) FROM n")
+        );
+    }
+}
+
+#[test]
+fn counting_conflicts_with_new_rows() {
+    let db = sales();
+    let (mut one, mut other) = (db.connect(MAIN_BRANCH), db.connect(MAIN_BRANCH));
+    wait(one.execute("BEGIN", &[])).unwrap();
+    wait(one.execute("SELECT count(*) FROM sales", &[])).unwrap();
+    wait(one.execute("UPDATE sales SET item = 6 WHERE id = 1", &[])).unwrap();
+    wait(other.execute("INSERT INTO sales (id) VALUES (100)", &[])).unwrap();
+    let result = wait(one.execute("COMMIT", &[]));
+    assert!(matches!(result, Err(Error::Conflict { .. })), "{result:?}");
+}

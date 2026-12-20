@@ -1,9 +1,10 @@
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::HashSet};
 
 use super::{
     QueryResult,
-    bind::Scope,
+    bind::evaluate,
     expression::Expression,
+    group::Groups,
     plan::{
         Part, SelectPlan, SortKey, Source, assigned_columns, plan_delete, plan_select, plan_update,
     },
@@ -13,7 +14,7 @@ use crate::{
     Error, Result,
     btree::{Order, Reader, WriteTxn},
     relational::{
-        self, Column, Value, find_table,
+        self, Column, Value, encode_value, find_table,
         rows::{self, Change},
     },
     store::PageStore,
@@ -71,7 +72,24 @@ pub async fn explain(
 
 pub async fn run_select(reader: &impl Reader, plan: &SelectPlan) -> Result<QueryResult> {
     let mut output = Output::new(plan);
-    read(reader, plan, &mut output).await?;
+    if output.is_done() {
+        // LIMIT 0.
+    } else if let Some(group) = &plan.group {
+        let mut groups = Groups::new(group);
+        read(reader, plan, &mut groups).await?;
+        for row in groups.finish() {
+            let mut row = row?;
+            let having = group.having.as_ref();
+            if having.map_or(Ok(Some(true)), |having| having.is_true(&row))? == Some(true) {
+                output.add(&mut row)?;
+            }
+            if output.is_done() {
+                break;
+            }
+        }
+    } else {
+        read(reader, plan, &mut output).await?;
+    }
     let names = plan.outputs[..plan.width].iter();
     Ok(QueryResult {
         columns: names.map(|output| output.name.clone()).collect(),
@@ -80,13 +98,54 @@ pub async fn run_select(reader: &impl Reader, plan: &SelectPlan) -> Result<Query
     })
 }
 
-/// Passes all matching rows to `output`, until it has enough.
-async fn read(reader: &impl Reader, plan: &SelectPlan, output: &mut Output<'_>) -> Result<()> {
-    if output.is_done() {
-        return Ok(());
+/// What to do with the rows that match the condition.
+trait Target {
+    /// May take values out of the row.
+    fn add(&mut self, row: &mut [Value]) -> Result<()>;
+
+    /// Returns whether no more rows are needed.
+    fn is_done(&self) -> bool;
+
+    /// Adds rows of which only the number matters, if that is enough.
+    fn counter(&mut self) -> Option<impl FnOnce(usize)>;
+}
+
+impl Target for Groups<'_> {
+    fn add(&mut self, row: &mut [Value]) -> Result<()> {
+        self.add(row)
     }
-    // Sorting needs to see them all.
-    let mut skip = match plan.sort.is_empty() {
+
+    fn is_done(&self) -> bool {
+        self.is_done()
+    }
+
+    fn counter(&mut self) -> Option<impl FnOnce(usize)> {
+        let only_counts = self.only_counts();
+        only_counts.then_some(|count| self.add_rows(count))
+    }
+}
+
+impl Target for Output<'_> {
+    fn add(&mut self, row: &mut [Value]) -> Result<()> {
+        self.add(row)
+    }
+
+    fn is_done(&self) -> bool {
+        self.is_done()
+    }
+
+    fn counter(&mut self) -> Option<impl FnOnce(usize)> {
+        None::<fn(usize)>
+    }
+}
+
+/// Passes all matching rows to `output`, until it has enough.
+async fn read(
+    reader: &impl Reader,
+    plan: &SelectPlan,
+    output: &mut (impl Target + Send),
+) -> Result<()> {
+    let mut skip = match plan.is_direct() {
         true => plan.limit.offset,
         false => 0,
     };
@@ -117,8 +176,12 @@ async fn read(reader: &impl Reader, plan: &SelectPlan, output: &mut Output<'_>) 
                     let (start, end) = (range.start(), range.end());
                     let cursor = rows::scan(reader, table, index, start, end, access.order);
                     let mut cursor = cursor.await?;
-                    if plan.filter.is_none() {
+                    if plan.has_exact_ranges() {
                         skip -= cursor.skip(skip).await?;
+                        if let Some(add_rows) = output.counter() {
+                            add_rows(cursor.skip(usize::MAX).await?);
+                            continue;
+                        }
                     }
                     let skipped = &access.skip_columns;
                     while skip > 0 && cursor.next_match(skipped, &mut row, matches).await? {
@@ -172,15 +235,21 @@ struct Output<'p> {
     /// moved instead of copied, because nothing after it needs it.
     moved: Vec<Option<usize>>,
     rows: Vec<Vec<Value>>,
-    /// How many rows are needed. When sorting, this includes those that are skipped.
+    /// How many rows are needed, with those that are skipped here and not before.
     needed: Option<usize>,
     /// When sorting, rows from here on are not needed.
     last: Option<Vec<Value>>,
+    /// With DISTINCT, the rows so far, encoded.
+    seen: HashSet<Vec<u8>>,
 }
 
 impl<'p> Output<'p> {
     fn new(plan: &'p SelectPlan) -> Self {
-        let width = plan.source.as_ref().map_or(0, |s| s.table.columns.len());
+        let width = match (&plan.group, &plan.source) {
+            (Some(group), _) => group.width(),
+            (None, Some(source)) => source.table.columns.len(),
+            (None, None) => 0,
+        };
         let mut used = vec![false; width];
         let from_last = plan.outputs.iter().rev().map(|output| {
             let moved = match output.expression {
@@ -196,11 +265,12 @@ impl<'p> Output<'p> {
             plan,
             moved,
             rows: Vec::new(),
-            needed: match plan.sort.is_empty() {
+            needed: match plan.is_direct() {
                 true => plan.limit.count,
                 false => plan.limit.needed(),
             },
             last: None,
+            seen: HashSet::new(),
         }
     }
 
@@ -211,6 +281,15 @@ impl<'p> Output<'p> {
                 Some(column) => std::mem::replace(&mut row[*column], Value::Null),
                 None => output.expression.evaluate(row)?.into_owned(),
             });
+        }
+        if self.plan.distinct {
+            let mut encoded = Vec::new();
+            for value in &values {
+                encode_value(&mut encoded, value);
+            }
+            if !self.seen.insert(encoded) {
+                return Ok(());
+            }
         }
         if let Some(last) = &self.last
             && compare_rows(&self.plan.sort, &values, last).is_ge()
@@ -248,6 +327,8 @@ impl<'p> Output<'p> {
         let plan = self.plan;
         if !plan.sort.is_empty() {
             self.sort();
+        }
+        if !plan.is_direct() {
             self.rows.truncate(self.needed.unwrap_or(usize::MAX));
             self.rows.drain(..plan.limit.offset.min(self.rows.len()));
         }
@@ -300,10 +381,6 @@ async fn insert<S: PageStore>(
         Some(names) => table.positions(names)?,
         None => (0..table.columns.len()).collect(),
     };
-    let scope = Scope {
-        table: None,
-        parameters,
-    };
     let defaults = table.columns.iter().map(|column| column.default.clone());
     let defaults: Vec<_> = defaults.collect();
     for values in &insert.rows {
@@ -315,7 +392,7 @@ async fn insert<S: PageStore>(
         }
         let mut row = defaults.clone();
         for (position, value) in positions.iter().zip(values) {
-            row[*position] = scope.expression(value)?.evaluate(&[])?.into_owned();
+            row[*position] = evaluate(value, parameters)?;
         }
         rows::insert(txn, &table, row).await?;
     }
@@ -371,13 +448,9 @@ async fn create_table<S: PageStore>(
     create: &CreateTable,
     parameters: &[Value],
 ) -> Result<QueryResult> {
-    let scope = Scope {
-        table: None,
-        parameters,
-    };
     let columns = create.columns.iter().map(|column| {
         let default = match &column.default {
-            Some(default) => scope.expression(default)?.evaluate(&[])?.into_owned(),
+            Some(default) => evaluate(default, parameters)?,
             None => Value::Null,
         };
         Ok(Column {

@@ -77,9 +77,14 @@ pub struct Delete {
 
 #[derive(Debug, PartialEq)]
 pub struct Select {
+    /// Return equal rows only once.
+    pub distinct: bool,
     pub items: Vec<SelectItem>,
     pub from: Option<TableReference>,
     pub filter: Option<Expression>,
+    pub group: Vec<Expression>,
+    /// Which groups to return.
+    pub having: Option<Expression>,
     pub order: Vec<OrderTerm>,
     pub limit: Option<Expression>,
     pub offset: Option<Expression>,
@@ -136,6 +141,22 @@ pub enum Expression {
     /// copied into two comparisons, as that would double it for each nested one.
     Between(Box<Expression>, Box<Expression>, Box<Expression>),
     In(Box<Expression>, Vec<Expression>),
+    /// Calculated from all rows of a group.
+    Aggregate {
+        function: Function,
+        /// `None` for `COUNT(*)`.
+        argument: Option<Box<Expression>>,
+        distinct: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Function {
+    Count,
+    Sum,
+    Average,
+    Min,
+    Max,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
