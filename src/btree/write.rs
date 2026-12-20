@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     ops::{Bound, RangeBounds},
-    time::Instant,
+    time::{Instant, SystemTime},
     vec,
 };
 
@@ -47,6 +47,7 @@ pub struct WriteTxn<'a, S> {
     shared_numbers: Option<&'a Numbers>,
     /// The highest row number that this transaction knows of, by table.
     own_numbers: HashMap<u32, i64>,
+    started: SystemTime,
 }
 
 /// Everything a transaction has changed but not stored yet.
@@ -122,7 +123,13 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
             highest: Vec::new(),
             shared_numbers: None,
             own_numbers: HashMap::new(),
+            started: SystemTime::now(),
         }
+    }
+
+    /// Returns when this transaction began.
+    pub fn started(&self) -> SystemTime {
+        self.started
     }
 
     pub(crate) fn share_numbers(&mut self, numbers: &'a Numbers) {

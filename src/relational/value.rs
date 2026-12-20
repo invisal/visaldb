@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use super::{Decimal, Type};
+use super::{Decimal, Timestamp, Type};
 
 /// The value of one column in one row.
 #[derive(Clone, Debug, PartialEq)]
@@ -10,6 +10,7 @@ pub enum Value {
     Integer(i64),
     Real(f64),
     Decimal(Decimal),
+    Timestamp(Timestamp),
     Text(String),
     Blob(Vec<u8>),
 }
@@ -23,6 +24,7 @@ impl Value {
             Value::Integer(_) => Type::Integer,
             Value::Real(_) => Type::Real,
             Value::Decimal(_) => Type::Decimal,
+            Value::Timestamp(_) => Type::Timestamp,
             Value::Text(_) => Type::Text,
             Value::Blob(_) => Type::Blob,
         })
@@ -45,6 +47,7 @@ impl Value {
             (Value::Integer(a), Value::Decimal(b)) => Decimal::new(*a, 0).compare(*b),
             (Value::Decimal(a), Value::Real(b)) => a.compare_real(*b),
             (Value::Real(a), Value::Decimal(b)) => b.compare_real(*a).reverse(),
+            (Value::Timestamp(a), Value::Timestamp(b)) => a.cmp(b),
             (Value::Text(a), Value::Text(b)) => a.cmp(b),
             (Value::Blob(a), Value::Blob(b)) => a.cmp(b),
             _ => return None,

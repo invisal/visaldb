@@ -50,6 +50,7 @@ pub async fn run_subqueries(
                     parameters,
                     subqueries: &found,
                     context: Some(context),
+                    now: reader.started().into(),
                     ..Inputs::default()
                 };
                 run(reader, context, position, inputs).await?
@@ -149,7 +150,7 @@ fn result_table(subquery: &Subquery, columns: &[ResultColumn]) -> Table {
             size: Size::Any,
             numbering: Numbering::None,
             not_null: false,
-            default: Value::Null,
+            default: Value::Null.into(),
         })
         .collect();
     columns.push(Column::hidden_key());

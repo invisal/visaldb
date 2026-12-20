@@ -1,4 +1,4 @@
-use std::ops::RangeBounds;
+use std::{ops::RangeBounds, time::SystemTime};
 
 use super::{Cursor, KeyRange, Order, count, find, load_value, sample};
 use crate::store::{PageStore, PinnedRoot, Result};
@@ -7,13 +7,23 @@ use crate::store::{PageStore, PinnedRoot, Result};
 pub struct Snapshot<'a, S> {
     store: &'a S,
     root: PinnedRoot,
+    started: SystemTime,
 }
 
 impl<'a, S: PageStore> Snapshot<'a, S> {
     /// Opens the latest version of `branch`.
     pub async fn open(store: &'a S, branch: &str) -> Result<Self> {
         let root = store.root(branch).await?;
-        Ok(Self { store, root })
+        Ok(Self {
+            store,
+            root,
+            started: SystemTime::now(),
+        })
+    }
+
+    /// Returns when this was opened.
+    pub fn started(&self) -> SystemTime {
+        self.started
     }
 
     pub async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {

@@ -613,7 +613,7 @@ mod tests {
             size: Size::Any,
             numbering: Numbering::None,
             not_null: false,
-            default: Value::Null,
+            default: Value::Null.into(),
         };
         let columns = vec![column("id", Type::Integer), column("email", Type::Text)];
         let mut txn = run(database.write(MAIN_BRANCH)).unwrap();

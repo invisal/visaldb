@@ -516,6 +516,42 @@ impl ToSql for Numeric {
 }
 
 #[test]
+fn times_are_sent_like_in_postgres() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let server = Server::start("time");
+    let mut client = server.connect();
+    query(
+        &mut client,
+        "CREATE TABLE t (id INT PRIMARY KEY, at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
+    );
+    let insert = client.prepare("INSERT INTO t VALUES ($1, $2)").unwrap();
+    assert_eq!(insert.params(), [Type::INT8, Type::TIMESTAMP]);
+    let time = UNIX_EPOCH + Duration::from_micros(951_782_400_000_001);
+    client.execute(&insert, &[&1_i64, &time]).unwrap();
+    assert!(query(&mut client, "SELECT at FROM t").starts_with("2000-02-29 00:00:00.000001"));
+    let find = "SELECT at FROM t WHERE at = $1";
+    let row = client.query_one(find, &[&time]).unwrap();
+    assert_eq!(row.get::<_, SystemTime>(0), time);
+    let with_zone = client
+        .prepare_typed("SELECT id FROM t WHERE at = $1", &[Type::TIMESTAMPTZ])
+        .unwrap();
+    assert_eq!(client.query(&with_zone, &[&time]).unwrap().len(), 1);
+    client
+        .execute("INSERT INTO t (id) VALUES (2)", &[])
+        .unwrap();
+    let row = client
+        .query_one("SELECT at FROM t WHERE id = 2", &[])
+        .unwrap();
+    let age = row.get::<_, SystemTime>(0).elapsed().unwrap();
+    assert!(age < Duration::from_secs(60));
+    assert_eq!(
+        error(&mut client, "SELECT id FROM t WHERE at = 'soon'"),
+        SqlState::INVALID_TEXT_REPRESENTATION
+    );
+}
+
+#[test]
 fn char_columns_have_their_own_type() {
     let server = Server::start("char");
     let mut client = server.connect();

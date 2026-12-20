@@ -11,7 +11,7 @@ use pgwire::{
     error::PgWireResult,
 };
 use postgres_types::{IsNull, ToSql, to_sql_checked};
-use visaldb::relational::{Decimal, Type, Value, show_real};
+use visaldb::relational::{Decimal, Timestamp, Type, Value, show_real};
 
 use super::failure;
 
@@ -24,6 +24,7 @@ pub fn pg_type(value_type: Option<Type>) -> PgType {
         Some(Type::Real) => PgType::FLOAT8,
         Some(Type::Decimal) => PgType::NUMERIC,
         Some(Type::Blob) => PgType::BYTEA,
+        Some(Type::Timestamp) => PgType::TIMESTAMP,
         Some(Type::Character) => PgType::BPCHAR,
         Some(Type::Text) | None => PgType::TEXT,
     }
@@ -38,6 +39,8 @@ pub fn chosen_type(chosen: &PgType) -> Option<Type> {
         PgType::NUMERIC => Type::Decimal,
         PgType::TEXT | PgType::VARCHAR | PgType::BPCHAR | PgType::NAME | PgType::CHAR => Type::Text,
         PgType::BYTEA => Type::Blob,
+        // Both are a time in UTC here.
+        PgType::TIMESTAMP | PgType::TIMESTAMPTZ => Type::Timestamp,
         _ => return None,
     })
 }
@@ -68,7 +71,10 @@ pub fn decode(
     let value = match format {
         FieldFormat::Text => std::str::from_utf8(bytes)
             .ok()
-            .and_then(|text| decode_text(text, value_type)),
+            .and_then(|text| match *pg_type {
+                PgType::TIMESTAMPTZ => Timestamp::parse_with_zone(text).map(Value::Timestamp),
+                _ => decode_text(text, value_type),
+            }),
         FieldFormat::Binary => decode_binary(bytes, pg_type, value_type),
     };
     value.ok_or_else(|| {
@@ -90,6 +96,7 @@ fn decode_text(text: &str, value_type: Type) -> Option<Value> {
         Type::Decimal => decimal(text.trim())?,
         Type::Text | Type::Character => Value::Text(text.to_owned()),
         Type::Blob => Value::Blob(decode_blob(text)?),
+        Type::Timestamp => Value::Timestamp(Timestamp::parse(text)?),
     })
 }
 
@@ -162,6 +169,10 @@ fn decode_binary(bytes: &[u8], pg_type: &PgType, value_type: Type) -> Option<Val
             Value::Text(std::str::from_utf8(bytes).ok()?.to_owned())
         }
         (Type::Blob, _) => Value::Blob(bytes.to_vec()),
+        (Type::Timestamp, 8) => {
+            let micros = i64::from_be_bytes(bytes.try_into().ok()?);
+            Value::Timestamp(Timestamp::new(micros.checked_add(START_OF_2000)?)?)
+        }
         _ => return None,
     })
 }
@@ -197,6 +208,43 @@ fn decode_numeric(bytes: &[u8]) -> Option<Value> {
         }
         value => value,
     })
+}
+
+/// PostgreSQL counts the microseconds from here.
+const START_OF_2000: i64 = 946_684_800_000_000;
+
+/// A time as it is sent.
+#[derive(Debug)]
+struct Time(Timestamp);
+
+impl ToSqlText for Time {
+    fn to_sql_text(
+        &self,
+        _: &PgType,
+        out: &mut BytesMut,
+        _: &FormatOptions,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        out.extend_from_slice(self.0.to_string().as_bytes());
+        Ok(IsNull::No)
+    }
+}
+
+impl ToSql for Time {
+    fn to_sql(
+        &self,
+        _: &PgType,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        let micros = self.0.micros() - START_OF_2000;
+        out.extend_from_slice(&micros.to_be_bytes());
+        Ok(IsNull::No)
+    }
+
+    fn accepts(pg_type: &PgType) -> bool {
+        *pg_type == PgType::TIMESTAMP
+    }
+
+    to_sql_checked!();
 }
 
 /// A decimal number as it is sent. `decode_numeric` tells how it looks in binary.
@@ -268,6 +316,7 @@ pub fn encode(
         (Value::Text(value), Some(Type::Text | Type::Character) | None) => {
             encoder.encode_field(value)
         }
+        (Value::Timestamp(value), Some(Type::Timestamp)) => encoder.encode_field(&Time(*value)),
         (Value::Blob(value), Some(Type::Blob)) => encoder.encode_field(value),
         // The client would read it wrongly.
         _ => Err(failure("0A000", "the types of the result have changed")),

@@ -356,6 +356,8 @@ struct Converter {
     view_query: String,
     /// Number of parameters found so far.
     parameters: usize,
+    /// How often the current time was used so far.
+    times: usize,
     /// Set by the first parameter: whether they have numbers.
     numbered: Option<bool>,
     /// Number of expressions around the current one.
@@ -517,7 +519,12 @@ impl Converter {
                     ast::ColumnOption::Null => definition.not_null = false,
                     ast::ColumnOption::NotNull => definition.not_null = true,
                     ast::ColumnOption::Default(value) => {
-                        definition.default = Some(self.expression(value)?);
+                        let times = self.times;
+                        let default = self.expression(value)?;
+                        if self.times > times && default != Expression::Now {
+                            return unsupported("a calculation with the time in DEFAULT");
+                        }
+                        definition.default = Some(default);
                     }
                     ast::ColumnOption::DialectSpecific(tokens) if matches!(&tokens[..], [token] if is_keyword(token, Keyword::AUTOINCREMENT)) =>
                     {
@@ -1147,6 +1154,14 @@ impl Converter {
                 Expression::Cast(boxed(self, expr)?, to, size)
             }
             Expr::Cast { .. } => return unsupported("this kind of CAST"),
+            Expr::TypedString(text) if !text.uses_odbc_syntax => {
+                let (to, size) = match text.data_type {
+                    ast::DataType::Timestamp(..) => column_type(&text.data_type)?,
+                    other => return unsupported(format!("a text after {other}")),
+                };
+                let text = self.value(text.value.value, "")?;
+                Expression::Cast(Box::new(text), to, size)
+            }
             Expr::Collate { .. } => return unsupported("COLLATE"),
             Expr::Function(function) => self.function(function)?,
             Expr::In {
@@ -1174,6 +1189,16 @@ impl Converter {
 
         let name = function.name.to_string();
         let lower_name = name.to_ascii_lowercase();
+        if ["current_timestamp", "localtimestamp", "now"].contains(&lower_name.as_str()) {
+            // With an argument, it would have fewer digits.
+            let text = function.to_string().to_ascii_lowercase();
+            let is_call = lower_name == "now";
+            if text != if is_call { "now()" } else { &lower_name } {
+                return unsupported(format!("this use of {name}"));
+            }
+            self.times += 1;
+            return Ok(Expression::Now);
+        }
         let found = match lower_name.as_str() {
             "count" => Some(Function::Count),
             "sum" => Some(Function::Sum),
@@ -1597,6 +1622,11 @@ fn column_type(data_type: &ast::DataType) -> Result<(Type, Size)> {
             return Ok((Type::Decimal, Size::Digits { precision, scale }));
         }
         DataType::Blob(None) | DataType::Bytea => Type::Blob,
+        // Times always have 6 digits after the second.
+        DataType::Timestamp(
+            None | Some(6),
+            ast::TimezoneInfo::None | ast::TimezoneInfo::WithoutTimeZone,
+        ) => Type::Timestamp,
         other => return unsupported(format!("type {other}")),
     };
     Ok((column_type, Size::Any))

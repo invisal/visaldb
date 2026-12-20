@@ -11,7 +11,7 @@
 //!
 //! They do not check foreign keys, as that is only possible at the end of a statement.
 
-use std::{borrow::Cow, ops::Bound};
+use std::{borrow::Cow, ops::Bound, time::SystemTime};
 
 use super::{
     Column, Index, Table, Type, Value,
@@ -559,8 +559,8 @@ pub struct Columns {
 struct Projection {
     key: Vec<Option<usize>>,
     value: Vec<Option<usize>>,
-    /// Those of `value` that are decimal numbers. Records do not have their scales.
-    decimals: Vec<usize>,
+    /// Those of `value` that are stored as integers, but are something else.
+    integers: Vec<usize>,
 }
 
 impl Columns {
@@ -571,9 +571,10 @@ impl Columns {
         let project = |needed: &dyn Fn(usize) -> bool| Projection {
             key: targets(&table.primary_key, needed),
             value: targets(&stored, needed),
-            decimals: (stored.iter().copied())
+            integers: (stored.iter().copied())
                 .filter(|column| {
-                    needed(*column) && table.columns[*column].column_type == Type::Decimal
+                    let column_type = table.columns[*column].column_type;
+                    needed(*column) && matches!(column_type, Type::Decimal | Type::Timestamp)
                 })
                 .collect(),
         };
@@ -602,7 +603,7 @@ impl Columns {
         let project = |needed: &dyn Fn(usize) -> bool| Projection {
             key: targets(&columns, needed),
             value: Vec::new(),
-            decimals: Vec::new(),
+            integers: Vec::new(),
         };
         needed.all(has).then(|| Self {
             condition: project(&|column| condition[column]),
@@ -663,11 +664,11 @@ impl Projection {
             let count = decode_some(value, &self.value, row)?;
             // Rows written before a column was added do not have it.
             for target in self.value.iter().skip(count).flatten() {
-                row[*target] = table.columns[*target].default.clone();
+                row[*target] = table.columns[*target].default.constant();
             }
-            for column in &self.decimals {
+            for column in &self.integers {
                 let value = std::mem::replace(&mut row[*column], Value::Null);
-                row[*column] = table.columns[*column].with_scale(value);
+                row[*column] = table.columns[*column].read(value);
             }
         }
         Ok(())
@@ -775,7 +776,8 @@ impl Index {
 impl Table {
     /// Makes a row from some of its columns. The others get their default.
     pub fn row(&self, values: Vec<(&str, Value)>) -> Result<Vec<Value>> {
-        let defaults = self.columns.iter().map(|column| column.default.clone());
+        let now = SystemTime::now().into();
+        let defaults = self.columns.iter().map(|column| column.default.value(now));
         let mut row: Vec<_> = defaults.collect();
         for (name, value) in values {
             let found = self
@@ -877,14 +879,14 @@ fn decode(table: &Table, key: &[u8], value: &[u8]) -> Result<Vec<Value>> {
         // There can be too many, which is checked below.
         let column = table.columns.get(row.len());
         row.push(match column {
-            Some(column) => column.with_scale(value),
+            Some(column) => column.read(value),
             None => value,
         });
         skip_key(&mut row);
     })?;
     // Rows written before a column was added do not have it.
     while row.len() < count {
-        row.push(table.columns[row.len()].default.clone());
+        row.push(table.columns[row.len()].default.constant());
         skip_key(&mut row);
     }
     if row.len() > count {
@@ -961,13 +963,13 @@ mod tests {
     /// `(name TEXT, id INTEGER, score REAL NOT NULL DEFAULT 1, region TEXT)`,
     /// with the primary key `(region, id)`.
     fn create_users(txn: &mut WriteTxn<MemoryStore>) -> Table {
-        let column = |name: &str, column_type, not_null, default| Column {
+        let column = |name: &str, column_type, not_null, default: Value| Column {
             name: name.to_owned(),
             column_type,
             size: Size::Any,
             numbering: Numbering::None,
             not_null,
-            default,
+            default: default.into(),
         };
         let columns = vec![
             column("name", Type::Text, false, Value::Null),
@@ -1385,7 +1387,7 @@ mod tests {
             size: Size::Any,
             numbering: Numbering::None,
             not_null: true,
-            default: integer(18),
+            default: integer(18).into(),
         });
         let row = run(get(&txn, &table, &[text("asia"), integer(1)])).unwrap();
         let mut expected = user("asia", 1, "Alice");
@@ -1491,7 +1493,7 @@ mod tests {
             size: Size::Any,
             numbering: Numbering::None,
             not_null: false,
-            default: integer(7),
+            default: integer(7).into(),
         });
         let none = [false; 5];
         let columns = Columns::new(&table, &none, &[false, true, false, false, true]);

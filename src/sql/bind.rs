@@ -3,7 +3,7 @@
 use std::{cell::RefCell, sync::Arc};
 
 use super::{
-    expression::{Case, Expression, List, can_cast},
+    expression::{Case, Expression, List, can_cast, read_timestamp},
     group::Aggregate,
     plan::{Applied, Relation},
     prepared::Known,
@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    relational::{Column, Decimal, Size, Table, Type, Value},
+    relational::{Column, Decimal, Size, Table, Timestamp, Type, Value},
 };
 
 /// What an expression can refer to.
@@ -53,6 +53,8 @@ pub struct Inputs<'a> {
     pub outer: &'a [OuterColumn],
     /// Their values, or `None` to plan for all values at once.
     pub values: Option<&'a [Value]>,
+    /// The time when the transaction started.
+    pub now: Timestamp,
 }
 
 impl Inputs<'_> {
@@ -119,6 +121,7 @@ impl OuterColumn {
             Some(Type::Decimal) => Value::Decimal(Decimal::new(0, 0)),
             Some(Type::Text | Type::Character) => Value::Text(String::new()),
             Some(Type::Blob) => Value::Blob(Vec::new()),
+            Some(Type::Timestamp) => Value::Timestamp(Timestamp::default()),
         }
     }
 
@@ -305,7 +308,11 @@ impl Scope<'_> {
     /// Binds the new value for a column of the table.
     pub fn assigned(&self, expression: &syntax::Expression, column: &Column) -> Result<Expression> {
         let scope = self.exact_for(Some(column.column_type));
-        let (bound, found) = scope.bind(expression, 0)?;
+        let mut bound = scope.bind(expression, 0)?;
+        if column.column_type == Type::Timestamp && is_literal(expression) {
+            read_time(&mut bound)?;
+        }
+        let (bound, found) = bound;
         self.learn(expression, Some(column.column_type));
         expect_type_of(column, found)?;
         Ok(bound)
@@ -522,7 +529,7 @@ impl Scope<'_> {
 
     /// Binds expressions that are compared, or calculated with each other. If one is a
     /// decimal number, a number such as 1.10 in the others is one too, and otherwise it is
-    /// a real. In the same way, a text such as 'a ' is a CHAR if all others are.
+    /// a real. In the same way, a text such as 'a ' is a CHAR or a time if all others are.
     fn bind_together<'e>(
         &self,
         all: impl Iterator<Item = &'e syntax::Expression> + Clone,
@@ -542,11 +549,14 @@ impl Scope<'_> {
         let others = bound.iter().zip(all.clone());
         let others = others.filter(|(_, each)| !is_literal(each));
         let mut types = others.filter_map(|((_, found), _)| *found);
-        if types.next() == Some(Type::Character) && types.all(|each| each == Type::Character) {
-            for (bound, expression) in bound.iter_mut().zip(all) {
-                if is_literal(expression) {
-                    as_character(bound);
-                }
+        let common = types
+            .next()
+            .filter(|first| types.all(|each| each == *first));
+        for (bound, expression) in bound.iter_mut().zip(all) {
+            match common {
+                Some(Type::Character) if is_literal(expression) => as_character(bound),
+                Some(Type::Timestamp) if is_literal(expression) => read_time(bound)?,
+                _ => {}
             }
         }
         Ok(bound)
@@ -602,6 +612,12 @@ impl Scope<'_> {
                     parameters.borrow()[*index],
                 ),
             },
+            Syntax::Now => match self.parameters {
+                Parameters::Values(inputs) => constant(&Value::Timestamp(inputs.now)),
+                Parameters::Types { .. } => {
+                    (Expression::Constant(Value::Null), Some(Type::Timestamp))
+                }
+            },
             Syntax::Subquery(index) => {
                 let (found, value_type) = self.subquery(*index);
                 let value = match found {
@@ -622,8 +638,10 @@ impl Scope<'_> {
                     ..self.exact_for(value_type)
                 };
                 let mut bound = scope.bind(value, depth + 1)?;
-                if value_type == Some(Type::Character) {
-                    as_character(&mut bound);
+                match value_type {
+                    Some(Type::Character) => as_character(&mut bound),
+                    Some(Type::Timestamp) if is_literal(value) => read_time(&mut bound)?,
+                    _ => {}
                 }
                 let (bound, found) = bound;
                 self.learn(value, value_type);
@@ -1059,7 +1077,13 @@ pub fn evaluate(
         aggregates: None,
         applied: None,
     };
-    scope.value(expression)
+    let value = scope.value(expression)?;
+    match value {
+        Value::Text(text) if column_type == Type::Timestamp && is_literal(expression) => {
+            Ok(Value::Timestamp(read_timestamp(&text)?))
+        }
+        value => Ok(value),
+    }
 }
 
 /// Returns the column of the result with this number, if the expression is one.
@@ -1102,6 +1126,18 @@ fn as_character((expression, found): &mut Typed) {
         *expression = Expression::Cast(Box::new(text), Type::Character, Size::Any).fold();
         *found = Some(Type::Character);
     }
+}
+
+/// Makes a text a time. This is for one in the statement, so a mistake in it is found even
+/// if there are no rows.
+fn read_time((expression, found): &mut Typed) -> Result<()> {
+    if *found == Some(Type::Text) {
+        if let Expression::Constant(Value::Text(text)) = expression {
+            *expression = Expression::Constant(Value::Timestamp(read_timestamp(text)?));
+        }
+        *found = Some(Type::Timestamp);
+    }
+    Ok(())
 }
 
 fn constant(value: &Value) -> Typed {

@@ -6,6 +6,7 @@ mod key;
 mod row;
 pub mod rows;
 mod table;
+mod timestamp;
 mod value;
 
 pub use catalog::{
@@ -18,6 +19,7 @@ pub(crate) use key::encode_equal;
 pub use key::{decode_key, encode_key, prefix_range};
 pub use row::{Row, decode_row, encode_row};
 pub(crate) use table::remove_spaces;
-pub use table::{Column, ForeignKey, Index, Numbering, OnDelete, Size, Table, Type};
+pub use table::{Column, DefaultValue, ForeignKey, Index, Numbering, OnDelete, Size, Table, Type};
+pub use timestamp::Timestamp;
 pub(crate) use value::cut_text;
 pub use value::{Value, show_real};

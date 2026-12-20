@@ -3,7 +3,7 @@ use std::{borrow::Cow, fmt};
 use super::{Row, Value, encode_row};
 use crate::{Error, Result, btree::Order};
 
-use super::{Decimal, MAX_DIGITS, Rounding};
+use super::{Decimal, MAX_DIGITS, Rounding, Timestamp};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Type {
@@ -15,6 +15,7 @@ pub enum Type {
     /// A text without spaces at its end. Its values are the same as for `Text`.
     Character,
     Blob,
+    Timestamp,
 }
 
 /// Whether the database gives a column its values: 1, 2, 3 and so on. Some can be left
@@ -27,6 +28,45 @@ pub enum Numbering {
     IfMissing,
     /// For all rows. They cannot have another value.
     Always,
+}
+
+/// What a new row gets if it has no value for a column.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DefaultValue {
+    Constant(Value),
+    /// The time when the transaction started.
+    Now,
+}
+
+impl Default for DefaultValue {
+    fn default() -> Self {
+        Self::Constant(Value::Null)
+    }
+}
+
+impl From<Value> for DefaultValue {
+    fn from(value: Value) -> Self {
+        Self::Constant(value)
+    }
+}
+
+impl DefaultValue {
+    /// Returns the value for a new row.
+    pub fn value(&self, now: Timestamp) -> Value {
+        match self {
+            Self::Constant(value) => value.clone(),
+            Self::Now => Value::Timestamp(now),
+        }
+    }
+
+    /// Returns the value for a row from before there was this column. It is not known when
+    /// that was.
+    pub(super) fn constant(&self) -> Value {
+        match self {
+            Self::Constant(value) => value.clone(),
+            Self::Now => Value::Null,
+        }
+    }
 }
 
 /// Which values of its type a column can have.
@@ -49,8 +89,7 @@ pub struct Column {
     pub column_type: Type,
     pub size: Size,
     pub not_null: bool,
-    /// Used when a row has no value for this column.
-    pub default: Value,
+    pub default: DefaultValue,
     /// Only the first column of the primary key can have numbers.
     pub numbering: Numbering,
 }
@@ -121,6 +160,7 @@ impl fmt::Display for Type {
             Type::Text => "TEXT",
             Type::Character => "CHAR",
             Type::Blob => "BLOB",
+            Type::Timestamp => "TIMESTAMP",
         })
     }
 }
@@ -146,6 +186,7 @@ impl Type {
             | (Type::Decimal, Value::Decimal(_))
             | (Type::Text | Type::Character, Value::Text(_))
             | (Type::Blob, Value::Blob(_))
+            | (Type::Timestamp, Value::Timestamp(_))
             | (_, Value::Null) => Some(value),
             _ => None,
         }
@@ -161,6 +202,7 @@ impl Type {
             Type::Blob => 5,
             Type::Decimal => 6,
             Type::Character => 7,
+            Type::Timestamp => 8,
         }
     }
 
@@ -173,6 +215,7 @@ impl Type {
             Type::Blob,
             Type::Decimal,
             Type::Character,
+            Type::Timestamp,
         ];
         all.into_iter().find(|each| each.code() == code)
     }
@@ -185,6 +228,7 @@ impl Type {
 /// Table:    ID | name | list of columns | list of primary key column numbers
 ///           | list of indexes | list of foreign keys | list of referencing tables
 /// Column:   name | type | not null | default | most characters, or NULL | numbering
+///           | default is the current time
 /// Index:    ID | name | list of column numbers | unique | automatic
 ///           | list of the positions in the first list that are descending
 /// Foreign:  name | list of column numbers | parent | list of its column numbers
@@ -360,7 +404,7 @@ impl Column {
             column_type: Type::Integer,
             size: Size::Any,
             not_null: true,
-            default: Value::Null,
+            default: DefaultValue::default(),
             numbering: Numbering::Always,
         }
     }
@@ -423,11 +467,14 @@ impl Column {
         }
     }
 
-    /// Rows only have the digits of a decimal number. This adds the scale.
-    pub(super) fn with_scale(&self, value: Value) -> Value {
+    /// Returns the value for what is in a row, which has only integers for some types.
+    pub(super) fn read(&self, value: Value) -> Value {
         match (self.size, value) {
             (Size::Digits { scale, .. }, Value::Integer(digits)) => {
                 Value::Decimal(Decimal::new(digits, scale))
+            }
+            (_, Value::Integer(micros)) if self.column_type == Type::Timestamp => {
+                Value::Timestamp(Timestamp::stored(micros))
             }
             (_, value) => value,
         }
@@ -472,7 +519,7 @@ impl Column {
             Value::Text(self.name.clone()),
             Value::Integer(self.column_type.code()),
             Value::Boolean(self.not_null),
-            self.default.clone(),
+            self.default.constant(),
             match self.size {
                 Size::Any => Value::Null,
                 Size::Characters(max) => Value::Integer(max.into()),
@@ -485,6 +532,7 @@ impl Column {
                 Numbering::IfMissing => 1,
                 Numbering::Always => 2,
             }),
+            Value::Boolean(self.default == DefaultValue::Now),
         ]))
     }
 
@@ -532,10 +580,13 @@ impl Column {
             column_type,
             size,
             not_null,
-            default: Value::Null,
+            default: DefaultValue::Now,
             numbering,
         };
-        column.default = column.with_scale(default);
+        // Tables from before there was this default do not have this field.
+        if row.get(6)? != Some(Value::Boolean(true)) {
+            column.default = column.read(default).into();
+        }
         Ok(Some(column))
     }
 }

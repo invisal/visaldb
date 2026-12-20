@@ -33,6 +33,7 @@ fn show(value: &Value) -> String {
         Value::Integer(value) => value.to_string(),
         Value::Real(value) => format!("{value:?}"),
         Value::Decimal(value) => value.to_string(),
+        Value::Timestamp(value) => value.to_string(),
         Value::Text(value) => value.clone(),
         Value::Blob(value) => format!("{value:?}"),
     }
@@ -261,7 +262,7 @@ fn tables_are_created_as_written() {
                 &*column.name,
                 column.column_type,
                 column.not_null,
-                show(&column.default),
+                show(&column.default.value(Default::default())),
             )
         })
         .collect();
@@ -1289,6 +1290,128 @@ fn rows_read_for_update_cannot_change_before_commit() {
     wait(first.execute("UPDATE users SET age = 50 WHERE id = 2", &[])).unwrap();
     let result = wait(first.execute("COMMIT", &[]));
     assert!(matches!(result, Err(Error::Conflict { .. })));
+}
+
+#[test]
+fn times_are_values() {
+    let db = Database::new(MemoryStore::new());
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, at TIMESTAMP, v TEXT DEFAULT 'x')",
+        "INSERT INTO t VALUES (1, '2024-02-29 12:30:00.5', '2024-02-29 12:30:00.5'), (2, TIMESTAMP '1969-12-31 23:59:59', 'a')",
+        "INSERT INTO t (id, at) VALUES (3, '2024-03-01'), (4, NULL), (5, CAST('2024-03-01T00:00:00' AS TIMESTAMP))",
+        "CREATE TABLE k (at TIMESTAMP WITHOUT TIME ZONE, n INT, PRIMARY KEY (at, n))",
+        "INSERT INTO k SELECT at, id FROM t WHERE at IS NOT NULL",
+    ] {
+        run(&db, sql).unwrap();
+    }
+    let check = || {
+        for (condition, expected) in [
+            ("at = '2024-03-01'", "3, 5"),
+            ("at > '2024-02-29 12:30:00.499999'", "1, 3, 5"),
+            ("'2024-02-29 12:30:00.5' >= at", "1, 2"),
+            ("at BETWEEN '1969-12-31' AND '1970-01-01'", "2"),
+            (
+                "at IN ('2024-03-01 00:00', '1969-12-31 23:59:59')",
+                "2, 3, 5",
+            ),
+            ("at < CURRENT_TIMESTAMP", "1, 2, 3, 5"),
+            ("at = CAST(v AS TIMESTAMP)", "1"),
+            ("CAST(at AS TEXT) = v", "1"),
+            ("COALESCE(at, '2000-01-01') = '2000-01-01'", "4"),
+            (
+                "'2024-03-01' IN (SELECT k.at FROM k WHERE k.n = t.id)",
+                "3, 5",
+            ),
+            ("at = (SELECT MAX(at) FROM k)", "3, 5"),
+            ("CASE at WHEN '2024-03-01' THEN TRUE ELSE FALSE END", "3, 5"),
+        ] {
+            // Other rows have a text that is not a time.
+            let first = if condition.contains("CAST(v") {
+                "id = 1 AND"
+            } else {
+                ""
+            };
+            let sql = format!("SELECT id FROM t WHERE {first} {condition} ORDER BY id");
+            assert_eq!(rows(&db, &sql), expected, "{condition}");
+        }
+    };
+    check();
+    run(&db, "CREATE INDEX by_time ON t (at DESC, v)").unwrap();
+    check();
+    assert_eq!(
+        rows(&db, "SELECT at FROM t ORDER BY at DESC NULLS LAST LIMIT 3"),
+        "2024-03-01 00:00:00, 2024-03-01 00:00:00, 2024-02-29 12:30:00.5"
+    );
+    let groups = "SELECT at, COUNT(*) FROM k GROUP BY at ORDER BY 1 LIMIT 1";
+    assert_eq!(rows(&db, groups), "1969-12-31 23:59:59|1");
+    run(&db, "UPDATE t SET at = '2030-01-01' WHERE id = 4").unwrap();
+    assert_eq!(
+        rows(&db, "SELECT at FROM t WHERE id = 4"),
+        "2030-01-01 00:00:00"
+    );
+    for sql in [
+        "INSERT INTO t VALUES (9, '2024-02-30', '')",
+        "INSERT INTO t VALUES (9, 5, '')",
+        "INSERT INTO t SELECT 9, v, v FROM t",
+        // Also without rows.
+        "SELECT id FROM t WHERE at = 'soon' AND id = 99",
+        "SELECT id FROM t WHERE at = v",
+        "SELECT id FROM t WHERE at > 5",
+        "SELECT at + 1 FROM t",
+        "SELECT SUM(at) FROM t",
+        "SELECT CAST(at AS INT) FROM t",
+        "SELECT CURRENT_TIMESTAMP(3)",
+        "SELECT DATE '2024-01-01'",
+        "CREATE TABLE u (a TIMESTAMP WITH TIME ZONE)",
+        "CREATE TABLE u (a TIMESTAMP(3))",
+        "CREATE TABLE u (a INT DEFAULT CURRENT_TIMESTAMP)",
+        "CREATE TABLE u (a TEXT DEFAULT CAST(now() AS TEXT))",
+        "CREATE TABLE u (a TIMESTAMP DEFAULT 'soon')",
+    ] {
+        error(&db, sql);
+    }
+}
+
+#[test]
+fn the_time_stays_the_same_in_a_transaction() {
+    use crate::relational::Timestamp;
+    use std::{
+        thread::sleep,
+        time::{Duration, SystemTime},
+    };
+
+    let db = Database::new(MemoryStore::new());
+    run(&db, "CREATE TABLE t (id INT PRIMARY KEY, at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, old TIMESTAMP DEFAULT '2000-01-01')").unwrap();
+    run(&db, "CREATE VIEW v AS SELECT now() AS at").unwrap();
+    let before = Timestamp::from(SystemTime::now());
+    let mut connection = db.connect(MAIN_BRANCH);
+    let mut execute = |sql: &str| {
+        sleep(Duration::from_millis(2));
+        wait(connection.execute(sql, &[])).unwrap().rows
+    };
+    execute("BEGIN");
+    execute("INSERT INTO t (id) VALUES (1)");
+    execute("INSERT INTO t (id, at) VALUES (2, LOCALTIMESTAMP)");
+    let same = "SELECT COUNT(*), MIN(at) FROM t WHERE at = now() AND at = (SELECT at FROM v)";
+    let found = execute(same);
+    let Value::Timestamp(time) = found[0][1] else {
+        panic!("{found:?}");
+    };
+    assert_eq!(found[0][0], Value::Integer(2));
+    assert!(time >= before && time <= SystemTime::now().into());
+    execute("COMMIT");
+    // Each statement without BEGIN has its own time, also if it was prepared.
+    assert_eq!(execute(same)[0][0], Value::Integer(0));
+    let insert = db.prepare("INSERT INTO t (id) VALUES (?)").unwrap();
+    for id in 3..5 {
+        sleep(Duration::from_millis(2));
+        wait(db.run(MAIN_BRANCH, &insert, &[Value::Integer(id)])).unwrap();
+    }
+    assert_eq!(
+        rows(&db, "SELECT COUNT(DISTINCT at), MAX(old) FROM t"),
+        "3|2000-01-01 00:00:00"
+    );
+    assert!(error(&db, "INSERT INTO t (id, at) VALUES (9, NULL)").contains("at"));
 }
 
 #[test]

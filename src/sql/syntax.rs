@@ -253,6 +253,8 @@ pub enum Expression {
     Constant(Value),
     /// A value that is passed next to the SQL text, counted from 0.
     Parameter(usize),
+    /// The time when the transaction started.
+    Now,
     Column {
         table: Option<String>,
         name: String,
@@ -331,7 +333,10 @@ impl Expression {
     /// Calls `visit` for the position of each subquery.
     fn for_each_query(&mut self, visit: &mut dyn FnMut(&mut usize)) {
         match self {
-            Expression::Constant(_) | Expression::Parameter(_) | Expression::Column { .. } => {}
+            Expression::Constant(_)
+            | Expression::Parameter(_)
+            | Expression::Now
+            | Expression::Column { .. } => {}
             Expression::Subquery(query) => visit(query),
             Expression::InSubquery(value, query) => {
                 value.for_each_query(visit);

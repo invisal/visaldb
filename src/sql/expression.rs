@@ -5,7 +5,9 @@ use std::{borrow::Cow, cmp::Ordering, sync::Arc};
 use super::syntax::{Arithmetic, Comparison};
 use crate::{
     Error, Result,
-    relational::{Decimal, Rounding, Size, Type, Value, cut_text, remove_spaces, show_real},
+    relational::{
+        Decimal, Rounding, Size, Timestamp, Type, Value, cut_text, remove_spaces, show_real,
+    },
 };
 
 /// The types of all parts were checked before.
@@ -433,6 +435,9 @@ impl Comparison {
 pub fn can_cast(from: Type, to: Type) -> bool {
     match (from, to) {
         (Type::Blob, _) | (_, Type::Blob) => from == to,
+        (Type::Timestamp, other) | (other, Type::Timestamp) => {
+            matches!(other, Type::Timestamp | Type::Text | Type::Character)
+        }
         (Type::Boolean, Type::Real | Type::Decimal)
         | (Type::Real | Type::Decimal, Type::Boolean) => false,
         _ => true,
@@ -477,7 +482,7 @@ fn cast_to_decimal(value: Cow<'_, Value>, size: Size) -> Result<Value> {
             })?;
             Decimal::new(i64::try_from(digits).map_err(|_| DOES_NOT_FIT)?, scale)
         }
-        Value::Boolean(_) | Value::Blob(_) => return Err(DOES_NOT_FIT),
+        Value::Boolean(_) | Value::Blob(_) | Value::Timestamp(_) => return Err(DOES_NOT_FIT),
     };
     let Size::Digits { precision, scale } = size else {
         return Ok(Value::Decimal(number));
@@ -514,6 +519,8 @@ fn cast_to(value: Cow<'_, Value>, to: Type) -> Result<Value> {
             Value::Integer(rounded as i64)
         }
         (Value::Real(value), Type::Text) => Value::Text(show_real(*value)),
+        (Value::Timestamp(value), Type::Text) => Value::Text(value.to_string()),
+        (Value::Text(text), Type::Timestamp) => Value::Timestamp(read_timestamp(text)?),
         (Value::Text(text), Type::Integer | Type::Real | Type::Boolean) => {
             let value = parse_text(text.trim_ascii(), to)?;
             value.ok_or_else(|| Error::InvalidText {
@@ -522,6 +529,13 @@ fn cast_to(value: Cow<'_, Value>, to: Type) -> Result<Value> {
             })?
         }
         _ => value.into_owned(),
+    })
+}
+
+pub fn read_timestamp(text: &str) -> Result<Timestamp> {
+    Timestamp::parse(text).ok_or_else(|| Error::InvalidText {
+        text: text.to_owned(),
+        expected: Type::Timestamp,
     })
 }
 

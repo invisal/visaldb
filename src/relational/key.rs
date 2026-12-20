@@ -10,6 +10,7 @@
 //! Real     3 | 8 bytes, big-endian, with bits flipped as in `encode_real`
 //! Text     4 | bytes, with 00 written as 00 FF | 00 00
 //! Blob     5 | like text
+//! Time     6 | microseconds since 1970, like an integer
 //! Decimal  32 + scale | its digits, like an integer
 //! ```
 //!
@@ -25,7 +26,7 @@
 
 use std::ops::Bound;
 
-use super::{Decimal, MAX_DIGITS, Value};
+use super::{Decimal, MAX_DIGITS, Timestamp, Value};
 use crate::{
     Error, Result,
     btree::{KeyRange, Order},
@@ -37,6 +38,7 @@ const INTEGER: u8 = 2;
 const REAL: u8 = 3;
 const TEXT: u8 = 4;
 const BLOB: u8 = 5;
+const TIMESTAMP: u8 = 6;
 /// With scale 0. Those with other scales come after it.
 const DECIMAL: u8 = 32;
 const LAST_DECIMAL: u8 = DECIMAL + MAX_DIGITS;
@@ -47,6 +49,7 @@ const FLIPPED_REAL: u8 = !REAL;
 const FLIPPED_BOOLEAN: u8 = !BOOLEAN;
 const FLIPPED_TEXT: u8 = !TEXT;
 const FLIPPED_BLOB: u8 = !BLOB;
+const FLIPPED_TIMESTAMP: u8 = !TIMESTAMP;
 const FLIPPED_DECIMAL: u8 = !DECIMAL;
 const FLIPPED_LAST_DECIMAL: u8 = !LAST_DECIMAL;
 
@@ -96,6 +99,10 @@ pub(super) fn encode_value(key: &mut Vec<u8>, value: &Value) {
         Value::Decimal(value) => {
             key.push(DECIMAL + value.scale());
             key.extend_from_slice(&(value.digits() as u64 ^ SIGN).to_be_bytes());
+        }
+        Value::Timestamp(value) => {
+            key.push(TIMESTAMP);
+            key.extend_from_slice(&(value.micros() as u64 ^ SIGN).to_be_bytes());
         }
         Value::Text(text) => {
             key.push(TEXT);
@@ -151,6 +158,14 @@ pub(super) fn decode_value(values: &mut &[u8]) -> Result<Value> {
             Value::Text(text)
         }
         BLOB => Value::Blob(decode_bytes(values)?),
+        TIMESTAMP => {
+            let micros = u64::from_be_bytes(take(values)?) ^ SIGN;
+            Value::Timestamp(Timestamp::stored(micros as i64))
+        }
+        FLIPPED_TIMESTAMP => {
+            let micros = !u64::from_be_bytes(take(values)?) ^ SIGN;
+            Value::Timestamp(Timestamp::stored(micros as i64))
+        }
         DECIMAL..=LAST_DECIMAL => {
             let digits = u64::from_be_bytes(take(values)?) ^ SIGN;
             Value::Decimal(Decimal::new(digits as i64, kind - DECIMAL))
@@ -189,6 +204,8 @@ fn skip_rest(kind: u8, values: &mut &[u8]) -> Result<()> {
         }
         INTEGER
         | REAL
+        | TIMESTAMP
+        | FLIPPED_TIMESTAMP
         | DECIMAL..=LAST_DECIMAL
         | FLIPPED_INTEGER
         | FLIPPED_REAL
@@ -322,6 +339,9 @@ mod tests {
                 random.below(usize::MAX) as i64 >> random.below(64),
                 2,
             )),
+            5 => Value::Timestamp(Timestamp::stored(
+                random.below(usize::MAX) as i64 >> random.below(64),
+            )),
             _ => Value::Blob(random.bytes(4)),
         }
     }
@@ -336,6 +356,7 @@ mod tests {
             (Value::Integer(a), Value::Integer(b)) => a.cmp(b),
             (Value::Real(a), Value::Real(b)) => a.partial_cmp(b).unwrap(),
             (Value::Decimal(a), Value::Decimal(b)) => a.digits().cmp(&b.digits()),
+            (Value::Timestamp(a), Value::Timestamp(b)) => a.cmp(b),
             (Value::Text(a), Value::Text(b)) => a.as_bytes().cmp(b.as_bytes()),
             (Value::Blob(a), Value::Blob(b)) => a.cmp(b),
             _ => panic!("values of one column have the same type"),

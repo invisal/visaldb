@@ -17,8 +17,8 @@ use super::{
     },
     prepared::{Known, Prepared},
     syntax::{
-        CreateIndex, CreateTable, CreateView, Delete, Direction, Insert, InsertSource, Parsed,
-        Select, Statement, Update,
+        self, CreateIndex, CreateTable, CreateView, Delete, Direction, Insert, InsertSource,
+        Parsed, Select, Statement, Update,
     },
 };
 use join::read_joined;
@@ -28,7 +28,7 @@ use crate::{
     Error, Result,
     btree::{Order, Reader, WriteTxn},
     relational::{
-        self, Column, NewForeignKey, Type, Value, encode_equal,
+        self, Column, DefaultValue, NewForeignKey, Type, Value, encode_equal,
         rows::{self, Change},
     },
     store::PageStore,
@@ -67,6 +67,7 @@ async fn run_parsed<S: PageStore>(
         parameters,
         subqueries: &subqueries,
         context: Some(&context),
+        now: txn.started().into(),
         ..Inputs::default()
     };
     match &parsed.statement {
@@ -147,6 +148,7 @@ async fn read_parsed(
         parameters,
         subqueries: &subqueries,
         context: Some(&context),
+        now: reader.started().into(),
         ..Inputs::default()
     };
     read_statement(reader, parsed, known, inputs).await
@@ -646,7 +648,8 @@ async fn insert<S: PageStore>(
 ) -> Result<QueryResult> {
     let table = known.table(txn, &insert.table).await?;
     let positions = insert_positions(&table, insert)?;
-    let defaults = table.columns.iter().map(|column| column.default.clone());
+    let defaults = table.columns.iter();
+    let defaults = defaults.map(|column| column.default.value(inputs.now));
     let defaults: Vec<_> = defaults.collect();
     let outputs = returning(&table, insert, inputs)?;
     let mut inserted = Vec::new();
@@ -799,8 +802,9 @@ async fn create_table<S: PageStore>(
 ) -> Result<QueryResult> {
     let columns = create.columns.iter().map(|column| {
         let default = match &column.default {
-            Some(default) => evaluate(default, column.column_type, inputs)?,
-            None => Value::Null,
+            Some(syntax::Expression::Now) => DefaultValue::Now,
+            Some(default) => evaluate(default, column.column_type, inputs)?.into(),
+            None => DefaultValue::default(),
         };
         Ok(Column {
             name: column.name.clone(),

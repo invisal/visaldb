@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::{borrow::Cow, collections::HashSet, ops::Bound};
 
 use super::{
-    Column, ForeignKey, Index, Numbering, OnDelete, Row, Size, Table, Type, Value, decode_row,
-    encode_key, encode_row, prefix_range, rows,
+    Column, DefaultValue, ForeignKey, Index, Numbering, OnDelete, Row, Size, Table, Type, Value,
+    decode_row, encode_key, encode_row, prefix_range, rows,
 };
 use crate::{
     Error, Result,
@@ -582,7 +582,7 @@ fn check_definition(
             return invalid(format!("there are two columns called {:?}", column.name));
         }
         if column.numbering != Numbering::None {
-            if column.column_type != Type::Integer || column.default != Value::Null {
+            if column.column_type != Type::Integer || column.default != DefaultValue::default() {
                 return invalid(format!(
                     "column {:?} needs type INTEGER and no default to have numbers",
                     column.name
@@ -595,19 +595,25 @@ fn check_definition(
                 ));
             }
         }
-        let default = std::mem::replace(&mut column.default, Value::Null);
-        match column.column_type.accept(Cow::Owned(default)) {
-            Some(default) => column.default = default.into_owned(),
+        let default = match std::mem::take(&mut column.default) {
+            DefaultValue::Constant(default) => column.column_type.accept(Cow::Owned(default)),
+            DefaultValue::Now if column.column_type == Type::Timestamp => {
+                column.default = DefaultValue::Now;
+                continue;
+            }
+            DefaultValue::Now => None,
+        };
+        let mut default = match default {
+            Some(default) => default.into_owned(),
             None => {
                 return invalid(format!(
                     "the default of column {:?} has the wrong type",
                     column.name
                 ));
             }
-        }
-        let mut default = std::mem::replace(&mut column.default, Value::Null);
+        };
         column.fit(&mut default)?;
-        column.default = default;
+        column.default = default.into();
     }
 
     if primary_key.is_empty() {
@@ -656,7 +662,7 @@ mod tests {
             size: Size::Any,
             numbering: Numbering::None,
             not_null: false,
-            default: Value::Null,
+            default: DefaultValue::default(),
         }
     }
 
@@ -689,7 +695,7 @@ mod tests {
             column("id", Type::Integer),
             Column {
                 not_null: true,
-                default: Value::Integer(1),
+                default: Value::Integer(1).into(),
                 ..column("score", Type::Real)
             },
             column("active", Type::Boolean),
@@ -698,7 +704,7 @@ mod tests {
         let created = run(create_table(&mut txn, "Users", columns, &["ID", "region"])).unwrap();
         assert_eq!(created.id, 100);
         assert_eq!(created.primary_key, [1, 0]);
-        assert_eq!(created.columns[2].default, Value::Real(1.0));
+        assert_eq!(created.columns[2].default, Value::Real(1.0).into());
         let not_null: Vec<_> = created.columns.iter().map(|c| c.not_null).collect();
         assert_eq!(not_null, [true, true, true, false, false]);
 
@@ -733,7 +739,7 @@ mod tests {
         let mut txn = begin(&store, MAIN_BRANCH);
         let id = || column("id", Type::Integer);
         let wrong_default = Column {
-            default: Value::Text("x".into()),
+            default: Value::Text("x".into()).into(),
             ..column("age", Type::Integer)
         };
         let cases: [(&str, Vec<Column>, &[&str]); 7] = [

@@ -1,4 +1,4 @@
-use std::ops::Bound;
+use std::{ops::Bound, time::SystemTime};
 
 use super::{Cursor, Order, Snapshot, WriteTxn};
 use crate::store::{PageStore, Result};
@@ -9,6 +9,9 @@ pub type KeyRange = (Bound<Vec<u8>>, Bound<Vec<u8>>);
 /// Reading from either a snapshot or a transaction.
 pub trait Reader: Sync {
     type Store: PageStore;
+
+    /// Returns when this started. It is the current time for all statements in it.
+    fn started(&self) -> SystemTime;
 
     fn get(&self, key: &[u8]) -> impl Future<Output = Result<Option<Vec<u8>>>> + Send;
 
@@ -43,6 +46,10 @@ pub trait Reader: Sync {
 impl<S: PageStore> Reader for Snapshot<'_, S> {
     type Store = S;
 
+    fn started(&self) -> SystemTime {
+        self.started()
+    }
+
     async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.get(key).await
     }
@@ -70,6 +77,10 @@ impl<S: PageStore> Reader for Snapshot<'_, S> {
 
 impl<S: PageStore> Reader for WriteTxn<'_, S> {
     type Store = S;
+
+    fn started(&self) -> SystemTime {
+        self.started()
+    }
 
     async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.get(key).await

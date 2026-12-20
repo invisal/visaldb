@@ -179,7 +179,7 @@ impl Ours {
             size: Size::Any,
             numbering: Numbering::None,
             not_null: true,
-            default: Value::Null,
+            default: Value::Null.into(),
         });
         let table = wait(async {
             let mut txn = WriteTxn::begin(&store, MAIN_BRANCH).await?;
