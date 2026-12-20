@@ -13,7 +13,7 @@ use visaldb::{
 };
 
 use crate::{
-    Failure, HELP, block_on, open,
+    Failure, HELP, block_on, is_empty, open,
     output::{print_rows, show_schema, write},
 };
 
@@ -204,18 +204,5 @@ impl Session<'_> {
             Err(error) => eprintln!("error: {error}"),
         }
         Ok(())
-    }
-}
-
-/// Returns whether there are only spaces, comments and the semicolon.
-fn is_empty(statement: &str) -> bool {
-    let mut rest = statement.trim_start();
-    loop {
-        let end = match rest {
-            _ if rest.starts_with("--") => rest.find('\n').map(|end| end + 1),
-            _ if rest.starts_with("/*") => rest.find("*/").map(|end| end + 2),
-            _ => return rest.is_empty() || rest == ";",
-        };
-        rest = end.map_or("", |end| &rest[end..]).trim_start();
     }
 }

@@ -49,6 +49,11 @@ impl<'a, S: PageStore> Connection<'a, S> {
         self.run_in(transaction, &prepared, parameters).await
     }
 
+    /// The same as [`Database::prepare`]. A mistake does not fail the transaction yet.
+    pub fn prepare(&self, sql: &str) -> Result<Prepared> {
+        Prepared::new(sql)
+    }
+
     /// Like `execute`, for a statement from [`Database::prepare`].
     pub async fn run(&mut self, prepared: &Prepared, parameters: &[Value]) -> Result<QueryResult> {
         let transaction = self.take();

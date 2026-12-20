@@ -41,6 +41,22 @@ impl Prepared {
         })
     }
 
+    /// Returns what kind of statement it is, such as `SELECT` or `CREATE TABLE`.
+    pub fn command(&self) -> &'static str {
+        match self.statement {
+            Statement::Select(_) => "SELECT",
+            Statement::Explain(_) => "EXPLAIN",
+            Statement::Insert(_) => "INSERT",
+            Statement::Update(_) => "UPDATE",
+            Statement::Delete(_) => "DELETE",
+            Statement::CreateTable(_) => "CREATE TABLE",
+            Statement::CreateIndex(_) => "CREATE INDEX",
+            Statement::Begin => "BEGIN",
+            Statement::Commit => "COMMIT",
+            Statement::Rollback => "ROLLBACK",
+        }
+    }
+
     /// Checks that there is a value for each parameter.
     pub(super) fn check(&self, parameters: &[Value]) -> Result<()> {
         if parameters.len() != self.parameters {

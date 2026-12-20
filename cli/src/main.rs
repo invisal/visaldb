@@ -2,6 +2,7 @@
 
 mod output;
 mod query;
+mod serve;
 
 use std::{
     io,
@@ -20,11 +21,18 @@ use visaldb::{
 
 const HELP: &str = "\
 Usage: visaldb query [--csv] FILE [SQL]
+       visaldb serve [--port PORT] FILE
 
-Runs SQL statements on a database file, which is created if it does not exist.
-Without SQL, it reads statements from the input, or from you if that is a terminal.
+query runs SQL statements on a database file. Without SQL, it reads statements from
+the input, or from you if that is a terminal.
 
-  --csv   Print rows as CSV
+serve lets PostgreSQL clients use the file, such as psql. Only programs on this
+computer can connect, and they need no password.
+
+The file is created if it does not exist.
+
+  --csv         Print rows as CSV
+  --port PORT   Listen on this port instead of 5432
 ";
 
 /// Memory for pages of the file.
@@ -37,6 +45,7 @@ fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
     let result = match arguments.first().map(String::as_str) {
         Some("query") => query::run(&arguments[1..]),
+        Some("serve") => serve::run(&arguments[1..]),
         Some("help" | "--help" | "-h") => {
             print!("{HELP}");
             Ok(())
@@ -72,6 +81,19 @@ fn open(path: &str) -> Result<Database<Cache<FileStore>>, Failure> {
         error => format!("cannot open {path}: {error}"),
     })?;
     Ok(Database::new(Cache::new(store, CACHE_BYTES)))
+}
+
+/// Returns whether there are only spaces, comments and the semicolon.
+fn is_empty(statement: &str) -> bool {
+    let mut rest = statement.trim_start();
+    loop {
+        let end = match rest {
+            _ if rest.starts_with("--") => rest.find('\n').map(|end| end + 1),
+            _ if rest.starts_with("/*") => rest.find("*/").map(|end| end + 2),
+            _ => return rest.is_empty() || rest == ";",
+        };
+        rest = end.map_or("", |end| &rest[end..]).trim_start();
+    }
 }
 
 struct Unpark(Thread);

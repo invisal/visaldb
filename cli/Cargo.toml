@@ -12,6 +12,13 @@ name = "visaldb"
 path = "src/main.rs"
 
 [dependencies]
+async-trait = "0.1"
+futures = { version = "0.3", default-features = false }
+pgwire = { version = "0.44.0", default-features = false, features = ["server-api"] }
 rustyline = { version = "19.0.0", default-features = false }
+tokio = { version = "1", features = ["net", "rt", "sync", "time"] }
 unicode-width = "0.2.3"
 visaldb = { path = ".." }
+
+[dev-dependencies]
+postgres = "0.19"
