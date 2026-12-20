@@ -8,7 +8,7 @@
 use std::sync::LazyLock;
 
 use sqlparser::{
-    ast::{self, Expr, Ident, ObjectName, ObjectNamePart},
+    ast::{self, Expr, Ident, ObjectName, ObjectNamePart, Spanned},
     dialect::SQLiteDialect,
     keywords::Keyword,
     parser::Parser,
@@ -16,10 +16,10 @@ use sqlparser::{
 };
 
 use super::syntax::{
-    Arithmetic, ColumnDefinition, Comparison, CreateIndex, CreateTable, CreateView, Delete,
-    Direction, Drop, Expression, ForeignKeyDefinition, FromTable, Function, Insert, InsertSource,
-    MAX_DEPTH, OrderTerm, Parsed, Select, SelectItem, Statement, Subquery, TableReference, Unique,
-    Update, Wanted,
+    Arithmetic, ColumnDefinition, Combined, Comparison, CreateIndex, CreateTable, CreateView,
+    Delete, Direction, Drop, Expression, ForeignKeyDefinition, FromTable, Function, Insert,
+    InsertSource, MAX_DEPTH, Operation, OrderTerm, Parsed, Select, SelectItem, Statement, Subquery,
+    TableReference, Unique, Update, Wanted,
 };
 use crate::{
     Error, Result,
@@ -39,7 +39,7 @@ pub fn parse(sql: &str) -> Result<Parsed> {
     let view_query = view_query(sql, &tokens);
     let mut converter = Converter {
         item_names: returned_names(&tokens).into_iter(),
-        queries: query_texts(&tokens).into_iter(),
+        all_item_names: all_item_names(&tokens).into_iter(),
         start: start(&tokens),
         view_query,
         ..Converter::default()
@@ -125,11 +125,16 @@ fn view_query(sql: &str, tokens: &[TokenWithSpan]) -> String {
     if words.next() != Some(Keyword::CREATE) || !words.any(|word| word == Keyword::VIEW) {
         return String::new();
     }
-    let is_query = |token: &&TokenWithSpan| is_keyword(&token.token, Keyword::SELECT);
+    let is_query = |token: &TokenWithSpan| is_keyword(&token.token, Keyword::SELECT);
     let is_end = |token: &&TokenWithSpan| matches!(token.token, Token::SemiColon);
-    let Some(start) = tokens.iter().find(is_query) else {
+    let Some(select) = tokens.iter().position(is_query) else {
         return String::new();
     };
+    // It can be in parentheses.
+    let is_before =
+        |token: &&TokenWithSpan| matches!(token.token, Token::Whitespace(_) | Token::LParen);
+    let before = tokens[..select].iter().rev().take_while(is_before).count();
+    let start = &tokens[select - before];
     let end = tokens.iter().find(is_end);
     // Tokens only know their line and their position in it, both counted from 1.
     let offset = |token: &TokenWithSpan| {
@@ -150,52 +155,14 @@ fn view_query(sql: &str, tokens: &[TokenWithSpan]) -> String {
         .to_owned()
 }
 
-/// What the syntax tree does not tell about a query.
-#[derive(Default)]
-struct QueryText {
-    /// The text of everything that is selected, to name the result columns.
-    item_names: Vec<String>,
-    offset_first: bool,
-}
-
-/// Returns this for each SELECT, in the order of the text.
-fn query_texts(tokens: &[TokenWithSpan]) -> Vec<QueryText> {
-    let mut queries = Vec::new();
-    // The query that each open parenthesis belongs to, and where its LIMIT and OFFSET are.
-    let mut open: Vec<Option<usize>> = vec![None];
-    let mut limits = Vec::new();
-    for (position, token) in tokens.iter().enumerate() {
-        let token = &token.token;
-        match token {
-            Token::LParen => open.push(None),
-            Token::RParen => {
-                open.pop();
-            }
-            _ if is_keyword(token, Keyword::SELECT) => {
-                open.pop();
-                open.push(Some(queries.len()));
-                queries.push(QueryText {
-                    item_names: item_names_after(tokens, position),
-                    offset_first: false,
-                });
-                limits.push((None, None));
-            }
-            _ => {
-                if let Some(Some(query)) = open.last() {
-                    let (offset, limit) = &mut limits[*query];
-                    if is_keyword(token, Keyword::OFFSET) {
-                        *offset = Some(position);
-                    } else if is_keyword(token, Keyword::LIMIT) {
-                        *limit = Some(position);
-                    }
-                }
-            }
-        }
-    }
-    for (query, (offset, limit)) in queries.iter_mut().zip(limits) {
-        query.offset_first = offset < limit;
-    }
-    queries
+/// Returns the text of everything that is selected, to name the result columns. There is a
+/// list for each SELECT, in the order of the text.
+fn all_item_names(tokens: &[TokenWithSpan]) -> Vec<Vec<String>> {
+    let is_select = |token: &TokenWithSpan| is_keyword(&token.token, Keyword::SELECT);
+    let positions = (0..tokens.len()).filter(|position| is_select(&tokens[*position]));
+    positions
+        .map(|position| item_names_after(tokens, position))
+        .collect()
 }
 
 /// Returns the text of everything that an INSERT returns.
@@ -212,7 +179,7 @@ fn returned_names(tokens: &[TokenWithSpan]) -> Vec<String> {
 /// Returns the names of the items that follow the word at `start`.
 fn item_names_after(tokens: &[TokenWithSpan], start: usize) -> Vec<String> {
     /// What can come after the items.
-    const END: [Keyword; 7] = [
+    const END: [Keyword; 10] = [
         Keyword::FROM,
         Keyword::WHERE,
         Keyword::GROUP,
@@ -220,6 +187,9 @@ fn item_names_after(tokens: &[TokenWithSpan], start: usize) -> Vec<String> {
         Keyword::ORDER,
         Keyword::LIMIT,
         Keyword::RETURNING,
+        Keyword::UNION,
+        Keyword::EXCEPT,
+        Keyword::INTERSECT,
     ];
 
     let mut names = vec![String::new()];
@@ -378,10 +348,8 @@ struct Converter {
     item_names: std::vec::IntoIter<String>,
     /// The first words of the statement.
     start: String,
-    /// What is left of `query_texts`.
-    queries: std::vec::IntoIter<QueryText>,
-    /// OFFSET is before LIMIT in the text of the current query.
-    offset_first: bool,
+    /// What is left of `all_item_names`.
+    all_item_names: std::vec::IntoIter<Vec<String>>,
     subqueries: Vec<Subquery>,
     /// For CREATE VIEW, the text of the query.
     view_query: String,
@@ -703,49 +671,24 @@ impl Converter {
         })
     }
 
-    fn query(&mut self, query: ast::Query) -> Result<Select> {
-        // Queries are converted in the order of the text too.
-        let text = self.queries.next().unwrap_or_default();
-        let outer_names = std::mem::replace(&mut self.item_names, text.item_names.into_iter());
-        let outer_offset = std::mem::replace(&mut self.offset_first, text.offset_first);
-        let result = self.query_parts(query);
-        self.item_names = outer_names;
-        self.offset_first = outer_offset;
-        result
-    }
-
-    /// Converts a query inside an expression, and returns its position in the list.
-    fn subquery(&mut self, query: ast::Query, wanted: Wanted) -> Result<usize> {
-        let first = self.subqueries.len();
-        let select = self.query(query)?;
-        let position = self.subqueries.len();
-        for inner in &mut self.subqueries[first..] {
-            inner.parent.get_or_insert(position);
-        }
-        self.subqueries.push(Subquery {
-            select,
-            wanted,
-            parent: None,
-            name: String::new(),
-            columns: Vec::new(),
-            is_view: false,
-        });
-        Ok(position)
-    }
-
-    fn query_parts(&mut self, mut query: ast::Query) -> Result<Select> {
+    fn query(&mut self, mut query: ast::Query) -> Result<Select> {
         let (order, limit) = (query.order_by.take(), query.limit_clause.take());
         // Without a lock, COMMIT fails if someone else has changed the rows that a
         // transaction read. So what FOR UPDATE asks for is always so.
         query
             .locks
             .retain(|lock| lock.of.is_some() || lock.nonblock.is_some());
-        let select = match query_body(query)? {
-            ast::SetExpr::Select(select) => *select,
-            ast::SetExpr::SetOperation { op, .. } => return unsupported(op),
-            _ => return unsupported("this kind of query"),
+        let mut select = match query_body(query)? {
+            // These also have an order and a limit of their own.
+            ast::SetExpr::Query(query) if order.is_none() && limit.is_none() => {
+                return self.nested_query(*query);
+            }
+            ast::SetExpr::Query(query) => {
+                let inner = self.add_query(|this| this.nested_query(*query), Wanted::Rows)?;
+                all_of_query(inner)
+            }
+            body => self.body(body)?,
         };
-        let mut select = self.select(select)?;
         if let Some(order) = order {
             select.order = self.order(order)?;
         }
@@ -753,6 +696,101 @@ impl Converter {
             (select.limit, select.offset) = self.limit(limit)?;
         }
         Ok(select)
+    }
+
+    fn nested_query(&mut self, query: ast::Query) -> Result<Select> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(Error::InvalidQuery("queries are nested too deeply".into()));
+        }
+        let select = self.query(query);
+        self.depth -= 1;
+        select
+    }
+
+    /// Converts the part of a query before ORDER BY.
+    fn body(&mut self, body: ast::SetExpr) -> Result<Select> {
+        match body {
+            ast::SetExpr::Select(select) => self.select(*select),
+            ast::SetExpr::Query(query) => self.nested_query(*query),
+            ast::SetExpr::SetOperation { .. } => self.combined(body),
+            _ => unsupported("this kind of query"),
+        }
+    }
+
+    /// Converts UNION, EXCEPT and INTERSECT to a query of all rows that they return.
+    fn combined(&mut self, mut body: ast::SetExpr) -> Result<Select> {
+        // `a UNION b UNION c` is `(a UNION b) UNION c`. This is one list, as there can be
+        // hundreds, which would be a very deep tree.
+        let mut parts = Vec::new();
+        while let ast::SetExpr::SetOperation {
+            left,
+            op,
+            right,
+            set_quantifier,
+        } = body
+        {
+            let operation = match op {
+                ast::SetOperator::Union => Operation::Union,
+                ast::SetOperator::Except => Operation::Except,
+                ast::SetOperator::Intersect => Operation::Intersect,
+                _ => return unsupported(op),
+            };
+            let is_all = match set_quantifier {
+                ast::SetQuantifier::All => true,
+                ast::SetQuantifier::None | ast::SetQuantifier::Distinct => false,
+                _ => return unsupported(set_quantifier),
+            };
+            parts.push((operation, is_all, *right));
+            body = *left;
+        }
+        parts.push((Operation::Union, true, body));
+
+        let first = self.subqueries.len();
+        let mut combined = Vec::new();
+        for (operation, is_all, body) in parts.into_iter().rev() {
+            combined.push(Combined {
+                query: self.add_query(|this| this.body(body), Wanted::Rows)?,
+                operation,
+                is_all,
+            });
+        }
+        let position = self.subqueries.len();
+        for part in &combined {
+            self.subqueries[part.query].parent = Some(position);
+        }
+        debug_assert!(
+            self.subqueries[first..]
+                .iter()
+                .all(|each| each.parent.is_some())
+        );
+        self.subqueries.push(Subquery {
+            combined,
+            name: "the combined rows".to_owned(),
+            ..Subquery::new(Select::default(), Wanted::Rows)
+        });
+        Ok(all_of_query(position))
+    }
+
+    /// Converts a query inside an expression, and returns its position in the list.
+    fn subquery(&mut self, query: ast::Query, wanted: Wanted) -> Result<usize> {
+        self.add_query(|this| this.query(query), wanted)
+    }
+
+    /// Adds a query to the list, after those inside of it.
+    fn add_query(
+        &mut self,
+        convert: impl FnOnce(&mut Self) -> Result<Select>,
+        wanted: Wanted,
+    ) -> Result<usize> {
+        let first = self.subqueries.len();
+        let select = convert(self)?;
+        let position = self.subqueries.len();
+        for inner in &mut self.subqueries[first..] {
+            inner.parent.get_or_insert(position);
+        }
+        self.subqueries.push(Subquery::new(select, wanted));
+        Ok(position)
     }
 
     fn order(&mut self, order: ast::OrderBy) -> Result<Vec<OrderTerm>> {
@@ -796,7 +834,10 @@ impl Converter {
                 offset,
                 limit_by,
             } if limit_by.is_empty() => {
-                (limit, offset.map(|offset| offset.value), self.offset_first)
+                let offset = offset.map(|offset| offset.value);
+                let start = |part: &Option<Expr>| part.as_ref().map(|part| part.span().start);
+                let offset_first = start(&offset) < start(&limit);
+                (limit, offset, offset_first)
             }
             ast::LimitClause::OffsetCommaLimit { offset, limit } => {
                 (Some(limit), Some(offset), true)
@@ -830,10 +871,14 @@ impl Converter {
         check_rest(&select, &EMPTY.select, "SELECT")?;
 
         // In the order of the text, as this also numbers the parameters.
+        let names = self.all_item_names.next().unwrap_or_default().into_iter();
+        let outer_names = std::mem::replace(&mut self.item_names, names);
         let items = items.into_iter().map(|item| self.select_item(item));
+        let items = items.collect::<Result<_>>()?;
+        self.item_names = outer_names;
         Ok(Select {
             distinct,
-            items: items.collect::<Result<_>>()?,
+            items,
             from: self.from(from)?,
             filter: filter.map(|filter| self.expression(filter)).transpose()?,
             group: (group.into_iter())
@@ -1291,6 +1336,37 @@ fn combine(left: Expression, op: ast::BinaryOperator, right: Expression) -> Resu
     })
 }
 
+/// Returns a query for all rows of another one.
+fn all_of_query(query: usize) -> Select {
+    Select {
+        items: vec![SelectItem::All],
+        from: vec![FromTable {
+            table: TableReference {
+                name: String::new(),
+                alias: None,
+            },
+            query: Some(query),
+            is_left: false,
+            on: None,
+        }],
+        ..Select::default()
+    }
+}
+
+impl Subquery {
+    fn new(select: Select, wanted: Wanted) -> Self {
+        Self {
+            select,
+            combined: Vec::new(),
+            wanted,
+            parent: None,
+            name: String::new(),
+            columns: Vec::new(),
+            is_view: false,
+        }
+    }
+}
+
 /// Returns the main part of a query that has nothing else, such as WITH.
 fn query_body(mut query: ast::Query) -> Result<ast::SetExpr> {
     if query.with.is_some() {
@@ -1563,7 +1639,8 @@ mod tests {
             "SELECT a FROM t FOR UPDATE SKIP LOCKED",
             "SELECT a FROM t FOR UPDATE OF t",
             "SELECT main.t.* FROM t",
-            "SELECT a FROM t UNION SELECT 1",
+            "SELECT a FROM t UNION BY NAME SELECT 1",
+            "SELECT a FROM t UNION VALUES (1)",
             "WITH x AS (SELECT 1) SELECT a FROM x",
             "VALUES (1)",
             "SELECT a WHERE a LIKE 'x'",
@@ -1571,7 +1648,6 @@ mod tests {
             "SELECT TRY_CAST(a AS INT)",
             "SELECT a WHERE a IN t",
             "SELECT a WHERE a = ANY (SELECT 1)",
-            "SELECT a WHERE a IN (SELECT 1 UNION SELECT 2)",
             "CREATE TABLE t (a INT PRIMARY KEY DEFAULT (SELECT 1))",
             "SELECT CAST(a AS DECIMAL(5, 2))",
             "SELECT COALESCE(DISTINCT a)",

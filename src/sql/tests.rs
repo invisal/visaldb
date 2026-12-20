@@ -2842,3 +2842,135 @@ fn views_of_views_cannot_take_forever() {
     }
     assert!((5..12).contains(&made), "{made}");
 }
+
+#[test]
+fn the_rows_of_queries_can_be_combined() {
+    let db = users_and_visits();
+    run(&db, "CREATE TABLE l (a INT)").unwrap();
+    run(&db, "CREATE TABLE r (a INT)").unwrap();
+    run(
+        &db,
+        "INSERT INTO l VALUES (1), (1), (1), (2), (3), (NULL), (NULL)",
+    )
+    .unwrap();
+    run(&db, "INSERT INTO r VALUES (1), (2), (2), (4), (NULL)").unwrap();
+    for (sql, expected) in [
+        (
+            "SELECT a FROM l UNION SELECT a FROM r ORDER BY a",
+            "NULL, 1, 2, 3, 4",
+        ),
+        (
+            "SELECT a FROM l UNION ALL SELECT a FROM r ORDER BY a DESC LIMIT 3",
+            "4, 3, 2",
+        ),
+        ("SELECT a FROM l EXCEPT SELECT a FROM r ORDER BY 1", "3"),
+        (
+            "SELECT a FROM l EXCEPT ALL SELECT a FROM r ORDER BY 1",
+            "NULL, 1, 1, 3",
+        ),
+        (
+            "SELECT a FROM l INTERSECT SELECT a FROM r ORDER BY 1",
+            "NULL, 1, 2",
+        ),
+        (
+            "SELECT a FROM r INTERSECT ALL SELECT a FROM l ORDER BY 1",
+            "NULL, 1, 2",
+        ),
+        // From left to right, but INTERSECT first.
+        ("SELECT 1 UNION SELECT 2 EXCEPT SELECT 1", "2"),
+        (
+            "SELECT 1 EXCEPT SELECT 1 UNION ALL SELECT 1 UNION ALL SELECT 1",
+            "1, 1",
+        ),
+        ("SELECT 1 UNION ALL SELECT 1 UNION SELECT 1", "1"),
+        ("SELECT 1 UNION SELECT 2 INTERSECT SELECT 3", "1"),
+        ("(SELECT 1 UNION SELECT 2) INTERSECT SELECT 2", "2"),
+        ("SELECT 1 EXCEPT (SELECT 2 EXCEPT SELECT 2)", "1"),
+        (
+            "(SELECT a FROM l ORDER BY a DESC LIMIT 1) UNION ALL (SELECT a FROM r ORDER BY a DESC LIMIT 1) ORDER BY a",
+            "3, 4",
+        ),
+        (
+            "(SELECT a FROM l ORDER BY a DESC LIMIT 3) ORDER BY a LIMIT 1",
+            "1",
+        ),
+        (
+            "SELECT 1, 'a' UNION SELECT 2.5, NULL ORDER BY 1",
+            "1.0|a, 2.5|NULL",
+        ),
+        ("SELECT 1 UNION SELECT 1.0", "1.0"),
+        ("SELECT NULL UNION SELECT 3 ORDER BY 1", "NULL, 3"),
+        // Wherever a query can be.
+        (
+            "SELECT COUNT(*) FROM (SELECT a FROM l UNION SELECT a FROM r) t WHERE a > 1",
+            "3",
+        ),
+        (
+            "SELECT name FROM users WHERE id IN (SELECT a FROM l WHERE a = 3 UNION SELECT who FROM visits WHERE day = 10)",
+            "ann, cat",
+        ),
+        (
+            "SELECT (SELECT 1 UNION SELECT 1), EXISTS (SELECT a FROM l EXCEPT SELECT a FROM l)",
+            "1|false",
+        ),
+        (
+            "SELECT id, (SELECT SUM(x) FROM (SELECT who AS x FROM visits WHERE who = id UNION ALL SELECT a FROM l WHERE a = id) t) FROM users",
+            "1|4, 2|2, 3|9, 4|NULL",
+        ),
+        (
+            "SELECT id FROM users WHERE NOT EXISTS (SELECT who FROM visits WHERE who = id UNION SELECT a FROM l WHERE a = id)",
+            "4",
+        ),
+        (
+            "INSERT INTO r SELECT 7 UNION SELECT 8 ORDER BY 1 RETURNING a",
+            "7, 8",
+        ),
+        ("DELETE FROM r WHERE a IN (SELECT 7 UNION SELECT 8)", ""),
+    ] {
+        assert_eq!(rows(&db, sql), expected, "{sql}");
+    }
+    for (sql, expected) in [
+        ("SELECT 1 UNION SELECT 1, 2", "not 1 and 2"),
+        (
+            "SELECT 1 EXCEPT SELECT 'a'",
+            "EXCEPT cannot combine INTEGER with TEXT",
+        ),
+        ("SELECT a FROM l UNION SELECT a FROM r ORDER BY b", "\"b\""),
+        ("SELECT (SELECT 1 UNION SELECT 2)", "more than one row"),
+    ] {
+        let error = error(&db, sql);
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
+
+    for sql in [
+        "CREATE VIEW both AS (SELECT a AS x FROM l) UNION ALL (SELECT a FROM r);",
+        "CREATE VIEW more AS SELECT x FROM both WHERE x > 1 UNION SELECT 9",
+    ] {
+        run(&db, sql).unwrap();
+    }
+    assert_eq!(rows(&db, "SELECT * FROM more ORDER BY x"), "2, 3, 4, 9");
+    let plan = rows(&db, "EXPLAIN SELECT a FROM l EXCEPT ALL SELECT a FROM r");
+    assert!(
+        plan.contains("subquery 3: rows of subquery 1 EXCEPT ALL subquery 2"),
+        "{plan}"
+    );
+
+    // Names come from the first one, and parameters are in the order of the text.
+    let sql = "(SELECT a AS n FROM l WHERE a = ?) UNION (SELECT a + ? FROM r WHERE a = ?) ORDER BY n OFFSET ? LIMIT ?";
+    let parameters = [3, 10, 4, 1, 5].map(Value::Integer);
+    let result = run_with(&db, sql, &parameters).unwrap();
+    assert_eq!(
+        (result.columns, result.rows),
+        (vec!["n".to_owned()], vec![vec![Value::Integer(14)]])
+    );
+    let prepared = db.prepare(sql).unwrap();
+    let described = wait(db.connect(MAIN_BRANCH).describe(&prepared, &[])).unwrap();
+    assert_eq!(described.parameters, [Some(Type::Integer); 5]);
+    assert_eq!(described.types, [Some(Type::Integer)]);
+
+    let many = vec!["SELECT 1"; 900].join(" UNION ALL ");
+    assert_eq!(
+        rows(&db, &format!("SELECT COUNT(*) FROM ({many}) t")),
+        "900"
+    );
+}

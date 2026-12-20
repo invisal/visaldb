@@ -36,7 +36,10 @@ pub struct Parsed {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Subquery {
+    /// Empty if this combines others.
     pub select: Select,
+    /// The queries whose rows this combines, one after the other.
+    pub combined: Vec<Combined>,
     pub wanted: Wanted,
     /// The subquery around this one, if it is not directly in the statement.
     pub parent: Option<usize>,
@@ -46,6 +49,34 @@ pub struct Subquery {
     pub columns: Vec<String>,
     /// This is the query of a view, which can only use its own tables.
     pub is_view: bool,
+}
+
+/// One of the queries of a UNION, EXCEPT or INTERSECT.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Combined {
+    /// Its position in `Parsed::subqueries`.
+    pub query: usize,
+    /// How to combine it with everything before it. Has no meaning for the first one.
+    pub operation: Operation,
+    /// Keeps duplicates.
+    pub is_all: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Operation {
+    Union,
+    Except,
+    Intersect,
+}
+
+impl Operation {
+    pub fn name(self) -> &'static str {
+        match self {
+            Operation::Union => "UNION",
+            Operation::Except => "EXCEPT",
+            Operation::Intersect => "INTERSECT",
+        }
+    }
 }
 
 /// What a statement needs from a subquery.
@@ -376,6 +407,16 @@ impl Select {
     }
 }
 
+impl Subquery {
+    /// Like `Select::for_each_query`.
+    pub fn for_each_query(&mut self, visit: &mut dyn FnMut(&mut usize)) {
+        self.select.for_each_query(visit);
+        for part in &mut self.combined {
+            visit(&mut part.query);
+        }
+    }
+}
+
 impl Statement {
     fn for_each_query(&mut self, visit: &mut dyn FnMut(&mut usize)) {
         match self {
@@ -444,7 +485,7 @@ impl Parsed {
         let mut arranged: Vec<_> = self.subqueries.drain(..).enumerate().collect();
         arranged.sort_by_key(|(position, _)| new_positions[*position]);
         for (_, mut subquery) in arranged {
-            subquery.select.for_each_query(renumber);
+            subquery.for_each_query(renumber);
             subquery.parent.iter_mut().for_each(&mut *renumber);
             self.subqueries.push(subquery);
         }

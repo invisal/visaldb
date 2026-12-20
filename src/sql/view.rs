@@ -106,12 +106,13 @@ fn add(
     let shift = &mut |query: &mut usize| *query += first;
     select.for_each_query(shift);
     for mut subquery in parsed.subqueries {
-        subquery.select.for_each_query(shift);
+        subquery.for_each_query(shift);
         subquery.parent = Some(subquery.parent.map_or(position, |parent| parent + first));
         subqueries.push(subquery);
     }
     subqueries.push(Subquery {
         select,
+        combined: Vec::new(),
         wanted: Wanted::Rows,
         parent,
         name: from.table.alias.as_ref().unwrap_or(&view.name).clone(),

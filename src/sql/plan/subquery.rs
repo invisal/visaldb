@@ -19,7 +19,7 @@ use crate::{
         },
         expression::Expression,
         prepared::Known,
-        syntax::{self, Comparison, FromTable, Select, SelectItem, Subquery, Wanted},
+        syntax::{self, Combined, Comparison, FromTable, Select, SelectItem, Subquery, Wanted},
     },
 };
 
@@ -97,6 +97,15 @@ pub async fn analyze(
                 }
             }
         }
+        if !subquery.combined.is_empty() {
+            infos.push(SubqueryInfo {
+                value_type: None,
+                columns: combined_columns(&subquery.combined, &infos)?,
+                outer,
+                is_inline: false,
+            });
+            continue;
+        }
         let outer = RefCell::new(outer);
         let outside = Outside {
             around: &around,
@@ -129,6 +138,8 @@ pub async fn analyze(
             && select.offset.is_none()
             && !select.from.is_empty()
             && outer.is_empty()
+            // Then its rows are combined with those of others.
+            && subquery.parent.is_none_or(|parent| subqueries[parent].combined.is_empty())
             && inside.all(|(info, each)| each.parent != Some(position) || info.outer.is_empty())
             // Without a match, all columns must be NULL, also those that are calculated.
             && (!is_left(from, subqueries, position) || has_only_columns(select));
@@ -143,6 +154,41 @@ pub async fn analyze(
         });
     }
     Ok(infos)
+}
+
+/// Returns the columns of a UNION, EXCEPT or INTERSECT. The names are those of the first
+/// query.
+fn combined_columns(combined: &[Combined], infos: &[SubqueryInfo]) -> Result<Vec<ResultColumn>> {
+    let mut columns: Vec<ResultColumn> = Vec::new();
+    for (position, part) in combined.iter().enumerate() {
+        let others = &infos[part.query].columns;
+        if position == 0 {
+            columns.clone_from(others);
+            continue;
+        }
+        let name = part.operation.name();
+        if others.len() != columns.len() {
+            return Err(Error::InvalidQuery(format!(
+                "{name} needs the same number of columns on both sides, not {} and {}",
+                columns.len(),
+                others.len()
+            )));
+        }
+        for (column, other) in columns.iter_mut().zip(others) {
+            column.value_type = match (column.value_type, other.value_type) {
+                (None, one) | (one, None) => one,
+                (Some(one), Some(other)) if one == other => Some(one),
+                (Some(Type::Integer | Type::Real), Some(Type::Integer | Type::Real)) => {
+                    Some(Type::Real)
+                }
+                (Some(one), Some(other)) => {
+                    let reason = format!("{name} cannot combine {one} with {other}");
+                    return Err(Error::InvalidQuery(reason));
+                }
+            };
+        }
+    }
+    Ok(columns)
 }
 
 /// Returns whether this query in FROM comes after LEFT JOIN.

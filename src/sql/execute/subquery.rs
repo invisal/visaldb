@@ -13,7 +13,7 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-use super::{join::encode_keys, run_select};
+use super::{combine::combine, join::encode_keys, run_select};
 use crate::{
     Error, Result,
     btree::Reader,
@@ -103,14 +103,17 @@ async fn run_with_cost(
         ..inputs
     };
     let subquery = &context.subqueries[position];
+    if !subquery.combined.is_empty() {
+        let columns = &context.infos[position].columns;
+        let rows = combine(&subquery.combined, &found, columns)?;
+        let cost = RUN_COST + rows.len() as u64;
+        return Ok((result_rows(subquery, columns, rows), cost));
+    }
     let plan = plan_subquery(reader, context.known, subquery, inputs).await?;
     let rows = run_select(reader, &plan, inputs).await?.rows;
     if subquery.wanted == Wanted::Rows {
-        let relation = Relation {
-            table: Arc::new(result_table(subquery, &context.infos[position].columns)),
-            rows: Some(Arc::new(rows)),
-        };
-        return Ok((FoundResult::Rows(relation), RUN_COST + plan.rows_read()));
+        let rows = result_rows(subquery, &context.infos[position].columns, rows);
+        return Ok((rows, RUN_COST + plan.rows_read()));
     }
     let count = rows.len();
     let mut values = rows.into_iter().flatten();
@@ -122,6 +125,17 @@ async fn run_with_cost(
         Wanted::Rows => FoundResult::ForEachRow, // Returned above.
     };
     Ok((result, RUN_COST + plan.rows_read()))
+}
+
+fn result_rows(
+    subquery: &Subquery,
+    columns: &[ResultColumn],
+    rows: Vec<Vec<Value>>,
+) -> FoundResult {
+    FoundResult::Rows(Relation {
+        table: Arc::new(result_table(subquery, columns)),
+        rows: Some(Arc::new(rows)),
+    })
 }
 
 /// Returns a definition for the rows of a query in FROM, as if it was a table. Like one

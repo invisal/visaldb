@@ -1,3 +1,4 @@
+mod combine;
 mod foreign;
 mod join;
 mod subquery;
@@ -236,6 +237,15 @@ async fn explain_subquery(
     let subquery = &context.subqueries[position];
     let outer = &context.infos[position].outer;
     let number = position + 1;
+    if let [first, others @ ..] = &subquery.combined[..] {
+        let mut line = format!("subquery {number}: rows of subquery {}", first.query + 1);
+        for part in others {
+            let all = if part.is_all { " ALL" } else { "" };
+            let name = part.operation.name();
+            line += &format!(" {name}{all} subquery {}", part.query + 1);
+        }
+        return Ok(vec![line]);
+    }
     // Any values will do, as the numbers of rows are not shown then.
     let values: Vec<_> = outer.iter().map(OuterColumn::example).collect();
     let inputs = Inputs {

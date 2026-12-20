@@ -181,6 +181,7 @@ pub enum ScopeColumns<'a> {
 }
 
 /// A column of a query in FROM.
+#[derive(Clone)]
 pub struct ResultColumn {
     pub name: String,
     pub value_type: Option<Type>,
