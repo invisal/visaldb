@@ -10,6 +10,8 @@ pub const MAX_DEPTH: usize = 100;
 pub enum Statement {
     CreateTable(CreateTable),
     CreateIndex(CreateIndex),
+    DropTable(Drop),
+    DropIndex(Drop),
     Insert(Insert),
     Update(Update),
     Delete(Delete),
@@ -51,6 +53,12 @@ pub struct CreateIndex {
     pub columns: Vec<String>,
     pub unique: bool,
     pub if_not_exists: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Drop {
+    pub names: Vec<String>,
+    pub if_exists: bool,
 }
 
 #[derive(Debug, PartialEq)]

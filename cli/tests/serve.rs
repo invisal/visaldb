@@ -131,7 +131,8 @@ fn errors_have_the_codes_of_postgres() {
             SqlState::NOT_NULL_VIOLATION,
         ),
         ("SELECT 1 / 0", SqlState::DIVISION_BY_ZERO),
-        ("DROP TABLE t", SqlState::FEATURE_NOT_SUPPORTED),
+        ("DROP VIEW t", SqlState::FEATURE_NOT_SUPPORTED),
+        ("DROP TABLE missing", SqlState::UNDEFINED_TABLE),
     ] {
         assert_eq!(error(&mut client, sql), code, "{sql}");
         // The connection still works.

@@ -42,6 +42,24 @@ pub async fn run<S: PageStore>(
         Statement::Delete(statement) => delete(txn, statement, parameters, known).await,
         Statement::CreateTable(statement) => create_table(txn, statement, parameters).await,
         Statement::CreateIndex(statement) => create_index(txn, statement).await,
+        Statement::DropTable(drop) => {
+            for name in &drop.names {
+                match relational::drop_table(txn, name).await {
+                    Err(Error::TableNotFound(_)) if drop.if_exists => {}
+                    result => result?,
+                }
+            }
+            Ok(QueryResult::default())
+        }
+        Statement::DropIndex(drop) => {
+            for name in &drop.names {
+                match relational::drop_index(txn, name).await {
+                    Err(Error::IndexNotFound(_)) if drop.if_exists => {}
+                    result => result?,
+                }
+            }
+            Ok(QueryResult::default())
+        }
         Statement::Begin | Statement::Commit | Statement::Rollback => Err(Error::Unsupported(
             "BEGIN and COMMIT without a connection".into(),
         )),

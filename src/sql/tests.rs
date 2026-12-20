@@ -1239,3 +1239,54 @@ fn threads_can_share_a_prepared_statement() {
     });
     assert_eq!(rows(&db, "SELECT count(*) FROM cities"), "203");
 }
+
+#[test]
+fn tables_and_indexes_can_be_dropped() {
+    let db = users();
+    run(&db, "CREATE TABLE other (id INT PRIMARY KEY)").unwrap();
+    run(&db, "CREATE INDEX by_age ON users (age)").unwrap();
+    let prepared = db.prepare("SELECT * FROM users WHERE age = 30").unwrap();
+    let prepared_rows =
+        || wait(db.run(MAIN_BRANCH, &prepared, &[])).map(|result| result.rows.len());
+    assert_eq!(prepared_rows().unwrap(), 1);
+
+    run(&db, "DROP INDEX BY_AGE").unwrap();
+    assert_eq!(prepared_rows().unwrap(), 1);
+    assert_eq!(
+        error(&db, "DROP INDEX by_age"),
+        "index \"by_age\" not found"
+    );
+    run(&db, "DROP INDEX IF EXISTS by_age").unwrap();
+
+    // All or nothing.
+    assert_eq!(
+        error(&db, "DROP TABLE users, missing"),
+        "table \"missing\" not found"
+    );
+    assert_eq!(rows(&db, "SELECT count(*) FROM users"), "4");
+    run(&db, "DROP TABLE IF EXISTS missing, Users, other CASCADE").unwrap();
+    error(&db, "SELECT * FROM users");
+    error(&db, "SELECT * FROM other");
+    assert!(matches!(prepared_rows(), Err(Error::TableNotFound(_))));
+
+    // A new one starts empty, and has nothing of the old one.
+    run(&db, "CREATE TABLE users (age INT, name TEXT PRIMARY KEY)").unwrap();
+    assert_eq!(prepared_rows().unwrap(), 0);
+    run(&db, "INSERT INTO users VALUES (30, 'x')").unwrap();
+    let found = wait(db.run(MAIN_BRANCH, &prepared, &[])).unwrap();
+    assert_eq!(found.columns, ["age", "name"]);
+    assert_eq!(found.rows.len(), 1);
+}
+
+#[test]
+fn rows_read_for_update_cannot_change_before_commit() {
+    let db = users();
+    let mut first = db.connect(MAIN_BRANCH);
+    wait(first.execute("BEGIN", &[])).unwrap();
+    let select = "SELECT age FROM users WHERE id = 1 FOR UPDATE";
+    assert_eq!(wait(first.execute(select, &[])).unwrap().rows.len(), 1);
+    run(&db, "UPDATE users SET age = 31 WHERE id = 1").unwrap();
+    wait(first.execute("UPDATE users SET age = 50 WHERE id = 2", &[])).unwrap();
+    let result = wait(first.execute("COMMIT", &[]));
+    assert!(matches!(result, Err(Error::Conflict { .. })));
+}

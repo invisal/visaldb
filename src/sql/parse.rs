@@ -16,7 +16,7 @@ use sqlparser::{
 };
 
 use super::syntax::{
-    Arithmetic, ColumnDefinition, Comparison, CreateIndex, CreateTable, Delete, Direction,
+    Arithmetic, ColumnDefinition, Comparison, CreateIndex, CreateTable, Delete, Direction, Drop,
     Expression, FromTable, Function, Insert, MAX_DEPTH, OrderTerm, Select, SelectItem, Statement,
     TableReference, Unique, Update,
 };
@@ -265,6 +265,28 @@ impl Converter {
                 Statement::CreateTable(self.create_table(create)?)
             }
             ast::Statement::CreateIndex(create) => Statement::CreateIndex(create_index(create)?),
+            ast::Statement::Drop {
+                object_type,
+                if_exists,
+                names,
+                // Nothing can depend on a table yet, so these change nothing.
+                cascade: _,
+                restrict: _,
+                purge: false,
+                temporary: false,
+                table: None,
+            } => {
+                let names = names.into_iter().map(single_name);
+                let drop = Drop {
+                    names: names.collect::<Result<_>>()?,
+                    if_exists,
+                };
+                match object_type {
+                    ast::ObjectType::Table => Statement::DropTable(drop),
+                    ast::ObjectType::Index => Statement::DropIndex(drop),
+                    _ => return unsupported(&self.start),
+                }
+            }
             ast::Statement::Insert(insert) => Statement::Insert(self.insert(insert)?),
             ast::Statement::Update(update) => Statement::Update(self.update(update)?),
             ast::Statement::Delete(delete) => Statement::Delete(self.delete(delete)?),
@@ -461,6 +483,11 @@ impl Converter {
 
     fn query(&mut self, mut query: ast::Query) -> Result<Select> {
         let (order, limit) = (query.order_by.take(), query.limit_clause.take());
+        // Without a lock, COMMIT fails if someone else has changed the rows that a
+        // transaction read. So what FOR UPDATE asks for is always so.
+        query
+            .locks
+            .retain(|lock| lock.of.is_some() || lock.nonblock.is_some());
         let select = match query_body(query)? {
             ast::SetExpr::Select(select) => *select,
             ast::SetExpr::SetOperation { op, .. } => return unsupported(op),
@@ -1054,7 +1081,9 @@ mod tests {
             "SELECT a FROM main.t",
             "SELECT a FROM t AS x (b)",
             "SELECT a FROM t INDEXED BY i",
-            "SELECT a FROM t FOR UPDATE",
+            "SELECT a FROM t FOR UPDATE NOWAIT",
+            "SELECT a FROM t FOR UPDATE SKIP LOCKED",
+            "SELECT a FROM t FOR UPDATE OF t",
             "SELECT main.t.* FROM t",
             "SELECT a FROM t UNION SELECT 1",
             "WITH x AS (SELECT 1) SELECT a FROM x",
@@ -1091,7 +1120,9 @@ mod tests {
             "CREATE INDEX i ON t (a) WHERE a > 1",
             "CREATE INDEX i ON t (a DESC)",
             "CREATE INDEX i ON t (a + 1)",
-            "DROP TABLE t",
+            "DROP VIEW t",
+            "DROP TABLE s.t",
+            "DROP TEMPORARY TABLE t",
             "EXPLAIN ANALYZE SELECT 1",
             "EXPLAIN INSERT INTO t VALUES (1)",
             "UPDATE t SET (a, b) = (1, 2)",
@@ -1131,7 +1162,7 @@ mod tests {
     #[test]
     fn errors_say_what_is_not_supported() {
         for (sql, expected) in [
-            ("drop table t", "DROP TABLE"),
+            ("drop view t", "DROP VIEW"),
             ("SELECT lower(a)", "function lower"),
             ("SELECT a LIKE 'x'", "LIKE"),
             ("SELECT a || b", "operator ||"),

@@ -73,8 +73,8 @@ impl<S: PageStore> Database<S> {
                 let snapshot = self.read(branch).await?;
                 execute::explain(&snapshot, statement, parameters, known).await
             }
-            Statement::CreateIndex(_) => {
-                // This can take long, and change a lot.
+            Statement::CreateIndex(_) | Statement::DropTable(_) | Statement::DropIndex(_) => {
+                // These can take long, and change a lot.
                 let mut txn = self.write_exclusive(branch).await?;
                 let result = execute::run(&mut txn, statement, parameters, known).await?;
                 txn.commit().await?;
