@@ -747,7 +747,15 @@ impl Converter {
                 };
                 let rows = values.rows.into_iter().map(|row| {
                     let values = row.content.into_iter();
-                    values.map(|value| self.expression(value)).collect()
+                    let value = |value| match value {
+                        ast::Expr::Identifier(Ident {
+                            ref value,
+                            quote_style: None,
+                            ..
+                        }) if value.eq_ignore_ascii_case("DEFAULT") => Ok(None),
+                        value => self.expression(value).map(Some),
+                    };
+                    values.map(value).collect()
                 });
                 InsertSource::Values(rows.collect::<Result<_>>()?)
             }

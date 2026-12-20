@@ -1183,15 +1183,18 @@ fn prepared_statements_notice_changed_tables() {
     wait(drop_table(&mut txn, "t")).unwrap();
     wait(txn.commit()).unwrap();
     assert!(is_missing(run_prepared(&all)));
-    run(&db, "CREATE TABLE t (b INT PRIMARY KEY, c TEXT, a INT)").unwrap();
-    assert!(matches!(
-        run_prepared(&insert),
-        Err(Error::WrongValueCount { .. })
-    ));
-    run(&db, "INSERT INTO t VALUES (2, 'x', 5)").unwrap();
+    run(
+        &db,
+        "CREATE TABLE t (b INT PRIMARY KEY, a INT, c TEXT DEFAULT 'x')",
+    )
+    .unwrap();
+    // The last column gets its default.
+    run_prepared(&insert).unwrap();
+    assert_eq!(rows(&db, "SELECT * FROM t"), "1|2|x");
+    run(&db, "INSERT INTO t VALUES (2, 5, 'y')").unwrap();
     let result = run_prepared(&all).unwrap();
-    assert_eq!(result.columns, ["b", "c", "a"]);
-    assert_eq!(result.rows[0][1], Value::Text("x".into()));
+    assert_eq!(result.columns, ["b", "a", "c"]);
+    assert_eq!(result.rows[0][2], Value::Text("y".into()));
 }
 
 #[test]
@@ -3627,4 +3630,53 @@ fn adding_a_column_conflicts_with_writers_of_the_table() {
     run(&db, "INSERT INTO users (id, name) VALUES (9, 'ivy')").unwrap();
     assert_eq!(rows(&db, "SELECT x FROM users WHERE id = 9"), "7");
     check_integrity(&db);
+}
+
+#[test]
+fn values_can_be_left_to_their_defaults() {
+    let db = users();
+    run(
+        &db,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, a INT DEFAULT 4, \
+         b TEXT NOT NULL DEFAULT 'b', c TIMESTAMP DEFAULT now(), d INT)",
+    )
+    .unwrap();
+    run(
+        &db,
+        "INSERT INTO t VALUES (DEFAULT, DEFAULT, default, DEFAULT, 1)",
+    )
+    .unwrap();
+    run(&db, "INSERT INTO t VALUES (10, 5), (DEFAULT, DEFAULT)").unwrap();
+    run(&db, "INSERT INTO t VALUES (DEFAULT)").unwrap();
+    run(&db, "INSERT INTO t (d, a) VALUES (DEFAULT, 6)").unwrap();
+    let all = "1|4|b|true|1, 10|5|b|true|NULL, 11|4|b|true|NULL, 12|4|b|true|NULL, \
+               13|6|b|true|NULL";
+    assert_eq!(rows(&db, "SELECT id, a, b, c IS NOT NULL, d FROM t"), all);
+
+    // A column called DEFAULT has to be quoted, as in PostgreSQL.
+    let quoted = error(&db, "INSERT INTO t VALUES (20, \"DEFAULT\")");
+    assert!(quoted.contains("not found"), "{quoted}");
+    // Names of columns ask for exactly these values.
+    for sql in [
+        "INSERT INTO t (id, a) VALUES (20)",
+        "INSERT INTO t VALUES (20, 1, 'x', now(), 1, 1)",
+        "INSERT INTO t VALUES (20, 1), (21)",
+    ] {
+        assert!(error(&db, sql).contains("expected"), "{sql}");
+    }
+    let prepared = db.prepare("INSERT INTO t VALUES (?, DEFAULT, ?)").unwrap();
+    let parameters = [Value::Integer(30), Value::Text("p".into())];
+    wait(db.run(MAIN_BRANCH, &prepared, &parameters)).unwrap();
+    assert_eq!(rows(&db, "SELECT a, b FROM t WHERE id = 30"), "4|p");
+
+    run(
+        &db,
+        "CREATE TABLE n (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, a INT)",
+    )
+    .unwrap();
+    run(&db, "INSERT INTO n VALUES (DEFAULT, 1), (DEFAULT, 2)").unwrap();
+    run(&db, "INSERT INTO n (a, id) VALUES (3, DEFAULT)").unwrap();
+    assert_eq!(rows(&db, "SELECT * FROM n"), "1|1, 2|2, 3|3");
+    let given = error(&db, "INSERT INTO n VALUES (DEFAULT, 1), (9, 2)");
+    assert!(given.contains("always gets its number"), "{given}");
 }

@@ -658,9 +658,15 @@ async fn insert<S: PageStore>(
     let new_rows: Vec<Vec<Value>> = match &insert.source {
         InsertSource::Values(rows) => {
             let values = |row: &Vec<_>| {
-                let values = row.iter().zip(&positions).map(|(value, position)| {
-                    evaluate(value, table.columns[*position].column_type, inputs)
-                });
+                let values = row
+                    .iter()
+                    .zip(&positions)
+                    .map(|(value, position)| match value {
+                        Some(value) => {
+                            evaluate(value, table.columns[*position].column_type, inputs)
+                        }
+                        None => Ok(defaults[*position].clone()),
+                    });
                 values.collect()
             };
             rows.iter().map(values).collect::<Result<_>>()?

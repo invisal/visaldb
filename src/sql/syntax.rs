@@ -189,7 +189,8 @@ pub struct Insert {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum InsertSource {
-    Values(Vec<Vec<Expression>>),
+    /// `None` is DEFAULT. Rows can be shorter than the columns of the table.
+    Values(Vec<Vec<Option<Expression>>>),
     Query(Box<Select>),
 }
 
@@ -451,7 +452,7 @@ impl Statement {
                 match &mut insert.source {
                     InsertSource::Query(select) => select.for_each_query(visit),
                     InsertSource::Values(rows) => {
-                        let values = rows.iter_mut().flatten();
+                        let values = rows.iter_mut().flatten().flatten();
                         values.for_each(|value| value.for_each_query(visit));
                     }
                 }

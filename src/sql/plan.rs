@@ -526,6 +526,7 @@ pub async fn describe(
             if let InsertSource::Values(rows) = &insert.source {
                 for row in rows {
                     for (column, value) in positions.iter().zip(row) {
+                        let Some(value) = value else { continue };
                         scope.assigned(value, &table.columns[*column])?;
                     }
                 }
@@ -585,22 +586,33 @@ fn infer_types(
 }
 
 /// Returns the position in the table of each value of a row.
+///
+/// Without names of columns, VALUES can leave out the last ones, like in PostgreSQL. A column
+/// that always gets its number from the database can only get DEFAULT.
 pub fn insert_positions(table: &Table, insert: &Insert) -> Result<Vec<usize>> {
-    let positions = match &insert.columns {
+    let mut positions = match &insert.columns {
         Some(names) => table.positions(names)?,
         None => (0..table.visible_columns().len()).collect(),
     };
-    check_numbers(table, &positions)?;
     let InsertSource::Values(rows) = &insert.source else {
+        check_numbers(table, &positions)?;
         return Ok(positions); // `check_inserted` checks this.
     };
-    match rows.iter().find(|row| row.len() != positions.len()) {
-        Some(row) => Err(Error::WrongValueCount {
+    let found = rows.first().map_or(0, Vec::len);
+    if insert.columns.is_none() && found < positions.len() {
+        positions.truncate(found);
+    }
+    if let Some(row) = rows.iter().find(|row| row.len() != positions.len()) {
+        return Err(Error::WrongValueCount {
             expected: positions.len(),
             found: row.len(),
-        }),
-        None => Ok(positions),
+        });
     }
+    let given = positions.iter().enumerate();
+    let given = given.filter(|(index, _)| rows.iter().any(|row| row[*index].is_some()));
+    let given: Vec<_> = given.map(|(_, position)| *position).collect();
+    check_numbers(table, &given)?;
+    Ok(positions)
 }
 
 /// Checks that the result of a query, with columns of these types, can be added to a table.
