@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use super::Type;
+use super::{Decimal, Type};
 
 /// The value of one column in one row.
 #[derive(Clone, Debug, PartialEq)]
@@ -9,6 +9,7 @@ pub enum Value {
     Boolean(bool),
     Integer(i64),
     Real(f64),
+    Decimal(Decimal),
     Text(String),
     Blob(Vec<u8>),
 }
@@ -21,13 +22,14 @@ impl Value {
             Value::Boolean(_) => Type::Boolean,
             Value::Integer(_) => Type::Integer,
             Value::Real(_) => Type::Real,
+            Value::Decimal(_) => Type::Decimal,
             Value::Text(_) => Type::Text,
             Value::Blob(_) => Type::Blob,
         })
     }
 
     /// Compares two values like SQL does. This is the same order as in a key, but
-    /// integers and reals can be compared too.
+    /// different kinds of numbers can be compared too.
     ///
     /// Returns `None` if one is NULL, or if the types cannot be compared.
     #[inline]
@@ -38,6 +40,11 @@ impl Value {
             (Value::Real(a), Value::Real(b)) => compare_reals(*a, *b),
             (Value::Integer(a), Value::Real(b)) => compare_mixed(*a, *b),
             (Value::Real(a), Value::Integer(b)) => compare_mixed(*b, *a).reverse(),
+            (Value::Decimal(a), Value::Decimal(b)) => a.compare(*b),
+            (Value::Decimal(a), Value::Integer(b)) => a.compare(Decimal::new(*b, 0)),
+            (Value::Integer(a), Value::Decimal(b)) => Decimal::new(*a, 0).compare(*b),
+            (Value::Decimal(a), Value::Real(b)) => a.compare_real(*b),
+            (Value::Real(a), Value::Decimal(b)) => b.compare_real(*a).reverse(),
             (Value::Text(a), Value::Text(b)) => a.cmp(b),
             (Value::Blob(a), Value::Blob(b)) => a.cmp(b),
             _ => return None,

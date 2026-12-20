@@ -71,6 +71,12 @@ pub enum Error {
         column: String,
         max: u32,
     },
+    /// The number has too many digits before the point.
+    NumberTooLarge {
+        column: String,
+        /// The type of the column.
+        allowed: String,
+    },
     /// The column with this name cannot be NULL.
     NullNotAllowed(String),
     WrongValueCount {
@@ -157,6 +163,12 @@ impl fmt::Display for Error {
                 write!(
                     f,
                     "text for column {column:?} has more than {max} characters"
+                )
+            }
+            Error::NumberTooLarge { column, allowed } => {
+                write!(
+                    f,
+                    "a number does not fit into column {column:?} of type {allowed}"
                 )
             }
             Error::NullNotAllowed(column) => write!(f, "column {column:?} cannot be NULL"),

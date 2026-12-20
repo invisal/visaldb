@@ -3,11 +3,14 @@ use std::{borrow::Cow, fmt};
 use super::{Row, Value, encode_row};
 use crate::{Error, Result, btree::Order};
 
+use super::{Decimal, MAX_DIGITS, Rounding};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Type {
     Boolean,
     Integer,
     Real,
+    Decimal,
     Text,
     Blob,
 }
@@ -24,14 +27,25 @@ pub enum Numbering {
     Always,
 }
 
+/// Which values of its type a column can have.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Size {
+    #[default]
+    Any,
+    /// The most characters that a text can have.
+    Characters(u32),
+    /// How many digits a decimal number can have, and how many of them are after the point.
+    /// Every column of type DECIMAL has this, but not the results of a query.
+    Digits { precision: u8, scale: u8 },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Column {
     /// Empty for the hidden key of a table without a primary key. This is always the last
     /// column.
     pub name: String,
     pub column_type: Type,
-    /// The most characters that a text can have, if there is a limit.
-    pub max_length: Option<u32>,
+    pub size: Size,
     pub not_null: bool,
     /// Used when a row has no value for this column.
     pub default: Value,
@@ -101,6 +115,7 @@ impl fmt::Display for Type {
             Type::Boolean => "BOOLEAN",
             Type::Integer => "INTEGER",
             Type::Real => "REAL",
+            Type::Decimal => "DECIMAL",
             Type::Text => "TEXT",
             Type::Blob => "BLOB",
         })
@@ -114,9 +129,18 @@ impl Type {
         match (self, &*value) {
             // Integers above 2^53 are rounded to the nearest real.
             (Type::Real, Value::Integer(value)) => Some(Cow::Owned(Value::Real(*value as f64))),
+            (Type::Real, Value::Decimal(value)) => Some(Cow::Owned(Value::Real(value.to_real()))),
+            // The column rounds these to its own scale.
+            (Type::Decimal, Value::Integer(value)) => {
+                Some(Cow::Owned(Value::Decimal(Decimal::new(*value, 0))))
+            }
+            (Type::Decimal, Value::Real(value)) => {
+                Decimal::from_real(*value).map(|value| Cow::Owned(Value::Decimal(value)))
+            }
             (Type::Boolean, Value::Boolean(_))
             | (Type::Integer, Value::Integer(_))
             | (Type::Real, Value::Real(_))
+            | (Type::Decimal, Value::Decimal(_))
             | (Type::Text, Value::Text(_))
             | (Type::Blob, Value::Blob(_))
             | (_, Value::Null) => Some(value),
@@ -132,6 +156,7 @@ impl Type {
             Type::Real => 3,
             Type::Text => 4,
             Type::Blob => 5,
+            Type::Decimal => 6,
         }
     }
 
@@ -142,6 +167,7 @@ impl Type {
             Type::Real,
             Type::Text,
             Type::Blob,
+            Type::Decimal,
         ];
         all.into_iter().find(|each| each.code() == code)
     }
@@ -322,7 +348,7 @@ impl Column {
         Self {
             name: String::new(),
             column_type: Type::Integer,
-            max_length: None,
+            size: Size::Any,
             not_null: true,
             default: Value::Null,
             numbering: Numbering::Always,
@@ -340,26 +366,73 @@ impl Column {
 
     /// Returns the type as in CREATE TABLE.
     pub fn type_name(&self) -> String {
-        match self.max_length {
-            Some(max) => format!("VARCHAR({max})"),
-            None => self.column_type.to_string(),
+        match self.size {
+            Size::Any => self.column_type.to_string(),
+            Size::Characters(max) => format!("VARCHAR({max})"),
+            Size::Digits { precision, scale } => format!("DECIMAL({precision}, {scale})"),
         }
     }
 
     /// Returns the value as the column stores it.
     pub(crate) fn stored(&self, value: Value) -> Result<Value> {
-        let accepted = self.column_type.accept(Cow::Owned(value));
-        let accepted = accepted.ok_or_else(|| Error::WrongType(self.name.clone()))?;
-        let mut value = accepted.into_owned();
-        self.limit_length(&mut value)?;
+        let mut value = self.accept(Cow::Owned(value))?.into_owned();
+        self.fit(&mut value)?;
         Ok(value)
     }
 
+    /// Returns the value with the type of the column.
+    pub(super) fn accept<'v>(&self, value: Cow<'v, Value>) -> Result<Cow<'v, Value>> {
+        let is_real = matches!(*value, Value::Real(_));
+        let accepted = self.column_type.accept(value);
+        accepted.ok_or_else(|| match is_real && self.column_type == Type::Decimal {
+            true => self.too_large(),
+            false => Error::WrongType(self.name.clone()),
+        })
+    }
+
+    /// Returns the value as it is in a key. Fails if it is not a value that the column can
+    /// have, as rounding it would find other rows.
+    pub(super) fn accept_key<'v>(&self, value: Cow<'v, Value>) -> Result<Cow<'v, Value>> {
+        let value = self.accept(value)?;
+        if let (Size::Digits { scale, .. }, Value::Decimal(number)) = (self.size, &*value) {
+            let number = number.with_scale(scale);
+            let number = number.ok_or_else(|| Error::WrongType(self.name.clone()))?;
+            return Ok(Cow::Owned(Value::Decimal(number)));
+        }
+        Ok(value)
+    }
+
+    fn too_large(&self) -> Error {
+        Error::NumberTooLarge {
+            column: self.name.clone(),
+            allowed: self.type_name(),
+        }
+    }
+
+    /// Rows only have the digits of a decimal number. This adds the scale.
+    pub(super) fn with_scale(&self, value: Value) -> Value {
+        match (self.size, value) {
+            (Size::Digits { scale, .. }, Value::Integer(digits)) => {
+                Value::Decimal(Decimal::new(digits, scale))
+            }
+            (_, value) => value,
+        }
+    }
+
     /// Checks the length of a text. As the SQL standard says, spaces at the end that are
-    /// too many are removed.
-    pub(super) fn limit_length(&self, value: &mut Value) -> Result<()> {
-        let (Some(max), Value::Text(text)) = (self.max_length, value) else {
-            return Ok(());
+    /// too many are removed. Decimal numbers are rounded.
+    pub(super) fn fit(&self, value: &mut Value) -> Result<()> {
+        let (max, text) = match (self.size, value) {
+            (Size::Characters(max), Value::Text(text)) => (max, text),
+            (Size::Digits { precision, scale }, Value::Decimal(number)) => {
+                let digits = number.at_scale(scale, Rounding::Nearest);
+                if digits.unsigned_abs() >= 10_u128.pow(precision.into()) {
+                    return Err(self.too_large());
+                }
+                *number = Decimal::new(digits as i64, scale);
+                return Ok(());
+            }
+            _ => return Ok(()),
         };
         // Each character has at least one byte, so most texts need no counting.
         if text.len() <= max as usize {
@@ -383,8 +456,13 @@ impl Column {
             Value::Integer(self.column_type.code()),
             Value::Boolean(self.not_null),
             self.default.clone(),
-            self.max_length
-                .map_or(Value::Null, |max| Value::Integer(max.into())),
+            match self.size {
+                Size::Any => Value::Null,
+                Size::Characters(max) => Value::Integer(max.into()),
+                Size::Digits { precision, scale } => {
+                    Value::Integer(i64::from(precision) << 8 | i64::from(scale))
+                }
+            },
             Value::Integer(match self.numbering {
                 Numbering::None => 0,
                 Numbering::IfMissing => 1,
@@ -404,29 +482,44 @@ impl Column {
         else {
             return Ok(None);
         };
-        let max_length = match row.get(4)? {
+        let Some(column_type) = Type::from_code(code) else {
+            return Ok(None);
+        };
+        let size = match (column_type, row.get(4)?) {
+            (Type::Decimal, Some(Value::Integer(size @ 0..0x10000))) => Size::Digits {
+                precision: (size >> 8) as u8,
+                scale: size as u8,
+            },
             // Tables from before there was a limit do not have this field.
-            None | Some(Value::Null) => None,
-            Some(Value::Integer(max)) => match u32::try_from(max) {
-                Ok(max) => Some(max),
+            (Type::Text, Some(Value::Integer(max))) => match u32::try_from(max) {
+                Ok(max) => Size::Characters(max),
                 Err(_) => return Ok(None),
             },
-            Some(_) => return Ok(None),
+            (Type::Decimal, _) => return Ok(None),
+            (_, None | Some(Value::Null)) => Size::Any,
+            _ => return Ok(None),
         };
+        if let Size::Digits { precision, scale } = size
+            && (precision > MAX_DIGITS || scale > precision)
+        {
+            return Ok(None);
+        }
         let numbering = match row.get(5)? {
             None | Some(Value::Integer(0)) => Numbering::None,
             Some(Value::Integer(1)) => Numbering::IfMissing,
             Some(Value::Integer(2)) => Numbering::Always,
             Some(_) => return Ok(None),
         };
-        Ok(Type::from_code(code).map(|column_type| Self {
+        let mut column = Self {
             name,
             column_type,
-            max_length,
+            size,
             not_null,
-            default,
+            default: Value::Null,
             numbering,
-        }))
+        };
+        column.default = column.with_scale(default);
+        Ok(Some(column))
     }
 }
 
@@ -585,8 +678,8 @@ mod tests {
             Value::Null,
         ];
         let mut column = Column::try_decode(&encode_row(&old)).unwrap().unwrap();
-        assert_eq!((&*column.name, column.max_length), ("name", None));
-        column.max_length = Some(64);
+        assert_eq!((&*column.name, column.size), ("name", Size::Any));
+        column.size = Size::Characters(64);
         let Value::Blob(new) = column.encode() else {
             panic!("not a blob");
         };

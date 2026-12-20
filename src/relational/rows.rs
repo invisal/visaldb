@@ -559,6 +559,8 @@ pub struct Columns {
 struct Projection {
     key: Vec<Option<usize>>,
     value: Vec<Option<usize>>,
+    /// Those of `value` that are decimal numbers. Records do not have their scales.
+    decimals: Vec<usize>,
 }
 
 impl Columns {
@@ -569,6 +571,11 @@ impl Columns {
         let project = |needed: &dyn Fn(usize) -> bool| Projection {
             key: targets(&table.primary_key, needed),
             value: targets(&stored, needed),
+            decimals: (stored.iter().copied())
+                .filter(|column| {
+                    needed(*column) && table.columns[*column].column_type == Type::Decimal
+                })
+                .collect(),
         };
         Self {
             condition: project(&|column| condition[column]),
@@ -595,6 +602,7 @@ impl Columns {
         let project = |needed: &dyn Fn(usize) -> bool| Projection {
             key: targets(&columns, needed),
             value: Vec::new(),
+            decimals: Vec::new(),
         };
         needed.all(has).then(|| Self {
             condition: project(&|column| condition[column]),
@@ -656,6 +664,10 @@ impl Projection {
             // Rows written before a column was added do not have it.
             for target in self.value.iter().skip(count).flatten() {
                 row[*target] = table.columns[*target].default.clone();
+            }
+            for column in &self.decimals {
+                let value = std::mem::replace(&mut row[*column], Value::Null);
+                row[*column] = table.columns[*column].with_scale(value);
             }
         }
         Ok(())
@@ -809,12 +821,12 @@ fn encode_record(table: &Table, mut row: Vec<Value>) -> Result<(Vec<u8>, Vec<u8>
         let column = &table.columns[index];
         if value.value_type() != Some(column.column_type) {
             let old = std::mem::replace(value, Value::Null);
-            *value = check_type(table, index, Cow::Owned(old))?.into_owned();
+            *value = column.accept(Cow::Owned(old))?.into_owned();
             if column.not_null && *value == Value::Null {
                 return Err(Error::NullNotAllowed(column.name.clone()));
             }
         }
-        column.limit_length(value)?;
+        column.fit(value)?;
     }
 
     let key = encode_key(table.id, table.primary_key.iter().map(|i| &row[*i]));
@@ -862,7 +874,12 @@ fn decode(table: &Table, key: &[u8], value: &[u8]) -> Result<Vec<Value>> {
     };
     skip_key(&mut row);
     decode_row(value, |value| {
-        row.push(value);
+        // There can be too many, which is checked below.
+        let column = table.columns.get(row.len());
+        row.push(match column {
+            Some(column) => column.with_scale(value),
+            None => value,
+        });
         skip_key(&mut row);
     })?;
     // Rows written before a column was added do not have it.
@@ -896,7 +913,8 @@ fn partial_key(table: &Table, index: Option<&Index>, values: &[Value]) -> Result
         check_count(columns.len(), values.len())?;
     }
     let values = columns.iter().zip(values);
-    let values = values.map(|(column, value)| check_type(table, *column, Cow::Borrowed(value)));
+    let values =
+        values.map(|(column, value)| table.columns[*column].accept_key(Cow::Borrowed(value)));
     let values = values.collect::<Result<Vec<_>>>()?;
     let values = values.iter().map(|value| &**value);
     Ok(match index {
@@ -913,13 +931,6 @@ fn check_count(expected: usize, found: usize) -> Result<()> {
     }
 }
 
-/// Returns the value as the column stores it.
-fn check_type<'v>(table: &Table, index: usize, value: Cow<'v, Value>) -> Result<Cow<'v, Value>> {
-    let column = &table.columns[index];
-    let accepted = column.column_type.accept(value);
-    accepted.ok_or_else(|| Error::WrongType(column.name.clone()))
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -928,7 +939,8 @@ mod tests {
     use crate::{
         btree::Snapshot,
         relational::{
-            Column, Numbering, Type, create_index, create_table, drop_index, drop_table, find_table,
+            Column, Numbering, Size, Type, create_index, create_table, drop_index, drop_table,
+            find_table,
         },
         store::{MAIN_BRANCH, MemoryStore},
         test_util::{Random, run},
@@ -952,7 +964,7 @@ mod tests {
         let column = |name: &str, column_type, not_null, default| Column {
             name: name.to_owned(),
             column_type,
-            max_length: None,
+            size: Size::Any,
             numbering: Numbering::None,
             not_null,
             default,
@@ -1370,7 +1382,7 @@ mod tests {
         table.columns.push(Column {
             name: "age".to_owned(),
             column_type: Type::Integer,
-            max_length: None,
+            size: Size::Any,
             numbering: Numbering::None,
             not_null: true,
             default: integer(18),
@@ -1476,7 +1488,7 @@ mod tests {
         table.columns.push(Column {
             name: "level".to_owned(),
             column_type: Type::Integer,
-            max_length: None,
+            size: Size::Any,
             numbering: Numbering::None,
             not_null: false,
             default: integer(7),

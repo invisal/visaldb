@@ -1,5 +1,7 @@
 //! Turns values into what is sent to a client, and back.
 
+use bytes::BytesMut;
+use pgwire::types::{ToSqlText, format::FormatOptions};
 use pgwire::{
     api::{
         Type as PgType,
@@ -8,7 +10,8 @@ use pgwire::{
     },
     error::PgWireResult,
 };
-use visaldb::relational::{Type, Value, show_real};
+use postgres_types::{IsNull, ToSql, to_sql_checked};
+use visaldb::relational::{Decimal, Type, Value, show_real};
 
 use super::failure;
 
@@ -19,6 +22,7 @@ pub fn pg_type(value_type: Option<Type>) -> PgType {
         Some(Type::Boolean) => PgType::BOOL,
         Some(Type::Integer) => PgType::INT8,
         Some(Type::Real) => PgType::FLOAT8,
+        Some(Type::Decimal) => PgType::NUMERIC,
         Some(Type::Blob) => PgType::BYTEA,
         Some(Type::Text) | None => PgType::TEXT,
     }
@@ -29,7 +33,8 @@ pub fn chosen_type(chosen: &PgType) -> Option<Type> {
     Some(match *chosen {
         PgType::BOOL => Type::Boolean,
         PgType::INT2 | PgType::INT4 | PgType::INT8 | PgType::OID => Type::Integer,
-        PgType::FLOAT4 | PgType::FLOAT8 | PgType::NUMERIC => Type::Real,
+        PgType::FLOAT4 | PgType::FLOAT8 => Type::Real,
+        PgType::NUMERIC => Type::Decimal,
         PgType::TEXT | PgType::VARCHAR | PgType::BPCHAR | PgType::NAME | PgType::CHAR => Type::Text,
         PgType::BYTEA => Type::Blob,
         _ => return None,
@@ -81,9 +86,18 @@ fn decode_text(text: &str, value_type: Type) -> Option<Value> {
         Type::Integer => Value::Integer(text.trim().parse().ok()?),
         // This also reads Infinity and NaN.
         Type::Real => Value::Real(text.trim().parse().ok()?),
+        Type::Decimal => decimal(text.trim())?,
         Type::Text => Value::Text(text.to_owned()),
         Type::Blob => Value::Blob(decode_blob(text)?),
     })
+}
+
+/// Returns the closest real if there are more digits than a decimal number can have.
+fn decimal(text: &str) -> Option<Value> {
+    match Decimal::parse_exact(text) {
+        Some(value) => Some(Value::Decimal(value)),
+        None => text.parse().ok().map(Value::Real),
+    }
 }
 
 /// As in PostgreSQL, the start of a word is enough.
@@ -140,7 +154,7 @@ fn decode_binary(bytes: &[u8], pg_type: &PgType, value_type: Type) -> Option<Val
         }
         (Type::Integer, 4) => Value::Integer(i32::from_be_bytes(bytes.try_into().ok()?).into()),
         (Type::Integer, 8) => Value::Integer(i64::from_be_bytes(bytes.try_into().ok()?)),
-        (Type::Real, _) if *pg_type == PgType::NUMERIC => Value::Real(decode_numeric(bytes)?),
+        (Type::Decimal, _) => decode_numeric(bytes)?,
         (Type::Real, 4) => Value::Real(f32::from_be_bytes(bytes.try_into().ok()?).into()),
         (Type::Real, 8) => Value::Real(f64::from_be_bytes(bytes.try_into().ok()?)),
         (Type::Text, _) => Value::Text(std::str::from_utf8(bytes).ok()?.to_owned()),
@@ -151,27 +165,85 @@ fn decode_binary(bytes: &[u8], pg_type: &PgType, value_type: Type) -> Option<Val
 
 /// Reads a decimal number: how many digits it has, the place of the first one, the sign,
 /// how many decimals to show, and then the digits. Each digit is from 0 to 9999.
-fn decode_numeric(bytes: &[u8]) -> Option<f64> {
+fn decode_numeric(bytes: &[u8]) -> Option<Value> {
     let mut parts = bytes
         .chunks(2)
         .map(|part| Some(u16::from_be_bytes(part.try_into().ok()?)));
     let mut next = || parts.next().flatten();
-    let (count, weight, sign, _) = (next()?, next()? as i16, next()?, next()?);
+    let (count, weight, sign, scale) = (next()?, next()? as i16, next()?, next()?);
     let sign = match sign {
         0x0000 => "",
         0x4000 => "-",
-        0xC000 => return Some(f64::NAN),
-        0xD000 => return Some(f64::INFINITY),
-        0xF000 => return Some(f64::NEG_INFINITY),
+        0xC000 => return Some(Value::Real(f64::NAN)),
+        0xD000 => return Some(Value::Real(f64::INFINITY)),
+        0xF000 => return Some(Value::Real(f64::NEG_INFINITY)),
         _ => return None,
     };
-    // Reading it as text finds the nearest number, which calculating would not.
     let mut text = format!("{sign}0");
     for _ in 0..count {
         text += &format!("{:04}", next().filter(|digit| *digit < 10_000)?);
     }
     let exponent = 4 * (i32::from(weight) + 1 - i32::from(count));
-    format!("{text}e{exponent}").parse().ok()
+    let value = decimal(&format!("{text}e{exponent}"))?;
+    // The last digit is a group of four, so there can be some more zeros than in the original.
+    Some(match value {
+        Value::Decimal(value) => {
+            let scale = u8::try_from(scale).ok().filter(|scale| *scale <= 18);
+            let original = scale.and_then(|scale| value.with_scale(scale));
+            Value::Decimal(original.unwrap_or(value))
+        }
+        value => value,
+    })
+}
+
+/// A decimal number as it is sent. `decode_numeric` tells how it looks in binary.
+#[derive(Debug)]
+struct Numeric(Decimal);
+
+impl ToSqlText for Numeric {
+    fn to_sql_text(
+        &self,
+        _: &PgType,
+        out: &mut BytesMut,
+        _: &FormatOptions,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        out.extend_from_slice(self.0.to_string().as_bytes());
+        Ok(IsNull::No)
+    }
+}
+
+impl ToSql for Numeric {
+    fn to_sql(
+        &self,
+        _: &PgType,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        let scale = u16::from(self.0.scale());
+        // With this many digits after the point, they are a number of whole groups.
+        let padding = scale.next_multiple_of(4) - scale;
+        let mut rest = u128::from(self.0.digits().unsigned_abs()) * 10_u128.pow(padding.into());
+        let mut groups = Vec::new();
+        while rest > 0 {
+            groups.push((rest % 10_000) as u16);
+            rest /= 10_000;
+        }
+        let weight = groups.len() as i16 - 1 - ((scale + padding) / 4) as i16;
+        let sign = if self.0.digits() < 0 { 0x4000 } else { 0 };
+        let weight = if groups.is_empty() { 0 } else { weight };
+        for part in [groups.len() as u16, weight as u16, sign, scale] {
+            out.extend_from_slice(&part.to_be_bytes());
+        }
+        for group in groups.iter().rev() {
+            out.extend_from_slice(&group.to_be_bytes());
+        }
+        Ok(IsNull::No)
+    }
+
+    fn accepts(pg_type: &PgType) -> bool {
+        *pg_type == PgType::NUMERIC
+    }
+
+    to_sql_checked!();
 }
 
 /// Adds a value to a row. The encoder knows the format.
@@ -189,6 +261,7 @@ pub fn encode(
             FieldFormat::Text => encoder.encode_field(&show_real(*value)),
             FieldFormat::Binary => encoder.encode_field(value),
         },
+        (Value::Decimal(value), Some(Type::Decimal)) => encoder.encode_field(&Numeric(*value)),
         (Value::Text(value), Some(Type::Text) | None) => encoder.encode_field(value),
         (Value::Blob(value), Some(Type::Blob)) => encoder.encode_field(value),
         // The client would read it wrongly.
@@ -235,7 +308,8 @@ mod tests {
     }
 
     #[test]
-    fn decimal_numbers_are_read() {
+    fn decimal_numbers_are_read_and_sent() {
+        let decimal = |text| Decimal::parse_exact(text).map(Value::Decimal);
         let bytes = |parts: &[u16]| {
             parts
                 .iter()
@@ -243,17 +317,32 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         for (parts, expected) in [
-            (&[0, 0, 0, 0][..], Some(0.0)),
+            (&[0, 0, 0, 0][..], decimal("0")),
             // 12345.678 is 1 | 2345 . 6780
-            (&[3, 1, 0, 3, 1, 2345, 6780], Some(12345.678)),
-            (&[1, 0xFFFF, 0x4000, 1, 1000], Some(-0.1)),
-            (&[1, 2, 0, 0, 5], Some(500_000_000.0)),
-            (&[0, 0, 0xD000, 0], Some(f64::INFINITY)),
+            (&[3, 1, 0, 3, 1, 2345, 6780], decimal("12345.678")),
+            (&[1, 0xFFFF, 0x4000, 1, 1000], decimal("-0.1")),
+            (&[1, 2, 0, 0, 5], decimal("500000000")),
+            (&[0, 0, 0xD000, 0], Some(Value::Real(f64::INFINITY))),
             (&[2, 0, 0, 0, 1], None),
             (&[1, 0, 0, 0, 10_000], None),
             (&[1, 0], None),
         ] {
             assert_eq!(decode_numeric(&bytes(parts)), expected, "{parts:?}");
+        }
+        for text in [
+            "0.00",
+            "1.50",
+            "-0.0001",
+            "10000",
+            "99999999999999.9999",
+            "-12345.6",
+        ] {
+            let Some(Value::Decimal(value)) = decimal(text) else {
+                panic!("{text}");
+            };
+            let mut sent = BytesMut::new();
+            Numeric(value).to_sql(&PgType::NUMERIC, &mut sent).unwrap();
+            assert_eq!(decode_numeric(&sent), decimal(text), "{text}");
         }
     }
 }

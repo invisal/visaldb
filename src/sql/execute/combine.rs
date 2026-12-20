@@ -1,10 +1,13 @@
 //! Combines the rows of several queries: UNION, EXCEPT and INTERSECT.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use crate::{
     Error, Result,
-    relational::{Type, Value, encode_value},
+    relational::{Value, encode_equal},
     sql::{
         bind::{Found, FoundResult, ResultColumn},
         syntax::{Combined, Operation},
@@ -68,12 +71,14 @@ pub fn combine(
     Ok(rows)
 }
 
-/// Returns the row with the types of the result, which is REAL if one query has that and
-/// another one INTEGER.
+/// Returns the row with the types of the result, which can be another one for numbers.
 fn convert(row: &[Value], columns: &[ResultColumn]) -> Vec<Value> {
     let values = row.iter().zip(columns);
     let values = values.map(|(value, column)| match (value, column.value_type) {
-        (Value::Integer(value), Some(Type::Real)) => Value::Real(*value as f64),
+        (Value::Integer(_) | Value::Decimal(_), Some(wanted)) => {
+            let accepted = wanted.accept(Cow::Borrowed(value));
+            accepted.map_or(Value::Null, Cow::into_owned)
+        }
         _ => value.clone(),
     });
     values.collect()
@@ -88,6 +93,6 @@ fn remove_duplicates(rows: &mut Vec<Vec<Value>>) -> HashSet<Vec<u8>> {
 fn encode(row: &[Value]) -> Vec<u8> {
     let mut encoded = Vec::new();
     row.iter()
-        .for_each(|value| encode_value(&mut encoded, value));
+        .for_each(|value| encode_equal(&mut encoded, value));
     encoded
 }

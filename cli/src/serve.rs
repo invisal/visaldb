@@ -613,6 +613,7 @@ fn error_code(error: &Error) -> &'static str {
         Error::MissingParent { .. } | Error::StillReferenced { .. } => "23503",
         Error::StillNeeded { .. } => "2BP01",
         Error::TextTooLong { .. } => "22001",
+        Error::NumberTooLarge { .. } => "22003",
         Error::Syntax(_) | Error::WrongValueCount { .. } => "42601",
         Error::Unsupported(_) => "0A000",
         Error::InvalidQuery(_) => "42000",

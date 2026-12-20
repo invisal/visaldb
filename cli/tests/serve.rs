@@ -1,6 +1,7 @@
 //! Connects to the server with a real client.
 
 use std::{
+    error::Error,
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
@@ -10,7 +11,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use postgres::{Client, NoTls, SimpleQueryMessage, error::SqlState, types::Type};
+use bytes::BytesMut;
+use postgres::{
+    Client, NoTls, SimpleQueryMessage,
+    error::SqlState,
+    types::{FromSql, IsNull, ToSql, Type, to_sql_checked},
+};
 
 /// A running server, which is stopped at the end.
 struct Server {
@@ -480,4 +486,63 @@ fn many_clients_get_different_numbers() {
     numbers.sort_unstable();
     assert_eq!(numbers, (1..=400).collect::<Vec<_>>());
     assert_eq!(query(&mut client, "SELECT COUNT(*) FROM logs"), "400 (1)");
+}
+
+/// The client has no type for decimal numbers, so this reads the bytes.
+#[derive(Debug)]
+struct Numeric(Vec<u8>);
+
+impl<'a> FromSql<'a> for Numeric {
+    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn Error + Sync + Send>> {
+        Ok(Self(raw.to_vec()))
+    }
+
+    fn accepts(found: &Type) -> bool {
+        *found == Type::NUMERIC
+    }
+}
+
+impl ToSql for Numeric {
+    fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        out.extend_from_slice(&self.0);
+        Ok(IsNull::No)
+    }
+
+    fn accepts(found: &Type) -> bool {
+        *found == Type::NUMERIC
+    }
+
+    to_sql_checked!();
+}
+
+#[test]
+fn decimal_numbers_are_sent_like_in_postgres() {
+    let server = Server::start("decimal");
+    let mut client = server.connect();
+    query(
+        &mut client,
+        "CREATE TABLE item (id INT PRIMARY KEY, price DECIMAL(12, 2))",
+    );
+    let insert = client.prepare("INSERT INTO item VALUES ($1, $2)").unwrap();
+    assert_eq!(insert.params(), [Type::INT8, Type::NUMERIC]);
+    // -12345.60 has the groups 1, 2345 and 6000. The first one counts 10000.
+    let groups = [3, 1, 0x4000, 2, 1, 2345, 6000_u16];
+    let price = Numeric(
+        groups
+            .iter()
+            .flat_map(|group| group.to_be_bytes())
+            .collect(),
+    );
+    client.execute(&insert, &[&1_i64, &price]).unwrap();
+    let shown = query(&mut client, "SELECT price, price * 2 FROM item");
+    assert!(shown.starts_with("-12345.60|-24691.20"), "{shown}");
+    let row = client
+        .query_one("SELECT price FROM item WHERE price = $1", &[&price])
+        .unwrap();
+    assert_eq!(row.get::<_, Numeric>(0).0, price.0);
+    let too_large = "INSERT INTO item VALUES (2, 10000000000)";
+    assert_eq!(
+        error(&mut client, too_large),
+        SqlState::NUMERIC_VALUE_OUT_OF_RANGE
+    );
 }

@@ -24,7 +24,7 @@ use super::syntax::{
 use crate::{
     Error, Result,
     btree::Order,
-    relational::{Numbering, OnDelete, Type, Value},
+    relational::{Decimal, MAX_DIGITS, Numbering, OnDelete, Size, Type, Value},
 };
 
 /// Most tokens in one part of a statement, where commas separate parts. Each could
@@ -497,14 +497,14 @@ impl Converter {
         for column in columns {
             let name = column.name.value;
             let is_serial = is_serial(&column.data_type);
-            let (column_type, max_length) = match is_serial {
-                true => (Type::Integer, None),
+            let (column_type, size) = match is_serial {
+                true => (Type::Integer, Size::Any),
                 false => column_type(&column.data_type)?,
             };
             let mut definition = ColumnDefinition {
                 name: name.clone(),
                 column_type,
-                max_length,
+                size,
                 not_null: is_serial,
                 default: None,
                 numbering: match is_serial {
@@ -1143,8 +1143,8 @@ impl Converter {
                 data_type,
                 format: None,
             } => {
-                let (to, max_length) = column_type(&data_type)?;
-                Expression::Cast(boxed(self, expr)?, to, max_length)
+                let (to, size) = column_type(&data_type)?;
+                Expression::Cast(boxed(self, expr)?, to, size)
             }
             Expr::Cast { .. } => return unsupported("this kind of CAST"),
             Expr::Collate { .. } => return unsupported("COLLATE"),
@@ -1525,7 +1525,7 @@ fn is_serial(data_type: &ast::DataType) -> bool {
     names.iter().any(|serial| name.eq_ignore_ascii_case(serial))
 }
 
-fn column_type(data_type: &ast::DataType) -> Result<(Type, Option<u32>)> {
+fn column_type(data_type: &ast::DataType) -> Result<(Type, Size)> {
     use ast::{CharLengthUnits, CharacterLength, DataType, ExactNumberInfo};
 
     // Integers always have 64 bits, and reals too.
@@ -1562,15 +1562,47 @@ fn column_type(data_type: &ast::DataType) -> Result<(Type, Option<u32>)> {
                 let reason = format!("the length of {data_type} must be from 1 to {MAX_LENGTH}");
                 return Err(Error::InvalidTable(reason));
             }
-            return Ok((Type::Text, Some(*length as u32)));
+            return Ok((Type::Text, Size::Characters(*length as u32)));
+        }
+        DataType::Decimal(digits) | DataType::Numeric(digits) | DataType::Dec(digits) => {
+            let (precision, scale) = match *digits {
+                // The SQL standard has no digits after the point then, which would lose some,
+                // and PostgreSQL has no limit.
+                ExactNumberInfo::None => {
+                    return unsupported(format!("{data_type} without digits, as in (10, 2)"));
+                }
+                ExactNumberInfo::Precision(precision) => (precision, 0),
+                ExactNumberInfo::PrecisionAndScale(precision, scale) => (precision, scale),
+            };
+            if !(1..=MAX_DIGITS.into()).contains(&precision)
+                || !(0..=precision as i64).contains(&scale)
+            {
+                let reason = format!(
+                    "{data_type} must have from 1 to {MAX_DIGITS} digits, and no more of them \
+                     after the point"
+                );
+                return Err(Error::InvalidTable(reason));
+            }
+            let (precision, scale) = (precision as u8, scale as u8);
+            return Ok((Type::Decimal, Size::Digits { precision, scale }));
         }
         DataType::Blob(None) | DataType::Bytea => Type::Blob,
         other => return unsupported(format!("type {other}")),
     };
-    Ok((column_type, None))
+    Ok((column_type, Size::Any))
 }
 
+/// Numbers with a point are decimal numbers here, so that no digit is lost. Only `bind`
+/// knows whether they become reals.
 fn number(digits: &str) -> Result<Value> {
+    if digits.contains('.')
+        && !digits.contains(['e', 'E'])
+        && let Some(value) = Decimal::parse_exact(digits)
+        // A real can be -0.0, but a decimal number cannot.
+        && !(value.digits() == 0 && digits.starts_with('-'))
+    {
+        return Ok(Value::Decimal(value));
+    }
     let is_real = digits.contains(['.', 'e', 'E']);
     let value = if is_real {
         let value = digits.parse().ok().filter(|value: &f64| value.is_finite());
@@ -1667,7 +1699,8 @@ mod tests {
             "SELECT a WHERE a IN t",
             "SELECT a WHERE a = ANY (SELECT 1)",
             "CREATE TABLE t (a INT PRIMARY KEY DEFAULT (SELECT 1))",
-            "SELECT CAST(a AS DECIMAL(5, 2))",
+            "SELECT CAST(a AS DECIMAL)",
+            "CREATE TABLE t (a NUMERIC)",
             "SELECT COALESCE(DISTINCT a)",
             "SELECT a COLLATE nocase",
             "INSERT OR REPLACE INTO t VALUES (1)",

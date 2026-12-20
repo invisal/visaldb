@@ -1186,9 +1186,11 @@ name = "visaldb-cli"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "futures",
  "pgwire",
  "postgres",
+ "postgres-types",
  "rustyline",
  "tokio",
  "unicode-width",

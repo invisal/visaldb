@@ -603,14 +603,14 @@ mod tests {
     #[test]
     fn tables_and_unique_indexes_stay_correct() {
         use crate::relational::{
-            Column, Numbering, Type, Value, create_index, create_table, find_table, rows,
+            Column, Numbering, Size, Type, Value, create_index, create_table, find_table, rows,
         };
 
         let database = database();
         let column = |name: &str, column_type| Column {
             name: name.to_owned(),
             column_type,
-            max_length: None,
+            size: Size::Any,
             numbering: Numbering::None,
             not_null: false,
             default: Value::Null,

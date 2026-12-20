@@ -16,6 +16,7 @@ use crate::{
     sql::{
         bind::{
             Inputs, OuterColumn, Output, Outside, Parameters, ResultColumn, Scope, SubqueryInfo,
+            common_type,
         },
         expression::Expression,
         prepared::Known,
@@ -177,14 +178,13 @@ fn combined_columns(combined: &[Combined], infos: &[SubqueryInfo]) -> Result<Vec
         for (column, other) in columns.iter_mut().zip(others) {
             column.value_type = match (column.value_type, other.value_type) {
                 (None, one) | (one, None) => one,
-                (Some(one), Some(other)) if one == other => Some(one),
-                (Some(Type::Integer | Type::Real), Some(Type::Integer | Type::Real)) => {
-                    Some(Type::Real)
-                }
-                (Some(one), Some(other)) => {
-                    let reason = format!("{name} cannot combine {one} with {other}");
-                    return Err(Error::InvalidQuery(reason));
-                }
+                (Some(one), Some(other)) => match common_type(one, other) {
+                    None => {
+                        let reason = format!("{name} cannot combine {one} with {other}");
+                        return Err(Error::InvalidQuery(reason));
+                    }
+                    common => common,
+                },
             };
         }
     }

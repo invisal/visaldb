@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Error,
-    relational::{Type, drop_table, find_table},
+    relational::{Decimal, Type, drop_table, find_table},
     store::{MAIN_BRANCH, MemoryStore},
     test_util::run as wait,
 };
@@ -32,6 +32,7 @@ fn show(value: &Value) -> String {
         Value::Boolean(value) => value.to_string(),
         Value::Integer(value) => value.to_string(),
         Value::Real(value) => format!("{value:?}"),
+        Value::Decimal(value) => value.to_string(),
         Value::Text(value) => value.clone(),
         Value::Blob(value) => format!("{value:?}"),
     }
@@ -3042,4 +3043,236 @@ fn indexes_can_be_descending() {
     assert!(run(&db, "INSERT INTO likes VALUES (4, 'nothing')").is_err());
     run(&db, "DELETE FROM post WHERE id = 1").unwrap();
     assert_eq!(rows(&db, "SELECT id FROM likes"), "2");
+}
+
+#[test]
+fn decimal_numbers_are_exact() {
+    let db = Database::new(MemoryStore::new());
+    run(&db, "CREATE TABLE item (id INT PRIMARY KEY, price DECIMAL(10, 2) NOT NULL DEFAULT 9.99, tax NUMERIC(4, 4), r REAL, n INT)").unwrap();
+    run(&db, "INSERT INTO item VALUES (1, 1.10, 0.0825, 1.1, 2), (2, 1.005, NULL, 0.5, 1), (3, -20, 0.1, 3, 3)").unwrap();
+    run(&db, "INSERT INTO item (id) VALUES (4)").unwrap();
+    for (sql, expected) in [
+        (
+            "SELECT price, tax FROM item",
+            "1.10|0.0825, 1.01|NULL, -20.00|0.1000, 9.99|NULL",
+        ),
+        (
+            "SELECT SUM(price), MIN(price), MAX(tax) FROM item",
+            "-7.90|-20.00|0.1000",
+        ),
+        ("SELECT AVG(price) FROM item WHERE id < 3", "1.055000"),
+        (
+            "SELECT price * tax, price * n, price + 1, -price, ABS(price) FROM item WHERE id = 1",
+            "0.090750|2.20|2.10|-1.10|1.10",
+        ),
+        (
+            "SELECT price / 3, price / n, price % 1 FROM item WHERE id = 4",
+            "3.330000|NULL|0.99",
+        ),
+        // Numbers in the text are exact next to a decimal number, wherever they are.
+        (
+            "SELECT price * 1.1, price * (1 - 0.1), n * 0.1 * price FROM item WHERE id = 1",
+            "1.210|0.990|0.220",
+        ),
+        ("SELECT id FROM item WHERE price = 1.10", "1"),
+        ("SELECT id FROM item WHERE price IN (1.1, 9.990, 5)", "1, 4"),
+        (
+            "SELECT id FROM item WHERE price BETWEEN 1.005 AND 9.995",
+            "1, 2, 4",
+        ),
+        (
+            "SELECT CASE id WHEN 1 THEN price ELSE 0.5 END, COALESCE(tax, 0) FROM item WHERE id < 3",
+            "1.10|0.0825, 0.5|0",
+        ),
+        // And reals with everything else, as before.
+        (
+            "SELECT 0.1 + 0.2, 1.50, r * 1.5, n * 0.5 FROM item WHERE id = 1",
+            "0.30000000000000004|1.5|1.6500000000000001|1.0",
+        ),
+        (
+            "SELECT price * r, price > r, r = 1.1, price = r FROM item WHERE id = 1",
+            "1.2100000000000002|false|true|true",
+        ),
+        (
+            "SELECT CAST(price AS INT), CAST(price AS REAL), CAST(price AS TEXT) FROM item WHERE id = 4",
+            "10|9.99|9.99",
+        ),
+        (
+            "SELECT CAST(' 12.345 ' AS DECIMAL(5, 2)), CAST(2 AS DECIMAL(3, 1)), CAST(0.125 AS DECIMAL(5, 2)), CAST(2.5 AS DECIMAL(3))",
+            "12.35|2.0|0.13|3",
+        ),
+        (
+            "SELECT CAST(123456789012345.678 AS DECIMAL(18, 3))",
+            "123456789012345.678",
+        ),
+        (
+            "SELECT price FROM item UNION SELECT n FROM item ORDER BY 1 LIMIT 3",
+            "NULL, -20.00, 1",
+        ),
+        (
+            "SELECT COUNT(*), tax + 0.1 FROM item GROUP BY tax + 0.1 ORDER BY 2 DESC",
+            "1|0.2000, 1|0.1825, 2|NULL",
+        ),
+        // Equal numbers are in one group, whatever their digits after the point are.
+        (
+            "SELECT COUNT(*) FROM (SELECT DISTINCT CASE id WHEN 1 THEN price ELSE 1.1 END AS x FROM item) t",
+            "1",
+        ),
+        (
+            "SELECT a.id, b.id FROM item a JOIN item b ON a.price = b.r",
+            "1|1",
+        ),
+        (
+            "SELECT a.id, b.id FROM item a JOIN item b ON a.n = b.price + 21",
+            "2|3",
+        ),
+        (
+            "SELECT a.id, b.id FROM item a JOIN item b ON a.n = b.price + 23.00",
+            "3|3",
+        ),
+        (
+            "SELECT id FROM item WHERE 1.1 IN (SELECT price FROM item WHERE id = 1)",
+            "1, 2, 3, 4",
+        ),
+        (
+            "SELECT id FROM item WHERE price > (SELECT AVG(price) FROM item) ORDER BY price DESC",
+            "4, 1, 2",
+        ),
+    ] {
+        assert_eq!(rows(&db, sql), expected, "{sql}");
+    }
+    run(&db, "UPDATE item SET price = price * 1.5 WHERE id = 1").unwrap();
+    assert_eq!(rows(&db, "SELECT price FROM item WHERE id = 1"), "1.65");
+    run(&db, "UPDATE item SET price = r, r = price WHERE id = 1").unwrap();
+    assert_eq!(
+        rows(&db, "SELECT price, r FROM item WHERE id = 1"),
+        "1.10|1.65"
+    );
+    for (sql, expected) in [
+        (
+            "INSERT INTO item (id, price) VALUES (9, 100000000)",
+            "column \"price\" of type DECIMAL(10, 2)",
+        ),
+        (
+            "INSERT INTO item (id, price) VALUES (9, 99999999.995)",
+            "does not fit",
+        ),
+        (
+            "INSERT INTO item (id, price) VALUES (9, 1e30)",
+            "does not fit",
+        ),
+        (
+            "INSERT INTO item (id, price) VALUES (9, '1.5')",
+            "wrong type",
+        ),
+        ("SELECT price / 0 FROM item", "division by zero"),
+        ("SELECT price * 1000000000000000.1 FROM item", "18 digits"),
+        ("SELECT CAST(1000 AS DECIMAL(3, 1))", "does not fit"),
+        ("SELECT CAST('x' AS DECIMAL(3, 1))", "x"),
+        ("CREATE TABLE x (a DECIMAL(19, 2))", "18"),
+        ("CREATE TABLE x (a DECIMAL(2, 3))", "18"),
+        ("CREATE TABLE x (a DECIMAL)", "not supported"),
+    ] {
+        let error = error(&db, sql);
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
+}
+
+#[test]
+fn decimal_numbers_can_be_keys() {
+    let db = Database::new(MemoryStore::new());
+    let create = |order: &str| {
+        run(
+            &db,
+            "CREATE TABLE p (price DECIMAL(8, 2) PRIMARY KEY, half DECIMAL(8, 1), id INT)",
+        )
+        .unwrap();
+        for id in -200..200 {
+            run(
+                &db,
+                &format!("INSERT INTO p VALUES ({id} * 0.25, {id} * 0.5, {id})"),
+            )
+            .unwrap();
+        }
+        run(&db, &format!("CREATE INDEX by_half ON p (half {order})")).unwrap();
+    };
+    for order in ["", "DESC"] {
+        create(order);
+        for column in ["price", "half", "price + 0", "half + 0"] {
+            for (condition, low) in [
+                ("= 10.50", 10.5),
+                ("= 10.5", 10.5),
+                ("= 10.501", 99.0),
+                ("= 10", 10.0),
+                ("IN (3, 4.5, 4.51)", 3.0),
+                ("> 49.26", 49.5),
+                (">= 49.251", 49.5),
+            ] {
+                let step = if column.starts_with("price") {
+                    4.0
+                } else {
+                    2.0
+                };
+                let low = if condition.starts_with('>') && step == 2.0 {
+                    49.5
+                } else {
+                    low
+                };
+                let found = rows(
+                    &db,
+                    &format!("SELECT MIN(id) FROM p WHERE {column} {condition}"),
+                );
+                let expected = match low < 99.0 {
+                    true => ((low * step) as i64).to_string(),
+                    false => "NULL".to_owned(),
+                };
+                assert_eq!(found, expected, "{column} {condition}");
+            }
+            for condition in ["< -49.74", "<= -49.75", "< -49.7499999"] {
+                let sql =
+                    format!("SELECT MAX({column}), COUNT(*) FROM p WHERE {column} {condition}");
+                let expected = match column.starts_with("price") {
+                    true => "-49.75|2",
+                    false => "-50.0|101",
+                };
+                assert_eq!(rows(&db, &sql), expected, "{sql}");
+            }
+        }
+        let plan = rows(
+            &db,
+            "EXPLAIN SELECT half FROM p WHERE half > 1.25 ORDER BY half",
+        );
+        assert!(plan.contains("by_half") && !plan.contains("sort"), "{plan}");
+        assert!(plan.contains("without reading the table"), "{plan}");
+        // A parameter can be any number.
+        for value in [Value::Real(10.5), Value::Decimal(Decimal::new(10_500, 3))] {
+            let result = run_with(&db, "SELECT id FROM p WHERE price = ?", &[value]).unwrap();
+            assert_eq!(result.rows, [[Value::Integer(42)]]);
+        }
+        run(
+            &db,
+            "CREATE TABLE c (id INT PRIMARY KEY, p DECIMAL(10, 2) REFERENCES p)",
+        )
+        .unwrap();
+        run(&db, "INSERT INTO c VALUES (1, 10.5), (2, 10.499)").unwrap();
+        assert!(run(&db, "INSERT INTO c VALUES (3, 10.4)").is_err());
+        assert!(run(&db, "DELETE FROM p WHERE price = 10.5").is_err());
+        assert_eq!(
+            rows(&db, "SELECT p.id FROM c JOIN p ON p.price = c.p"),
+            "42, 42"
+        );
+        let error = error(
+            &db,
+            "CREATE TABLE d (id INT PRIMARY KEY, p DECIMAL(10, 3) REFERENCES p)",
+        );
+        assert!(error.contains("types"), "{error}");
+        run(&db, "DROP TABLE c").unwrap();
+        run(&db, "DROP TABLE p").unwrap();
+    }
+}
+
+#[test]
+fn values_stay_small() {
+    // As with only a text, so a decimal number makes it no larger.
+    assert_eq!(size_of::<Value>(), 32);
 }

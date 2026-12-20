@@ -2,7 +2,7 @@
 
 use crate::{
     btree::Order,
-    relational::{Numbering, OnDelete, Type, Value},
+    relational::{Numbering, OnDelete, Size, Type, Value},
 };
 
 /// Deepest expression. Builds without optimization need about 10 KB of stack for
@@ -120,7 +120,7 @@ pub struct ForeignKeyDefinition {
 pub struct ColumnDefinition {
     pub name: String,
     pub column_type: Type,
-    pub max_length: Option<u32>,
+    pub size: Size,
     pub not_null: bool,
     pub default: Option<Expression>,
     pub numbering: Numbering,
@@ -273,7 +273,7 @@ pub enum Expression {
     Between(Box<Expression>, Box<Expression>, Box<Expression>),
     In(Box<Expression>, Vec<Expression>),
     /// The value as another type, and the most characters if that is a limited text.
-    Cast(Box<Expression>, Type, Option<u32>),
+    Cast(Box<Expression>, Type, Size),
     Case {
         /// What to compare with each `WHEN`. Without it, those are conditions.
         operand: Option<Box<Expression>>,

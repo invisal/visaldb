@@ -318,6 +318,9 @@ fn show_value(value: &Value, as_type: char) -> String {
             let digits = &text[..end.unwrap_or(text.len())];
             digits.parse::<i64>().unwrap_or(0).to_string()
         }
+        ('I', Value::Decimal(value)) => (value.to_real() as i64).to_string(),
+        ('R', Value::Decimal(value)) => format!("{:.3}", value.to_real()),
+        (_, Value::Decimal(value)) => value.to_string(),
         ('R', Value::Integer(value)) => format!("{:.3}", *value as f64),
         ('R', Value::Real(value)) => format!("{value:.3}"),
         (_, Value::Text(text)) if text.is_empty() => "(empty)".to_owned(),

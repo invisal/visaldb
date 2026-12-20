@@ -37,7 +37,7 @@ use crate::{
     Error, Result,
     btree::{Order, Reader},
     relational::{
-        Index, Numbering, Table, Type, Value,
+        Column, Decimal, Index, Numbering, Rounding, Size, Table, Type, Value,
         rows::{self, Columns},
     },
 };
@@ -386,6 +386,7 @@ pub fn returning(table: &Table, insert: &Insert, inputs: Inputs<'_>) -> Result<V
         tables: &tables,
         parameters: Parameters::Values(inputs),
         aggregates: None,
+        is_exact: false,
         applied: None,
     };
     scope.outputs(&insert.returning)
@@ -448,6 +449,7 @@ fn bind(
         tables: &[],
         parameters,
         aggregates: None,
+        is_exact: false,
         applied: Some(applied),
     };
     let mut conditions = Conditions::new();
@@ -1345,9 +1347,13 @@ impl<'t> Limits<'t> {
             self.is_impossible = true;
             return;
         }
-        let column_type = self.table.columns[column].column_type;
-        if comparison != Comparison::Equal && value.value_type() != Some(column_type) {
-            // The limit may be rounded.
+        let definition = &self.table.columns[column];
+        let is_rounded = || {
+            let (column_type, size) = (definition.column_type, definition.size);
+            let stored = convert(column_type, size, value, Rounding::Down);
+            stored.is_none_or(|stored| stored.compare(value) != Some(Ordering::Equal))
+        };
+        if comparison != Comparison::Equal && is_rounded() {
             self.is_exact = false;
         }
         let limit = &mut self.columns[column];
@@ -1356,14 +1362,14 @@ impl<'t> Limits<'t> {
             Comparison::NotEqual => self.is_exact = false,
             Comparison::Greater | Comparison::GreaterOrEqual => {
                 let is_included = comparison == Comparison::GreaterOrEqual;
-                let start = bound(column_type, value, is_included, f64::ceil);
+                let start = bound(definition, value, is_included, Rounding::Up);
                 if is_tighter(&start, &limit.start, Ordering::Greater) {
                     limit.start = start;
                 }
             }
             Comparison::Less | Comparison::LessOrEqual => {
                 let is_included = comparison == Comparison::LessOrEqual;
-                let end = bound(column_type, value, is_included, f64::floor);
+                let end = bound(definition, value, is_included, Rounding::Down);
                 if is_tighter(&end, &limit.end, Ordering::Less) {
                     limit.end = end;
                 }
@@ -1372,9 +1378,14 @@ impl<'t> Limits<'t> {
     }
 
     fn one_of(&mut self, column: usize, values: Vec<&Value>) {
-        let column_type = self.table.columns[column].column_type;
+        let definition = &self.table.columns[column];
         let stored = values.into_iter().filter_map(|value| {
-            let stored = convert(column_type, value, f64::floor)?;
+            let stored = convert(
+                definition.column_type,
+                definition.size,
+                value,
+                Rounding::Down,
+            )?;
             // Otherwise no row can have it, such as 1.5 in an integer column.
             (stored.compare(value) == Some(Ordering::Equal)).then_some(stored)
         });
@@ -1486,14 +1497,10 @@ impl<'t> Limits<'t> {
 
 /// Returns a limit for a column of this type. It may let more values through than
 /// the original one, but never less.
-fn bound(
-    column_type: Type,
-    value: &Value,
-    is_included: bool,
-    round: fn(f64) -> f64,
-) -> Bound<Value> {
-    match convert(column_type, value, round) {
-        Some(stored) if is_included || stored.value_type() != value.value_type() => {
+fn bound(column: &Column, value: &Value, is_included: bool, rounding: Rounding) -> Bound<Value> {
+    match convert(column.column_type, column.size, value, rounding) {
+        // If it was rounded, the limit itself is on the right side of the original one.
+        Some(stored) if is_included || stored.compare(value) != Some(Ordering::Equal) => {
             Bound::Included(stored)
         }
         Some(stored) => Bound::Excluded(stored),
@@ -1501,13 +1508,37 @@ fn bound(
     }
 }
 
-/// Returns the value, or one close to it, as a column of this type can have it.
-fn convert(column_type: Type, value: &Value, round: fn(f64) -> f64) -> Option<Value> {
+/// Returns the value, or one close to it, as a column of this type can have it. Only reals
+/// are always rounded to the nearest one.
+fn convert(column_type: Type, size: Size, value: &Value, rounding: Rounding) -> Option<Value> {
+    let round = |value: f64| match rounding {
+        Rounding::Up => value.ceil(),
+        _ => value.floor(),
+    };
     match (column_type, value) {
         (Type::Integer, Value::Real(value)) if value.is_nan() => None,
         // Too large ones become the largest integer.
         (Type::Integer, Value::Real(value)) => Some(Value::Integer(round(*value) as i64)),
+        (Type::Integer, Value::Decimal(value)) => {
+            Some(Value::Integer(value.at_scale(0, rounding) as i64))
+        }
         (Type::Real, Value::Integer(value)) => Some(Value::Real(*value as f64)),
+        (Type::Real, Value::Decimal(value)) => Some(Value::Real(value.to_real())),
+        (Type::Decimal, Value::Integer(_) | Value::Real(_) | Value::Decimal(_)) => {
+            let Size::Digits { scale, .. } = size else {
+                let accepted = column_type.accept(Cow::Borrowed(value));
+                return accepted.map(Cow::into_owned);
+            };
+            let digits = match value {
+                Value::Integer(value) => Decimal::new(*value, 0).at_scale(scale, rounding),
+                Value::Decimal(value) => value.at_scale(scale, rounding),
+                Value::Real(value) => Decimal::round_real(*value, scale, rounding)?,
+                _ => return None,
+            };
+            // Larger than all that a column can have, but still in order.
+            let digits = digits.clamp(i64::MIN.into(), i64::MAX.into());
+            Some(Value::Decimal(Decimal::new(digits as i64, scale)))
+        }
         (_, Value::Null) => None,
         _ => Some(value.clone()),
     }
@@ -1970,6 +2001,7 @@ mod tests {
             }],
             parameters: Parameters::Values(Inputs::default()),
             aggregates: None,
+            is_exact: false,
             applied: None,
         };
         let keys = select.order.iter().map(|term| {

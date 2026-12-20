@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    relational::{Column, Table, Type, Value},
+    relational::{Column, Decimal, Size, Table, Type, Value},
 };
 
 /// What an expression can refer to.
@@ -23,6 +23,8 @@ pub struct Scope<'a> {
     pub aggregates: Option<&'a RefCell<Vec<Aggregate>>>,
     /// The subqueries that have to run for each row, if they are allowed.
     pub applied: Option<&'a RefCell<Vec<Applied>>>,
+    /// A number such as 1.10 is a decimal number, and not a real.
+    pub is_exact: bool,
 }
 
 /// What is known about the parameters.
@@ -114,6 +116,7 @@ impl OuterColumn {
             Some(Type::Boolean) => Value::Boolean(true),
             Some(Type::Integer) => Value::Integer(0),
             Some(Type::Real) => Value::Real(0.0),
+            Some(Type::Decimal) => Value::Decimal(Decimal::new(0, 0)),
             Some(Type::Text) => Value::Text(String::new()),
             Some(Type::Blob) => Value::Blob(Vec::new()),
         }
@@ -240,6 +243,18 @@ impl<'a> ScopeTable<'a> {
     }
 }
 
+/// Returns the type for two types of which values are put together, if there is one.
+pub fn common_type(one: Type, other: Type) -> Option<Type> {
+    use Type::{Decimal, Integer, Real};
+
+    match (one, other) {
+        _ if one == other => Some(one),
+        (Real, Integer | Decimal) | (Integer | Decimal, Real) => Some(Real),
+        (Decimal, Integer) | (Integer, Decimal) => Some(Decimal),
+        _ => None,
+    }
+}
+
 /// An expression with its type. `None` means that it is always NULL, which fits
 /// every type.
 type Typed = (Expression, Option<Type>);
@@ -288,7 +303,8 @@ impl Scope<'_> {
 
     /// Binds the new value for a column of the table.
     pub fn assigned(&self, expression: &syntax::Expression, column: &Column) -> Result<Expression> {
-        let (bound, found) = self.bind(expression, 0)?;
+        let scope = self.exact_for(Some(column.column_type));
+        let (bound, found) = scope.bind(expression, 0)?;
         self.learn(expression, Some(column.column_type));
         expect_type_of(column, found)?;
         Ok(bound)
@@ -495,6 +511,47 @@ impl Scope<'_> {
         }
     }
 
+    /// Returns the scope for a value that meets one of this type.
+    fn exact_for(&self, other: Option<Type>) -> Self {
+        Self {
+            is_exact: self.is_exact || other == Some(Type::Decimal),
+            ..*self
+        }
+    }
+
+    /// Binds expressions that are compared, or calculated with each other. If one is a
+    /// decimal number, a number such as 1.10 in the others is one too, and otherwise it is
+    /// a real.
+    fn bind_together<'e>(
+        &self,
+        all: impl Iterator<Item = &'e syntax::Expression> + Clone,
+        depth: usize,
+    ) -> Result<Vec<Typed>> {
+        let bound = all.clone().map(|each| self.bind(each, depth));
+        let mut bound: Vec<_> = bound.collect::<Result<_>>()?;
+        let has_decimal = bound.iter().any(|(_, found)| *found == Some(Type::Decimal));
+        if has_decimal && !self.is_exact {
+            let scope = self.exact_for(Some(Type::Decimal));
+            for (bound, expression) in bound.iter_mut().zip(all) {
+                if bound.1 == Some(Type::Real) && is_calculation(expression) {
+                    *bound = scope.bind(expression, depth)?;
+                }
+            }
+        }
+        Ok(bound)
+    }
+
+    fn bind_pair(
+        &self,
+        left: &syntax::Expression,
+        right: &syntax::Expression,
+        depth: usize,
+    ) -> Result<[Typed; 2]> {
+        let mut bound = self.bind_together([left, right].into_iter(), depth)?;
+        let right = bound.pop().expect("there is one for each");
+        Ok([bound.pop().expect("there is one for each"), right])
+    }
+
     fn bind(&self, expression: &syntax::Expression, depth: usize) -> Result<Typed> {
         let (bound, found) = self.bind_parts(expression, depth)?;
         Ok((bound.fold(), found))
@@ -508,6 +565,9 @@ impl Scope<'_> {
         }
         let bind = |expression| self.bind(expression, depth + 1);
         Ok(match expression {
+            Syntax::Constant(Value::Decimal(value)) if !self.is_exact => {
+                constant(&Value::Real(value.to_real()))
+            }
             Syntax::Constant(value) => constant(value),
             // The caller checked how many there are.
             Syntax::Parameter(index) => match self.parameters {
@@ -534,7 +594,7 @@ impl Scope<'_> {
                 let scope = Scope {
                     // These are not known yet when a subquery runs for each row.
                     aggregates: self.aggregates.filter(|_| !is_applied),
-                    ..*self
+                    ..self.exact_for(value_type)
                 };
                 let (bound, found) = scope.bind(value, depth + 1)?;
                 self.learn(value, value_type);
@@ -580,8 +640,8 @@ impl Scope<'_> {
                 Some(Type::Boolean),
             ),
             Syntax::Compare(comparison, left, right) => {
-                let (bound_left, left_type) = bind(left)?;
-                let (bound_right, right_type) = bind(right)?;
+                let [(bound_left, left_type), (bound_right, right_type)] =
+                    self.bind_pair(left, right, depth + 1)?;
                 self.learn(left, right_type);
                 self.learn(right, left_type);
                 expect_comparable(left_type, right_type)?;
@@ -590,23 +650,25 @@ impl Scope<'_> {
                 (compare, Some(Type::Boolean))
             }
             Syntax::Arithmetic(operator, left, right) => {
-                let (bound_left, left_type) = bind(left)?;
-                let (bound_right, right_type) = bind(right)?;
+                let [(bound_left, left_type), (bound_right, right_type)] =
+                    self.bind_pair(left, right, depth + 1)?;
                 self.learn(left, right_type);
                 self.learn(right, left_type);
                 expect_number(left_type)?;
                 expect_number(right_type)?;
                 let result = match (left_type, right_type) {
                     (None, _) | (_, None) => None,
-                    (Some(Type::Integer), Some(Type::Integer)) => Some(Type::Integer),
-                    _ => Some(Type::Real),
+                    (Some(left), Some(right)) => common_type(left, right),
                 };
                 let (left, right) = (Box::new(bound_left), Box::new(bound_right));
                 (Expression::Arithmetic(*operator, left, right), result)
             }
             Syntax::Between(value, low, high) => {
-                let (bound, value_type) = bind(value)?;
-                let ((bound_low, low_type), (bound_high, high_type)) = (bind(low)?, bind(high)?);
+                let all = [&**value, &**low, &**high].into_iter();
+                let mut all = self.bind_together(all, depth + 1)?.into_iter();
+                let mut next = || all.next().expect("there is one for each");
+                let ((bound, value_type), (bound_low, low_type)) = (next(), next());
+                let (bound_high, high_type) = next();
                 self.learn(value, low_type.or(high_type));
                 self.learn(low, value_type);
                 self.learn(high, value_type);
@@ -617,9 +679,10 @@ impl Scope<'_> {
                 (Expression::Between(value, low, high), Some(Type::Boolean))
             }
             Syntax::In(value, list) => {
-                let (bound, value_type) = bind(value)?;
-                let list = list.iter().map(|item| {
-                    let (bound_item, item_type) = bind(item)?;
+                let all = std::iter::once(&**value).chain(list);
+                let mut all = self.bind_together(all, depth + 1)?.into_iter();
+                let (bound, value_type) = all.next().expect("there is one for each");
+                let list = list.iter().zip(all).map(|(item, (bound_item, item_type))| {
                     self.learn(value, item_type);
                     self.learn(item, value_type);
                     expect_comparable(value_type, item_type)?;
@@ -628,16 +691,13 @@ impl Scope<'_> {
                 let list = list.collect::<Result<_>>()?;
                 (Expression::In(Box::new(bound), list), Some(Type::Boolean))
             }
-            Syntax::Cast(value, to, max_length) => {
-                let (bound, found) = bind(value)?;
+            Syntax::Cast(value, to, size) => {
+                let (bound, found) = self.exact_for(Some(*to)).bind(value, depth + 1)?;
                 self.learn(value, Some(*to));
                 if let Some(found) = found.filter(|found| !can_cast(*found, *to)) {
                     return invalid(&format!("cannot convert {found} to {to}"));
                 }
-                (
-                    Expression::Cast(Box::new(bound), *to, *max_length),
-                    Some(*to),
-                )
+                (Expression::Cast(Box::new(bound), *to, *size), Some(*to))
             }
             Syntax::Absolute(value) => {
                 let (value, found) = bind(value)?;
@@ -645,8 +705,8 @@ impl Scope<'_> {
                 (Expression::Absolute(Box::new(value)), found)
             }
             Syntax::NullIf(value, other) => {
-                let (bound, found) = bind(value)?;
-                let (bound_other, other_type) = bind(other)?;
+                let [(bound, found), (bound_other, other_type)] =
+                    self.bind_pair(value, other, depth + 1)?;
                 self.learn(value, other_type);
                 self.learn(other, found);
                 expect_comparable(found, other_type)?;
@@ -665,7 +725,8 @@ impl Scope<'_> {
                 let bound = operand.as_deref().map(bind).transpose()?;
                 let (bound, operand_type) = bound.unzip();
                 let conditions = branches.iter().map(|(when, _)| {
-                    let (bound, found) = bind(when)?;
+                    let scope = self.exact_for(operand_type.flatten());
+                    let (bound, found) = scope.bind(when, depth + 1)?;
                     match (operand, operand_type) {
                         (Some(operand), Some(operand_type)) => {
                             self.learn(operand, found);
@@ -745,34 +806,30 @@ impl Scope<'_> {
     }
 
     /// Binds expressions of which one will be the result, so all must have one type.
-    /// Integers become reals if there are both.
+    /// Integers become decimal numbers or reals if there are both.
     fn with_one_type<'e>(
         &self,
         all: impl Iterator<Item = &'e syntax::Expression> + Clone,
         depth: usize,
         what: &str,
     ) -> Result<(Vec<Expression>, Option<Type>)> {
-        let bound = all.clone().map(|each| self.bind(each, depth + 1));
-        let bound: Vec<_> = bound.collect::<Result<_>>()?;
+        let bound = self.bind_together(all.clone(), depth + 1)?;
         let mut common = None;
         for (_, found) in &bound {
             common = match (common, *found) {
                 (None, one) | (one, None) => one,
-                (Some(one), Some(other)) if one == other => Some(one),
-                (Some(Type::Integer | Type::Real), Some(Type::Integer | Type::Real)) => {
-                    Some(Type::Real)
-                }
-                (Some(one), Some(other)) => {
-                    return invalid(&format!("{what} cannot be both {one} and {other}"));
-                }
+                (Some(one), Some(other)) => match common_type(one, other) {
+                    None => return invalid(&format!("{what} cannot be both {one} and {other}")),
+                    common => common,
+                },
             };
         }
         all.for_each(|each| self.learn(each, common));
         let converted = bound
             .into_iter()
             .map(|(bound, found)| match (found, common) {
-                (Some(Type::Integer), Some(Type::Real)) => {
-                    Expression::Cast(Box::new(bound), Type::Real, None).fold()
+                (Some(found), Some(common)) if found != common => {
+                    Expression::Cast(Box::new(bound), common, Size::Any).fold()
                 }
                 _ => bound,
             });
@@ -802,7 +859,7 @@ impl Scope<'_> {
             Function::Sum | Function::Average => {
                 expect_number(found)?;
                 match function {
-                    Function::Average => Some(Type::Real),
+                    Function::Average if found != Some(Type::Decimal) => Some(Type::Real),
                     _ => found,
                 }
             }
@@ -897,7 +954,9 @@ fn find_column(
 /// Checks that values of type `found` can be stored in the column.
 pub fn expect_type_of(column: &Column, found: Option<Type>) -> Result<()> {
     match (column.column_type, found) {
-        (_, None) | (Type::Real, Some(Type::Integer)) => Ok(()),
+        (_, None)
+        | (Type::Real, Some(Type::Integer | Type::Decimal))
+        | (Type::Decimal, Some(Type::Integer | Type::Real)) => Ok(()),
         (expected, Some(found)) if expected == found => Ok(()),
         _ => Err(Error::WrongType(column.name.clone())),
     }
@@ -916,9 +975,30 @@ fn all_columns<'a>(table: &'a ScopeTable<'_>) -> impl Iterator<Item = Output> + 
     })
 }
 
-/// Calculates an expression that has no row to take columns from.
-pub fn evaluate(expression: &syntax::Expression, inputs: Inputs<'_>) -> Result<Value> {
+/// Returns whether this is a calculation that can be bound twice, as it has nothing that
+/// must be done only once, such as a subquery.
+fn is_calculation(expression: &syntax::Expression) -> bool {
+    use syntax::Expression as Syntax;
+
+    match expression {
+        Syntax::Constant(_) | Syntax::Parameter(_) | Syntax::Column { .. } => true,
+        Syntax::Plus(value) | Syntax::Negate(value) | Syntax::Absolute(value) => {
+            is_calculation(value)
+        }
+        Syntax::Arithmetic(_, left, right) => is_calculation(left) && is_calculation(right),
+        Syntax::Coalesce(all) => all.iter().all(is_calculation),
+        _ => false,
+    }
+}
+
+/// Calculates a value for a column of this type, without a row to take columns from.
+pub fn evaluate(
+    expression: &syntax::Expression,
+    column_type: Type,
+    inputs: Inputs<'_>,
+) -> Result<Value> {
     let scope = Scope {
+        is_exact: column_type == Type::Decimal,
         tables: &[],
         parameters: Parameters::Values(inputs),
         aggregates: None,
@@ -971,17 +1051,16 @@ fn expect(found: Option<Type>, expected: Type, what: &str) -> Result<()> {
 
 fn expect_number(found: Option<Type>) -> Result<()> {
     match found {
-        None | Some(Type::Integer | Type::Real) => Ok(()),
+        None | Some(Type::Integer | Type::Real | Type::Decimal) => Ok(()),
         Some(found) => invalid(&format!("cannot calculate with {found}")),
     }
 }
 
 fn expect_comparable(left: Option<Type>, right: Option<Type>) -> Result<()> {
-    use Type::{Integer, Real};
-
     match (left, right) {
-        (None, _) | (_, None) | (Some(Integer), Some(Real)) | (Some(Real), Some(Integer)) => Ok(()),
-        (Some(left), Some(right)) if left == right => Ok(()),
-        (Some(left), Some(right)) => invalid(&format!("cannot compare {left} with {right}")),
+        (Some(left), Some(right)) if common_type(left, right).is_none() => {
+            invalid(&format!("cannot compare {left} with {right}"))
+        }
+        _ => Ok(()),
     }
 }

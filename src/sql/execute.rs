@@ -28,7 +28,7 @@ use crate::{
     Error, Result,
     btree::{Order, Reader, WriteTxn},
     relational::{
-        self, Column, NewForeignKey, Type, Value, encode_value,
+        self, Column, NewForeignKey, Type, Value, encode_equal,
         rows::{self, Change},
     },
     store::PageStore,
@@ -553,7 +553,7 @@ impl<'p> Output<'p> {
         if self.plan.distinct {
             let mut encoded = Vec::new();
             for value in &values {
-                encode_value(&mut encoded, value);
+                encode_equal(&mut encoded, value);
             }
             if !self.seen.insert(encoded) {
                 return Ok(());
@@ -653,7 +653,12 @@ async fn insert<S: PageStore>(
     // All rows are read before the first one is added, as they can be from the same table.
     let new_rows: Vec<Vec<Value>> = match &insert.source {
         InsertSource::Values(rows) => {
-            let values = |row: &Vec<_>| row.iter().map(|value| evaluate(value, inputs)).collect();
+            let values = |row: &Vec<_>| {
+                let values = row.iter().zip(&positions).map(|(value, position)| {
+                    evaluate(value, table.columns[*position].column_type, inputs)
+                });
+                values.collect()
+            };
             rows.iter().map(values).collect::<Result<_>>()?
         }
         InsertSource::Query(query) => {
@@ -794,13 +799,13 @@ async fn create_table<S: PageStore>(
 ) -> Result<QueryResult> {
     let columns = create.columns.iter().map(|column| {
         let default = match &column.default {
-            Some(default) => evaluate(default, inputs)?,
+            Some(default) => evaluate(default, column.column_type, inputs)?,
             None => Value::Null,
         };
         Ok(Column {
             name: column.name.clone(),
             column_type: column.column_type,
-            max_length: column.max_length,
+            size: column.size,
             not_null: column.not_null,
             default,
             numbering: column.numbering,

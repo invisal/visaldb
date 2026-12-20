@@ -5,7 +5,7 @@ use std::{borrow::Cow, cmp::Ordering, sync::Arc};
 use super::syntax::{Arithmetic, Comparison};
 use crate::{
     Error, Result,
-    relational::{Type, Value, cut_text, show_real},
+    relational::{Decimal, Rounding, Size, Type, Value, cut_text, show_real},
 };
 
 /// The types of all parts were checked before.
@@ -30,7 +30,7 @@ pub enum Expression {
     Between(Box<Expression>, Box<Expression>, Box<Expression>),
     In(Box<Expression>, Vec<Expression>),
     InList(Box<Expression>, Arc<List>),
-    Cast(Box<Expression>, Type, Option<u32>),
+    Cast(Box<Expression>, Type, Size),
     Case(Box<Case>),
     Coalesce(Vec<Expression>),
     NullIf(Box<Expression>, Box<Expression>),
@@ -147,20 +147,16 @@ impl Expression {
             Expression::Negate(value) => match &*value.evaluate(row)? {
                 Value::Integer(value) => Value::Integer(value.checked_neg().ok_or(TOO_LARGE)?),
                 Value::Real(value) => Value::Real(-value),
+                Value::Decimal(value) => Value::Decimal(value.negated().ok_or(TOO_MANY_DIGITS)?),
                 _ => Value::Null,
             },
             Expression::Absolute(value) => match &*value.evaluate(row)? {
                 Value::Integer(value) => Value::Integer(value.checked_abs().ok_or(TOO_LARGE)?),
                 Value::Real(value) => Value::Real(value.abs()),
+                Value::Decimal(value) => Value::Decimal(value.absolute().ok_or(TOO_MANY_DIGITS)?),
                 _ => Value::Null,
             },
-            Expression::Cast(value, to, max_length) => {
-                let mut value = cast(value.evaluate(row)?, *to)?;
-                if let (Some(max), Value::Text(text)) = (max_length, &mut value) {
-                    cut_text(text, *max);
-                }
-                value
-            }
+            Expression::Cast(value, to, size) => cast(value.evaluate(row)?, *to, *size)?,
             Expression::Arithmetic(operator, left, right) => {
                 calculate(*operator, &*left.evaluate(row)?, &*right.evaluate(row)?)?
             }
@@ -342,9 +338,7 @@ impl Expression {
                 Expression::In(value, list.into_iter().map(replace).collect::<Result<_>>()?)
             }
             Expression::InList(value, list) => Expression::InList(one(value)?, list),
-            Expression::Cast(value, to, max_length) => {
-                Expression::Cast(one(value)?, to, max_length)
-            }
+            Expression::Cast(value, to, size) => Expression::Cast(one(value)?, to, size),
             Expression::Absolute(value) => Expression::Absolute(one(value)?),
             Expression::NullIf(value, other) => Expression::NullIf(one(value)?, one(other)?),
             Expression::Coalesce(all) => {
@@ -425,14 +419,66 @@ impl Comparison {
 pub fn can_cast(from: Type, to: Type) -> bool {
     match (from, to) {
         (Type::Blob, _) | (_, Type::Blob) => from == to,
-        (Type::Boolean, Type::Real) | (Type::Real, Type::Boolean) => false,
+        (Type::Boolean, Type::Real | Type::Decimal)
+        | (Type::Real | Type::Decimal, Type::Boolean) => false,
         _ => true,
     }
 }
 
 /// Only for types that `can_cast` accepts.
-fn cast(value: Cow<'_, Value>, to: Type) -> Result<Value> {
+fn cast(value: Cow<'_, Value>, to: Type, size: Size) -> Result<Value> {
+    if to == Type::Decimal {
+        return cast_to_decimal(value, size);
+    }
+    let mut value = cast_to(value, to)?;
+    if let (Size::Characters(max), Value::Text(text)) = (size, &mut value) {
+        cut_text(text, max);
+    }
+    Ok(value)
+}
+
+/// Rounds to the scale in `size`. Without one, the value is a number that already fits.
+fn cast_to_decimal(value: Cow<'_, Value>, size: Size) -> Result<Value> {
+    let number = match &*value {
+        Value::Null => return Ok(Value::Null),
+        Value::Decimal(value) => *value,
+        Value::Integer(value) => Decimal::new(*value, 0),
+        Value::Real(value) => Decimal::from_real(*value).ok_or(DOES_NOT_FIT)?,
+        Value::Text(text) => {
+            let scale = match size {
+                Size::Digits { scale, .. } => scale,
+                _ => 0,
+            };
+            // The text can have more digits than a number.
+            let digits = Decimal::parse(text.trim_ascii(), scale);
+            let digits = digits.ok_or_else(|| Error::InvalidText {
+                text: text.clone(),
+                expected: Type::Decimal,
+            })?;
+            Decimal::new(i64::try_from(digits).map_err(|_| DOES_NOT_FIT)?, scale)
+        }
+        Value::Boolean(_) | Value::Blob(_) => return Err(DOES_NOT_FIT),
+    };
+    let Size::Digits { precision, scale } = size else {
+        return Ok(Value::Decimal(number));
+    };
+    let digits = number.at_scale(scale, Rounding::Nearest);
+    match digits.unsigned_abs() < 10_u128.pow(precision.into()) {
+        true => Ok(Value::Decimal(Decimal::new(digits as i64, scale))),
+        false => Err(DOES_NOT_FIT),
+    }
+}
+
+const DOES_NOT_FIT: Error = Error::Calculation("the number does not fit into this DECIMAL");
+
+fn cast_to(value: Cow<'_, Value>, to: Type) -> Result<Value> {
     Ok(match (&*value, to) {
+        (Value::Decimal(value), Type::Real) => Value::Real(value.to_real()),
+        (Value::Decimal(value), Type::Integer) => {
+            let rounded = value.at_scale(0, Rounding::Nearest);
+            Value::Integer(i64::try_from(rounded).map_err(|_| TOO_LARGE)?)
+        }
+        (Value::Decimal(value), Type::Text) => Value::Text(value.to_string()),
         (Value::Integer(value), Type::Real) => Value::Real(*value as f64),
         (Value::Integer(value), Type::Boolean) => Value::Boolean(*value != 0),
         (Value::Integer(value), Type::Text) => Value::Text(value.to_string()),
@@ -502,6 +548,17 @@ fn calculate(operator: Arithmetic, left: &Value, right: &Value) -> Result<Value>
         (Value::Real(left), Value::Real(right)) => (*left, *right),
         (Value::Integer(left), Value::Real(right)) => (*left as f64, *right),
         (Value::Real(left), Value::Integer(right)) => (*left, *right as f64),
+        (Value::Decimal(left), Value::Decimal(right)) => {
+            return calculate_decimal(operator, *left, *right);
+        }
+        (Value::Decimal(left), Value::Integer(right)) => {
+            return calculate_decimal(operator, *left, Decimal::new(*right, 0));
+        }
+        (Value::Integer(left), Value::Decimal(right)) => {
+            return calculate_decimal(operator, Decimal::new(*left, 0), *right);
+        }
+        (Value::Decimal(left), Value::Real(right)) => (left.to_real(), *right),
+        (Value::Real(left), Value::Decimal(right)) => (*left, right.to_real()),
         _ => return Ok(Value::Null),
     };
     Ok(Value::Real(match operator {
@@ -515,6 +572,21 @@ fn calculate(operator: Arithmetic, left: &Value, right: &Value) -> Result<Value>
 }
 
 const BY_ZERO: Error = Error::Calculation("division by zero");
+
+fn calculate_decimal(operator: Arithmetic, left: Decimal, right: Decimal) -> Result<Value> {
+    let result = match operator {
+        Arithmetic::Add => left.checked_add(right),
+        Arithmetic::Subtract => left.checked_subtract(right),
+        Arithmetic::Multiply => left.checked_multiply(right),
+        Arithmetic::Divide | Arithmetic::Remainder if right.digits() == 0 => return Err(BY_ZERO),
+        Arithmetic::Divide => left.checked_divide(right),
+        Arithmetic::Remainder => left.checked_remainder(right),
+    };
+    result.map(Value::Decimal).ok_or(TOO_MANY_DIGITS)
+}
+
+pub const TOO_MANY_DIGITS: Error =
+    Error::Calculation("the result has more than the 18 digits that a DECIMAL can have");
 
 fn calculate_integer(operator: Arithmetic, left: i64, right: i64) -> Result<i64> {
     let result = match operator {

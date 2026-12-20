@@ -11,7 +11,7 @@ use crate::{
     Result,
     btree::{Order, Reader},
     relational::{
-        Value, encode_value,
+        Decimal, Value, encode_equal,
         rows::{self, find_match},
     },
     sql::{
@@ -404,9 +404,18 @@ pub fn encode_keys(keys: &[Expression], row: &[Value], encoded: &mut Vec<u8>) ->
             Value::Null => return Ok(false),
             // 2.0 is equal to the integer 2. The limit is the first that is too large.
             Value::Real(value) if value.trunc() == *value && (-LIMIT..LIMIT).contains(value) => {
-                encode_value(encoded, &Value::Integer(*value as i64));
+                encode_equal(encoded, &Value::Integer(*value as i64));
             }
-            value => encode_value(encoded, value),
+            // A decimal number can be equal to it.
+            Value::Real(value) => {
+                let closest = Decimal::from_real(*value)
+                    .filter(|closest| closest.compare_real(*value).is_eq());
+                encode_equal(
+                    encoded,
+                    &closest.map_or(Value::Real(*value), Value::Decimal),
+                );
+            }
+            value => encode_equal(encoded, value),
         }
     }
     Ok(true)

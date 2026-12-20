@@ -18,7 +18,7 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use visaldb::{
     Database, Error,
     btree::Order,
-    relational::{Column, Numbering, Table, Type, Value, create_index, create_table, rows},
+    relational::{Column, Numbering, Size, Table, Type, Value, create_index, create_table, rows},
     store::{Cache, FileStore, MAIN_BRANCH},
 };
 
@@ -155,7 +155,7 @@ async fn create(database: &Database<Store>) -> visaldb::Result<Table> {
     let columns = columns.map(|(name, column_type)| Column {
         name: name.to_owned(),
         column_type,
-        max_length: None,
+        size: Size::Any,
         numbering: Numbering::None,
         not_null: true,
         default: Value::Null,

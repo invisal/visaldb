@@ -10,7 +10,8 @@
 //! ```text
 //! 0            NULL, no data
 //! 1, 2         false and true, no data
-//! 3 to 10      integer in 1 to 8 bytes, little-endian
+//! 3 to 10      integer in 1 to 8 bytes, little-endian. Also the digits of a decimal number,
+//!              whose scale is in the definition of the column.
 //! 11           real, 8 bytes, little-endian
 //! 12 to 19     reserved for new types
 //! 20, 22, ...  blob of (tag - 20) / 2 bytes
@@ -41,6 +42,7 @@ pub fn encode_row<'v>(values: impl IntoIterator<Item = &'v Value, IntoIter: Clon
             Value::Boolean(false) => FALSE,
             Value::Boolean(true) => TRUE,
             Value::Integer(value) => INTEGER + integer_size(*value) as u64 - 1,
+            Value::Decimal(value) => INTEGER + integer_size(value.digits()) as u64 - 1,
             Value::Real(_) => REAL,
             Value::Blob(bytes) => BLOB + 2 * bytes.len() as u64,
             Value::Text(text) => TEXT + 2 * text.len() as u64,
@@ -52,6 +54,10 @@ pub fn encode_row<'v>(values: impl IntoIterator<Item = &'v Value, IntoIter: Clon
             Value::Null | Value::Boolean(_) => {}
             Value::Integer(value) => {
                 row.extend_from_slice(&value.to_le_bytes()[..integer_size(*value)]);
+            }
+            Value::Decimal(value) => {
+                let digits = value.digits();
+                row.extend_from_slice(&digits.to_le_bytes()[..integer_size(digits)]);
             }
             Value::Real(value) => row.extend_from_slice(&value.to_le_bytes()),
             Value::Blob(bytes) => row.extend_from_slice(bytes),

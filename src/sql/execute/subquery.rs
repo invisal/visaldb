@@ -17,7 +17,7 @@ use super::{combine::combine, join::encode_keys, run_select};
 use crate::{
     Error, Result,
     btree::Reader,
-    relational::{Column, Numbering, Table, Type, Value, encode_value},
+    relational::{Column, Numbering, Size, Table, Type, Value, encode_equal},
     sql::{
         bind::{Context, Found, FoundResult, Inputs, ResultColumn},
         expression::{Expression, List},
@@ -146,7 +146,7 @@ fn result_table(subquery: &Subquery, columns: &[ResultColumn]) -> Table {
             name: column.name.clone(),
             // Any type will do if all values are NULL.
             column_type: column.value_type.unwrap_or(Type::Text),
-            max_length: None,
+            size: Size::Any,
             numbering: Numbering::None,
             not_null: false,
             default: Value::Null,
@@ -244,7 +244,7 @@ impl<'p> ApplyStage<'p> {
             let mut arguments = Vec::new();
             for argument in &self.apply.arguments {
                 let value = argument.evaluate(row)?.into_owned();
-                encode_value(&mut key, &value);
+                encode_equal(&mut key, &value);
                 arguments.push(value);
             }
             if !state.results.contains_key(&key) && seen.insert(key.clone()) {

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::{borrow::Cow, collections::HashSet, ops::Bound};
 
 use super::{
-    Column, ForeignKey, Index, Numbering, OnDelete, Row, Table, Type, Value, decode_row,
+    Column, ForeignKey, Index, Numbering, OnDelete, Row, Size, Table, Type, Value, decode_row,
     encode_key, encode_row, prefix_range, rows,
 };
 use crate::{
@@ -306,7 +306,16 @@ pub async fn add_foreign_key<S: PageStore>(
         return invalid("must refer to the primary key or to all columns of a unique index");
     }
     let mut pairs = columns.iter().zip(&parent_columns);
-    if pairs.any(|(a, b)| table.columns[*a].column_type != parent.columns[*b].column_type) {
+    let has_other_type = |(a, b): (&usize, &usize)| {
+        let (own, other) = (&table.columns[*a], &parent.columns[*b]);
+        let scale = |column: &Column| match column.size {
+            Size::Digits { scale, .. } => Some(scale),
+            _ => None,
+        };
+        // With another scale, equal values would have other keys.
+        own.column_type != other.column_type || scale(own) != scale(other)
+    };
+    if pairs.any(has_other_type) {
         return invalid("must have the types of the columns that it refers to");
     }
     table.foreign_keys.push(ForeignKey {
@@ -597,7 +606,7 @@ fn check_definition(
             }
         }
         let mut default = std::mem::replace(&mut column.default, Value::Null);
-        column.limit_length(&mut default)?;
+        column.fit(&mut default)?;
         column.default = default;
     }
 
@@ -644,7 +653,7 @@ mod tests {
         Column {
             name: name.to_owned(),
             column_type,
-            max_length: None,
+            size: Size::Any,
             numbering: Numbering::None,
             not_null: false,
             default: Value::Null,

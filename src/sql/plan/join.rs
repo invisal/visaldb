@@ -12,7 +12,7 @@ use crate::{
     Error, Result,
     btree::Reader,
     relational::{
-        Type, Value,
+        Rounding, Size, Type, Value,
         rows::{self, Columns},
     },
     sql::{expression::Expression, prepared::Known, syntax::Comparison},
@@ -68,7 +68,7 @@ pub struct Lookup {
     /// The position of an index in the table, or `None` for the primary key.
     pub index: Option<usize>,
     /// The values of its first columns, which have these types.
-    pub keys: Vec<(Expression, Type)>,
+    pub keys: Vec<(Expression, Type, Size)>,
     /// These are all columns of the primary key.
     pub is_whole_key: bool,
     pub columns: Columns,
@@ -79,9 +79,9 @@ pub struct Lookup {
 impl Lookup {
     /// Calculates the key for a row. Returns `None` if nothing can be equal to it.
     pub fn key(&self, row: &[Value]) -> Result<Option<Vec<Value>>> {
-        let values = self.keys.iter().map(|(key, column_type)| {
+        let values = self.keys.iter().map(|(key, column_type, size)| {
             let value = key.evaluate(row)?;
-            let stored = convert(*column_type, &value, f64::floor);
+            let stored = convert(*column_type, *size, &value, Rounding::Down);
             // For example, no integer is equal to 1.5.
             Ok(stored.filter(|stored| stored.compare(&value).is_some_and(|order| order.is_eq())))
         });
@@ -606,7 +606,8 @@ async fn step(
                 }
                 _ => break,
             };
-            keys.push((key, definition.columns[*column].column_type));
+            let column = &definition.columns[*column];
+            keys.push((key, column.column_type, column.size));
         }
         if used.is_empty() {
             continue;

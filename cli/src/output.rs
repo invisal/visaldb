@@ -72,7 +72,12 @@ fn write_table(output: &mut impl io::Write, result: &QueryResult) -> io::Result<
     write_line(output, &names, &widths, |_| false)?;
     writeln!(output, "{}", lines.collect::<Vec<_>>().join("-+-"))?;
     for (row, values) in result.rows.iter().zip(&rows) {
-        let is_number = |column: usize| matches!(row[column], Value::Integer(_) | Value::Real(_));
+        let is_number = |column: usize| {
+            matches!(
+                row[column],
+                Value::Integer(_) | Value::Real(_) | Value::Decimal(_)
+            )
+        };
         write_line(output, values, &widths, is_number)?;
     }
     Ok(())
@@ -117,6 +122,7 @@ fn show(value: &Value) -> String {
         Value::Boolean(value) => value.to_string(),
         Value::Integer(value) => value.to_string(),
         Value::Real(value) => format!("{value:?}"),
+        Value::Decimal(value) => value.to_string(),
         Value::Text(value) => value.clone(),
         Value::Blob(bytes) => {
             let mut text = String::from("x'");
@@ -338,7 +344,7 @@ mod tests {
             b TEXT, s INT, FOREIGN KEY (s, b) REFERENCES "odd ""name" ("select", b) ON DELETE CASCADE)"#;
         let grandchild = "CREATE TABLE a (id INT PRIMARY KEY REFERENCES child ON DELETE SET NULL, c INT REFERENCES child)";
         let own = "CREATE INDEX own ON a (c DESC, id)";
-        let numbers = "CREATE TABLE numbers (id SERIAL, b TEXT, PRIMARY KEY (id, b))";
+        let numbers = "CREATE TABLE numbers (id SERIAL, b TEXT, c DECIMAL(8, 3) DEFAULT -1.5, PRIMARY KEY (id, b))";
         let always = "CREATE TABLE always (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY)";
         let no_key = "CREATE TABLE no_key (a INT NOT NULL, b TEXT)";
         // In the order in which they are shown, so that the copy gets the same IDs.

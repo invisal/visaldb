@@ -5,10 +5,13 @@ use std::{
     collections::{HashMap, HashSet},
 };
 
-use super::{expression::Expression, syntax::Function};
+use super::{
+    expression::{Expression, TOO_MANY_DIGITS},
+    syntax::Function,
+};
 use crate::{
     Error, Result,
-    relational::{Value, encode_value},
+    relational::{DecimalSum, Value, encode_equal},
 };
 
 /// How to turn rows into groups. The result has a row for each group, with the keys
@@ -101,7 +104,7 @@ impl<'p> Groups<'p> {
             }
             if let Some(seen) = &mut state.seen {
                 let mut encoded = Vec::new();
-                encode_value(&mut encoded, &value);
+                encode_equal(&mut encoded, &value);
                 if !seen.insert(encoded) {
                     continue;
                 }
@@ -135,7 +138,7 @@ impl<'p> Groups<'p> {
         }
         self.encoded.clear();
         for key in &self.grouping.keys {
-            encode_value(&mut self.encoded, &*key.evaluate(row)?);
+            encode_equal(&mut self.encoded, &*key.evaluate(row)?);
         }
         if let Some((encoded, number)) = &self.last
             && *encoded == self.encoded
@@ -244,6 +247,10 @@ impl Partial {
                 let too_large = Error::Calculation("SUM is too large for an integer");
                 Value::Integer(sum.map_err(|_| too_large)?)
             }
+            Partial::Sum(Sum::Decimal(sum)) => Value::Decimal(sum.total().ok_or(TOO_MANY_DIGITS)?),
+            Partial::Average(Sum::Decimal(sum), count) => {
+                Value::Decimal(sum.average(count).ok_or(TOO_MANY_DIGITS)?)
+            }
             Partial::Sum(sum) => Value::Real(sum.total()),
             Partial::Average(sum, count) => Value::Real(sum.total() / count as f64),
             Partial::Extreme(_, best) => best.unwrap_or(Value::Null),
@@ -255,6 +262,7 @@ enum Sum {
     Nothing,
     /// Large enough for any number of rows, so only the result has to fit.
     Integer(i128),
+    Decimal(DecimalSum),
     /// The sum, and what was lost by rounding it. Without this, adding the same numbers
     /// in another order could give quite another result.
     Real(f64, f64),
@@ -265,6 +273,12 @@ impl Sum {
         match (&mut *self, value) {
             (Sum::Nothing, Value::Integer(value)) => *self = Sum::Integer(i128::from(*value)),
             (Sum::Nothing, Value::Real(value)) => *self = Sum::Real(*value, 0.0),
+            (Sum::Nothing, Value::Decimal(value)) => {
+                let mut sum = DecimalSum::default();
+                sum.add(*value);
+                *self = Sum::Decimal(sum);
+            }
+            (Sum::Decimal(sum), Value::Decimal(value)) => sum.add(*value),
             (Sum::Integer(sum), Value::Integer(value)) => *sum += i128::from(*value),
             (Sum::Real(sum, lost), Value::Real(value)) => {
                 let total = *sum + value;
@@ -281,7 +295,8 @@ impl Sum {
 
     fn total(&self) -> f64 {
         match self {
-            Sum::Nothing => 0.0,
+            // `finish` does not need it for decimal numbers.
+            Sum::Nothing | Sum::Decimal(_) => 0.0,
             Sum::Integer(sum) => *sum as f64,
             // After an infinite value, the lost part makes no sense.
             Sum::Real(sum, _) if !sum.is_finite() => *sum,
