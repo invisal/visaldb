@@ -211,11 +211,23 @@ fn integer_size(value: i64) -> usize {
 }
 
 /// Reads an integer of 1 to 8 bytes.
+#[inline]
 fn read_integer(data: &[u8]) -> i64 {
+    let size = data.len();
+    let value = match (data.first_chunk::<4>(), data.last_chunk::<4>()) {
+        // Two reads that can overlap, as copying a variable number of bytes is slow.
+        (Some(low), Some(high)) => {
+            let high = u64::from(u32::from_le_bytes(*high)) << (8 * (size - 4));
+            high | u64::from(u32::from_le_bytes(*low))
+        }
+        _ => {
+            let bytes = data.iter().rev();
+            bytes.fold(0, |value, byte| value << 8 | u64::from(*byte))
+        }
+    };
     // Put the bytes at the top, then shift down, which repeats the sign.
-    let mut bytes = [0; 8];
-    bytes[8 - data.len()..].copy_from_slice(data);
-    i64::from_le_bytes(bytes) >> (64 - 8 * data.len())
+    let unused = 64 - 8 * size;
+    (value << unused) as i64 >> unused
 }
 
 /// Writes 7 bits per byte, lowest first. The top bit says that more follow.

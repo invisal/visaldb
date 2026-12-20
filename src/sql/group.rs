@@ -211,6 +211,7 @@ impl Partial {
     }
 
     /// Adds a value that is not NULL.
+    #[inline]
     fn add(&mut self, value: &Value) {
         match self {
             Partial::Count(count) => *count += 1,

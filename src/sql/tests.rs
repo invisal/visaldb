@@ -852,3 +852,38 @@ fn counting_conflicts_with_new_rows() {
     let result = wait(one.execute("COMMIT", &[]));
     assert!(matches!(result, Err(Error::Conflict { .. })), "{result:?}");
 }
+
+#[test]
+fn large_values_are_read_between_small_ones() {
+    let db = Database::new(MemoryStore::new());
+    run(&db, "CREATE TABLE l (id INT PRIMARY KEY, t TEXT)").unwrap();
+    let mut connection = db.connect(MAIN_BRANCH);
+    let mut execute = |sql: &str, parameters: &[Value]| {
+        let result = wait(connection.execute(sql, parameters));
+        result.unwrap_or_else(|error| panic!("{sql}: {error}")).rows
+    };
+    execute("BEGIN", &[]);
+    let text = |id: i64| match id % 3 {
+        0 => format!("{id}").repeat(2_000),
+        _ => format!("{id}"),
+    };
+    for id in 0..300 {
+        let row = [Value::Integer(id), Value::Text(text(id))];
+        execute("INSERT INTO l VALUES (?, ?)", &row);
+    }
+    // First with the changes in memory, and then from the store.
+    for _ in 0..2 {
+        let ids: Vec<_> = (0..300).filter(|id| id % 2 == 0).collect();
+        let mut expected: Vec<_> = ids.iter().map(|id| vec![Value::Text(text(*id))]).collect();
+        let sql = "SELECT t FROM l WHERE id % 2 = 0 ORDER BY id";
+        assert!(execute(sql, &[]) == expected);
+        expected.reverse();
+        assert!(execute(&format!("{sql} DESC"), &[]) == expected);
+        assert!(execute(&format!("{sql} DESC LIMIT 9 OFFSET 7"), &[]) == expected[7..16]);
+        let found = execute("SELECT count(*), max(id) FROM l WHERE t > '1'", &[]);
+        let matching = (0..300).filter(|id| text(*id).as_str() > "1").count() as i64;
+        assert_eq!(found, [[Value::Integer(matching), Value::Integer(299)]]);
+        execute("COMMIT", &[]);
+        execute("BEGIN", &[]);
+    }
+}

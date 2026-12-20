@@ -27,50 +27,69 @@ impl Expression {
     ///
     /// NULL stands for an unknown value, so most operations with it are NULL. But
     /// `NULL AND false` is false, as this is so whatever the unknown value is.
+    #[inline]
     pub fn evaluate<'v>(&'v self, row: &'v [Value]) -> Result<Cow<'v, Value>> {
+        match self {
+            Expression::Constant(value) => Ok(Cow::Borrowed(value)),
+            Expression::Column(index) => Ok(Cow::Borrowed(&row[*index])),
+            _ => self.calculate(row).map(Cow::Owned),
+        }
+    }
+
+    fn calculate(&self, row: &[Value]) -> Result<Value> {
         Ok(match self {
-            Expression::Constant(value) => Cow::Borrowed(value),
-            Expression::Column(index) => Cow::Borrowed(&row[*index]),
-            Expression::Not(value) => truth(value.is_true(row)?.map(|value| !value)),
-            Expression::Negate(value) => Cow::Owned(match &*value.evaluate(row)? {
+            Expression::Negate(value) => match &*value.evaluate(row)? {
                 Value::Integer(value) => Value::Integer(value.checked_neg().ok_or(TOO_LARGE)?),
                 Value::Real(value) => Value::Real(-value),
                 _ => Value::Null,
-            }),
-            Expression::IsNull(value) => truth(Some(*value.evaluate(row)? == Value::Null)),
-            Expression::And(all) => truth(any(all, row, false)?),
-            Expression::Or(all) => truth(any(all, row, true)?),
+            },
+            Expression::Arithmetic(operator, left, right) => {
+                calculate(*operator, &*left.evaluate(row)?, &*right.evaluate(row)?)?
+            }
+            condition => condition.is_true(row)?.map_or(Value::Null, Value::Boolean),
+        })
+    }
+
+    /// Calculates a condition. `None` means NULL.
+    pub fn is_true(&self, row: &[Value]) -> Result<Option<bool>> {
+        Ok(match self {
+            Expression::Not(value) => value.is_true(row)?.map(|value| !value),
+            Expression::IsNull(value) => Some(*value.evaluate(row)? == Value::Null),
+            Expression::And(all) => any(all, row, false)?,
+            Expression::Or(all) => any(all, row, true)?,
             Expression::Compare(comparison, left, right) => {
                 let order = left.evaluate(row)?.compare(&*right.evaluate(row)?);
-                truth(order.map(|order| comparison.accepts(order)))
+                order.map(|order| comparison.accepts(order))
             }
-            Expression::Arithmetic(operator, left, right) => Cow::Owned(calculate(
-                *operator,
-                &*left.evaluate(row)?,
-                &*right.evaluate(row)?,
-            )?),
             Expression::Between(value, low, high) => {
                 let value = value.evaluate(row)?;
                 let above = value.compare(&*low.evaluate(row)?).map(Ordering::is_ge);
                 let below = value.compare(&*high.evaluate(row)?).map(Ordering::is_le);
-                truth(match (above, below) {
+                match (above, below) {
                     (Some(false), _) | (_, Some(false)) => Some(false),
                     (Some(true), Some(true)) => Some(true),
                     _ => None,
-                })
+                }
             }
             Expression::In(value, list) => {
                 let value = value.evaluate(row)?;
                 let mut result = Some(false);
                 for item in list {
                     match value.compare(&*item.evaluate(row)?) {
-                        Some(Ordering::Equal) => return Ok(truth(Some(true))),
+                        Some(Ordering::Equal) => return Ok(Some(true)),
                         Some(_) => {}
                         None => result = None,
                     }
                 }
-                truth(result)
+                result
             }
+            Expression::Constant(_)
+            | Expression::Column(_)
+            | Expression::Negate(_)
+            | Expression::Arithmetic(..) => match *self.evaluate(row)? {
+                Value::Boolean(value) => Some(value),
+                _ => None,
+            },
         })
     }
 
@@ -155,14 +174,6 @@ impl Expression {
         };
         value.map_or(self, Expression::Constant)
     }
-
-    /// Calculates a condition. `None` means NULL.
-    pub fn is_true(&self, row: &[Value]) -> Result<Option<bool>> {
-        Ok(match *self.evaluate(row)? {
-            Value::Boolean(value) => Some(value),
-            _ => None,
-        })
-    }
 }
 
 /// Returns `wanted` if any of the conditions is that, and otherwise NULL if any is
@@ -179,10 +190,6 @@ fn any(conditions: &[Expression], row: &[Value], wanted: bool) -> Result<Option<
     Ok(result)
 }
 
-fn truth(value: Option<bool>) -> Cow<'static, Value> {
-    Cow::Owned(value.map_or(Value::Null, Value::Boolean))
-}
-
 impl Comparison {
     /// Returns the same comparison with both sides swapped.
     pub fn reversed(self) -> Self {
@@ -195,6 +202,7 @@ impl Comparison {
         }
     }
 
+    #[inline]
     fn accepts(self, order: Ordering) -> bool {
         match self {
             Comparison::Equal => order.is_eq(),

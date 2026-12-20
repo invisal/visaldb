@@ -254,6 +254,27 @@ impl<'a, S: PageStore> Cursor<'a, S> {
         }))
     }
 
+    /// Returns the next record and its value, if that needs no waiting. Otherwise returns
+    /// `None`, and `next` has to be used for one record.
+    ///
+    /// This is much faster for reading many records.
+    #[inline]
+    pub(crate) fn next_loaded(&mut self) -> Option<(&[u8], &[u8])> {
+        let leaf = self.leaf.as_mut().filter(|leaf| leaf.left() > 0)?;
+        let index = match self.order {
+            Order::Ascending => leaf.start,
+            Order::Descending => leaf.end - 1,
+        };
+        let (key, ValueRef::Inline(value)) = leaf.records.view().get(index) else {
+            return None;
+        };
+        match self.order {
+            Order::Ascending => leaf.start += 1,
+            Order::Descending => leaf.end -= 1,
+        }
+        Some((key, value))
+    }
+
     /// Skips up to `count` records. Returns how many, which is less only at the end of
     /// the range. This is fast, as most pages with only skipped records are not read.
     pub async fn skip(&mut self, count: usize) -> Result<usize> {

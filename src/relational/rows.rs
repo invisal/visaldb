@@ -528,19 +528,30 @@ impl<R: Reader> RowCursor<'_, R> {
         row.map(Some).ok_or(NO_ROW)
     }
 
-    /// Goes to the next row for which `matches` returns true, and puts its `columns`
-    /// into `row`, which has one value for each column of the table. Returns false
-    /// at the end of the range.
-    pub async fn next_match(
+    /// Calls `add` for each row for which `matches` returns true, until it returns false
+    /// or there are no more rows. Both get a row with one value for each column of the
+    /// table, of which `add` can only use those in `columns`.
+    pub async fn for_each_match(
         &mut self,
         columns: &Columns,
         row: &mut [Value],
         mut matches: impl FnMut(&[Value]) -> Result<bool> + Send,
-    ) -> Result<bool> {
+        mut add: impl FnMut(&mut [Value]) -> Result<bool> + Send,
+    ) -> Result<()> {
         let needs_value = columns.needs_value();
-        while let Some(entry) = self.cursor.next().await? {
+        let needs_table = self.index.is_some() && !columns.only_index;
+        loop {
+            // All that are left in a page, without waiting in between.
+            while !needs_table && let Some((key, value)) = self.cursor.next_loaded() {
+                if columns.decode(self.table, key, value, row, &mut matches)? && !add(row)? {
+                    return Ok(());
+                }
+            }
+            let Some(entry) = self.cursor.next().await? else {
+                return Ok(());
+            };
             let is_match = match self.index {
-                Some(index) if !columns.only_index => {
+                Some(index) if needs_table => {
                     let key = row_key(self.table, index, entry.key())?;
                     let decode =
                         |value: &[u8]| columns.decode(self.table, &key, value, row, &mut matches);
@@ -554,11 +565,10 @@ impl<R: Reader> RowCursor<'_, R> {
                     columns.decode(self.table, entry.key(), &value, row, &mut matches)?
                 }
             };
-            if is_match {
-                return Ok(true);
+            if is_match && !add(row)? {
+                return Ok(());
             }
         }
-        Ok(false)
     }
 
     /// Skips up to `count` rows without reading them. Returns how many, which is less
@@ -1235,7 +1245,12 @@ mod tests {
         let all = Bound::Unbounded;
         let mut cursor = run(scan(&txn, &table, None, all, all, Order::Ascending)).unwrap();
         let mut row = vec![Value::Null; 5];
-        assert!(run(cursor.next_match(&columns, &mut row, |_| Ok(true))).unwrap());
+        let mut found = Vec::new();
+        let add = |row: &mut [Value]| {
+            found.push(row.to_vec());
+            Ok(true)
+        };
+        run(cursor.for_each_match(&columns, &mut row, |_| Ok(true), add)).unwrap();
         let expected = [
             Value::Null,
             integer(1),
@@ -1243,7 +1258,6 @@ mod tests {
             Value::Null,
             integer(7),
         ];
-        assert_eq!(row, expected);
-        assert!(!run(cursor.next_match(&columns, &mut row, |_| Ok(true))).unwrap());
+        assert_eq!(found, [expected]);
     }
 }

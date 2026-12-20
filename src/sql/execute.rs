@@ -160,7 +160,11 @@ async fn read(
             for (position, part) in parts.iter().enumerate() {
                 // Each row is returned by the first part that it belongs to. The ranges
                 // of a part can have rows that belong only to other parts.
+                let is_only = parts.len() == 1 && part.condition.is_none();
                 let matches = |row: &[Value]| {
+                    if is_only {
+                        return plan.matches(row);
+                    }
                     Ok(plan.matches(row)?
                         && !is_in_any(&parts[..position], row)?
                         && is_in_any(std::slice::from_ref(part), row)?)
@@ -183,21 +187,27 @@ async fn read(
                             continue;
                         }
                     }
-                    let skipped = &access.skip_columns;
-                    while skip > 0 && cursor.next_match(skipped, &mut row, matches).await? {
-                        skip -= 1;
+                    if skip > 0 {
+                        let count_down = |_: &mut [Value]| {
+                            skip -= 1;
+                            Ok(skip > 0)
+                        };
+                        let columns = &access.skip_columns;
+                        let skipping =
+                            cursor.for_each_match(columns, &mut row, matches, count_down);
+                        skipping.await?;
                     }
                     if skip > 0 {
                         continue;
                     }
-                    while cursor
-                        .next_match(&access.columns, &mut row, matches)
-                        .await?
-                    {
-                        output.add(&mut row)?;
-                        if output.is_done() {
-                            return Ok(());
-                        }
+                    let add = |row: &mut [Value]| {
+                        output.add(row)?;
+                        Ok(!output.is_done())
+                    };
+                    let reading = cursor.for_each_match(&access.columns, &mut row, matches, add);
+                    reading.await?;
+                    if output.is_done() {
+                        return Ok(());
                     }
                 }
             }

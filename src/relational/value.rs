@@ -30,6 +30,7 @@ impl Value {
     /// integers and reals can be compared too.
     ///
     /// Returns `None` if one is NULL, or if the types cannot be compared.
+    #[inline]
     pub fn compare(&self, other: &Self) -> Option<Ordering> {
         Some(match (self, other) {
             (Value::Boolean(a), Value::Boolean(b)) => a.cmp(b),
