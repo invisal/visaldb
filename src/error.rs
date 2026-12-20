@@ -108,6 +108,8 @@ pub enum Error {
     Io(io::Error),
     /// Whoever saved this change together with others was interrupted. It may be saved or not.
     CommitUnknown,
+    /// Another server has opened the database since, and only it can change it now.
+    TakenOver,
 }
 
 impl fmt::Display for Error {
@@ -199,6 +201,9 @@ impl fmt::Display for Error {
                 write!(f, "expected {expected} parameters, found {found}")
             }
             Error::Io(error) => write!(f, "I/O error: {error}"),
+            Error::TakenOver => {
+                f.write_str("another server has taken over this database, so it cannot change here")
+            }
             Error::CommitUnknown => {
                 f.write_str("saving was interrupted, so the change may be saved or not")
             }

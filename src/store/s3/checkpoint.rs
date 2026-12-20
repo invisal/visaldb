@@ -7,7 +7,8 @@
 //! ```text
 //! magic, format version, database, sequence, time, next page ID, branches
 //! segments: count, then for each the difference to the sequence before, the difference to
-//!           the time before, the number of slots, and when it died
+//!           the time before, the number of slots, the length of its header in pages, and
+//!           when it died
 //! page map: count, then for each the difference to the page ID before, the difference to
 //!           the segment before, and the slot
 //! CRC-32 of all of the above
@@ -19,7 +20,7 @@
 use std::collections::BTreeMap;
 
 use super::encoding::{DatabaseId, Reader, Writer, check_kind, checked};
-use crate::store::{Error, PageId, Result, Root};
+use crate::store::{Error, PAGE_SIZE, PageId, Result, Root};
 
 const MAGIC: &[u8; 8] = b"vdbchkp\0";
 const FORMAT_VERSION: u32 = 1;
@@ -39,6 +40,8 @@ pub struct SegmentInfo {
     pub time: u64,
     /// How many slots it has, live or not.
     pub slots: u32,
+    /// Where its slots start, which is a multiple of the page size.
+    pub header_length: u32,
     /// The segment after whose flush none of its pages was live any more. A segment cannot
     /// die before it was written.
     pub died_at: Option<u64>,
@@ -86,6 +89,14 @@ impl Checkpoint {
             // Clocks of different machines can go back.
             writer.signed(segment.time.wrapping_sub(time) as i64);
             writer.varint(segment.slots.into());
+            if segment.header_length == 0
+                || !(segment.header_length as usize).is_multiple_of(PAGE_SIZE)
+            {
+                return Err(Error::InvalidCommit(
+                    "the header of a segment has a wrong length",
+                ));
+            }
+            writer.varint(u64::from(segment.header_length) / PAGE_SIZE as u64);
             writer.varint(died);
             (sequence, time) = (Some(segment.sequence), segment.time);
         }
@@ -133,6 +144,14 @@ impl Checkpoint {
                 .wrapping_add(reader.signed()? as u64);
             let slots = u32::try_from(reader.varint()?)
                 .map_err(|_| Error::CorruptObject("a segment has too many slots"))?;
+            let header_length = reader
+                .varint()?
+                .checked_mul(PAGE_SIZE as u64)
+                .and_then(|length| u32::try_from(length).ok())
+                .filter(|length| *length > 0)
+                .ok_or(Error::CorruptObject(
+                    "the header of a segment has a wrong length",
+                ))?;
             let died_at = match reader.varint()? {
                 0 => None,
                 died => Some(
@@ -145,6 +164,7 @@ impl Checkpoint {
                 sequence,
                 time,
                 slots,
+                header_length,
                 died_at,
             });
         }
@@ -220,6 +240,7 @@ mod tests {
             sequence,
             time,
             slots,
+            header_length: PAGE_SIZE as u32 * (1 + slots % 3),
             died_at,
         }
     }

@@ -1,0 +1,438 @@
+//! Objects that fail like a network does, and a test that runs a store on them.
+//!
+//! A request can fail before it arrives, or arrive and lose its answer. Another server can
+//! open the database. Everything is decided by one seed, like in `store/sim.rs`:
+//!
+//! ```text
+//! VISALDB_SIM_MINUTES=60 cargo test --release simulate_s3_for_long -- --ignored --nocapture
+//! ```
+
+use std::{
+    collections::BTreeMap,
+    future::poll_fn,
+    io,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    task::Poll,
+};
+
+use super::S3Store;
+use crate::{
+    btree::{Snapshot, WriteTxn, collect_garbage},
+    store::{
+        Error, MAIN_BRANCH, MemoryObjects, ObjectStore, PAGE_SIZE, PageStore, Put, Result,
+        sim::{for_long, with_seed},
+    },
+    test_util::{Random, read_all, run},
+};
+
+/// All clones are the same objects.
+#[derive(Clone, Default)]
+pub struct SimObjects {
+    pub objects: MemoryObjects,
+    faults: Arc<Mutex<Faults>>,
+}
+
+#[derive(Default)]
+struct Faults {
+    random: Random,
+    /// One in this many requests fails, or none if 0.
+    one_in: usize,
+    paused: bool,
+    /// Something failed since this was last asked.
+    happened: bool,
+    /// The next PUT waits once, before or after it arrives, so that a test can drop it.
+    hold_next_put: Option<Hold>,
+    /// The next PUT fails, after it arrived or not.
+    fail_next_put: Option<Hold>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    BeforeArriving,
+    AfterArriving,
+}
+
+#[derive(PartialEq, Eq)]
+enum Fault {
+    None,
+    /// It fails without arriving.
+    Before,
+    /// It arrives, but its answer is lost.
+    After,
+}
+
+fn error() -> Error {
+    Error::Io(io::Error::other("simulated network failure"))
+}
+
+impl SimObjects {
+    pub fn with_faults(seed: u64, one_in: usize) -> Self {
+        let objects = Self::default();
+        {
+            let mut faults = objects.lock();
+            faults.random = Random::from_seed(seed);
+            faults.one_in = one_in;
+        }
+        objects
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Faults> {
+        self.faults.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn hold_next_put(&self, hold: Hold) {
+        self.lock().hold_next_put = Some(hold);
+    }
+
+    pub fn fail_next_put(&self, when: Hold) {
+        self.lock().fail_next_put = Some(when);
+    }
+
+    /// Runs `work` without faults.
+    pub fn without_faults<T>(&self, work: impl FnOnce() -> T) -> T {
+        self.lock().paused = true;
+        let result = work();
+        self.lock().paused = false;
+        result
+    }
+
+    /// Returns whether something failed since the last time this was asked.
+    pub fn take_happened(&self) -> bool {
+        std::mem::take(&mut self.lock().happened)
+    }
+
+    fn fault(&self, can_arrive: bool) -> Fault {
+        let mut faults = self.lock();
+        let one_in = faults.one_in;
+        if faults.paused || one_in == 0 || faults.random.below(one_in) != 0 {
+            return Fault::None;
+        }
+        faults.happened = true;
+        if can_arrive && faults.random.below(2) == 0 {
+            Fault::After
+        } else {
+            Fault::Before
+        }
+    }
+}
+
+/// Returns `Pending` once, as if waiting for the network.
+async fn wait() {
+    let mut waited = false;
+    poll_fn(|context| {
+        if std::mem::replace(&mut waited, true) {
+            return Poll::Ready(());
+        }
+        context.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
+}
+
+impl ObjectStore for SimObjects {
+    async fn put_new(&self, key: &str, bytes: Vec<u8>) -> Result<Put> {
+        let hold = self.lock().hold_next_put.take();
+        if hold == Some(Hold::BeforeArriving) {
+            wait().await;
+        }
+        // A variable, because in the `match` the lock would be held during `self.fault`.
+        let fail_next = self.lock().fail_next_put.take();
+        let fault = match fail_next {
+            Some(Hold::BeforeArriving) => Fault::Before,
+            Some(Hold::AfterArriving) => Fault::After,
+            None => self.fault(true),
+        };
+        if fault == Fault::Before {
+            return Err(error());
+        }
+        let put = self.objects.put_new(key, bytes).await;
+        if hold == Some(Hold::AfterArriving) {
+            wait().await;
+        }
+        if fault == Fault::After {
+            return Err(error());
+        }
+        put
+    }
+
+    async fn get_range(&self, key: &str, start: u64, length: u64) -> Result<Option<Vec<u8>>> {
+        if self.fault(false) == Fault::Before {
+            return Err(error());
+        }
+        self.objects.get_range(key, start, length).await
+    }
+
+    async fn list(&self, prefix: &str, after: Option<&str>) -> Result<Vec<String>> {
+        if self.fault(false) == Fault::Before {
+            return Err(error());
+        }
+        self.objects.list(prefix, after).await
+    }
+
+    async fn delete(&self, keys: &[String]) -> Result<()> {
+        let fault = self.fault(true);
+        if fault == Fault::Before {
+            return Err(error());
+        }
+        self.objects.delete(keys).await?;
+        if fault == Fault::After {
+            return Err(error());
+        }
+        Ok(())
+    }
+}
+
+type Records = BTreeMap<Vec<u8>, Vec<u8>>;
+type Branches = BTreeMap<String, Records>;
+
+pub fn read_branches<O: ObjectStore>(store: &S3Store<O>) -> Branches {
+    let names: Vec<_> = store.state().branches.keys().cloned().collect();
+    let read = |name: &String| {
+        let snapshot = run(Snapshot::open(store, name)).unwrap();
+        (name.clone(), run(read_all(&snapshot)).unwrap())
+    };
+    names.iter().map(read).collect()
+}
+
+/// What the store must have, as far as the test knows.
+struct Model {
+    done: Branches,
+    /// A change that failed, with its segment. The store may or may not save it later.
+    unsure: Option<(u64, Branches)>,
+}
+
+impl Model {
+    /// After opening: an unsure change is either there or not, and nothing else changed.
+    fn settle_to(&mut self, found: Branches, step: usize) {
+        let unsure = self.unsure.take().map(|(_, branches)| branches);
+        assert!(
+            found == self.done || Some(&found) == unsure.as_ref(),
+            "wrong content after opening in step {step}"
+        );
+        self.done = found;
+    }
+}
+
+/// How often each thing happened, so that a test can check that it really tried them.
+#[derive(Default, Debug)]
+struct Counts {
+    changes: usize,
+    /// Changes that failed, and were saved by the change after them.
+    settled: usize,
+    /// Commits that conflicted, as an unsure change before them was saved.
+    conflicts: usize,
+    reopened: usize,
+    taken_over: usize,
+}
+
+/// Runs random changes, failures and takeovers on a store, and checks after each step that
+/// it has what it should.
+fn simulate(seed: u64) -> Counts {
+    let mut random = Random::from_seed(seed);
+    let objects = SimObjects::with_faults(seed, 5 + random.below(20));
+    let empty = Branches::from([(MAIN_BRANCH.to_owned(), Records::new())]);
+    let mut model = Model {
+        done: empty,
+        unsure: None,
+    };
+    let mut store: Option<S3Store<SimObjects>> = None;
+    // A store that is replaced once the next one has opened.
+    let mut replacing: Option<S3Store<SimObjects>> = None;
+    // A store that another one took over. It must never change anything again.
+    let mut replaced: Option<S3Store<SimObjects>> = None;
+    let mut counts = Counts::default();
+    for step in 0..150 {
+        let Some(open) = &store else {
+            match run(S3Store::open(objects.clone())) {
+                Ok(opened) => {
+                    // What failed before may have arrived or not.
+                    let found = objects.without_faults(|| read_branches(&opened));
+                    model.settle_to(found, step);
+                    store = Some(opened);
+                    counts.reopened += 1;
+                    if let Some(old) = replacing.take() {
+                        replaced = Some(old);
+                        counts.taken_over += 1;
+                    }
+                }
+                Err(Error::Io(_)) => assert!(objects.take_happened(), "step {step}"),
+                Err(error) => panic!("cannot open in step {step}: {error}"),
+            }
+            continue;
+        };
+        if let Some(old) = &replaced {
+            // Its own unsure change can be in a segment that the new store read, and then it
+            // is saved, and the commit that read the content before it conflicts.
+            let was_unsure = old.unsure_sequence().is_some();
+            let result = objects.without_faults(|| put(old, MAIN_BRANCH, b"old", b"writer", step));
+            let expected = matches!(result, Err(Error::TakenOver))
+                || was_unsure && matches!(result, Err(Error::Conflict { .. }));
+            assert!(expected, "step {step}: {result:?}");
+        }
+        objects.take_happened();
+        let names: Vec<_> = model.done.keys().cloned().collect();
+        let name = names[random.below(names.len())].clone();
+        let (step_does, result) = match random.below(14) {
+            0 => {
+                // A crash: what is not saved is lost.
+                store = None;
+                continue;
+            }
+            1 => {
+                // Another server opens it.
+                replacing = store.take();
+                continue;
+            }
+            2 => (Step::Gc, run(collect_garbage(open)).map(|_| ())),
+            3 if names.len() < 4 => {
+                let new = format!("branch{step}");
+                let result = run(open.create_branch(&new, &name)).map(|_| ());
+                (Step::Create(new), result)
+            }
+            4 if name != MAIN_BRANCH => (Step::Delete, run(open.delete_branch(&name))),
+            _ => {
+                let mut records = model.done[&name].clone();
+                let result = change(open, &name, &mut records, step, &mut random);
+                (Step::Commit(records), result)
+            }
+        };
+        // An unsure change is always saved before the next one.
+        let before = model.done.clone();
+        if let Some((sequence, _)) = model.unsure
+            && open.sequence() >= sequence
+        {
+            model.done = model.unsure.take().unwrap().1;
+            counts.settled += 1;
+        }
+        // Whether the settled change did something to the branch of this step.
+        let touched = model.done.get(&name) != before.get(&name);
+        // The step happens after the settled change, so a copy has what it saved.
+        let mut next = model.done.clone();
+        let is_commit = matches!(step_does, Step::Commit(_));
+        match step_does {
+            Step::Gc => {}
+            Step::Create(new) => {
+                if let Some(records) = model.done.get(&name) {
+                    next.insert(new, records.clone());
+                }
+            }
+            Step::Delete => {
+                next.remove(&name);
+            }
+            Step::Commit(records) => {
+                next.insert(name.clone(), records);
+            }
+        }
+        match result {
+            Ok(()) => {
+                assert!(
+                    !(touched && is_commit),
+                    "a commit on old content in step {step}"
+                );
+                model.done = next;
+                counts.changes += 1;
+            }
+            // It read the content from before the settled change.
+            Err(Error::Conflict { .. }) if touched && is_commit => counts.conflicts += 1,
+            Err(Error::BranchNotFound(_)) if touched && !model.done.contains_key(&name) => {}
+            // It was sent, but may not have arrived.
+            Err(Error::CommitUnknown) => {
+                assert!(objects.take_happened(), "step {step}");
+                assert!(model.unsure.is_none(), "two unsure changes in step {step}");
+                let sequence = open.unsure_sequence().expect("an unsure change");
+                model.unsure = Some((sequence, next));
+            }
+            // It was not sent, because reading or settling an unsure change failed.
+            Err(Error::Io(_)) => {
+                assert!(objects.take_happened(), "step {step}");
+                let known = model.unsure.as_ref().map(|(sequence, _)| *sequence);
+                assert_eq!(open.unsure_sequence(), known, "step {step}");
+            }
+            Err(error) => panic!("unexpected error in step {step}: {error}"),
+        }
+        // A change that failed is not visible until it is settled.
+        let found = objects.without_faults(|| read_branches(open));
+        assert!(found == model.done, "wrong content in step {step}");
+    }
+    counts
+}
+
+/// What a step does to the content, if it works.
+enum Step {
+    Gc,
+    /// A branch with this name, as a copy of the branch of the step.
+    Create(String),
+    Delete,
+    /// The records that the branch of the step has after it.
+    Commit(Records),
+}
+
+fn put<O: ObjectStore>(
+    store: &S3Store<O>,
+    branch: &str,
+    key: &[u8],
+    value: &[u8],
+    step: usize,
+) -> Result<()> {
+    let mut txn = run(WriteTxn::begin(store, branch))?;
+    run(txn.put(key, value))?;
+    run(txn.put(b"step", &step.to_be_bytes()))?;
+    run(txn.commit()).map(|_| ())
+}
+
+fn change<O: ObjectStore>(
+    store: &S3Store<O>,
+    branch: &str,
+    records: &mut Records,
+    step: usize,
+    random: &mut Random,
+) -> Result<()> {
+    let mut txn = run(WriteTxn::begin(store, branch))?;
+    for _ in 0..random.below(8) {
+        let (key, value) = (random.bytes(5), random.bytes(3_000));
+        run(txn.put(&key, &value))?;
+        records.insert(key, value);
+    }
+    if let Some(key) = records.keys().nth(random.below(20)).cloned() {
+        run(txn.delete(&key))?;
+        records.remove(&key);
+    }
+    if random.below(8) == 0 {
+        let value = vec![step as u8; 20 * PAGE_SIZE];
+        run(txn.put(b"large", &value))?;
+        records.insert(b"large".to_vec(), value);
+    }
+    // So that each change really is one.
+    let value = step.to_be_bytes();
+    run(txn.put(b"step", &value))?;
+    records.insert(b"step".to_vec(), value.to_vec());
+    run(txn.commit()).map(|_| ())
+}
+
+#[test]
+fn simulate_s3_with_random_faults() {
+    let mut total = Counts::default();
+    for seed in 0..100 {
+        let counts = with_seed(seed, || simulate(seed));
+        total.changes += counts.changes;
+        total.settled += counts.settled;
+        total.conflicts += counts.conflicts;
+        total.reopened += counts.reopened;
+        total.taken_over += counts.taken_over;
+    }
+    eprintln!("{total:?}");
+    // So that the test does not pass by doing nothing.
+    assert!(total.changes > 3_000, "{total:?}");
+    assert!(total.settled > 100, "{total:?}");
+    assert!(total.conflicts > 10, "{total:?}");
+    assert!(total.reopened > 500, "{total:?}");
+    assert!(total.taken_over > 50, "{total:?}");
+}
+
+#[test]
+#[ignore = "runs for as long as VISALDB_SIM_MINUTES says"]
+fn simulate_s3_for_long() {
+    for_long(|seed| {
+        simulate(seed);
+    });
+}

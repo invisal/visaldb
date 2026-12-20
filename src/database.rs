@@ -337,8 +337,19 @@ impl<S: PageStore> Writer<'_, S> {
         };
         let result = txn.commit().await;
         let saved = std::mem::take(&mut saving.offers);
-        // If this failed, the others are still in the queue, and try it themselves.
-        let after = result?;
+        let after = match result {
+            Ok(after) => after,
+            // The store does not know whether it saved them, so they must not try again.
+            Err(Error::CommitUnknown) => {
+                let unknown = saved
+                    .into_iter()
+                    .map(|offer| (offer, Err(Error::CommitUnknown)));
+                turn.finish(unknown);
+                return Err(Error::CommitUnknown);
+            }
+            // Certainly not saved: the others are still in the queue, and try it themselves.
+            Err(error) => return Err(error),
+        };
         turn.committed(before, after, written);
         turn.finish(saved.into_iter().map(|offer| (offer, Ok(after))));
         Ok(after)
@@ -418,7 +429,11 @@ mod tests {
     use super::*;
     use crate::{
         btree::{Order, collect_garbage},
-        store::{FileStore, MAIN_BRANCH, MemoryStore, sim::SimDisk},
+        store::{
+            FileStore, MAIN_BRANCH, MemoryStore, S3Store,
+            s3::sim::{Hold, SimObjects},
+            sim::SimDisk,
+        },
         test_util::{Random, block_on, read_all, run},
     };
 
@@ -1010,6 +1025,41 @@ mod tests {
         let keys: Vec<_> = run(read_all(&snapshot)).unwrap().into_keys().collect();
         assert_eq!(keys, [b"b", b"c"]);
         assert!(database.branches.is_empty());
+    }
+
+    /// A store far away can lose the answer to a commit that it saved. If the others tried
+    /// again, their changes would be made twice.
+    #[test]
+    fn others_do_not_try_again_when_the_store_does_not_know() {
+        let objects = SimObjects::default();
+        let database = Database::new(run(S3Store::open(objects.clone())).unwrap());
+        let first = database.branches.join(MAIN_BRANCH);
+        let mut commits: Vec<_> = [b"a", b"b", b"c"]
+            .into_iter()
+            .map(|key| {
+                let mut txn = run(database.write(MAIN_BRANCH)).unwrap();
+                run(txn.put(key, b"")).unwrap();
+                Box::pin(txn.commit())
+            })
+            .collect();
+        assert!(commits.iter_mut().all(|commit| poll(commit).is_pending()));
+        drop(first);
+        // The segment arrives, but its answer is lost.
+        objects.fail_next_put(Hold::AfterArriving);
+        for commit in &mut commits {
+            assert!(matches!(
+                poll(commit),
+                Poll::Ready(Err(Error::CommitUnknown))
+            ));
+        }
+        drop(commits);
+        assert!(database.branches.is_empty());
+        // The next change saves them, and they were not made a second time.
+        let result = run(database.transaction(MAIN_BRANCH, async |txn| txn.put(b"d", b"").await));
+        result.unwrap();
+        let snapshot = run(database.read(MAIN_BRANCH)).unwrap();
+        let keys: Vec<_> = run(read_all(&snapshot)).unwrap().into_keys().collect();
+        assert_eq!(keys, [b"a", b"b", b"c", b"d"]);
     }
 
     /// Otherwise they would try again, and make changes twice that are already saved.

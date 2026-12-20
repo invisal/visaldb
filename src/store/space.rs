@@ -14,6 +14,9 @@ use super::{Commit, Error, PageId, Result, Root};
 pub struct Space(Arc<Mutex<State>>);
 
 struct State {
+    /// Freed IDs are handed out again. A store in S3 never does that, so that an ID always
+    /// means the same bytes, also in old states.
+    reuse: bool,
     first: u64,
     /// No ID from here on was ever handed out.
     next: u64,
@@ -78,7 +81,18 @@ impl Drop for Gc {
 impl Space {
     /// IDs from `first` to `next` start out as in use.
     pub fn new(first: u64, next: u64) -> Self {
+        Self::create(first, next, true)
+    }
+
+    /// Hands out every ID only once: freed or released ones are never used again. GC must
+    /// be told which pages exist (see [`Self::dead`]), and `used` means nothing.
+    pub fn without_reuse(next: u64) -> Self {
+        Self::create(0, next, false)
+    }
+
+    fn create(first: u64, next: u64, reuse: bool) -> Self {
         Self(Arc::new(Mutex::new(State {
+            reuse,
             first,
             next,
             free: BTreeMap::new(),
@@ -144,7 +158,7 @@ impl Space {
     pub fn release(&self, ids: impl Iterator<Item = PageId>) {
         let mut state = self.lock();
         for id in ids {
-            if state.uncommitted.remove(&id) {
+            if state.uncommitted.remove(&id) && state.reuse {
                 state.free.insert(id.0, 1);
                 state.free_count += 1;
             }
@@ -195,6 +209,20 @@ impl Space {
         state.free = free;
         state.free_count = state.free.values().sum();
         state.free_count - before
+        // `state` is unlocked before `_gc` is dropped, which locks it again.
+    }
+
+    /// For a space without reuse: returns those of `stored` that GC may forget, which are
+    /// neither live, nor reserved for a commit, nor committed since the GC began.
+    pub fn dead(
+        &self,
+        _gc: Gc,
+        live: &HashSet<PageId>,
+        stored: impl Iterator<Item = PageId>,
+    ) -> Vec<PageId> {
+        let state = self.lock();
+        assert!(!state.reuse, "a space with reuse frees in finish_gc");
+        stored.filter(|id| !state.must_keep(*id, live)).collect()
         // `state` is unlocked before `_gc` is dropped, which locks it again.
     }
 
@@ -285,6 +313,19 @@ mod tests {
         space.allocate(&[2]);
         space.release([PageId(0), PageId(0)].into_iter());
         assert_eq!(space.allocate(&[1, 1]), ids(&[0, 2]));
+    }
+
+    #[test]
+    fn without_reuse_ids_are_never_handed_out_again() {
+        let space = Space::without_reuse(5);
+        assert_eq!(space.allocate(&[2, 1]), ids(&[5, 7]));
+        space.release([PageId(7)].into_iter());
+        space.committed([PageId(5)].into_iter());
+        let gc = space.begin_gc().unwrap();
+        // 6 is still reserved, so it is kept.
+        let dead = space.dead(gc, &HashSet::new(), ids(&[1, 5, 6]).into_iter());
+        assert_eq!(dead, ids(&[1, 5]));
+        assert_eq!(space.allocate(&[1, 1]), ids(&[8, 9]));
     }
 
     #[test]

@@ -164,7 +164,8 @@ pub fn encode(header: &SegmentHeader, pages: &[Page]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Reads a whole segment.
+/// Reads a whole segment. Only tests need it, until compaction does.
+#[cfg(test)]
 pub fn decode(bytes: &[u8]) -> Result<(SegmentHeader, Vec<Page>)> {
     let header = SegmentHeader::decode(bytes)?;
     let slots = &bytes[SegmentHeader::length(bytes)?..];

@@ -5,9 +5,7 @@ mod file;
 mod memory;
 mod object;
 mod page;
-// Nothing uses it yet, until S3Store does.
-#[allow(dead_code)]
-mod s3;
+pub(crate) mod s3;
 #[cfg(test)]
 pub(crate) mod sim;
 mod space;
@@ -17,6 +15,7 @@ pub use file::FileStore;
 pub use memory::MemoryStore;
 pub use object::{MemoryObjects, ObjectStore, Put, Requests};
 pub use page::{PAGE_SIZE, Page, PageId};
+pub use s3::S3Store;
 pub use space::{Gc, PinnedRoot};
 
 use std::{collections::HashSet, future::Future};
