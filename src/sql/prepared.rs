@@ -81,6 +81,7 @@ impl Prepared {
             Statement::Update(_) => "UPDATE",
             Statement::Delete(_) => "DELETE",
             Statement::CreateTable(_) => "CREATE TABLE",
+            Statement::AlterTable(_) => "ALTER TABLE",
             Statement::CreateIndex(_) => "CREATE INDEX",
             Statement::DropTable(_) => "DROP TABLE",
             Statement::DropIndex(_) => "DROP INDEX",

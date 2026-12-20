@@ -11,8 +11,8 @@ mod timestamp;
 mod value;
 
 pub use catalog::{
-    NewForeignKey, View, add_foreign_key, create_index, create_table, create_view, drop_index,
-    drop_table, drop_tables, drop_view, find_table, find_view, list_tables, list_views,
+    NewForeignKey, View, add_column, add_foreign_key, create_index, create_table, create_view,
+    drop_index, drop_table, drop_tables, drop_view, find_table, find_view, list_tables, list_views,
 };
 pub use check::check_integrity;
 pub use decimal::Decimal;

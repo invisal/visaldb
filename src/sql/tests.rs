@@ -3493,3 +3493,138 @@ fn values_stay_small() {
     // As with only a text, so a decimal number makes it no larger.
     assert_eq!(size_of::<Value>(), 32);
 }
+
+fn check_integrity(db: &Db) {
+    let snapshot = wait(db.read(MAIN_BRANCH)).unwrap();
+    let problems = wait(crate::relational::check_integrity(&snapshot)).unwrap();
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
+#[test]
+fn columns_can_be_added() {
+    let db = users();
+    run(
+        &db,
+        "ALTER TABLE users ADD COLUMN city VARCHAR(5) DEFAULT 'pp'",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&db, "SELECT id, city FROM users"),
+        "1|pp, 2|pp, 3|pp, 4|pp"
+    );
+    run(
+        &db,
+        "INSERT INTO users (id, name, city) VALUES (5, 'eve', NULL), (6, 'fay', 'kt')",
+    )
+    .unwrap();
+    run(&db, "INSERT INTO users (id, name) VALUES (7, 'gus')").unwrap();
+    run(&db, "UPDATE users SET city = 'sr' WHERE id = 1").unwrap();
+    let all = "1|ann|30|2.5|sr, 2|bob|25|NULL|pp, 3|cat|NULL|10.0|pp, 4|dan|NULL|1.5|pp, \
+               5|eve|NULL|1.5|NULL, 6|fay|NULL|1.5|kt, 7|gus|NULL|1.5|pp";
+    assert_eq!(rows(&db, "SELECT * FROM users"), all);
+
+    // Old rows are found by their default.
+    run(&db, "CREATE INDEX by_city ON users (city)").unwrap();
+    assert_eq!(
+        rows(&db, "SELECT id FROM users WHERE city = 'pp'"),
+        "2, 3, 4, 7"
+    );
+    let plan = rows(&db, "EXPLAIN SELECT id FROM users WHERE city = 'pp'");
+    assert!(plan.contains("by_city"), "{plan}");
+
+    // Several at once, all or nothing.
+    run(
+        &db,
+        "ALTER TABLE users ADD a INT NOT NULL DEFAULT 0, ADD b DECIMAL(4, 1) DEFAULT 2.5",
+    )
+    .unwrap();
+    assert_eq!(rows(&db, "SELECT a, b FROM users WHERE id = 2"), "0|2.5");
+    let twice = error(&db, "ALTER TABLE users ADD c INT, ADD c TEXT");
+    assert_eq!(twice, "column \"c\" already exists");
+    assert!(error(&db, "SELECT c FROM users").contains("not found"));
+    run(&db, "ALTER TABLE users ADD COLUMN IF NOT EXISTS city INT").unwrap();
+    run(&db, "ALTER TABLE users ADD IF NOT EXISTS a TEXT, ADD d INT DEFAULT (1 + 2), ADD COLUMN IF NOT EXISTS e INT").unwrap();
+    assert_eq!(
+        rows(&db, "SELECT city, a, d, e FROM users WHERE id = 2"),
+        "pp|0|3|NULL"
+    );
+    // A column called "if" is not mistaken for them.
+    run(&db, "ALTER TABLE users ADD \"if\" INT").unwrap();
+    assert!(error(&db, "ALTER TABLE users ADD \"if\" INT").contains("already exists"));
+    run(&db, "ALTER TABLE IF EXISTS nothing ADD x INT").unwrap();
+    assert!(error(&db, "ALTER TABLE nothing ADD x INT").contains("not found"));
+    check_integrity(&db);
+}
+
+#[test]
+fn added_columns_must_fit_the_rows() {
+    let db = users();
+    for (sql, expected) in [
+        (
+            "ALTER TABLE users ADD x INT NOT NULL",
+            "column \"x\" cannot be NULL",
+        ),
+        (
+            "ALTER TABLE users ADD x TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
+            "not supported",
+        ),
+        (
+            "ALTER TABLE users ADD x VARCHAR(2) DEFAULT 'abc'",
+            "more than 2 characters",
+        ),
+        ("ALTER TABLE users ADD x INT DEFAULT 'a'", "wrong type"),
+        ("ALTER TABLE users ADD x INT PRIMARY KEY", "not supported"),
+        ("ALTER TABLE users ADD x INT UNIQUE", "not supported"),
+        (
+            "ALTER TABLE users ADD x INT REFERENCES users (id)",
+            "not supported",
+        ),
+        (
+            "ALTER TABLE users ADD x INTEGER AUTOINCREMENT",
+            "not supported",
+        ),
+        ("ALTER TABLE users DROP COLUMN age", "not supported"),
+        ("ALTER TABLE users ADD x INT FIRST", "FIRST"),
+    ] {
+        let found = error(&db, sql);
+        assert!(found.contains(expected), "{sql}: {found}");
+    }
+    // Without rows, nothing needs the default.
+    run(&db, "CREATE TABLE empty (id INT PRIMARY KEY)").unwrap();
+    run(
+        &db,
+        "ALTER TABLE empty ADD x INT NOT NULL, ADD t TIMESTAMP DEFAULT now()",
+    )
+    .unwrap();
+    assert!(error(&db, "INSERT INTO empty (id) VALUES (1)").contains("cannot be NULL"));
+    run(&db, "INSERT INTO empty (id, x) VALUES (1, 5)").unwrap();
+    assert_eq!(rows(&db, "SELECT x, t IS NOT NULL FROM empty"), "5|true");
+}
+
+#[test]
+fn table_without_a_key_keeps_its_hidden_numbers() {
+    let db = users();
+    run(&db, "CREATE TABLE logs (message TEXT)").unwrap();
+    run(&db, "INSERT INTO logs VALUES ('a'), ('b')").unwrap();
+    run(&db, "ALTER TABLE logs ADD level INT DEFAULT 1").unwrap();
+    run(&db, "INSERT INTO logs VALUES ('c', 2)").unwrap();
+    run(&db, "DELETE FROM logs WHERE message = 'a'").unwrap();
+    run(&db, "INSERT INTO logs (message) VALUES ('d')").unwrap();
+    assert_eq!(rows(&db, "SELECT * FROM logs"), "b|1, c|2, d|1");
+    check_integrity(&db);
+}
+
+#[test]
+fn adding_a_column_conflicts_with_writers_of_the_table() {
+    let db = users();
+    let (mut writer, mut other) = (db.connect(MAIN_BRANCH), db.connect(MAIN_BRANCH));
+    wait(writer.execute("BEGIN", &[])).unwrap();
+    wait(writer.execute("INSERT INTO users (id, name) VALUES (9, 'ivy')", &[])).unwrap();
+    wait(other.execute("ALTER TABLE users ADD x INT NOT NULL DEFAULT 7", &[])).unwrap();
+    // Its row was made for the table without the column.
+    let result = wait(writer.execute("COMMIT", &[]));
+    assert!(matches!(result, Err(Error::Conflict { .. })), "{result:?}");
+    run(&db, "INSERT INTO users (id, name) VALUES (9, 'ivy')").unwrap();
+    assert_eq!(rows(&db, "SELECT x FROM users WHERE id = 9"), "7");
+    check_integrity(&db);
+}

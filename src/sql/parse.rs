@@ -16,10 +16,10 @@ use sqlparser::{
 };
 
 use super::syntax::{
-    Arithmetic, ColumnDefinition, Combined, Comparison, CreateIndex, CreateTable, CreateView,
-    Delete, Direction, Drop, Expression, ForeignKeyDefinition, FromTable, Function, Insert,
-    InsertSource, MAX_DEPTH, Operation, OrderTerm, Parsed, Select, SelectItem, Statement, Subquery,
-    TableReference, Unique, Update, Wanted,
+    AlterTable, Arithmetic, ColumnDefinition, Combined, Comparison, CreateIndex, CreateTable,
+    CreateView, Delete, Direction, Drop, Expression, ForeignKeyDefinition, FromTable, Function,
+    Insert, InsertSource, MAX_DEPTH, Operation, OrderTerm, Parsed, Select, SelectItem, Statement,
+    Subquery, TableChange, TableReference, Unique, Update, Wanted,
 };
 use crate::{
     Error, Result,
@@ -36,13 +36,15 @@ const MAX_TOKENS: usize = 4_000;
 /// Never turn an expression of the crate back into text, for example for an error.
 /// This needs so much stack for each level that it can overflow.
 pub fn parse(sql: &str) -> Result<Parsed> {
-    let tokens = tokenize(sql)?;
+    let mut tokens = tokenize(sql)?;
     let view_query = view_query(sql, &tokens);
+    let if_not_exists = take_if_not_exists(&mut tokens);
     let mut converter = Converter {
         item_names: returned_names(&tokens).into_iter(),
         all_item_names: all_item_names(&tokens).into_iter(),
         start: start(&tokens),
         view_query,
+        if_not_exists: if_not_exists.into_iter(),
         ..Converter::default()
     };
     let mut statements = parse_tokens(tokens)?.into_iter();
@@ -98,6 +100,52 @@ fn rename_auto_increment(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         token.token = Token::make_keyword("AUTOINCREMENT");
     }
     tokens
+}
+
+/// Removes IF NOT EXISTS after ADD and ADD COLUMN in ALTER TABLE, and returns for each
+/// ADD whether it had them. The parser ignores them in this dialect.
+fn take_if_not_exists(tokens: &mut Vec<TokenWithSpan>) -> Vec<bool> {
+    if start(tokens) != "ALTER TABLE" {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    let mut words = Vec::new();
+    let mut depth = 0_usize;
+    for (index, token) in tokens.iter().enumerate() {
+        match &token.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            Token::Word(_) => words.push(index),
+            _ => {}
+        }
+        if depth == 0 && is_keyword(&token.token, Keyword::ADD) {
+            found.push((words.len(), false));
+        }
+    }
+    let mut removed = Vec::new();
+    for (next, has) in &mut found {
+        let mut rest = words[*next..].iter();
+        let mut word = rest.next();
+        if word.is_some_and(|index| is_keyword(&tokens[*index].token, Keyword::COLUMN)) {
+            word = rest.next();
+        }
+        let keywords = [Keyword::IF, Keyword::NOT, Keyword::EXISTS];
+        let following = word.into_iter().chain(rest.take(2));
+        let following: Vec<_> = following.copied().collect();
+        if following.len() == 3
+            && (following.iter().zip(keywords))
+                .all(|(index, keyword)| is_keyword(&tokens[*index].token, keyword))
+        {
+            *has = true;
+            removed.extend(following);
+        }
+    }
+    let mut index = 0;
+    tokens.retain(|_| {
+        index += 1;
+        !removed.contains(&(index - 1))
+    });
+    found.into_iter().map(|(_, has)| has).collect()
 }
 
 fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<Vec<ast::Statement>> {
@@ -269,6 +317,14 @@ fn check_rest<T: PartialEq>(rest: &T, empty: &T, statement: &str) -> Result<()> 
     unsupported(format!("a part of this {statement}"))
 }
 
+/// What the definition of a column says about its table.
+#[derive(Debug, Default, PartialEq)]
+struct ColumnConstraints {
+    is_primary_key: bool,
+    unique: Vec<Unique>,
+    foreign_keys: Vec<ForeignKeyDefinition>,
+}
+
 /// The syntax trees of statements in which everything optional is missing, and from
 /// which the known parts were removed.
 struct Empty {
@@ -358,6 +414,8 @@ struct Converter {
     parameters: usize,
     /// How often the current time was used so far.
     times: usize,
+    /// For each ADD in ALTER TABLE, whether it had IF NOT EXISTS.
+    if_not_exists: std::vec::IntoIter<bool>,
     /// Set by the first parameter: whether they have numbers.
     numbered: Option<bool>,
     /// Number of expressions around the current one.
@@ -371,6 +429,7 @@ impl Converter {
                 Statement::CreateTable(self.create_table(create)?)
             }
             ast::Statement::CreateIndex(create) => Statement::CreateIndex(create_index(create)?),
+            ast::Statement::AlterTable(alter) => Statement::AlterTable(self.alter_table(alter)?),
             ast::Statement::CreateView(create) => Statement::CreateView(self.create_view(create)?),
             ast::Statement::Drop {
                 object_type,
@@ -497,75 +556,12 @@ impl Converter {
             Ok(())
         };
         for column in columns {
-            let name = column.name.value;
-            let is_serial = is_serial(&column.data_type);
-            let (column_type, size) = match is_serial {
-                true => (Type::Integer, Size::Any),
-                false => column_type(&column.data_type)?,
-            };
-            let mut definition = ColumnDefinition {
-                name: name.clone(),
-                column_type,
-                size,
-                not_null: is_serial,
-                default: None,
-                numbering: match is_serial {
-                    true => Numbering::IfMissing,
-                    false => Numbering::None,
-                },
-            };
-            for option in column.options {
-                match option.option {
-                    ast::ColumnOption::Null => definition.not_null = false,
-                    ast::ColumnOption::NotNull => definition.not_null = true,
-                    ast::ColumnOption::Default(value) => {
-                        let times = self.times;
-                        let default = self.expression(value)?;
-                        if self.times > times && default != Expression::Now {
-                            return unsupported("a calculation with the time in DEFAULT");
-                        }
-                        definition.default = Some(default);
-                    }
-                    ast::ColumnOption::DialectSpecific(tokens) if matches!(&tokens[..], [token] if is_keyword(token, Keyword::AUTOINCREMENT)) =>
-                    {
-                        definition.numbering = Numbering::IfMissing;
-                    }
-                    ast::ColumnOption::Generated {
-                        generated_as,
-                        sequence_options,
-                        generation_expr: None,
-                        generation_expr_mode: None,
-                        generated_keyword: true,
-                    } if sequence_options.as_ref().is_none_or(Vec::is_empty) => {
-                        definition.numbering = match generated_as {
-                            ast::GeneratedAs::Always => Numbering::Always,
-                            ast::GeneratedAs::ByDefault => Numbering::IfMissing,
-                            ast::GeneratedAs::ExpStored => {
-                                return unsupported("this generated column");
-                            }
-                        };
-                    }
-                    // Anything more than this would be in the text.
-                    ref key @ ast::ColumnOption::PrimaryKey(_)
-                        if key.to_string() == "PRIMARY KEY" =>
-                    {
-                        set_primary_key(&mut table, vec![name.clone()])?;
-                    }
-                    ref key @ ast::ColumnOption::Unique(_) if key.to_string() == "UNIQUE" => {
-                        table.unique.push(Unique {
-                            name: option.name.map(|name| name.value),
-                            columns: vec![name.clone()],
-                        });
-                    }
-                    ast::ColumnOption::ForeignKey(mut key) if key.columns.is_empty() => {
-                        key.name = key.name.or(option.name);
-                        let mut key = foreign_key(key)?;
-                        key.columns = vec![name.clone()];
-                        table.foreign_keys.push(key);
-                    }
-                    _ => return unsupported(format!("an option of column {name:?}")),
-                }
+            let (definition, constraints) = self.column(column)?;
+            if constraints.is_primary_key {
+                set_primary_key(&mut table, vec![definition.name.clone()])?;
             }
+            table.unique.extend(constraints.unique);
+            table.foreign_keys.extend(constraints.foreign_keys);
             table.columns.push(definition);
         }
         for constraint in constraints {
@@ -604,6 +600,127 @@ impl Converter {
             }
         }
         Ok(table)
+    }
+
+    /// Returns a column, and what it says about the table.
+    fn column(&mut self, column: ast::ColumnDef) -> Result<(ColumnDefinition, ColumnConstraints)> {
+        let mut constraints = ColumnConstraints::default();
+        let name = column.name.value;
+        let is_serial = is_serial(&column.data_type);
+        let (column_type, size) = match is_serial {
+            true => (Type::Integer, Size::Any),
+            false => column_type(&column.data_type)?,
+        };
+        let mut definition = ColumnDefinition {
+            name: name.clone(),
+            column_type,
+            size,
+            not_null: is_serial,
+            default: None,
+            numbering: match is_serial {
+                true => Numbering::IfMissing,
+                false => Numbering::None,
+            },
+        };
+        for option in column.options {
+            match option.option {
+                ast::ColumnOption::Null => definition.not_null = false,
+                ast::ColumnOption::NotNull => definition.not_null = true,
+                ast::ColumnOption::Default(value) => {
+                    let times = self.times;
+                    let default = self.expression(value)?;
+                    if self.times > times && default != Expression::Now {
+                        return unsupported("a calculation with the time in DEFAULT");
+                    }
+                    definition.default = Some(default);
+                }
+                ast::ColumnOption::DialectSpecific(tokens) if matches!(&tokens[..], [token] if is_keyword(token, Keyword::AUTOINCREMENT)) =>
+                {
+                    definition.numbering = Numbering::IfMissing;
+                }
+                ast::ColumnOption::Generated {
+                    generated_as,
+                    sequence_options,
+                    generation_expr: None,
+                    generation_expr_mode: None,
+                    generated_keyword: true,
+                } if sequence_options.as_ref().is_none_or(Vec::is_empty) => {
+                    definition.numbering = match generated_as {
+                        ast::GeneratedAs::Always => Numbering::Always,
+                        ast::GeneratedAs::ByDefault => Numbering::IfMissing,
+                        ast::GeneratedAs::ExpStored => {
+                            return unsupported("this generated column");
+                        }
+                    };
+                }
+                // Anything more than this would be in the text.
+                ref key @ ast::ColumnOption::PrimaryKey(_) if key.to_string() == "PRIMARY KEY" => {
+                    if std::mem::replace(&mut constraints.is_primary_key, true) {
+                        let reason = "there is more than one primary key";
+                        return Err(Error::InvalidTable(reason.into()));
+                    }
+                }
+                ref key @ ast::ColumnOption::Unique(_) if key.to_string() == "UNIQUE" => {
+                    constraints.unique.push(Unique {
+                        name: option.name.map(|name| name.value),
+                        columns: vec![name.clone()],
+                    });
+                }
+                ast::ColumnOption::ForeignKey(mut key) if key.columns.is_empty() => {
+                    key.name = key.name.or(option.name);
+                    let mut key = foreign_key(key)?;
+                    key.columns = vec![name.clone()];
+                    constraints.foreign_keys.push(key);
+                }
+                _ => return unsupported(format!("an option of column {name:?}")),
+            }
+        }
+        Ok((definition, constraints))
+    }
+
+    fn alter_table(&mut self, alter: ast::AlterTable) -> Result<AlterTable> {
+        let ast::AlterTable {
+            name,
+            if_exists,
+            only: _, // No table inherits from another one.
+            operations,
+            location: None,
+            on_cluster: None,
+            table_type: None,
+            end_token: _,
+        } = alter
+        else {
+            return unsupported("this ALTER TABLE");
+        };
+        let mut changes = Vec::new();
+        for operation in operations {
+            let if_not_exists = self.if_not_exists.next().unwrap_or(false);
+            let ast::AlterTableOperation::AddColumn {
+                column_keyword: _,
+                if_not_exists: _, // Never set in this dialect.
+                column_def,
+                column_position: None,
+            } = operation
+            else {
+                return unsupported(format!("ALTER TABLE {operation}"));
+            };
+            let (column, constraints) = self.column(column_def)?;
+            if constraints != ColumnConstraints::default() {
+                return unsupported("PRIMARY KEY, UNIQUE or REFERENCES in ADD COLUMN");
+            }
+            if column.numbering != Numbering::None {
+                return unsupported("numbers in ADD COLUMN");
+            }
+            changes.push(TableChange::AddColumn {
+                column,
+                if_not_exists,
+            });
+        }
+        Ok(AlterTable {
+            name: single_name(name)?,
+            if_exists,
+            changes,
+        })
     }
 
     fn insert(&mut self, mut insert: ast::Insert) -> Result<Insert> {

@@ -588,9 +588,7 @@ fn check_definition(
     }
     let mut names = HashSet::new();
     for column in columns.iter_mut() {
-        if column.name.is_empty() {
-            return invalid("a column name is empty".into());
-        }
+        check_column(column)?;
         if !names.insert(column.name.to_ascii_lowercase()) {
             return invalid(format!("there are two columns called {:?}", column.name));
         }
@@ -608,25 +606,6 @@ fn check_definition(
                 ));
             }
         }
-        let default = match std::mem::take(&mut column.default) {
-            DefaultValue::Constant(default) => column.column_type.accept(Cow::Owned(default)),
-            DefaultValue::Now if column.column_type == Type::Timestamp => {
-                column.default = DefaultValue::Now;
-                continue;
-            }
-            DefaultValue::Now => None,
-        };
-        let mut default = match default {
-            Some(default) => default.into_owned(),
-            None => {
-                return invalid(format!(
-                    "the default of column {:?} has the wrong type",
-                    column.name
-                ));
-            }
-        };
-        column.fit(&mut default)?;
-        column.default = default.into();
     }
 
     if primary_key.is_empty() {
@@ -641,6 +620,85 @@ fn check_definition(
         columns[*index].not_null = true;
     }
     Ok(indexes)
+}
+
+/// Checks a column of a new table, or a new column, and adjusts its default to how it is
+/// stored.
+fn check_column(column: &mut Column) -> Result<()> {
+    let invalid = |reason: String| Err(Error::InvalidTable(reason));
+    if column.name.is_empty() {
+        return invalid("a column name is empty".into());
+    }
+    let default = match std::mem::take(&mut column.default) {
+        DefaultValue::Constant(default) => column.column_type.accept(Cow::Owned(default)),
+        DefaultValue::Now if column.column_type == Type::Timestamp => {
+            column.default = DefaultValue::Now;
+            return Ok(());
+        }
+        DefaultValue::Now => None,
+    };
+    let mut default = match default {
+        Some(default) => default.into_owned(),
+        None => {
+            return invalid(format!(
+                "the default of column {:?} has the wrong type",
+                column.name
+            ));
+        }
+    };
+    column.fit(&mut default)?;
+    column.default = default.into();
+    Ok(())
+}
+
+/// Adds a column to a table. Rows that are stored already get its default when they are
+/// read, so they need no change.
+pub async fn add_column<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    table_name: &str,
+    mut column: Column,
+) -> Result<Table> {
+    let mut table = find_table(txn, table_name).await?;
+    if table
+        .columns
+        .iter()
+        .any(|each| each.is_called(&column.name))
+    {
+        return Err(Error::ColumnExists(column.name));
+    }
+    if column.numbering != Numbering::None {
+        return Err(Error::Unsupported("numbers in a new column".into()));
+    }
+    check_column(&mut column)?;
+    let mut rows = txn.scan(prefix_range(encode_key(table.id, &[]))).await?;
+    let has_rows = rows.next().await?.is_some();
+    drop(rows);
+    if has_rows {
+        match column.default {
+            DefaultValue::Now => {
+                let reason = "a new column with the current time as default, in a table with rows";
+                return Err(Error::Unsupported(reason.into()));
+            }
+            DefaultValue::Constant(Value::Null) if column.not_null => {
+                return Err(Error::NullNotAllowed(column.name));
+            }
+            DefaultValue::Constant(_) => {}
+        }
+    }
+    // The hidden key column stays the last one. It is not stored in the value of a row, so
+    // that does not change.
+    let position = match table.columns.last() {
+        Some(last) if last.is_hidden() => table.columns.len() - 1,
+        _ => table.columns.len(),
+    };
+    table.columns.insert(position, column);
+    for key_column in &mut table.primary_key {
+        if *key_column >= position {
+            *key_column += 1;
+        }
+    }
+    store(txn, &table).await?;
+    Ok(table)
 }
 
 /// Returns the positions of columns by name. Each can be used only once.

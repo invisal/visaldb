@@ -86,6 +86,7 @@ pub enum Error {
     TableNotFound(String),
     ViewNotFound(String),
     TableExists(String),
+    ColumnExists(String),
     IndexNotFound(String),
     IndexExists(String),
     /// A table or index definition that is not allowed, with the reason.
@@ -180,6 +181,7 @@ impl fmt::Display for Error {
             Error::ViewNotFound(name) => write!(f, "view {name:?} not found"),
             Error::TableNotFound(name) => write!(f, "table {name:?} not found"),
             Error::TableExists(name) => write!(f, "table {name:?} already exists"),
+            Error::ColumnExists(name) => write!(f, "column {name:?} already exists"),
             Error::IndexNotFound(name) => write!(f, "index {name:?} not found"),
             Error::IndexExists(name) => write!(f, "index {name:?} already exists"),
             Error::InvalidTable(reason) => write!(f, "invalid table: {reason}"),

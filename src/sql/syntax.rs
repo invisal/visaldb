@@ -12,6 +12,7 @@ pub const MAX_DEPTH: usize = 100;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
     CreateTable(CreateTable),
+    AlterTable(AlterTable),
     CreateIndex(CreateIndex),
     DropTable(Drop),
     DropIndex(Drop),
@@ -104,6 +105,22 @@ pub struct CreateTable {
     pub primary_key: Vec<String>,
     pub unique: Vec<Unique>,
     pub foreign_keys: Vec<ForeignKeyDefinition>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AlterTable {
+    pub name: String,
+    pub if_exists: bool,
+    /// Made one after the other.
+    pub changes: Vec<TableChange>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TableChange {
+    AddColumn {
+        column: ColumnDefinition,
+        if_not_exists: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]

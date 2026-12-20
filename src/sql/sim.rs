@@ -58,7 +58,7 @@ const SCHEMA: [&str; 7] = [
 ];
 
 /// Changes that are not checked for themselves, but must not disturb anything else.
-const OTHERS: [&str; 10] = [
+const OTHERS: [&str; 13] = [
     "CREATE INDEX extra1 ON notes (client, seq DESC)",
     "DROP INDEX extra1",
     "CREATE UNIQUE INDEX extra2 ON notes (seq, client)",
@@ -69,6 +69,10 @@ const OTHERS: [&str; 10] = [
     "INSERT INTO extra (a) SELECT name FROM accounts",
     "DELETE FROM extra",
     "DROP TABLE extra",
+    // Transfers change these rows all the time.
+    "ALTER TABLE accounts ADD COLUMN IF NOT EXISTS city TEXT DEFAULT 'pp'",
+    "ALTER TABLE accounts ADD IF NOT EXISTS level INT NOT NULL DEFAULT 1, ADD IF NOT EXISTS x INT",
+    "ALTER TABLE extra ADD b DECIMAL(5, 2) NOT NULL DEFAULT 1.5",
 ];
 
 type Store = Cache<Pausing>;
@@ -446,6 +450,7 @@ impl Client<'_> {
                 | Error::IndexNotFound(_)
                 | Error::TableExists(_)
                 | Error::TableNotFound(_)
+                | Error::ColumnExists(_)
                 | Error::Conflict { .. }
                 | Error::CommitUnknown,
             ) => {}

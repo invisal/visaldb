@@ -17,8 +17,8 @@ use super::{
     },
     prepared::{Known, Prepared},
     syntax::{
-        self, CreateIndex, CreateTable, CreateView, Delete, Direction, Insert, InsertSource,
-        Parsed, Select, Statement, Update,
+        self, AlterTable, ColumnDefinition, CreateIndex, CreateTable, CreateView, Delete,
+        Direction, Insert, InsertSource, Parsed, Select, Statement, TableChange, Update,
     },
 };
 use join::read_joined;
@@ -79,6 +79,7 @@ async fn run_parsed<S: PageStore>(
         Statement::Update(statement) => update(txn, statement, inputs, known).await,
         Statement::Delete(statement) => delete(txn, statement, inputs, known).await,
         Statement::CreateTable(statement) => create_table(txn, statement, inputs).await,
+        Statement::AlterTable(statement) => alter_table(txn, statement, inputs).await,
         Statement::CreateIndex(statement) => create_index(txn, statement).await,
         Statement::DropTable(drop) => {
             let mut tables = Vec::new();
@@ -800,21 +801,8 @@ async fn create_table<S: PageStore>(
     create: &CreateTable,
     inputs: Inputs<'_>,
 ) -> Result<QueryResult> {
-    let columns = create.columns.iter().map(|column| {
-        let default = match &column.default {
-            Some(syntax::Expression::Now) => DefaultValue::Now,
-            Some(default) => evaluate(default, column.column_type, inputs)?.into(),
-            None => DefaultValue::default(),
-        };
-        Ok(Column {
-            name: column.name.clone(),
-            column_type: column.column_type,
-            size: column.size,
-            not_null: column.not_null,
-            default,
-            numbering: column.numbering,
-        })
-    });
+    let columns = create.columns.iter();
+    let columns = columns.map(|column| new_column(column, inputs));
     let columns = columns.collect::<Result<_>>()?;
     match relational::create_table(txn, &create.name, columns, &names(&create.primary_key)).await {
         Err(Error::TableExists(_)) if create.if_not_exists => return Ok(QueryResult::default()),
@@ -837,6 +825,44 @@ async fn create_table<S: PageStore>(
             on_delete: foreign_key.on_delete,
         };
         relational::add_foreign_key(txn, &create.name, new).await?;
+    }
+    Ok(QueryResult::default())
+}
+
+fn new_column(column: &ColumnDefinition, inputs: Inputs<'_>) -> Result<Column> {
+    let default = match &column.default {
+        Some(syntax::Expression::Now) => DefaultValue::Now,
+        Some(default) => evaluate(default, column.column_type, inputs)?.into(),
+        None => DefaultValue::default(),
+    };
+    Ok(Column {
+        name: column.name.clone(),
+        column_type: column.column_type,
+        size: column.size,
+        not_null: column.not_null,
+        default,
+        numbering: column.numbering,
+    })
+}
+
+async fn alter_table<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    alter: &AlterTable,
+    inputs: Inputs<'_>,
+) -> Result<QueryResult> {
+    for change in &alter.changes {
+        let TableChange::AddColumn {
+            column,
+            if_not_exists,
+        } = change;
+        let column = new_column(column, inputs)?;
+        match relational::add_column(txn, &alter.name, column).await {
+            Err(Error::TableNotFound(_)) if alter.if_exists => break,
+            Err(Error::ColumnExists(_)) if *if_not_exists => {}
+            result => {
+                result?;
+            }
+        }
     }
     Ok(QueryResult::default())
 }

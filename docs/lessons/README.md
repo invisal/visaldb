@@ -14,6 +14,7 @@ that look unnecessary, and the damage only shows after a disk error or a power f
 | [Trying again what may be saved already](saved-twice.md) | Only try again what is certainly not saved |
 | [A test that only proved itself](test-that-proves-itself.md) | Check for damage, not for our own rule |
 | [A test that did almost nothing](test-that-does-nothing.md) | Count what a random test really does |
+| [The parser can drop words without an error](parser-drops-words.md) | Try each optional part: it must work or be refused |
 
 ## Adding a note
 

@@ -604,3 +604,30 @@ fn decimal_numbers_are_sent_like_in_postgres() {
         SqlState::NUMERIC_VALUE_OUT_OF_RANGE
     );
 }
+
+#[test]
+fn prepared_statements_notice_new_columns() {
+    let server = Server::start("new-columns");
+    let mut client = server.connect();
+    query(
+        &mut client,
+        "CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)",
+    );
+    let all = client.prepare("SELECT * FROM t").unwrap();
+    let one = client.prepare("SELECT id FROM t").unwrap();
+    query(
+        &mut client,
+        "ALTER TABLE t ADD COLUMN name TEXT DEFAULT 'x'",
+    );
+    assert_eq!(query(&mut client, "SELECT * FROM t"), "1|x (1)");
+    // Like PostgreSQL: "cached plan must not change result type".
+    let changed = client.query(&all, &[]).unwrap_err();
+    assert_eq!(changed.code(), Some(&SqlState::FEATURE_NOT_SUPPORTED));
+    let rows = client.query(&one, &[]).unwrap();
+    assert_eq!(rows[0].get::<_, i64>(0), 1);
+    let again = client.prepare("SELECT * FROM t").unwrap();
+    let rows = client.query(&again, &[]).unwrap();
+    assert_eq!(rows[0].get::<_, &str>(1), "x");
+    let twice = error(&mut client, "ALTER TABLE t ADD name INT");
+    assert_eq!(twice, SqlState::DUPLICATE_COLUMN);
+}

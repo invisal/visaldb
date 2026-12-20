@@ -548,6 +548,13 @@ fn rows(
     format: &Format,
     command: &str,
 ) -> PgWireResult<QueryResponse> {
+    if let Some(types) = types
+        && !is_same_result(types, &result.types)
+    {
+        let reason = "the columns of the result have changed since the statement was prepared, \
+                      so it has to be prepared again";
+        return Err(failure("0A000", reason));
+    }
     let types = types.unwrap_or(&result.types).to_vec();
     let fields = Arc::new(fields(&result.columns, &types, format)?);
     let mut encoder = DataRowEncoder::new(fields.clone());
@@ -561,6 +568,13 @@ fn rows(
     let mut response = QueryResponse::new(fields, stream::iter(rows));
     response.set_command_tag(command);
     Ok(response)
+}
+
+/// Returns whether a result has the columns that were described. A column that was always
+/// NULL may have values now.
+fn is_same_result(described: &[Option<Type>], found: &[Option<Type>]) -> bool {
+    described.len() == found.len()
+        && (described.iter().zip(found)).all(|(a, b)| a.is_none() || b.is_none() || a == b)
 }
 
 /// Describes the columns of a result.
@@ -619,6 +633,7 @@ fn error_code(error: &Error) -> &'static str {
         Error::InvalidQuery(_) => "42000",
         Error::TableNotFound(_) | Error::ViewNotFound(_) => "42P01",
         Error::ColumnNotFound(_) => "42703",
+        Error::ColumnExists(_) => "42701",
         Error::IndexNotFound(_) => "42704",
         Error::TableExists(_) | Error::IndexExists(_) => "42P07",
         Error::InvalidTable(_) => "42P16",
