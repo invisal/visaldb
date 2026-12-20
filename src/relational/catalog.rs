@@ -547,8 +547,24 @@ fn table_key(name: &str) -> Vec<u8> {
 /// Returns a new table or index ID. IDs are never used again, even after the
 /// table is dropped.
 async fn next_id<S: PageStore>(txn: &mut WriteTxn<'_, S>) -> Result<u32> {
-    let key = encode_key(SETTINGS_ID, &[Value::Text("next_id".to_owned())]);
-    let id = match txn.get(&key).await? {
+    let id = next_free_id(txn).await?;
+    let next = encode_row(&[Value::Integer(i64::from(id) + 1)]);
+    txn.put(&next_id_key(), &next).await?;
+    Ok(id)
+}
+
+fn next_id_key() -> Vec<u8> {
+    encode_key(SETTINGS_ID, &[Value::Text("next_id".to_owned())])
+}
+
+/// Returns whether keys with this ID do not belong to a table or index.
+pub(super) fn is_reserved(id: u32) -> bool {
+    id < FIRST_TABLE_ID
+}
+
+/// Returns the ID that the next table or index gets.
+pub(super) async fn next_free_id(reader: &impl Reader) -> Result<u32> {
+    Ok(match reader.get(&next_id_key()).await? {
         None => FIRST_TABLE_ID,
         Some(bytes) => match Row::open(&bytes)?.get(0)? {
             Some(Value::Integer(id)) => {
@@ -556,10 +572,7 @@ async fn next_id<S: PageStore>(txn: &mut WriteTxn<'_, S>) -> Result<u32> {
             }
             _ => return Err(Error::CorruptRow("damaged next table ID")),
         },
-    };
-    let next = encode_row(&[Value::Integer(i64::from(id) + 1)]);
-    txn.put(&key, &next).await?;
-    Ok(id)
+    })
 }
 
 /// Checks the definition of a new table, adjusts the columns to how they are

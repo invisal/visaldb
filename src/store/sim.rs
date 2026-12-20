@@ -4,7 +4,7 @@
 //! uses a few fixed seeds. To look for new failures, for as long as you like:
 //!
 //! ```text
-//! VISALDB_SIM_MINUTES=60 cargo test --release simulate_for_long -- --ignored --nocapture
+//! VISALDB_SIM_MINUTES=60 cargo test --release simulate_store_for_long -- --ignored --nocapture
 //! ```
 //!
 //! That prints the seed of a failure. To repeat it, set `VISALDB_SIM_SEED` instead.
@@ -71,6 +71,10 @@ fn error() -> io::Error {
     io::Error::other("simulated")
 }
 
+pub fn is_simulated(error: &io::Error) -> bool {
+    error.to_string() == "simulated"
+}
+
 impl SimDisk {
     pub fn lock(&self) -> MutexGuard<'_, Sim> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
@@ -84,15 +88,45 @@ impl SimDisk {
         self.lock().faults.fail_next = Some(Kind::Sync);
     }
 
-    fn without_faults<T>(&self, action: impl FnOnce() -> T) -> T {
-        self.lock().faults.paused = true;
+    pub fn with_random_faults(seed: u64) -> Self {
+        let disk = Self::default();
+        {
+            let faults = &mut disk.lock().faults;
+            faults.random = Random::from_seed(seed);
+            faults.with_power_failures = true;
+        }
+        disk
+    }
+
+    /// Lets one of the next operations fail: number 0 is the very next one.
+    pub fn fail_soon(&self, operation: usize) {
+        let faults = &mut self.lock().faults;
+        faults.fail_at = Some(faults.count + operation);
+    }
+
+    pub fn without_faults<T>(&self, action: impl FnOnce() -> T) -> T {
+        let was_paused = std::mem::replace(&mut self.lock().faults.paused, true);
         let result = action();
-        self.lock().faults.paused = false;
+        self.lock().faults.paused = was_paused;
         result
     }
 
+    /// Returns whether a store that uses this should let others continue first.
+    pub fn should_pause(&self) -> bool {
+        let faults = &mut self.lock().faults;
+        !faults.paused && faults.random.below(3) == 0
+    }
+
+    pub fn operation_count(&self) -> usize {
+        self.lock().faults.count
+    }
+
+    pub fn is_off(&self) -> bool {
+        self.lock().faults.is_off
+    }
+
     /// The program ends and the computer starts again. What was not synced may be lost.
-    fn lose_power(&self) {
+    pub fn lose_power(&self) {
         let sim = &mut *self.lock();
         sim.bytes = after_power_failure(&sim.operations, &mut sim.faults.random);
         sim.operations = vec![Operation::Write(0, sim.bytes.clone()), Operation::Sync];
@@ -268,12 +302,7 @@ enum Plan {
 /// lost or damaged. Returns the number of disk operations.
 fn simulate(seed: u64, plan: &Plan) -> usize {
     let mut random = Random::from_seed(seed);
-    let disk = SimDisk::default();
-    {
-        let faults = &mut disk.lock().faults;
-        faults.random = Random::from_seed(!seed);
-        faults.with_power_failures = true;
-    }
+    let disk = SimDisk::with_random_faults(!seed);
     if let Plan::FailAt(operation) = plan {
         disk.lock().faults.fail_at = Some(*operation);
     }
@@ -286,8 +315,7 @@ fn simulate(seed: u64, plan: &Plan) -> usize {
 
     for step in 0..80_u32 {
         if matches!(plan, Plan::Random) && random.below(4) == 0 {
-            let faults = &mut disk.lock().faults;
-            faults.fail_at = Some(faults.count + random.below(12));
+            disk.fail_soon(random.below(12));
         }
         disk.lock().faults.happened = false;
         let Some(open) = &store else {
@@ -410,14 +438,17 @@ impl Drop for Seed {
     }
 }
 
-fn simulate_random(seed: u64) {
+/// Runs a simulation, and prints its seed if it fails.
+pub fn with_seed<T>(seed: u64, simulate: impl FnOnce() -> T) -> T {
     let _seed = Seed(seed);
-    simulate(seed, &Plan::Random);
+    simulate()
 }
 
 #[test]
 fn simulate_random_faults() {
-    (0..300).for_each(simulate_random);
+    for seed in 0..300 {
+        with_seed(seed, || simulate(seed, &Plan::Random));
+    }
 }
 
 #[test]
@@ -458,7 +489,15 @@ fn pages_of_a_failed_slot_are_not_used_again() {
 
 #[test]
 #[ignore = "runs for as long as VISALDB_SIM_MINUTES says"]
-fn simulate_for_long() {
+fn simulate_store_for_long() {
+    for_long(|seed| {
+        simulate(seed, &Plan::Random);
+    });
+}
+
+/// Runs a simulation with new seeds, for as long as `VISALDB_SIM_MINUTES` says. Or only with
+/// `VISALDB_SIM_SEED`, if that is set.
+pub fn for_long(simulate: fn(u64)) {
     use std::{
         sync::atomic::{AtomicBool, AtomicU64, Ordering},
         thread,
@@ -466,7 +505,7 @@ fn simulate_for_long() {
     };
     let number = |name| -> Option<u64> { std::env::var(name).ok()?.parse().ok() };
     if let Some(seed) = number("VISALDB_SIM_SEED") {
-        return simulate_random(seed);
+        return with_seed(seed, || simulate(seed));
     }
     let minutes = number("VISALDB_SIM_MINUTES").unwrap_or(1);
     let end = Instant::now() + Duration::from_secs(60 * minutes);
@@ -478,7 +517,7 @@ fn simulate_for_long() {
             scope.spawn(|| {
                 while Instant::now() < end && !has_failed.load(Ordering::Relaxed) {
                     let seed = next.fetch_add(1, Ordering::Relaxed);
-                    let run = std::panic::catch_unwind(|| simulate_random(seed));
+                    let run = std::panic::catch_unwind(|| with_seed(seed, || simulate(seed)));
                     has_failed.fetch_or(run.is_err(), Ordering::Relaxed);
                     count.fetch_add(1, Ordering::Relaxed);
                 }

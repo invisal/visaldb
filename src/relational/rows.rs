@@ -798,15 +798,15 @@ impl Table {
 }
 
 /// A checked row, with everything that is stored for it.
-struct Encoded {
+pub(super) struct Encoded {
     row: Vec<Value>,
-    key: Vec<u8>,
+    pub key: Vec<u8>,
     value: Vec<u8>,
     /// One for each index of the table.
-    index_keys: Vec<Vec<u8>>,
+    pub index_keys: Vec<Vec<u8>>,
 }
 
-fn encode(table: &Table, row: Vec<Value>) -> Result<Encoded> {
+pub(super) fn encode(table: &Table, row: Vec<Value>) -> Result<Encoded> {
     let (key, value, row) = encode_record(table, row)?;
     Ok(Encoded {
         index_keys: index_keys(table, &row)?,
@@ -864,7 +864,7 @@ fn check_key_size(key: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn decode(table: &Table, key: &[u8], value: &[u8]) -> Result<Vec<Value>> {
+pub(super) fn decode(table: &Table, key: &[u8], value: &[u8]) -> Result<Vec<Value>> {
     let count = table.columns.len();
     let mut row = Vec::with_capacity(count);
     // The primary key is not in the value. It is set below, as the key may have

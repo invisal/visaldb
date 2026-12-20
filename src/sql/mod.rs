@@ -90,4 +90,6 @@ impl<S: PageStore> Database<S> {
 }
 
 #[cfg(test)]
+mod sim;
+#[cfg(test)]
 mod tests;

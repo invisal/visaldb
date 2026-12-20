@@ -55,11 +55,15 @@ impl Random {
         Self((mixed ^ (mixed >> 31)) | 1)
     }
 
-    pub fn below(&mut self, limit: usize) -> usize {
+    pub fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
-        (self.0 % limit as u64) as usize
+        self.0
+    }
+
+    pub fn below(&mut self, limit: usize) -> usize {
+        (self.next() % limit as u64) as usize
     }
 
     /// Few distinct bytes, so that keys often share prefixes.

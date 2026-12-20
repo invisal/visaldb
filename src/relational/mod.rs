@@ -1,6 +1,7 @@
 //! Tables, rows and indexes, stored as keys and values in the B-tree.
 
 pub(crate) mod catalog;
+mod check;
 mod decimal;
 mod key;
 mod row;
@@ -13,6 +14,7 @@ pub use catalog::{
     NewForeignKey, View, add_foreign_key, create_index, create_table, create_view, drop_index,
     drop_table, drop_tables, drop_view, find_table, find_view, list_tables, list_views,
 };
+pub use check::check_integrity;
 pub use decimal::Decimal;
 pub(crate) use decimal::{DecimalSum, MAX_DIGITS, Rounding};
 pub(crate) use key::encode_equal;

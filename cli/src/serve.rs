@@ -631,6 +631,7 @@ fn error_code(error: &Error) -> &'static str {
         Error::InvalidText { .. } => "22P02",
         Error::TooManyRows => "21000",
         Error::Io(_) => "58030",
+        Error::CommitUnknown => "08007",
         Error::PageNotFound(_)
         | Error::CorruptPage(_)
         | Error::CorruptRow(_)

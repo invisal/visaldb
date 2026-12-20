@@ -103,6 +103,8 @@ pub enum Error {
         found: usize,
     },
     Io(io::Error),
+    /// Whoever saved this change together with others was interrupted. It may be saved or not.
+    CommitUnknown,
 }
 
 impl fmt::Display for Error {
@@ -192,6 +194,9 @@ impl fmt::Display for Error {
                 write!(f, "expected {expected} parameters, found {found}")
             }
             Error::Io(error) => write!(f, "I/O error: {error}"),
+            Error::CommitUnknown => {
+                f.write_str("saving was interrupted, so the change may be saved or not")
+            }
         }
     }
 }

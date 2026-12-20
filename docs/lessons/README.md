@@ -11,7 +11,9 @@ that look unnecessary, and the damage only shows after a disk error or a power f
 | [A sync after a failed sync proves nothing](failed-sync.md) | Write it again before you sync it again |
 | [A crash while a file is created](unfinished-file.md) | Every step can be the last one, also the first |
 | [Pages of a commit that failed](pages-of-a-failed-commit.md) | "Failed" can still mean that it is on the disk |
+| [Trying again what may be saved already](saved-twice.md) | Only try again what is certainly not saved |
 | [A test that only proved itself](test-that-proves-itself.md) | Check for damage, not for our own rule |
+| [A test that did almost nothing](test-that-does-nothing.md) | Count what a random test really does |
 
 ## Adding a note
 

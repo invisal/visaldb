@@ -331,11 +331,33 @@ impl<S: PageStore> Writer<'_, S> {
         }
 
         let before = txn.base();
-        // If this fails, the others are still in the queue, and try it themselves.
-        let after = txn.commit().await?;
+        let mut saving = Saving {
+            turn,
+            offers: saved,
+        };
+        let result = txn.commit().await;
+        let saved = std::mem::take(&mut saving.offers);
+        // If this failed, the others are still in the queue, and try it themselves.
+        let after = result?;
         turn.committed(before, after, written);
         turn.finish(saved.into_iter().map(|offer| (offer, Ok(after))));
         Ok(after)
+    }
+}
+
+/// Others whose changes are being saved. If this is dropped before the result is known, for
+/// example because a connection broke, the changes may be saved or not. So the others must not
+/// try again, as that could make their changes twice.
+struct Saving<'t, 'a> {
+    turn: &'t Turn<'a>,
+    offers: Vec<Arc<Offer>>,
+}
+
+impl Drop for Saving<'_, '_> {
+    fn drop(&mut self) {
+        let offers = std::mem::take(&mut self.offers).into_iter();
+        let results = offers.map(|offer| (offer, Err(Error::CommitUnknown)));
+        self.turn.finish(results);
     }
 }
 
@@ -987,6 +1009,33 @@ mod tests {
         let snapshot = run(database.read(MAIN_BRANCH)).unwrap();
         let keys: Vec<_> = run(read_all(&snapshot)).unwrap().into_keys().collect();
         assert_eq!(keys, [b"b", b"c"]);
+        assert!(database.branches.is_empty());
+    }
+
+    /// Otherwise they would try again, and make changes twice that are already saved.
+    #[test]
+    fn others_do_not_try_again_if_saving_was_interrupted() {
+        let database = database();
+        let turn = database.branches.join(MAIN_BRANCH);
+        let mut commits: Vec<_> = [b"a", b"b"]
+            .into_iter()
+            .map(|key| {
+                let mut txn = run(database.write(MAIN_BRANCH)).unwrap();
+                run(txn.put(key, b"")).unwrap();
+                Box::pin(txn.commit())
+            })
+            .collect();
+        assert!(commits.iter_mut().all(|commit| poll(commit).is_pending()));
+        // This one takes them along, but never learns whether they were saved.
+        drop(Saving {
+            turn: &turn,
+            offers: turn.offers(),
+        });
+        drop(turn);
+        for mut commit in commits {
+            let result = poll(&mut commit);
+            assert!(matches!(result, Poll::Ready(Err(Error::CommitUnknown))));
+        }
         assert!(database.branches.is_empty());
     }
 
