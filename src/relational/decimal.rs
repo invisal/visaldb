@@ -170,20 +170,34 @@ impl Decimal {
         Some(Self::new(self.digits.checked_abs()?, self.scale))
     }
 
-    /// These return `None` if the result has too many digits.
+    /// Like `fit`, but if there are too many digits, the last ones after the point are rounded
+    /// away. At least `LEAST_SCALE` of them must be left.
+    fn rounded(digits: i128, scale: u32) -> Option<Self> {
+        Self::fit(digits, scale).or_else(|| {
+            let scales = (LEAST_SCALE.into()..scale).rev();
+            scales.into_iter().find_map(|wanted| {
+                let factor = power(scale - wanted);
+                let digits = divide_rounded(digits, factor, Rounding::Nearest);
+                Self::fit(digits, wanted)
+            })
+        })
+    }
+
+    /// These return `None` if the result has too many digits, even without some of those
+    /// after the point.
     pub fn checked_add(self, other: Self) -> Option<Self> {
         let (left, right, scale) = aligned(self, other);
-        Self::fit(left + right, scale.into())
+        Self::rounded(left + right, scale.into())
     }
 
     pub fn checked_subtract(self, other: Self) -> Option<Self> {
         let (left, right, scale) = aligned(self, other);
-        Self::fit(left - right, scale.into())
+        Self::rounded(left - right, scale.into())
     }
 
     pub fn checked_multiply(self, other: Self) -> Option<Self> {
         let digits = i128::from(self.digits) * i128::from(other.digits);
-        Self::fit(digits, u32::from(self.scale) + u32::from(other.scale))
+        Self::rounded(digits, u32::from(self.scale) + u32::from(other.scale))
     }
 
     /// `other` must not be zero, also for `divide`.
@@ -197,6 +211,9 @@ impl Decimal {
     }
 }
 
+/// How many digits after the point a calculation keeps, if it cannot have all of them.
+const LEAST_SCALE: u8 = 6;
+
 /// Returns the digits of both with the larger one of their scales, and that scale.
 fn aligned(left: Decimal, right: Decimal) -> (i128, i128, u8) {
     let scale = left.scale.max(right.scale);
@@ -207,7 +224,7 @@ fn aligned(left: Decimal, right: Decimal) -> (i128, i128, u8) {
 /// Divides a number by another one, which must not be zero. The result has at least as many
 /// digits after the point as both, and at least 6. It has less if that is too many.
 fn divide(digits: i128, scale: u8, by: Decimal) -> Option<Decimal> {
-    let most = scale.max(by.scale).max(6);
+    let most = scale.max(by.scale).max(LEAST_SCALE);
     (0..=most).rev().find_map(|wanted| {
         // digits / 10^scale / (by / 10^by.scale) * 10^wanted
         let exponent = i32::from(wanted) + i32::from(by.scale) - i32::from(scale);
@@ -381,6 +398,58 @@ mod tests {
     }
 
     #[test]
+    fn results_with_too_many_digits_are_rounded() {
+        let number = |text| Decimal::parse_exact(text).unwrap();
+        let (add, multiply) = (Decimal::checked_add, Decimal::checked_multiply);
+        for (calculate, left, right, expected) in [
+            (
+                add,
+                "300000.00",
+                "12.34000015258789",
+                Some("300012.340000152588"),
+            ),
+            (
+                add,
+                "-300000.00",
+                "-12.34000015258789",
+                Some("-300012.340000152588"),
+            ),
+            (
+                add,
+                "999999999999.0",
+                "0.12345678",
+                Some("999999999999.123457"),
+            ),
+            (
+                add,
+                "999999999999.0",
+                "0.99999999",
+                Some("1000000000000.00000"),
+            ),
+            (add, "9999999999999.0", "0.12345678", None),
+            (add, "999999999999999999", "1", None),
+            (
+                multiply,
+                "1.23456789012",
+                "1.23456789012",
+                Some("1.52415787531534839"),
+            ),
+            (
+                multiply,
+                "1000000.00001",
+                "100000.00001",
+                Some("100000000011.000000"),
+            ),
+            (multiply, "1234567890123.5", "1.1234567", None),
+        ]
+            as [(fn(Decimal, Decimal) -> Option<Decimal>, _, _, _); 9]
+        {
+            let result = calculate(number(left), number(right)).map(|each| each.to_string());
+            assert_eq!(result.as_deref(), expected, "{left} {right}");
+        }
+    }
+
+    #[test]
     fn texts_round_trip() {
         for text in [
             "0",
@@ -476,7 +545,7 @@ mod tests {
         );
         check(
             decimal("0.000000001").checked_multiply(decimal("0.0000000001")),
-            "too large",
+            "0.000000000000000000",
         );
         check(
             decimal("500000000000000000").checked_multiply(decimal("0.10")),
