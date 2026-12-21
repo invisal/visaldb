@@ -149,7 +149,12 @@ impl fmt::Display for Error {
                 f.write_str("a subquery that is used as a value returned more than one row")
             }
             Error::InvalidText { text, expected } => {
-                write!(f, "{text:?} is not a valid {expected}")
+                // It can be a large JSON.
+                match text.char_indices().nth(100) {
+                    Some((end, _)) => write!(f, "{:?}...", &text[..end])?,
+                    None => write!(f, "{text:?}")?,
+                }
+                write!(f, " is not a valid {expected}")
             }
             Error::InCopy { line, error } => write!(f, "line {line}: {error}"),
             Error::NoNumbersLeft(column) => write!(f, "no numbers left for column {column:?}"),

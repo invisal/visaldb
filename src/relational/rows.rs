@@ -563,7 +563,8 @@ pub struct Columns {
 struct Projection {
     key: Vec<Option<usize>>,
     value: Vec<Option<usize>>,
-    /// Those of `value` that are stored as an integer or a blob, but are something else.
+    /// Those of `value` that are stored as an integer, a blob or a text, but are something
+    /// else.
     converted: Vec<usize>,
 }
 
@@ -580,7 +581,13 @@ impl Columns {
                     let column_type = table.columns[*column].column_type;
                     let is_converted = matches!(
                         column_type,
-                        Type::Decimal | Type::Timestamp | Type::Date | Type::Instant | Type::Uuid
+                        Type::Decimal
+                            | Type::Timestamp
+                            | Type::Date
+                            | Type::Instant
+                            | Type::Uuid
+                            | Type::Json
+                            | Type::Jsonb
                     );
                     needed(*column) && is_converted
                 })

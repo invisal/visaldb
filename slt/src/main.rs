@@ -324,6 +324,8 @@ fn show_value(value: &Value, as_type: char) -> String {
         (_, Value::Timestamp(value)) => value.to_string(),
         (_, Value::Date(value)) => value.to_string(),
         (_, Value::Uuid(value)) => value.to_string(),
+        (_, Value::Json(value)) => value.as_str().to_owned(),
+        (_, Value::Jsonb(value)) => value.as_str().to_owned(),
         (_, Value::Instant(value)) => format!("{value}+00"),
         ('R', Value::Integer(value)) => format!("{:.3}", *value as f64),
         ('R', Value::Real(value)) => format!("{value:.3}"),

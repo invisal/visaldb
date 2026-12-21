@@ -16,11 +16,13 @@ use crate::{
     sql::{
         bind::{
             Inputs, OuterColumn, Output, Outside, Parameters, ResultColumn, Scope, SubqueryInfo,
-            common_type,
+            common_type, expect_sortable,
         },
         expression::Expression,
         prepared::Known,
-        syntax::{self, Combined, Comparison, FromTable, Select, SelectItem, Subquery, Wanted},
+        syntax::{
+            self, Combined, Comparison, FromTable, Operation, Select, SelectItem, Subquery, Wanted,
+        },
     },
 };
 
@@ -186,6 +188,9 @@ fn combined_columns(combined: &[Combined], infos: &[SubqueryInfo]) -> Result<Vec
                     common => common,
                 },
             };
+            if !part.is_all || part.operation != Operation::Union {
+                expect_sortable(column.value_type, name)?;
+            }
         }
     }
     Ok(columns)

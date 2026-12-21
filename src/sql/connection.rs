@@ -567,6 +567,7 @@ mod tests {
                 Some(Type::Timestamp) => Value::Timestamp(Default::default()),
                 Some(Type::Date) => Value::Date(Default::default()),
                 Some(Type::Uuid) => Value::Uuid(Default::default()),
+                Some(Type::Json | Type::Jsonb) => Value::Null,
                 Some(Type::Instant) => Value::Instant(Default::default()),
                 Some(Blob) => Value::Blob(vec![1]),
             };

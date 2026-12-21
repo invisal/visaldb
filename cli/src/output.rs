@@ -35,6 +35,7 @@ fn write_csv(output: &mut impl io::Write, result: &QueryResult) -> io::Result<()
         let values = row.iter().map(|value| match value {
             Value::Null => String::new(),
             Value::Text(text) => quote_csv(text),
+            Value::Json(_) | Value::Jsonb(_) => quote_csv(&show(value)),
             other => show(other),
         });
         writeln!(output, "{}", values.collect::<Vec<_>>().join(","))?;
@@ -126,6 +127,8 @@ fn show(value: &Value) -> String {
         Value::Timestamp(value) => value.to_string(),
         Value::Date(value) => value.to_string(),
         Value::Uuid(value) => value.to_string(),
+        Value::Json(value) => value.as_str().to_owned(),
+        Value::Jsonb(value) => value.as_str().to_owned(),
         Value::Instant(value) => format!("{value}+00"),
         Value::Text(value) => value.clone(),
         Value::Blob(bytes) => {
@@ -241,6 +244,9 @@ pub fn show_schema(table: &Table, parents: &[Table], is_name: &impl Fn(&str) -> 
             }
             DefaultValue::Constant(Value::Text(value)) => {
                 let _ = write!(text, " DEFAULT '{}'", value.replace('\'', "''"));
+            }
+            DefaultValue::Constant(value @ (Value::Json(_) | Value::Jsonb(_))) => {
+                let _ = write!(text, " DEFAULT '{}'", show(value).replace('\'', "''"));
             }
             DefaultValue::Constant(value) => {
                 let _ = write!(text, " DEFAULT {}", show(value));

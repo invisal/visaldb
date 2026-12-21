@@ -128,6 +128,9 @@ pub(super) fn encode_value(key: &mut Vec<u8>, value: &Value) {
             key.push(UUID);
             key.extend_from_slice(&value.0);
         }
+        // Tables have no keys with these, but they need some bytes that are always the same.
+        Value::Json(value) => encode_value(key, &Value::Text(value.as_str().to_owned())),
+        Value::Jsonb(value) => encode_value(key, &Value::Text(value.as_str().to_owned())),
         Value::Text(text) => {
             key.push(TEXT);
             encode_bytes(key, text.as_bytes());

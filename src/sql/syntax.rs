@@ -337,6 +337,10 @@ pub enum Expression {
     /// The first one, or NULL if both are equal.
     NullIf(Box<Expression>, Box<Expression>),
     Absolute(Box<Expression>),
+    /// A member of a JSON object or array: `->`.
+    Member(Box<Expression>, Box<Expression>),
+    /// The same as a text: `->>`.
+    MemberText(Box<Expression>, Box<Expression>),
     /// The result of a subquery, by its position in `Parsed::subqueries`.
     Subquery(usize),
     /// Whether the value is in the result of a subquery.
@@ -403,6 +407,8 @@ impl Expression {
             }
             Expression::Compare(_, left, right)
             | Expression::Arithmetic(_, left, right)
+            | Expression::Member(left, right)
+            | Expression::MemberText(left, right)
             | Expression::NullIf(left, right) => {
                 left.for_each_query(visit);
                 right.for_each_query(visit);

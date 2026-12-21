@@ -1588,6 +1588,8 @@ fn combine(left: Expression, op: ast::BinaryOperator, right: Expression) -> Resu
         Op::Multiply => arithmetic(Arithmetic::Multiply, left, right),
         Op::Divide => arithmetic(Arithmetic::Divide, left, right),
         Op::Modulo => arithmetic(Arithmetic::Remainder, left, right),
+        Op::Arrow => Expression::Member(Box::new(left), Box::new(right)),
+        Op::LongArrow => Expression::MemberText(Box::new(left), Box::new(right)),
         other => return unsupported(format!("operator {other}")),
     })
 }
@@ -2007,6 +2009,8 @@ fn column_type(data_type: &ast::DataType) -> Result<(Type, Size)> {
         ) => Type::Instant,
         DataType::Date => Type::Date,
         DataType::Uuid => Type::Uuid,
+        DataType::JSON => Type::Json,
+        DataType::JSONB => Type::Jsonb,
         other => return unsupported(format!("type {other}")),
     };
     Ok((column_type, Size::Any))

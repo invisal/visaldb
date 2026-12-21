@@ -905,3 +905,60 @@ fn uuids_have_their_own_type() {
         "07070707-0707-0707-0707-070707070707 (1)"
     );
 }
+
+#[test]
+fn json_has_its_own_types() {
+    /// The bytes as they are sent.
+    #[derive(Debug, PartialEq)]
+    struct Raw(Vec<u8>);
+
+    impl ToSql for Raw {
+        fn to_sql(
+            &self,
+            _: &Type,
+            out: &mut BytesMut,
+        ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+            out.extend_from_slice(&self.0);
+            Ok(IsNull::No)
+        }
+        fn accepts(found: &Type) -> bool {
+            matches!(*found, Type::JSON | Type::JSONB)
+        }
+        to_sql_checked!();
+    }
+    impl<'a> FromSql<'a> for Raw {
+        fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn Error + Sync + Send>> {
+            Ok(Self(raw.to_vec()))
+        }
+        fn accepts(found: &Type) -> bool {
+            matches!(*found, Type::JSON | Type::JSONB)
+        }
+    }
+
+    let server = Server::start("json");
+    let mut client = server.connect();
+    query(
+        &mut client,
+        "CREATE TABLE t (id INT PRIMARY KEY, b JSONB, j JSON)",
+    );
+    let raw = |bytes: &[u8]| Raw(bytes.to_vec());
+    let insert = "INSERT INTO t VALUES (1, $1, $2) RETURNING b, j, b ->> 'b'";
+    let row = client.query_one(insert, &[&raw(b"\x01{\"b\":1,\"a\":[]}"), &raw(b"{ }")]);
+    let row = row.unwrap();
+    assert_eq!(row.columns()[0].type_(), &Type::JSONB);
+    assert_eq!(row.columns()[1].type_(), &Type::JSON);
+    assert_eq!(row.get::<_, Raw>(0), raw(b"\x01{\"a\": [], \"b\": 1}"));
+    assert_eq!(row.get::<_, Raw>(1), raw(b"{ }"));
+    assert_eq!(row.get::<_, String>(2), "1");
+    assert_eq!(
+        query(&mut client, "SELECT b, j FROM t"),
+        r#"{"a": [], "b": 1}|{ } (1)"#
+    );
+    assert!(
+        client
+            .query_one(insert, &[&raw(b"\x02{}"), &raw(b"{}")])
+            .is_err()
+    );
+    let state = error(&mut client, "INSERT INTO t VALUES (2, '{')");
+    assert_eq!(state, SqlState::INVALID_TEXT_REPRESENTATION);
+}

@@ -16,7 +16,7 @@ use std::{borrow::Cow, cell::RefCell, cmp::Ordering, collections::HashMap, ops::
 use super::{
     bind::{
         Inputs, Output, Outside, Parameters, Scope, ScopeColumns, ScopeTable, SubqueryInfo,
-        expect_type_of,
+        expect_sortable, expect_type_of,
     },
     expression::Expression,
     group::Grouping,
@@ -259,6 +259,10 @@ fn shape(select: &Select, scope: &Scope<'_>) -> Result<Shape> {
     if select.distinct && outputs.len() > width {
         let reason = "with DISTINCT, ORDER BY can only use columns of the result";
         return Err(Error::InvalidQuery(reason.to_owned()));
+    }
+
+    if select.distinct {
+        (outputs.iter()).try_for_each(|each| expect_sortable(each.value_type, "DISTINCT"))?;
     }
 
     let has_aggregates = !aggregates.borrow().is_empty();

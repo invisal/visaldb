@@ -124,6 +124,8 @@ impl OuterColumn {
             Some(Type::Timestamp) => Value::Timestamp(Timestamp::default()),
             Some(Type::Date) => Value::Date(Date::default()),
             Some(Type::Uuid) => Value::Uuid(Uuid::default()),
+            // No calculation with these can fail for another value than NULL.
+            Some(Type::Json | Type::Jsonb) => Value::Null,
             Some(Type::Instant) => Value::Instant(Timestamp::default()),
         }
     }
@@ -384,13 +386,16 @@ impl Scope<'_> {
         expression: &syntax::Expression,
         outputs: &[Output],
     ) -> Result<Expression> {
-        if let Some(output) = by_number(expression, outputs, "ORDER BY")? {
-            return Ok(output);
-        }
-        match by_alias(expression, outputs) {
-            Some(output) => Ok(output),
-            None => self.expression(expression),
-        }
+        let output = match by_number(expression, outputs, "ORDER BY")? {
+            Some(output) => Some(output),
+            None => by_alias(expression, outputs),
+        };
+        let (term, found) = match output {
+            Some(output) => output,
+            None => self.bind(expression, 0)?,
+        };
+        expect_sortable(found, "ORDER BY")?;
+        Ok(term)
     }
 
     /// Binds a term of GROUP BY. Like `order_term`, but here a column of the table comes
@@ -400,13 +405,14 @@ impl Scope<'_> {
         expression: &syntax::Expression,
         outputs: &[Output],
     ) -> Result<Expression> {
-        let key = match by_number(expression, outputs, "GROUP BY")? {
+        let (key, found) = match by_number(expression, outputs, "GROUP BY")? {
             Some(output) => output,
             None => match by_alias(expression, outputs) {
                 Some(output) if !self.has_own(expression) => output,
-                _ => self.expression(expression)?,
+                _ => self.bind(expression, 0)?,
             },
         };
+        expect_sortable(found, "GROUP BY")?;
         let mut used = vec![false; self.width() + self.aggregate_count()];
         key.find_columns(&mut used);
         match used[self.width()..].contains(&true) {
@@ -779,6 +785,30 @@ impl Scope<'_> {
                 expect_number(found)?;
                 (Expression::Absolute(Box::new(value)), calculated(found))
             }
+            Syntax::Member(value, key) | Syntax::MemberText(value, key) => {
+                let (bound, found) = bind(value)?;
+                self.learn(value, Some(Type::Jsonb));
+                let is_json = |found| matches!(found, Type::Json | Type::Jsonb);
+                if let Some(found) = found.filter(|found| !is_json(*found)) {
+                    return invalid(&format!("-> and ->> need JSON or JSONB, not {found}"));
+                }
+                let (bound_key, key_type) = bind(key)?;
+                self.learn(key, Some(Type::Text));
+                let is_key = |found: Type| {
+                    found.is_integer() || matches!(found, Type::Text | Type::Character)
+                };
+                if let Some(key_type) = key_type.filter(|key_type| !is_key(*key_type)) {
+                    let reason = "-> and ->> need a name or a position on the right";
+                    return invalid(&format!("{reason}, not {key_type}"));
+                }
+                let (bound, key) = (Box::new(bound), Box::new(bound_key));
+                match expression {
+                    Syntax::Member(..) => {
+                        (Expression::Member(bound, key), found.or(Some(Type::Jsonb)))
+                    }
+                    _ => (Expression::MemberText(bound, key), Some(Type::Text)),
+                }
+            }
             Syntax::NullIf(value, other) => {
                 let [(bound, found), (bound_other, other_type)] =
                     self.bind_pair(value, other, depth + 1)?;
@@ -949,7 +979,10 @@ impl Scope<'_> {
         let found = found.flatten();
         let result = match function {
             Function::Count => Some(Type::Integer),
-            Function::Min | Function::Max => found,
+            Function::Min | Function::Max => {
+                expect_sortable(found, "MIN and MAX")?;
+                found
+            }
             Function::Sum | Function::Average => {
                 expect_number(found)?;
                 let found = calculated(found);
@@ -959,6 +992,9 @@ impl Scope<'_> {
                 }
             }
         };
+        if distinct {
+            expect_sortable(found, "DISTINCT")?;
+        }
         let aggregate = Aggregate {
             function,
             argument,
@@ -1125,24 +1161,24 @@ fn by_number(
     expression: &syntax::Expression,
     outputs: &[Output],
     what: &str,
-) -> Result<Option<Expression>> {
+) -> Result<Option<Typed>> {
     let syntax::Expression::Constant(Value::Integer(number)) = expression else {
         return Ok(None);
     };
     let index = usize::try_from(*number).ok().and_then(|n| n.checked_sub(1));
     match index.and_then(|index| outputs.get(index)) {
-        Some(output) => Ok(Some(output.expression.clone())),
+        Some(output) => Ok(Some((output.expression.clone(), output.value_type))),
         None => invalid(&format!("{what} {number} is not a column of the result")),
     }
 }
 
-fn by_alias(expression: &syntax::Expression, outputs: &[Output]) -> Option<Expression> {
+fn by_alias(expression: &syntax::Expression, outputs: &[Output]) -> Option<Typed> {
     let syntax::Expression::Column { table: None, name } = expression else {
         return None;
     };
     let mut aliases = outputs.iter().filter(|output| output.is_alias);
     let found = aliases.find(|output| output.name.eq_ignore_ascii_case(name));
-    found.map(|output| output.expression.clone())
+    found.map(|output| (output.expression.clone(), output.value_type))
 }
 
 /// Returns whether this is a value that only gets its type from what it is used with.
@@ -1219,11 +1255,23 @@ fn expect_number(found: Option<Type>) -> Result<()> {
     }
 }
 
+/// Checks that values of this type can be compared with each other.
+pub fn expect_sortable(found: Option<Type>, what: &str) -> Result<()> {
+    match found {
+        Some(found) if !found.is_comparable() => {
+            Err(Error::Unsupported(format!("{what} with {found}")))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn expect_comparable(left: Option<Type>, right: Option<Type>) -> Result<()> {
     match (left, right) {
         (Some(left), Some(right)) if common_type(left, right).is_none() => {
             invalid(&format!("cannot compare {left} with {right}"))
         }
-        _ => Ok(()),
+        _ => [left, right]
+            .into_iter()
+            .try_for_each(|each| expect_sortable(each, "a comparison")),
     }
 }

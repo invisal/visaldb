@@ -3,7 +3,7 @@ use std::{borrow::Cow, fmt};
 use super::{Row, Value, encode_row};
 use crate::{Error, Result, btree::Order};
 
-use super::{Date, Decimal, MAX_DIGITS, Rounding, Timestamp, Uuid};
+use super::{Date, Decimal, Json, Jsonb, MAX_DIGITS, Rounding, Timestamp, Uuid};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Type {
@@ -21,6 +21,10 @@ pub enum Type {
     Character,
     Blob,
     Uuid,
+    /// The text as it was written.
+    Json,
+    /// In the form that is the same for the same content.
+    Jsonb,
     Timestamp,
     Date,
     /// TIMESTAMP WITH TIME ZONE. As in PostgreSQL, the zone is only used to find out the time
@@ -221,6 +225,8 @@ impl fmt::Display for Type {
             Type::Timestamp => "TIMESTAMP",
             Type::Date => "DATE",
             Type::Uuid => "UUID",
+            Type::Json => "JSON",
+            Type::Jsonb => "JSONB",
             Type::Instant => "TIMESTAMPTZ",
         })
     }
@@ -273,10 +279,17 @@ impl Type {
             | (Type::Timestamp, Value::Timestamp(_))
             | (Type::Date, Value::Date(_))
             | (Type::Uuid, Value::Uuid(_))
+            | (Type::Json, Value::Json(_))
+            | (Type::Jsonb, Value::Jsonb(_))
             | (Type::Instant, Value::Instant(_))
             | (_, Value::Null) => Some(value),
             _ => None,
         }
+    }
+
+    /// Returns whether values can be compared, and so also be sorted and in a key.
+    pub fn is_comparable(self) -> bool {
+        !matches!(self, Type::Json | Type::Jsonb)
     }
 
     /// These numbers are stored, so they must never change.
@@ -295,6 +308,8 @@ impl Type {
             Type::Int32 => 11,
             Type::Int16 => 12,
             Type::Uuid => 13,
+            Type::Json => 14,
+            Type::Jsonb => 15,
         }
     }
 
@@ -313,6 +328,8 @@ impl Type {
             Type::Int32,
             Type::Int16,
             Type::Uuid,
+            Type::Json,
+            Type::Jsonb,
         ];
         all.into_iter().find(|each| each.code() == code)
     }
@@ -588,6 +605,12 @@ impl Column {
             (_, Value::Blob(bytes)) if self.column_type == Type::Uuid => {
                 // It was checked when the row was written.
                 Value::Uuid(Uuid(bytes.try_into().unwrap_or_default()))
+            }
+            (_, Value::Text(text)) if self.column_type == Type::Json => {
+                Value::Json(Json::stored(text))
+            }
+            (_, Value::Text(text)) if self.column_type == Type::Jsonb => {
+                Value::Jsonb(Jsonb::stored(text))
             }
             (_, value) => value,
         }

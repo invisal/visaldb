@@ -52,6 +52,8 @@ pub fn encode_row<'v>(values: impl IntoIterator<Item = &'v Value, IntoIter: Clon
             Value::Blob(bytes) => BLOB + 2 * bytes.len() as u64,
             Value::Uuid(value) => BLOB + 2 * value.0.len() as u64,
             Value::Text(text) => TEXT + 2 * text.len() as u64,
+            Value::Json(value) => TEXT + 2 * value.as_str().len() as u64,
+            Value::Jsonb(value) => TEXT + 2 * value.as_str().len() as u64,
         };
         write_varint(&mut row, tag);
     }
@@ -77,6 +79,8 @@ pub fn encode_row<'v>(values: impl IntoIterator<Item = &'v Value, IntoIter: Clon
             Value::Blob(bytes) => row.extend_from_slice(bytes),
             Value::Uuid(value) => row.extend_from_slice(&value.0),
             Value::Text(text) => row.extend_from_slice(text.as_bytes()),
+            Value::Json(value) => row.extend_from_slice(value.as_str().as_bytes()),
+            Value::Jsonb(value) => row.extend_from_slice(value.as_str().as_bytes()),
         }
     }
     row

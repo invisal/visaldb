@@ -11,7 +11,9 @@ use pgwire::{
     error::PgWireResult,
 };
 use postgres_types::{IsNull, ToSql, to_sql_checked};
-use visaldb::relational::{Date, Decimal, Timestamp, Type, Uuid, Value, read_blob, show_real};
+use visaldb::relational::{
+    Date, Decimal, Json, Jsonb, Timestamp, Type, Uuid, Value, read_blob, show_real,
+};
 
 use super::failure;
 
@@ -29,6 +31,8 @@ pub fn pg_type(value_type: Option<Type>) -> PgType {
         Some(Type::Timestamp) => PgType::TIMESTAMP,
         Some(Type::Date) => PgType::DATE,
         Some(Type::Uuid) => PgType::UUID,
+        Some(Type::Json) => PgType::JSON,
+        Some(Type::Jsonb) => PgType::JSONB,
         Some(Type::Instant) => PgType::TIMESTAMPTZ,
         Some(Type::Character) => PgType::BPCHAR,
         Some(Type::Text) | None => PgType::TEXT,
@@ -50,6 +54,8 @@ pub fn chosen_type(chosen: &PgType) -> Option<Type> {
         PgType::TIMESTAMPTZ => Type::Instant,
         PgType::DATE => Type::Date,
         PgType::UUID => Type::Uuid,
+        PgType::JSON => Type::Json,
+        PgType::JSONB => Type::Jsonb,
         _ => return None,
     })
 }
@@ -108,6 +114,8 @@ fn decode_text(text: &str, value_type: Type) -> Option<Value> {
         Type::Timestamp => Value::Timestamp(Timestamp::parse(text)?),
         Type::Date => Value::Date(Date::parse(text)?),
         Type::Uuid => Value::Uuid(Uuid::parse(text)?),
+        Type::Json => Value::Json(Json::parse(text)?),
+        Type::Jsonb => Value::Jsonb(Jsonb::parse(text)?),
         Type::Instant => Value::Instant(Timestamp::parse_with_zone(text)?),
     })
 }
@@ -156,6 +164,11 @@ fn decode_binary(bytes: &[u8], pg_type: &PgType, value_type: Type) -> Option<Val
                 Type::Instant => Value::Instant(time),
                 _ => Value::Timestamp(time),
             }
+        }
+        (Type::Json, _) => Value::Json(Json::parse(std::str::from_utf8(bytes).ok()?)?),
+        // The first byte is the version of the format.
+        (Type::Jsonb, 1..) if bytes[0] == 1 => {
+            Value::Jsonb(Jsonb::parse(std::str::from_utf8(&bytes[1..]).ok()?)?)
         }
         (Type::Uuid, 16) => Value::Uuid(Uuid(bytes.try_into().ok()?)),
         (Type::Date, 4) => {
@@ -236,6 +249,43 @@ impl ToSql for Time {
 
     fn accepts(pg_type: &PgType) -> bool {
         matches!(*pg_type, PgType::TIMESTAMP | PgType::TIMESTAMPTZ)
+    }
+
+    to_sql_checked!();
+}
+
+/// JSON as it is sent.
+#[derive(Debug)]
+struct JsonText<'t>(&'t str);
+
+impl ToSqlText for JsonText<'_> {
+    fn to_sql_text(
+        &self,
+        _: &PgType,
+        out: &mut BytesMut,
+        _: &FormatOptions,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        out.extend_from_slice(self.0.as_bytes());
+        Ok(IsNull::No)
+    }
+}
+
+impl ToSql for JsonText<'_> {
+    fn to_sql(
+        &self,
+        pg_type: &PgType,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        if *pg_type == PgType::JSONB {
+            // The version of the format.
+            out.extend_from_slice(&[1]);
+        }
+        out.extend_from_slice(self.0.as_bytes());
+        Ok(IsNull::No)
+    }
+
+    fn accepts(pg_type: &PgType) -> bool {
+        matches!(*pg_type, PgType::JSON | PgType::JSONB)
     }
 
     to_sql_checked!();
@@ -388,6 +438,8 @@ pub fn encode(
         }
         (Value::Timestamp(value), Some(Type::Timestamp))
         | (Value::Instant(value), Some(Type::Instant)) => encoder.encode_field(&Time(*value)),
+        (Value::Json(value), Some(Type::Json)) => encoder.encode_field(&JsonText(value.as_str())),
+        (Value::Jsonb(value), Some(Type::Jsonb)) => encoder.encode_field(&JsonText(value.as_str())),
         (Value::Uuid(value), Some(Type::Uuid)) => encoder.encode_field(&Id(*value)),
         (Value::Date(value), Some(Type::Date)) => encoder.encode_field(&Day(*value)),
         (Value::Blob(value), Some(Type::Blob)) => encoder.encode_field(value),

@@ -36,6 +36,8 @@ fn show(value: &Value) -> String {
         Value::Timestamp(value) => value.to_string(),
         Value::Date(value) => value.to_string(),
         Value::Uuid(value) => value.to_string(),
+        Value::Json(value) => value.as_str().to_owned(),
+        Value::Jsonb(value) => value.as_str().to_owned(),
         Value::Instant(value) => format!("{value}+00"),
         Value::Text(value) => value.clone(),
         Value::Blob(value) => format!("{value:?}"),
@@ -4410,4 +4412,110 @@ fn uuids_are_values() {
     ] {
         error(&db, sql);
     }
+}
+
+#[test]
+fn json_can_be_stored_and_read() {
+    let db = Database::new(MemoryStore::new());
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, b JSONB DEFAULT '{}'::jsonb, j JSON)",
+        r#"INSERT INTO t VALUES (1, '{"name":"Dara","age":30, "tags":["x","y"]}', '{"a" : 1,"a":2}')"#,
+        r#"INSERT INTO t VALUES (2, '[1,null,{"k":"v"}]', '"text"'), (3, NULL, NULL)"#,
+        "INSERT INTO t (id) VALUES (4)",
+        "CREATE VIEW v AS SELECT id, b ->> 'name' AS name FROM t",
+        "ALTER TABLE t ADD c JSONB DEFAULT '[2,1]'",
+    ] {
+        run(&db, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    assert_eq!(
+        rows(&db, "SELECT b, j, c FROM t WHERE id = 1"),
+        r#"{"age": 30, "name": "Dara", "tags": ["x", "y"]}|{"a" : 1,"a":2}|[2, 1]"#
+    );
+    for (expression, expected) in [
+        ("b -> 'name'", r#""Dara", NULL, NULL, NULL"#),
+        ("b ->> 'name'", "Dara, NULL, NULL, NULL"),
+        ("b -> 'tags' ->> -1", "y, NULL, NULL, NULL"),
+        ("b ->> 1", "NULL, NULL, NULL, NULL"),
+        ("b -> 1", "NULL, null, NULL, NULL"),
+        ("b -> 2 ->> 'k'", "NULL, v, NULL, NULL"),
+        ("j ->> 'a'", "2, NULL, NULL, NULL"),
+        ("CAST(b ->> 'age' AS INT) + 1", "31, NULL, NULL, NULL"),
+        ("CAST(j AS JSONB)", r#"{"a": 2}, "text", NULL, NULL"#),
+        ("b::text = '{}'", "false, false, NULL, true"),
+        ("b IS NULL", "false, false, true, false"),
+        (
+            "COALESCE(b, '[]')",
+            r#"{"age": 30, "name": "Dara", "tags": ["x", "y"]}, [1, null, {"k": "v"}], [], {}"#,
+        ),
+        (
+            "CASE WHEN id = 1 THEN b -> 'age' END",
+            "30, NULL, NULL, NULL",
+        ),
+    ] {
+        let sql = format!("SELECT {expression} FROM t ORDER BY id");
+        assert_eq!(rows(&db, &sql), expected, "{expression}");
+    }
+    assert_eq!(
+        rows(&db, "SELECT id FROM t WHERE b ->> 'name' = 'Dara'"),
+        "1"
+    );
+    assert_eq!(rows(&db, "SELECT id FROM v WHERE name IS NOT NULL"), "1");
+    let sql = "SELECT b ->> 'name', COUNT(b) FROM t GROUP BY b ->> 'name' ORDER BY 1";
+    assert_eq!(rows(&db, sql), "NULL|2, Dara|1");
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT x ->> 0 FROM (SELECT c AS x FROM t UNION ALL SELECT b FROM t) AS u WHERE x ->> 0 = '1'"
+        ),
+        "1"
+    );
+    run(
+        &db,
+        r#"UPDATE t SET b = '{"z":1,"z":2}', j = b::json WHERE id = 1"#,
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&db, "SELECT b, j ->> 'age' FROM t WHERE id = 1"),
+        r#"{"z": 2}|30"#
+    );
+
+    let prepared = db.prepare("SELECT b -> $1, b ->> $2 FROM t WHERE id = $3 AND b ->> 'z' = $4");
+    let found = wait(db.connect(MAIN_BRANCH).describe(&prepared.unwrap(), &[])).unwrap();
+    let text = Some(Type::Text);
+    assert_eq!(found.parameters, [text, text, Some(Type::Int32), text]);
+    assert_eq!(found.types, [Some(Type::Jsonb), text]);
+    let prepared = db.prepare("INSERT INTO t (id, b) VALUES ($1, $2)").unwrap();
+    let found = wait(db.connect(MAIN_BRANCH).describe(&prepared, &[])).unwrap();
+    assert_eq!(found.parameters, [Some(Type::Int32), Some(Type::Jsonb)]);
+
+    for sql in [
+        "INSERT INTO t (id, b) VALUES (9, '{a: 1}')",
+        "INSERT INTO t (id, j) VALUES (9, '')",
+        "INSERT INTO t (id, b) VALUES (9, 5)",
+        "INSERT INTO t (id, b) SELECT 9, j ->> 'a' FROM t",
+        "SELECT id -> 'a' FROM t",
+        "SELECT b -> 1.5 FROM t",
+        "SELECT b + 1 FROM t",
+        // PostgreSQL can do these with JSONB, but not with JSON.
+        "SELECT * FROM t WHERE b = '{}'",
+        "SELECT * FROM t WHERE b IN ('{}', '[]')",
+        "SELECT * FROM t WHERE b IN (SELECT b FROM t)",
+        "SELECT * FROM t x JOIN t y ON x.b = y.b",
+        "SELECT b FROM t ORDER BY b",
+        "SELECT b FROM t ORDER BY 1",
+        "SELECT id FROM t ORDER BY b -> 'a'",
+        "SELECT DISTINCT b FROM t",
+        "SELECT COUNT(DISTINCT b) FROM t",
+        "SELECT MAX(j) FROM t",
+        "SELECT b FROM t GROUP BY b",
+        "SELECT b FROM t UNION SELECT b FROM t",
+        "SELECT b FROM t EXCEPT ALL SELECT b FROM t",
+        "CREATE TABLE u (b JSONB PRIMARY KEY)",
+        "CREATE TABLE u (id INT PRIMARY KEY, b JSON UNIQUE)",
+        "CREATE INDEX t_b ON t (id, b)",
+    ] {
+        error(&db, sql);
+    }
+    let long = format!("INSERT INTO t (id, b) VALUES (9, '{}')", "x".repeat(5000));
+    assert!(error(&db, &long).len() < 200);
 }

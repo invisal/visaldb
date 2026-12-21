@@ -6,8 +6,8 @@ use super::syntax::{Arithmetic, Comparison};
 use crate::{
     Error, Result,
     relational::{
-        Column, Date, Decimal, Rounding, Size, Timestamp, Type, Uuid, Value, cut_text, read_blob,
-        remove_spaces, show_blob, show_real,
+        Column, Date, Decimal, Json, Jsonb, Rounding, Size, Timestamp, Type, Uuid, Value, cut_text,
+        json_as_text, read_blob, remove_spaces, show_blob, show_real,
     },
 };
 
@@ -40,6 +40,10 @@ pub enum Expression {
     Coalesce(Vec<Expression>),
     NullIf(Box<Expression>, Box<Expression>),
     Absolute(Box<Expression>),
+    /// A member of a JSON object or array, by its name or position.
+    Member(Box<Expression>, Box<Expression>),
+    /// Like `Member`, but as a text.
+    MemberText(Box<Expression>, Box<Expression>),
 }
 
 /// The values that a subquery found.
@@ -176,6 +180,32 @@ impl Expression {
                 Value::Decimal(value) => Value::Decimal(value.absolute().ok_or(TOO_MANY_DIGITS)?),
                 _ => Value::Null,
             },
+            Expression::Member(value, key) => {
+                let (value, key) = (value.evaluate(row)?, key.evaluate(row)?);
+                match &*value {
+                    Value::Json(value) => value.get(&key).map_or(Value::Null, Value::Json),
+                    Value::Jsonb(value) => value.get(&key).map_or(Value::Null, Value::Jsonb),
+                    _ => Value::Null,
+                }
+            }
+            Expression::MemberText(value, key) => {
+                let (value, key) = (value.evaluate(row)?, key.evaluate(row)?);
+                let found = match &*value {
+                    Value::Json(value) => value.get(&key),
+                    Value::Jsonb(value) => value.get(&key).map(Json::from),
+                    _ => None,
+                };
+                match found {
+                    Some(found) if found.as_str() != "null" => {
+                        let text = json_as_text(found.as_str());
+                        Value::Text(text.ok_or_else(|| Error::InvalidText {
+                            text: found.as_str().to_owned(),
+                            expected: Type::Text,
+                        })?)
+                    }
+                    _ => Value::Null,
+                }
+            }
             Expression::Cast(value, to, size) => cast(value.evaluate(row)?, *to, *size)?,
             Expression::Arithmetic(operator, left, right) => {
                 calculate(*operator, &*left.evaluate(row)?, &*right.evaluate(row)?)?
@@ -229,6 +259,8 @@ impl Expression {
             | Expression::Case(_)
             | Expression::Coalesce(_)
             | Expression::NullIf(..)
+            | Expression::Member(..)
+            | Expression::MemberText(..)
             | Expression::Absolute(_) => match *self.evaluate(row)? {
                 Value::Boolean(value) => Some(value),
                 _ => None,
@@ -255,6 +287,8 @@ impl Expression {
             }
             Expression::Compare(_, left, right)
             | Expression::Arithmetic(_, left, right)
+            | Expression::Member(left, right)
+            | Expression::MemberText(left, right)
             | Expression::NullIf(left, right) => {
                 visit(left);
                 visit(right);
@@ -365,6 +399,8 @@ impl Expression {
             Expression::Cast(value, to, size) => Expression::Cast(one(value)?, to, size),
             Expression::Absolute(value) => Expression::Absolute(one(value)?),
             Expression::NullIf(value, other) => Expression::NullIf(one(value)?, one(other)?),
+            Expression::Member(value, key) => Expression::Member(one(value)?, one(key)?),
+            Expression::MemberText(value, key) => Expression::MemberText(one(value)?, one(key)?),
             Expression::Coalesce(all) => {
                 Expression::Coalesce(all.into_iter().map(replace).collect::<Result<_>>()?)
             }
@@ -446,6 +482,12 @@ pub fn can_cast(from: Type, to: Type) -> bool {
         (Type::Uuid, other) | (other, Type::Uuid) => {
             matches!(other, Type::Uuid | Type::Text | Type::Character)
         }
+        (Type::Json | Type::Jsonb, other) | (other, Type::Json | Type::Jsonb) => {
+            matches!(
+                other,
+                Type::Json | Type::Jsonb | Type::Text | Type::Character
+            )
+        }
         (Type::Blob, other) | (other, Type::Blob) => {
             matches!(other, Type::Blob | Type::Text | Type::Character)
         }
@@ -510,6 +552,8 @@ fn cast_to_decimal(value: Cow<'_, Value>, size: Size) -> Result<Value> {
         | Value::Timestamp(_)
         | Value::Date(_)
         | Value::Uuid(_)
+        | Value::Json(_)
+        | Value::Jsonb(_)
         | Value::Instant(_) => {
             return Err(DOES_NOT_FIT);
         }
@@ -557,6 +601,10 @@ fn cast_to(value: Cow<'_, Value>, to: Type) -> Result<Value> {
         (Value::Instant(value), Type::Timestamp) => Value::Timestamp(*value),
         (Value::Timestamp(value), Type::Instant) => Value::Instant(*value),
         (Value::Date(value), Type::Instant) => Value::Instant(value.start()),
+        (Value::Json(value), Type::Text) => Value::Text(value.as_str().to_owned()),
+        (Value::Jsonb(value), Type::Text) => Value::Text(value.as_str().to_owned()),
+        (Value::Json(value), Type::Jsonb) => read_literal(value.as_str(), to)?,
+        (Value::Jsonb(value), Type::Json) => Value::Json(value.clone().into()),
         (Value::Uuid(value), Type::Text) => Value::Text(value.to_string()),
         (Value::Date(value), Type::Text) => Value::Text(value.to_string()),
         (Value::Date(value), Type::Timestamp) => Value::Timestamp(value.start()),
@@ -586,7 +634,13 @@ pub fn read_text(text: String, column: &Column) -> Result<Value> {
 pub fn has_literals(value_type: Type) -> bool {
     matches!(
         value_type,
-        Type::Timestamp | Type::Date | Type::Instant | Type::Blob | Type::Uuid
+        Type::Timestamp
+            | Type::Date
+            | Type::Instant
+            | Type::Blob
+            | Type::Uuid
+            | Type::Json
+            | Type::Jsonb
     )
 }
 
@@ -596,6 +650,8 @@ pub fn read_literal(text: &str, value_type: Type) -> Result<Value> {
         Type::Timestamp => Timestamp::parse(text).map(Value::Timestamp),
         Type::Date => Date::parse(text).map(Value::Date),
         Type::Uuid => Uuid::parse(text).map(Value::Uuid),
+        Type::Json => Json::parse(text).map(Value::Json),
+        Type::Jsonb => Jsonb::parse(text).map(Value::Jsonb),
         Type::Instant => Timestamp::parse_with_zone(text).map(Value::Instant),
         _ => read_blob(text).map(Value::Blob),
     };

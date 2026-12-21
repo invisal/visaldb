@@ -287,13 +287,13 @@ pub async fn add_foreign_key<S: PageStore>(
     }
 
     let parent = find_table(txn, new.parent).await?;
-    let columns = find_columns(&table.columns, new.columns)?;
+    let columns = find_key_columns(&table.columns, new.columns)?;
     let parent_columns = match new.parent_columns {
         [] if parent.visible_columns().len() < parent.columns.len() => {
             return invalid("must name the columns, as the other table has no primary key");
         }
         [] => parent.primary_key.clone(),
-        names => find_columns(&parent.columns, names)?,
+        names => find_key_columns(&parent.columns, names)?,
     };
     if columns.is_empty() || columns.len() != parent_columns.len() {
         return invalid("must have as many columns as it refers to");
@@ -421,7 +421,7 @@ pub async fn create_index<S: PageStore>(
         return Err(Error::InvalidTable("an index needs a column".into()));
     }
     let (names, orders): (Vec<_>, _) = columns.iter().copied().unzip();
-    let columns = find_columns(&table.columns, &names)?;
+    let columns = find_key_columns(&table.columns, &names)?;
     if let Some((other, position)) = find_index(txn, name).await? {
         // The user does not know about automatic ones. If this index replaces it, the name
         // is free.
@@ -634,7 +634,7 @@ fn check_definition(
         columns.push(Column::hidden_key());
         return Ok(vec![columns.len() - 1]);
     }
-    let indexes = find_columns(columns, primary_key)?;
+    let indexes = find_key_columns(columns, primary_key)?;
     for index in &indexes {
         columns[*index].not_null = true;
     }
@@ -752,7 +752,7 @@ pub async fn add_primary_key<S: PageStore>(
     let mut new = old.clone();
     // It is the last one, so the others keep their positions.
     new.columns.pop();
-    new.primary_key = find_columns(&new.columns, columns)?;
+    new.primary_key = find_key_columns(&new.columns, columns)?;
     for column in &new.primary_key {
         new.columns[*column].not_null = true;
     }
@@ -784,6 +784,19 @@ pub async fn add_primary_key<S: PageStore>(
     adjust_indexes(txn, &mut new).await?;
     store(txn, &new).await?;
     Ok(new)
+}
+
+/// Like `find_columns`, for those of a key or an index.
+fn find_key_columns(columns: &[Column], names: &[&str]) -> Result<Vec<usize>> {
+    let found = find_columns(columns, names)?;
+    for column in found.iter().map(|index| &columns[*index]) {
+        if !column.column_type.is_comparable() {
+            let column_type = column.column_type;
+            let reason = format!("column {:?} in a key, as it is {column_type}", column.name);
+            return Err(Error::Unsupported(reason));
+        }
+    }
+    Ok(found)
 }
 
 /// Returns the positions of columns by name. Each can be used only once.

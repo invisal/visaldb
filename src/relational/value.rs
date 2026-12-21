@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use super::{Date, Decimal, Timestamp, Type, Uuid};
+use super::{Date, Decimal, Json, Jsonb, Timestamp, Type, Uuid};
 
 /// The value of one column in one row.
 #[derive(Clone, Debug, PartialEq)]
@@ -17,6 +17,8 @@ pub enum Value {
     Uuid(Uuid),
     Text(String),
     Blob(Vec<u8>),
+    Json(Json),
+    Jsonb(Jsonb),
 }
 
 impl Value {
@@ -32,6 +34,8 @@ impl Value {
             Value::Instant(_) => Type::Instant,
             Value::Date(_) => Type::Date,
             Value::Uuid(_) => Type::Uuid,
+            Value::Json(_) => Type::Json,
+            Value::Jsonb(_) => Type::Jsonb,
             Value::Text(_) => Type::Text,
             Value::Blob(_) => Type::Blob,
         })
