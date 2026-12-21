@@ -120,11 +120,15 @@ fn decode_text(text: &str, value_type: Type) -> Option<Value> {
     })
 }
 
-/// Returns the closest real if there are more digits than a decimal number can have.
+/// Returns a real if the number is larger than any decimal number, or not finite. No column
+/// can have that, but it can be compared. `None` if only some of its digits could be kept.
 fn decimal(text: &str) -> Option<Value> {
     match Decimal::parse_exact(text) {
         Some(value) => Some(Value::Decimal(value)),
-        None => text.parse().ok().map(Value::Real),
+        None => {
+            let value: f64 = text.parse().ok()?;
+            (!value.is_finite() || value.abs() >= 1e36).then_some(Value::Real(value))
+        }
     }
 }
 
@@ -204,7 +208,7 @@ fn decode_numeric(bytes: &[u8]) -> Option<Value> {
     // The last digit is a group of four, so there can be some more zeros than in the original.
     Some(match value {
         Value::Decimal(value) => {
-            let scale = u8::try_from(scale).ok().filter(|scale| *scale <= 18);
+            let scale = u8::try_from(scale).ok().filter(|scale| *scale <= 36);
             let original = scale.and_then(|scale| value.with_scale(scale));
             Value::Decimal(original.unwrap_or(value))
         }
@@ -384,7 +388,7 @@ impl ToSql for Numeric {
         let scale = u16::from(self.0.scale());
         // With this many digits after the point, they are a number of whole groups.
         let padding = scale.next_multiple_of(4) - scale;
-        let mut rest = u128::from(self.0.digits().unsigned_abs()) * 10_u128.pow(padding.into());
+        let mut rest = self.0.digits().unsigned_abs() * 10_u128.pow(padding.into());
         let mut groups = Vec::new();
         while rest > 0 {
             groups.push((rest % 10_000) as u16);
@@ -543,6 +547,8 @@ mod tests {
             "10000",
             "99999999999999.9999",
             "-12345.6",
+            "123456789012345678901234567890.123456",
+            "-0.000000000000000000000000000000000001",
         ] {
             let Some(Value::Decimal(value)) = decimal(text) else {
                 panic!("{text}");

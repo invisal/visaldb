@@ -560,7 +560,9 @@ fn to_integer(value: &Value) -> i64 {
 
 fn to_cents(value: &Value) -> i64 {
     match value {
-        Value::Decimal(value) => value.with_scale(2).expect("two digits are enough").digits(),
+        Value::Decimal(value) => {
+            value.with_scale(2).expect("two digits are enough").digits() as i64
+        }
         other => panic!("{other:?} is not a decimal"),
     }
 }

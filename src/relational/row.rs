@@ -15,7 +15,8 @@
 //!              microseconds of a time, or the days of a date.
 //! 11           real, 8 bytes, little-endian
 //! 12 to 19     reserved for new types
-//! 20, 22, ...  blob of (tag - 20) / 2 bytes
+//! 20, 22, ...  blob of (tag - 20) / 2 bytes. Also a decimal number of a column with more
+//!              than 18 digits or no limit, as in `Decimal::to_stored_bytes`.
 //! 21, 23, ...  text of (tag - 21) / 2 bytes
 //! ```
 
@@ -43,7 +44,10 @@ pub fn encode_row<'v>(values: impl IntoIterator<Item = &'v Value, IntoIter: Clon
             Value::Boolean(false) => FALSE,
             Value::Boolean(true) => TRUE,
             Value::Integer(value) => INTEGER + integer_size(*value) as u64 - 1,
-            Value::Decimal(value) => INTEGER + integer_size(value.digits()) as u64 - 1,
+            Value::Decimal(value) => match value.small_digits() {
+                Some(digits) => INTEGER + integer_size(digits) as u64 - 1,
+                None => BLOB + 2 * value.to_stored_bytes().1 as u64,
+            },
             Value::Timestamp(value) | Value::Instant(value) => {
                 INTEGER + integer_size(value.micros()) as u64 - 1
             }
@@ -63,10 +67,15 @@ pub fn encode_row<'v>(values: impl IntoIterator<Item = &'v Value, IntoIter: Clon
             Value::Integer(value) => {
                 row.extend_from_slice(&value.to_le_bytes()[..integer_size(*value)]);
             }
-            Value::Decimal(value) => {
-                let digits = value.digits();
-                row.extend_from_slice(&digits.to_le_bytes()[..integer_size(digits)]);
-            }
+            Value::Decimal(value) => match value.small_digits() {
+                Some(digits) => {
+                    row.extend_from_slice(&digits.to_le_bytes()[..integer_size(digits)]);
+                }
+                None => {
+                    let (bytes, size) = value.to_stored_bytes();
+                    row.extend_from_slice(&bytes[..size]);
+                }
+            },
             Value::Timestamp(value) | Value::Instant(value) => {
                 let micros = value.micros();
                 row.extend_from_slice(&micros.to_le_bytes()[..integer_size(micros)]);

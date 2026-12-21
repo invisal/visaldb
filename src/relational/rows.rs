@@ -14,7 +14,7 @@
 use std::{borrow::Cow, collections::BTreeSet, ops::Bound, time::SystemTime};
 
 use super::{
-    Column, ForeignKey, Index, Table, Type, Value,
+    Column, ForeignKey, Index, Size, Table, Type, Value,
     catalog::numbers_key,
     decode_row, encode_key, encode_row,
     key::{
@@ -610,8 +610,10 @@ impl Columns {
     ) -> Option<Self> {
         let columns = [index.columns.as_slice(), &table.primary_key].concat();
         let has = |column: usize| {
-            // A key does not keep the difference between 0.0 and -0.0.
-            let is_exact = table.columns[column].column_type != Type::Real;
+            // A key does not keep the difference between 0.0 and -0.0, or 1.5 and 1.50.
+            let found = &table.columns[column];
+            let is_number = matches!(found.column_type, Type::Real | Type::Decimal);
+            let is_exact = !is_number || matches!(found.size, Size::Digits { .. });
             table.primary_key.contains(&column) || is_exact && columns.contains(&column)
         };
         let mut needed = (0..table.columns.len()).filter(|i| condition[*i] || output[*i]);
@@ -670,7 +672,10 @@ impl Projection {
             let (_, mut key_values) = split_key(key)?;
             for target in &self.key {
                 match target {
-                    Some(target) => row[*target] = decode_key_value(&mut key_values)?,
+                    Some(target) => {
+                        let value = decode_key_value(&mut key_values)?;
+                        row[*target] = table.columns[*target].read_key(value);
+                    }
                     None => skip_value(&mut key_values)?,
                 }
             }
@@ -844,6 +849,12 @@ fn encode_record(table: &Table, mut row: Vec<Value>) -> Result<(Vec<u8>, Vec<u8>
             }
         }
         column.fit(value)?;
+        // The key does not keep zeros at the end, so others must not see them either.
+        if let (Value::Decimal(number), Size::Any) = (&mut *value, column.size)
+            && table.primary_key.contains(&index)
+        {
+            *number = number.shortest().as_free();
+        }
     }
 
     let key = encode_key(table.id, table.primary_key.iter().map(|i| &row[*i]));
@@ -910,7 +921,7 @@ pub(super) fn decode(table: &Table, key: &[u8], value: &[u8]) -> Result<Vec<Valu
 
     let (_, mut key_values) = split_key(key)?;
     for index in &table.primary_key {
-        row[*index] = decode_key_value(&mut key_values)?;
+        row[*index] = table.columns[*index].read_key(decode_key_value(&mut key_values)?);
     }
     if !key_values.is_empty() {
         return Err(Error::CorruptKey("too many primary key columns"));

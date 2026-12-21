@@ -171,13 +171,13 @@ impl Expression {
             Expression::Negate(value) => match &*value.evaluate(row)? {
                 Value::Integer(value) => Value::Integer(value.checked_neg().ok_or(TOO_LARGE)?),
                 Value::Real(value) => Value::Real(-value),
-                Value::Decimal(value) => Value::Decimal(value.negated().ok_or(TOO_MANY_DIGITS)?),
+                Value::Decimal(value) => Value::Decimal(value.negated()),
                 _ => Value::Null,
             },
             Expression::Absolute(value) => match &*value.evaluate(row)? {
                 Value::Integer(value) => Value::Integer(value.checked_abs().ok_or(TOO_LARGE)?),
                 Value::Real(value) => Value::Real(value.abs()),
-                Value::Decimal(value) => Value::Decimal(value.absolute().ok_or(TOO_MANY_DIGITS)?),
+                Value::Decimal(value) => Value::Decimal(value.absolute()),
                 _ => Value::Null,
             },
             Expression::Member(value, key) => {
@@ -527,7 +527,7 @@ fn cast(value: Cow<'_, Value>, to: Type, size: Size) -> Result<Value> {
     Ok(value)
 }
 
-/// Rounds to the scale in `size`. Without one, the value is a number that already fits.
+/// Rounds to the scale in `size`, if there is one.
 fn cast_to_decimal(value: Cow<'_, Value>, size: Size) -> Result<Value> {
     let number = match &*value {
         Value::Null => return Ok(Value::Null),
@@ -535,17 +535,26 @@ fn cast_to_decimal(value: Cow<'_, Value>, size: Size) -> Result<Value> {
         Value::Integer(value) => Decimal::new(*value, 0),
         Value::Real(value) => Decimal::from_real(*value).ok_or(DOES_NOT_FIT)?,
         Value::Text(text) => {
-            let scale = match size {
-                Size::Digits { scale, .. } => scale,
-                _ => 0,
-            };
-            // The text can have more digits than a number.
-            let digits = Decimal::parse(text.trim_ascii(), scale);
-            let digits = digits.ok_or_else(|| Error::InvalidText {
+            let invalid = || Error::InvalidText {
                 text: text.clone(),
                 expected: Type::Decimal,
-            })?;
-            Decimal::new(i64::try_from(digits).map_err(|_| DOES_NOT_FIT)?, scale)
+            };
+            let text = text.trim_ascii();
+            match size {
+                // The text can have more digits than a number.
+                Size::Digits { precision, scale } => {
+                    let digits = Decimal::parse(text, scale).ok_or_else(invalid)?;
+                    if digits.unsigned_abs() >= 10_u128.pow(precision.into()) {
+                        return Err(DOES_NOT_FIT);
+                    }
+                    Decimal::new(digits, scale)
+                }
+                _ => match Decimal::parse_exact(text) {
+                    Some(number) => number,
+                    None if Decimal::parse(text, 0).is_some() => return Err(TOO_MANY_DIGITS),
+                    None => return Err(invalid()),
+                },
+            }
         }
         Value::Boolean(_)
         | Value::Blob(_)
@@ -563,7 +572,7 @@ fn cast_to_decimal(value: Cow<'_, Value>, size: Size) -> Result<Value> {
     };
     let digits = number.at_scale(scale, Rounding::Nearest);
     match digits.unsigned_abs() < 10_u128.pow(precision.into()) {
-        true => Ok(Value::Decimal(Decimal::new(digits as i64, scale))),
+        true => Ok(Value::Decimal(Decimal::new(digits, scale))),
         false => Err(DOES_NOT_FIT),
     }
 }
@@ -742,7 +751,7 @@ fn calculate_decimal(operator: Arithmetic, left: Decimal, right: Decimal) -> Res
 }
 
 pub const TOO_MANY_DIGITS: Error =
-    Error::Calculation("the result has more than the 18 digits that a DECIMAL can have");
+    Error::Calculation("the number has more than the 36 digits that a DECIMAL can have");
 
 fn calculate_integer(operator: Arithmetic, left: i64, right: i64) -> Result<i64> {
     let result = match operator {

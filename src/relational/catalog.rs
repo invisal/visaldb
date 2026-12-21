@@ -304,14 +304,14 @@ pub async fn add_foreign_key<S: PageStore>(
     let mut pairs = columns.iter().zip(&parent_columns);
     let has_other_type = |(a, b): (&usize, &usize)| {
         let (own, other) = (&table.columns[*a], &parent.columns[*b]);
-        let scale = |column: &Column| match column.size {
-            Size::Digits { scale, .. } => Some(scale),
-            _ => None,
+        let format = |column: &Column| match column.size {
+            Size::Digits { scale, .. } => (Some(scale), column.is_free()),
+            _ => (None, false),
         };
         // With another scale, equal values would have other keys.
         let (own_type, other_type) = (own.column_type, other.column_type);
         let has_same = own_type == other_type || own_type.is_integer() && other_type.is_integer();
-        !has_same || scale(own) != scale(other)
+        !has_same || format(own) != format(other)
     };
     if pairs.any(has_other_type) {
         return invalid("must have the types of the columns that it refers to");

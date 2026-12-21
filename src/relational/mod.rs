@@ -20,7 +20,7 @@ pub use catalog::{
 };
 pub use check::check_integrity;
 pub use decimal::Decimal;
-pub(crate) use decimal::{DecimalSum, MAX_DIGITS, Rounding};
+pub(crate) use decimal::{DecimalSum, MAX_DIGITS, MAX_SMALL_DIGITS, Rounding};
 pub use json::{Json, Jsonb, json_as_text};
 pub(crate) use key::encode_equal;
 pub use key::{decode_key, encode_key, prefix_range};

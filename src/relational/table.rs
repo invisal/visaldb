@@ -3,7 +3,7 @@ use std::{borrow::Cow, fmt};
 use super::{Row, Value, encode_row};
 use crate::{Error, Result, btree::Order};
 
-use super::{Date, Decimal, Json, Jsonb, MAX_DIGITS, Rounding, Timestamp, Uuid};
+use super::{Date, Decimal, Json, Jsonb, MAX_DIGITS, MAX_SMALL_DIGITS, Rounding, Timestamp, Uuid};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Type {
@@ -137,7 +137,7 @@ pub enum Size {
     /// The most characters that a text can have.
     Characters(u32),
     /// How many digits a decimal number can have, and how many of them are after the point.
-    /// Every column of type DECIMAL has this, but not the results of a query.
+    /// Without this, each number of a column can have another scale.
     Digits { precision: u8, scale: u8 },
 }
 
@@ -572,9 +572,18 @@ impl Column {
             return Err(Error::WrongType(self.name.clone()));
         }
         let value = self.accept(value)?;
-        if let (Size::Digits { scale, .. }, Value::Decimal(number)) = (self.size, &*value) {
-            let number = number.with_scale(scale);
-            let number = number.ok_or_else(|| Error::WrongType(self.name.clone()))?;
+        if let Value::Decimal(number) = &*value {
+            let number = match self.size {
+                Size::Digits { scale, .. } => number.with_scale(scale),
+                _ => Some(*number),
+            };
+            let mut number = number.ok_or_else(|| Error::WrongType(self.name.clone()))?;
+            if self.is_free() {
+                number = number.as_free();
+            } else if number.small_digits().is_none() {
+                // Its key would be of another kind, which has another order.
+                return Err(Error::WrongType(self.name.clone()));
+            }
             return Ok(Cow::Owned(Value::Decimal(number)));
         }
         Ok(value)
@@ -592,6 +601,9 @@ impl Column {
         match (self.size, value) {
             (Size::Digits { scale, .. }, Value::Integer(digits)) => {
                 Value::Decimal(Decimal::new(digits, scale))
+            }
+            (_, Value::Blob(bytes)) if self.column_type == Type::Decimal => {
+                Value::Decimal(Decimal::from_stored_bytes(&bytes).unwrap_or(Decimal::new(0, 0)))
             }
             (_, Value::Integer(micros)) if self.column_type == Type::Timestamp => {
                 Value::Timestamp(Timestamp::stored(micros))
@@ -616,6 +628,27 @@ impl Column {
         }
     }
 
+    /// Returns the value for what is in a key.
+    #[inline]
+    pub(super) fn read_key(&self, value: Value) -> Value {
+        match (self.size, value) {
+            // The key has no zeros at the end.
+            (Size::Digits { scale, .. }, Value::Decimal(number)) if number.is_free() => {
+                Value::Decimal(number.with_scale(scale).unwrap_or(number).as_free())
+            }
+            (_, value) => value,
+        }
+    }
+
+    /// Returns whether this has numbers with more digits than an integer, or with different
+    /// scales.
+    pub(super) fn is_free(&self) -> bool {
+        match self.size {
+            Size::Digits { precision, .. } => precision > MAX_SMALL_DIGITS,
+            _ => self.column_type == Type::Decimal,
+        }
+    }
+
     /// Checks the length of a text. As the SQL standard says, spaces at the end that are
     /// too many are removed, and for CHAR all of them. Decimal numbers are rounded.
     pub(super) fn fit(&self, value: &mut Value) -> Result<()> {
@@ -634,7 +667,14 @@ impl Column {
                 if digits.unsigned_abs() >= 10_u128.pow(precision.into()) {
                     return Err(self.too_large());
                 }
-                *number = Decimal::new(digits as i64, scale);
+                *number = Decimal::new(digits, scale);
+                if precision > MAX_SMALL_DIGITS {
+                    *number = number.as_free();
+                }
+                return Ok(());
+            }
+            (Size::Any, Value::Decimal(number)) => {
+                *number = number.as_free();
                 return Ok(());
             }
             _ => return Ok(()),
@@ -705,7 +745,6 @@ impl Column {
                 Ok(max) => Size::Characters(max),
                 Err(_) => return Ok(None),
             },
-            (Type::Decimal, _) => return Ok(None),
             (_, None | Some(Value::Null)) => Size::Any,
             _ => return Ok(None),
         };

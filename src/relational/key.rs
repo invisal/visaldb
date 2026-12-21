@@ -14,11 +14,13 @@
 //! Date     7 | days since 1970, like an integer
 //! Instant  8 | like a time
 //! UUID     9 | 16 bytes
+//! Number  10 | 16 bytes, as in `Decimal::to_sorted_bytes`
 //! Decimal  32 + scale | its digits, like an integer
 //! ```
 //!
-//! All decimal numbers of a column have the same scale, so their digits are enough to sort
-//! them.
+//! All decimal numbers of a DECIMAL column have the same scale, so their digits are enough to
+//! sort them. If the column has more digits or no limit, they are of the other kind, called
+//! a number above. That one has no zeros at the end of a number.
 //!
 //! All bytes of a value in a descending column of an index are flipped. This reverses the
 //! order, and also the type is another one then, so that keys can be read without knowing
@@ -29,7 +31,7 @@
 
 use std::ops::Bound;
 
-use super::{Date, Decimal, MAX_DIGITS, Timestamp, Uuid, Value};
+use super::{Date, Decimal, MAX_SMALL_DIGITS, Timestamp, Uuid, Value};
 use crate::{
     Error, Result,
     btree::{KeyRange, Order},
@@ -45,9 +47,10 @@ const TIMESTAMP: u8 = 6;
 const DATE: u8 = 7;
 const INSTANT: u8 = 8;
 const UUID: u8 = 9;
+const FREE_DECIMAL: u8 = 10;
 /// With scale 0. Those with other scales come after it.
 const DECIMAL: u8 = 32;
-const LAST_DECIMAL: u8 = DECIMAL + MAX_DIGITS;
+const LAST_DECIMAL: u8 = DECIMAL + MAX_SMALL_DIGITS;
 
 const FLIPPED_NULL: u8 = !NULL;
 const FLIPPED_INTEGER: u8 = !INTEGER;
@@ -59,6 +62,7 @@ const FLIPPED_TIMESTAMP: u8 = !TIMESTAMP;
 const FLIPPED_DATE: u8 = !DATE;
 const FLIPPED_INSTANT: u8 = !INSTANT;
 const FLIPPED_UUID: u8 = !UUID;
+const FLIPPED_FREE_DECIMAL: u8 = !FREE_DECIMAL;
 const FLIPPED_DECIMAL: u8 = !DECIMAL;
 const FLIPPED_LAST_DECIMAL: u8 = !LAST_DECIMAL;
 
@@ -83,8 +87,8 @@ pub(crate) fn encode_equal(encoded: &mut Vec<u8>, value: &Value) {
             let value = value.shortest();
             encode_value(
                 encoded,
-                &match value.scale() {
-                    0 => Value::Integer(value.digits()),
+                &match value.small_digits() {
+                    Some(digits) if value.scale() == 0 => Value::Integer(digits),
                     _ => Value::Decimal(value),
                 },
             );
@@ -108,10 +112,16 @@ pub(super) fn encode_value(key: &mut Vec<u8>, value: &Value) {
             key.push(REAL);
             key.extend_from_slice(&encode_real(*value).to_be_bytes());
         }
-        Value::Decimal(value) => {
-            key.push(DECIMAL + value.scale());
-            key.extend_from_slice(&(value.digits() as u64 ^ SIGN).to_be_bytes());
-        }
+        Value::Decimal(value) => match value.small_digits() {
+            Some(digits) => {
+                key.push(DECIMAL + value.scale());
+                key.extend_from_slice(&(digits as u64 ^ SIGN).to_be_bytes());
+            }
+            None => {
+                key.push(FREE_DECIMAL);
+                key.extend_from_slice(&value.to_sorted_bytes());
+            }
+        },
         Value::Timestamp(value) => {
             key.push(TIMESTAMP);
             key.extend_from_slice(&(value.micros() as u64 ^ SIGN).to_be_bytes());
@@ -203,6 +213,8 @@ pub(super) fn decode_value(values: &mut &[u8]) -> Result<Value> {
         }
         UUID => Value::Uuid(Uuid(take(values)?)),
         FLIPPED_UUID => Value::Uuid(Uuid(take(values)?.map(|byte: u8| !byte))),
+        FREE_DECIMAL => free_decimal(take(values)?)?,
+        FLIPPED_FREE_DECIMAL => free_decimal(take(values)?.map(|byte: u8| !byte))?,
         DATE => {
             let days = u64::from_be_bytes(take(values)?) ^ SIGN;
             Value::Date(Date::stored(days as i64))
@@ -234,6 +246,11 @@ pub(super) fn decode_value(values: &mut &[u8]) -> Result<Value> {
     })
 }
 
+fn free_decimal(bytes: [u8; 16]) -> Result<Value> {
+    let value = Decimal::from_sorted_bytes(bytes).map(Value::Decimal);
+    value.ok_or(Error::CorruptKey("invalid number"))
+}
+
 /// Removes the first of some encoded values without decoding it.
 pub(super) fn skip_value(values: &mut &[u8]) -> Result<()> {
     let [kind] = take(values)?;
@@ -261,7 +278,7 @@ fn skip_rest(kind: u8, values: &mut &[u8]) -> Result<()> {
         | FLIPPED_LAST_DECIMAL..=FLIPPED_DECIMAL => {
             take::<8>(values)?;
         }
-        UUID | FLIPPED_UUID => {
+        UUID | FLIPPED_UUID | FREE_DECIMAL | FLIPPED_FREE_DECIMAL => {
             take::<16>(values)?;
         }
         TEXT | BLOB => skip_bytes(values, 0)?,
@@ -404,6 +421,10 @@ mod tests {
                 let bytes = [random.below(3) as u8; 16];
                 Value::Uuid(Uuid(bytes))
             }
+            9 => {
+                let (digits, scale) = (random.below(300) as i128, random.below(3) as u8);
+                Value::Decimal(Decimal::new(digits - 150, scale).shortest().as_free())
+            }
             _ => Value::Blob(random.bytes(4)),
         }
     }
@@ -417,7 +438,7 @@ mod tests {
             (Value::Boolean(a), Value::Boolean(b)) => a.cmp(b),
             (Value::Integer(a), Value::Integer(b)) => a.cmp(b),
             (Value::Real(a), Value::Real(b)) => a.partial_cmp(b).unwrap(),
-            (Value::Decimal(a), Value::Decimal(b)) => a.digits().cmp(&b.digits()),
+            (Value::Decimal(a), Value::Decimal(b)) => a.compare(*b),
             (Value::Timestamp(a), Value::Timestamp(b)) => a.cmp(b),
             (Value::Date(a), Value::Date(b)) => a.cmp(b),
             (Value::Instant(a), Value::Instant(b)) => a.cmp(b),
@@ -441,7 +462,7 @@ mod tests {
     fn keys_round_trip_and_sort_like_their_values() {
         let mut random = Random(1);
         for _ in 0..200_000 {
-            let kinds = [random.below(10), random.below(10)];
+            let kinds = [random.below(11), random.below(11)];
             let orders = [(); 2].map(|()| match random.below(2) {
                 0 => Order::Ascending,
                 _ => Order::Descending,

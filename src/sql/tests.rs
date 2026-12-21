@@ -3461,14 +3461,17 @@ fn decimal_numbers_are_exact() {
             "SELECT SUM(price), MIN(price), MAX(tax) FROM item",
             "-7.90|-20.00|0.1000",
         ),
-        ("SELECT AVG(price) FROM item WHERE id < 3", "1.055000"),
+        (
+            "SELECT AVG(price) FROM item WHERE id < 3",
+            "1.05500000000000000000",
+        ),
         (
             "SELECT price * tax, price * n, price + 1, -price, ABS(price) FROM item WHERE id = 1",
             "0.090750|2.20|2.10|-1.10|1.10",
         ),
         (
             "SELECT price / 3, price / n, price % 1 FROM item WHERE id = 4",
-            "3.330000|NULL|0.99",
+            "3.3300000000000000|NULL|0.99",
         ),
         // Numbers in the text are exact next to a decimal number, wherever they are.
         (
@@ -3567,12 +3570,14 @@ fn decimal_numbers_are_exact() {
             "wrong type",
         ),
         ("SELECT price / 0 FROM item", "division by zero"),
-        ("SELECT price * 1000000000000000.1 FROM item", "18 digits"),
+        (
+            "SELECT price * 100000000000000000000000000000000001 FROM item",
+            "36 digits",
+        ),
         ("SELECT CAST(1000 AS DECIMAL(3, 1))", "does not fit"),
         ("SELECT CAST('x' AS DECIMAL(3, 1))", "x"),
-        ("CREATE TABLE x (a DECIMAL(19, 2))", "18"),
-        ("CREATE TABLE x (a DECIMAL(2, 3))", "18"),
-        ("CREATE TABLE x (a DECIMAL)", "not supported"),
+        ("CREATE TABLE x (a DECIMAL(37, 2))", "36"),
+        ("CREATE TABLE x (a DECIMAL(2, 3))", "36"),
     ] {
         let error = error(&db, sql);
         assert!(error.contains(expected), "{sql}: {error}");
@@ -4518,4 +4523,194 @@ fn json_can_be_stored_and_read() {
     }
     let long = format!("INSERT INTO t (id, b) VALUES (9, '{}')", "x".repeat(5000));
     assert!(error(&db, &long).len() < 200);
+}
+
+#[test]
+fn numbers_without_a_limit_keep_their_digits() {
+    let db = Database::new(MemoryStore::new());
+    let large = "123456789012345678901234567890.123456";
+    let small = "-0.000000000000000000000000000000000001";
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, n NUMERIC DEFAULT 1.50, w NUMERIC(36, 18), s DECIMAL(5, 1))",
+        &format!("INSERT INTO t VALUES (1, {large}, 1.5, 1), (2, '{small}'::numeric, -1, 2.5)"),
+        "INSERT INTO t (id) VALUES (3)",
+        "INSERT INTO t VALUES (4, 100, 123456789012345678.000000000000000001, -2)",
+        "INSERT INTO t VALUES (5, 1.5, 0, 0), (6, 1.500, NULL, NULL), (7, NULL, NULL, NULL)",
+        "ALTER TABLE t ADD later NUMERIC DEFAULT 0.10",
+        "CREATE INDEX t_n ON t (n)",
+        "CREATE INDEX t_w ON t (w DESC)",
+    ] {
+        run(&db, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    let shown = format!("{large}, {small}, 1.50, 100, 1.5, 1.500, NULL");
+    assert_eq!(rows(&db, "SELECT n FROM t ORDER BY id"), shown);
+    for (sql, expected) in [
+        ("SELECT id FROM t ORDER BY n, id", "7, 2, 3, 5, 6, 4, 1"),
+        ("SELECT id FROM t WHERE n = 1.5 ORDER BY id", "3, 5, 6"),
+        (
+            "SELECT n FROM t WHERE n = 1.5 ORDER BY id",
+            "1.50, 1.5, 1.500",
+        ),
+        ("SELECT id FROM t WHERE n = 100", "4"),
+        ("SELECT id FROM t WHERE n > 1.5 ORDER BY id", "1, 4"),
+        ("SELECT id FROM t WHERE n < 1e-30", "2"),
+        (
+            "SELECT w FROM t WHERE w >= 1 ORDER BY w",
+            "1.500000000000000000, 123456789012345678.000000000000000001",
+        ),
+        ("SELECT DISTINCT n FROM t WHERE id IN (3, 5, 6)", "1.50"),
+        ("SELECT SUM(n) FROM t WHERE id > 2", "104.500"),
+        ("SELECT AVG(n) FROM t WHERE id > 2", "26.1250000000000000"),
+        ("SELECT later, later * n FROM t WHERE id = 3", "0.10|0.1500"),
+        ("SELECT id FROM t WHERE CAST(n AS TEXT) = '1.500'", "6"),
+        (
+            "SELECT a.id FROM t a JOIN t b ON a.n = b.w ORDER BY a.id",
+            "3, 5, 6",
+        ),
+        (
+            "SELECT CAST('1.250' AS NUMERIC), CAST(0.1 AS NUMERIC)",
+            "1.250|0.1",
+        ),
+        (
+            "SELECT id FROM t WHERE w = 123456789012345678.000000000000000001",
+            "4",
+        ),
+        (
+            "SELECT id FROM t WHERE s < 123456789012345678901234567890 ORDER BY id",
+            "1, 2, 4, 5",
+        ),
+        (
+            "SELECT id FROM t WHERE s > -123456789012345678901234567890 ORDER BY id",
+            "1, 2, 4, 5",
+        ),
+    ] {
+        assert_eq!(rows(&db, sql), expected, "{sql}");
+    }
+    for (sql, expected) in [
+        (
+            "INSERT INTO t (id, n) VALUES (9, CAST('1234567890123456789012345678901234567' AS NUMERIC))",
+            "36 digits",
+        ),
+        (
+            "INSERT INTO t (id, n) VALUES (9, CAST('0.0000000000000000000000000000000000001' AS NUMERIC))",
+            "36 digits",
+        ),
+        (
+            "INSERT INTO t (id, n) VALUES (9, CAST('1x' AS NUMERIC))",
+            "not a valid",
+        ),
+        ("INSERT INTO t (id, n) VALUES (9, 1e40)", "fit"),
+        (
+            "INSERT INTO t (id, w) VALUES (9, 1000000000000000000)",
+            "DECIMAL(36, 18)",
+        ),
+    ] {
+        let error = error(&db, sql);
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
+
+    // A primary key keeps the number, but not zeros at its end, unless all have the same.
+    run(&db, "CREATE TABLE p (n NUMERIC PRIMARY KEY, x INT)").unwrap();
+    let insert = "INSERT INTO p VALUES (1.50, 1), (-3, 2), (0.00, 3), (20, 4) RETURNING n";
+    assert_eq!(rows(&db, insert), "1.5, -3, 0, 20");
+    assert_eq!(rows(&db, "SELECT n FROM p"), "-3, 0, 1.5, 20");
+    assert!(run(&db, "INSERT INTO p VALUES (1.500, 5)").is_err());
+    run(
+        &db,
+        "CREATE TABLE c (n NUMERIC REFERENCES p ON DELETE CASCADE)",
+    )
+    .unwrap();
+    run(&db, "INSERT INTO c VALUES (1.500), (20.0)").unwrap();
+    assert!(run(&db, "INSERT INTO c VALUES (1.51)").is_err());
+    run(&db, "DELETE FROM p WHERE n = 1.5").unwrap();
+    assert_eq!(rows(&db, "SELECT n FROM c"), "20.0");
+    run(&db, "CREATE TABLE q (n NUMERIC(30, 4) PRIMARY KEY)").unwrap();
+    run(&db, "INSERT INTO q VALUES (1.5), (-7)").unwrap();
+    assert_eq!(rows(&db, "SELECT n FROM q"), "-7.0000, 1.5000");
+    // Their keys are not the same.
+    for column in ["NUMERIC(10, 4)", "NUMERIC", "NUMERIC(30, 3)"] {
+        error(&db, &format!("CREATE TABLE d (n {column} REFERENCES q)"));
+    }
+}
+
+#[test]
+fn indexes_find_the_same_numbers_as_reading_all() {
+    let mut random = crate::test_util::Random(11);
+    let number = |random: &mut crate::test_util::Random| {
+        let digits = random.below(1_000_000_000_000) >> random.below(40);
+        let sign = ["", "-"][random.below(2)];
+        match random.below(5) {
+            0 => format!("{sign}{}", digits % 5),
+            1 => format!(
+                "{sign}{}.{}",
+                digits % 3,
+                ["5", "50", "500", "05", "49"][random.below(5)]
+            ),
+            2 => format!("{sign}{digits}{:013}.5", random.below(3)),
+            3 => format!("{sign}0.{:018}{digits}", 0),
+            _ => format!("{sign}{digits}.{digits}"),
+        }
+    };
+    for columns in [
+        "a NUMERIC, b NUMERIC(36, 10)",
+        "a DECIMAL(18, 2), b NUMERIC(19, 2)",
+    ] {
+        for order in ["", "DESC"] {
+            let db = Database::new(MemoryStore::new());
+            run(
+                &db,
+                &format!("CREATE TABLE t (id SERIAL PRIMARY KEY, {columns})"),
+            )
+            .unwrap();
+            for (name, on) in [("i", "a"), ("j", "b"), ("k", "b, a")] {
+                run(&db, &format!("CREATE INDEX {name} ON t ({on} {order})")).unwrap();
+            }
+            let mut count = 0;
+            for _ in 0..300 {
+                let (a, b) = (number(&mut random), number(&mut random));
+                // Some are too large for the smaller columns.
+                count +=
+                    u32::from(run(&db, &format!("INSERT INTO t (a, b) VALUES ({a}, {b})")).is_ok());
+            }
+            assert!(count > 150, "{count}");
+            let mut found = 0;
+            for _ in 0..400 {
+                let column = ["a", "b"][random.below(2)];
+                let operator = ["=", "<", "<=", ">", ">="][random.below(5)];
+                let mut value = number(&mut random);
+                if random.below(3) == 0 {
+                    // As a real.
+                    value = format!("CAST({value} AS REAL)");
+                }
+                let output = ["id", "id, a, b"][random.below(2)];
+                let query = |column: &str| {
+                    let sql = format!(
+                        "SELECT {output} FROM t WHERE {column} {operator} {value} ORDER BY id"
+                    );
+                    rows(&db, &sql)
+                };
+                let all = query(&format!("COALESCE({column}, NULL)"));
+                assert_eq!(query(column), all, "{columns} {column} {operator} {value}");
+                found += usize::from(!all.is_empty());
+            }
+            assert!(found > 100, "{found}");
+            for column in ["a", "b"] {
+                let sorted = rows(&db, &format!("SELECT {column} FROM t ORDER BY {column}"));
+                let all = rows(
+                    &db,
+                    &format!("SELECT {column} FROM t ORDER BY COALESCE({column}, NULL)"),
+                );
+                let shortest = |rows: String| {
+                    let rows = rows.split(", ").map(|row| {
+                        let number = row.parse::<f64>().unwrap();
+                        format!("{number:e}")
+                    });
+                    rows.collect::<Vec<_>>()
+                };
+                assert_eq!(shortest(sorted), shortest(all));
+            }
+            run(&db, "DELETE FROM t WHERE a > 0").unwrap();
+            check_integrity(&db);
+        }
+    }
 }

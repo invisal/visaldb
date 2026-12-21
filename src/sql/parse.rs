@@ -1977,11 +1977,8 @@ fn column_type(data_type: &ast::DataType) -> Result<(Type, Size)> {
         }
         DataType::Decimal(digits) | DataType::Numeric(digits) | DataType::Dec(digits) => {
             let (precision, scale) = match *digits {
-                // The SQL standard has no digits after the point then, which would lose some,
-                // and PostgreSQL has no limit.
-                ExactNumberInfo::None => {
-                    return unsupported(format!("{data_type} without digits, as in (10, 2)"));
-                }
+                // As in PostgreSQL, each number keeps its own digits after the point.
+                ExactNumberInfo::None => return Ok((Type::Decimal, Size::Any)),
                 ExactNumberInfo::Precision(precision) => (precision, 0),
                 ExactNumberInfo::PrecisionAndScale(precision, scale) => (precision, scale),
             };
@@ -2032,7 +2029,9 @@ fn number(digits: &str) -> Result<Value> {
         let value = digits.parse().ok().filter(|value: &f64| value.is_finite());
         value.map(Value::Real)
     } else {
-        digits.parse().ok().map(Value::Integer)
+        // As in PostgreSQL, one that is too large is a decimal number.
+        let integer = digits.parse().ok().map(Value::Integer);
+        integer.or_else(|| Decimal::parse_exact(digits).map(Value::Decimal))
     };
     value.ok_or_else(|| Error::Syntax(format!("number {digits} is too large")))
 }
@@ -2123,8 +2122,8 @@ mod tests {
             "SELECT a WHERE a IN t",
             "SELECT a WHERE a = ANY (SELECT 1)",
             "CREATE TABLE t (a INT PRIMARY KEY DEFAULT (SELECT 1))",
-            "SELECT CAST(a AS DECIMAL)",
-            "CREATE TABLE t (a NUMERIC)",
+            "SELECT CAST(a AS DECIMAL(5, -1))",
+            "CREATE TABLE t (a NUMERIC(5, -1))",
             "SELECT COALESCE(DISTINCT a)",
             "SELECT a COLLATE nocase",
             "INSERT OR REPLACE INTO t VALUES (1)",
@@ -2229,7 +2228,7 @@ mod tests {
             "SELECT 'a",
             "SELECT X'1'",
             "SELECT X'zz'",
-            "SELECT 9223372036854775808",
+            "SELECT 1e999",
             "SELECT 1e999",
             "SELECT ?, ?1",
             "SELECT ?0",

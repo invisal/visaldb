@@ -37,7 +37,8 @@ use crate::{
     Error, Result,
     btree::{Order, Reader},
     relational::{
-        Column, Date, Decimal, Index, Numbering, Rounding, Size, Table, Type, Value,
+        Column, Date, Decimal, Index, MAX_SMALL_DIGITS, Numbering, Rounding, Size, Table, Type,
+        Value,
         rows::{self, Columns},
     },
 };
@@ -1550,7 +1551,7 @@ fn convert(column_type: Type, size: Size, value: &Value, rounding: Rounding) -> 
         (Type::Real, Value::Integer(value)) => Some(Value::Real(*value as f64)),
         (Type::Real, Value::Decimal(value)) => Some(Value::Real(value.to_real())),
         (Type::Decimal, Value::Integer(_) | Value::Real(_) | Value::Decimal(_)) => {
-            let Size::Digits { scale, .. } = size else {
+            let Size::Digits { precision, scale } = size else {
                 let accepted = column_type.accept(Cow::Borrowed(value));
                 return accepted.map(Cow::into_owned);
             };
@@ -1561,8 +1562,12 @@ fn convert(column_type: Type, size: Size, value: &Value, rounding: Rounding) -> 
                 _ => return None,
             };
             // Larger than all that a column can have, but still in order.
-            let digits = digits.clamp(i64::MIN.into(), i64::MAX.into());
-            Some(Value::Decimal(Decimal::new(digits as i64, scale)))
+            // The key of a small column has only 64 bits.
+            let most = 10_i128.pow(precision.max(MAX_SMALL_DIGITS).into()) - 1;
+            Some(Value::Decimal(Decimal::new(
+                digits.clamp(-most, most),
+                scale,
+            )))
         }
         (Type::Timestamp | Type::Instant, Value::Date(_))
         | (Type::Timestamp, Value::Instant(_))
