@@ -6,7 +6,9 @@ use std::{
 };
 
 use super::{
-    CHECKPOINT_EVERY, S3Options, S3Store, now, segment_key,
+    CHECKPOINT_EVERY, MIN_RETENTION, S3Options, S3Store,
+    disk_cache::{DiskCache, PIECE, TemporaryDirectory},
+    now, segment_key,
     sim::{Hold, SimObjects, read_branches},
     unchanged,
 };
@@ -514,4 +516,69 @@ fn a_replaced_writer_that_reads_a_deleted_segment_learns_it_was_replaced() {
     let snapshot = run(Snapshot::open(&old, MAIN_BRANCH)).unwrap();
     let error = run(read_all(&snapshot)).err().unwrap();
     assert!(matches!(error, Error::TakenOver), "{error}");
+}
+
+#[test]
+fn a_retention_shorter_than_five_minutes_is_refused() {
+    let with = |retention| S3Options {
+        retention,
+        ..S3Options::default()
+    };
+    assert!(S3Options::default().check().is_ok());
+    assert!(with(MIN_RETENTION).check().is_ok());
+    let error = with(Duration::from_secs(299)).check().unwrap_err();
+    assert!(error.to_string().contains("at least 5 minutes"), "{error}");
+}
+
+fn with_cache(cache: &DiskCache, retention: Duration) -> S3Options {
+    S3Options {
+        retention,
+        disk_cache: Some(cache.clone()),
+        ..S3Options::default()
+    }
+}
+
+#[test]
+fn what_a_commit_wrote_is_read_from_the_disk_cache() {
+    let directory = TemporaryDirectory::new("store-cache");
+    let cache = DiskCache::open(directory.path(), 64 * PIECE).unwrap();
+    let objects = MemoryObjects::new();
+    let options = with_cache(&cache, MIN_RETENTION);
+    let large = vec![5; 40 * PAGE_SIZE];
+    put(
+        &run(S3Store::open_with(objects.clone(), options.clone())).unwrap(),
+        MAIN_BRANCH,
+        b"large",
+        &large,
+    )
+    .unwrap();
+    // Another store, so that no page is in memory.
+    let store = run(S3Store::open_with(objects.clone(), options)).unwrap();
+    let gets = objects.requests().gets;
+    assert_eq!(get(&store, MAIN_BRANCH, b"large"), Some(large));
+    assert_eq!(objects.requests().gets, gets);
+}
+
+#[test]
+fn what_compaction_moved_is_not_written_to_the_disk_cache_and_what_reclaim_deleted_leaves_it() {
+    let directory = TemporaryDirectory::new("store-cache-reclaim");
+    let cache = DiskCache::open(directory.path(), 64 * PIECE).unwrap();
+    let objects = MemoryObjects::new();
+    let store = run(S3Store::open_with(
+        objects,
+        with_cache(&cache, Duration::ZERO),
+    ))
+    .unwrap();
+    let sparse = sparse_segment(&store);
+    let database = store.state().database;
+    assert!(cache.file_of(database, sparse, 0).exists());
+    run(collect_garbage(&store)).unwrap();
+    assert!(store.moved() > 0);
+    let compacted = store.sequence();
+    assert!(!cache.file_of(database, compacted, 0).exists());
+    assert!(!cache.file_of(database, sparse, 0).exists());
+    assert_eq!(
+        get(&store, MAIN_BRANCH, b"y"),
+        Some(vec![2; 30 * PAGE_SIZE])
+    );
 }

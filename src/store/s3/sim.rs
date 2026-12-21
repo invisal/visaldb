@@ -17,7 +17,10 @@ use std::{
 
 use std::time::Duration;
 
-use super::{S3Options, S3Store};
+use super::{
+    S3Options, S3Store,
+    disk_cache::{DiskCache, PIECE, TemporaryDirectory},
+};
 use crate::{
     btree::{Snapshot, WriteTxn, collect_garbage},
     store::{
@@ -231,10 +234,12 @@ struct Counts {
     reclaimed: usize,
     /// Segments that a replaced store created where reclaim had deleted one.
     stale: usize,
+    /// Reads from the disk cache.
+    cached: u64,
 }
 
-/// So that compaction happens often.
-fn options() -> S3Options {
+/// So that compaction, reclaim and eviction happen often.
+fn options(cache: &DiskCache) -> S3Options {
     S3Options {
         small_segment_bytes: 8 * PAGE_SIZE,
         small_segment_age: Duration::ZERO,
@@ -242,6 +247,7 @@ fn options() -> S3Options {
         // So that reclaim deletes as soon as it may.
         retention: Duration::ZERO,
         checkpoint_every: 4,
+        disk_cache: Some(cache.clone()),
     }
 }
 
@@ -261,9 +267,12 @@ fn simulate(seed: u64) -> Counts {
     // A store that another one took over. It must never change anything again.
     let mut replaced: Option<S3Store<SimObjects>> = None;
     let mut counts = Counts::default();
+    // Shared by all stores, like by the databases of a server.
+    let directory = TemporaryDirectory::new("sim-cache");
+    let cache = DiskCache::open(directory.path(), 3 * PIECE).unwrap();
     for step in 0..150 {
         let Some(open) = &store else {
-            match run(S3Store::open_with(objects.clone(), options())) {
+            match run(S3Store::open_with(objects.clone(), options(&cache))) {
                 Ok(opened) => {
                     opened.check();
                     // What failed before may have arrived or not.
@@ -400,6 +409,7 @@ fn simulate(seed: u64) -> Counts {
         assert!(found == model.done, "wrong content in step {step}");
         open.check();
     }
+    counts.cached = cache.hits();
     counts
 }
 
@@ -468,6 +478,7 @@ fn simulate_s3_with_random_faults() {
         total.moved += counts.moved;
         total.reclaimed += counts.reclaimed;
         total.stale += counts.stale;
+        total.cached += counts.cached;
     }
     eprintln!("{total:?}");
     // So that the test does not pass by doing nothing.
@@ -479,6 +490,7 @@ fn simulate_s3_with_random_faults() {
     assert!(total.moved > 1_000, "{total:?}");
     assert!(total.reclaimed > 1_000, "{total:?}");
     assert!(total.stale > 10, "{total:?}");
+    assert!(total.cached > 10_000, "{total:?}");
 }
 
 #[test]

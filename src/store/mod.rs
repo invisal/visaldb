@@ -15,7 +15,7 @@ pub use file::FileStore;
 pub use memory::MemoryStore;
 pub use object::{MemoryObjects, ObjectStore, Put, Requests};
 pub use page::{PAGE_SIZE, Page, PageId};
-pub use s3::{S3Options, S3Store};
+pub use s3::{DiskCache, MIN_RETENTION, PIECE, S3Options, S3Store};
 pub use space::{Gc, PinnedRoot};
 
 use std::{collections::HashSet, future::Future};

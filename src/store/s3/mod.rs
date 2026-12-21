@@ -19,6 +19,7 @@
 //! writer, a writer checks that no checkpoint is newer than its segment (see `contact`).
 
 mod checkpoint;
+mod disk_cache;
 mod encoding;
 mod segment;
 #[cfg(test)]
@@ -44,6 +45,7 @@ use super::{
     Commit, Error, Gc, MAIN_BRANCH, ObjectStore, PAGE_SIZE, Page, PageId, PageStore, PinnedRoot,
     Put, Result, Root, Version, space::Space,
 };
+pub use disk_cache::{DiskCache, PIECE};
 
 /// IDs start here, so that no page has ID 0.
 const FIRST_PAGE_ID: u64 = 1;
@@ -77,10 +79,34 @@ pub struct S3Options {
     pub compaction_bytes: usize,
     /// How long a segment is kept after its last page died: what a restore can go back to.
     /// It must be longer than any read takes, as a read can find a page where it was before
-    /// compaction moved it.
+    /// compaction moved it, so it is at least [`MIN_RETENTION`].
     pub retention: Duration,
     /// A checkpoint is written after this many segments.
     pub checkpoint_every: u64,
+    /// Where pieces of segments are kept, so that reading them again needs no request. One
+    /// can be shared by all databases.
+    pub disk_cache: Option<DiskCache>,
+}
+
+/// A read that takes longer is very unlikely.
+pub const MIN_RETENTION: Duration = Duration::from_secs(5 * 60);
+
+impl S3Options {
+    /// Fails for settings that would not be safe.
+    pub fn check(&self) -> Result<()> {
+        if self.retention < MIN_RETENTION {
+            let retention = self.retention.as_secs();
+            return Err(Error::InvalidSetting(format!(
+                "the retention must be at least 5 minutes, as a read can still need a segment \
+                 that long after it died, not {retention} seconds"
+            )));
+        }
+        if self.checkpoint_every == 0 {
+            let reason = "a checkpoint must be written after at least one segment";
+            return Err(Error::InvalidSetting(reason.to_owned()));
+        }
+        Ok(())
+    }
 }
 
 impl Default for S3Options {
@@ -91,6 +117,7 @@ impl Default for S3Options {
             compaction_bytes: 16 << 20,
             retention: Duration::from_secs(60 * 60),
             checkpoint_every: CHECKPOINT_EVERY,
+            disk_cache: None,
         }
     }
 }
@@ -387,6 +414,9 @@ impl<O: ObjectStore> S3Store<O> {
     }
 
     pub async fn open_with(mut objects: O, options: S3Options) -> Result<Self> {
+        // Tests reclaim at once, which only works because nothing reads meanwhile.
+        #[cfg(not(test))]
+        options.check()?;
         // Someone else may create or open it at the same time, and then this starts again.
         for _ in 0..3 {
             let writer = u64::from_le_bytes(random_bytes());
@@ -551,13 +581,21 @@ impl<O: ObjectStore> S3Store<O> {
             self.state_mut().taken_over = true;
             return Err(Error::CommitUnknown);
         }
-        let header = {
+        let (header, database, moved) = {
             let mut state = self.state_mut();
             let unsure = state.unsure.take().expect("a change to send");
             state.apply(&unsure.header, length, &unsure.moved);
             state.contact = sent;
-            unsure.header
+            (unsure.header, state.database, !unsure.moved.is_empty())
         };
+        if let Some(cache) = &self.options.disk_cache {
+            // The name may have been used before, by a segment that reclaim deleted.
+            cache.forget(database, header.sequence);
+            // What was just written is read soon, but what compaction moved is old.
+            if !moved {
+                cache.store_segment(database, header.sequence, &bytes);
+            }
+        }
         // Only after the pages can be found, so that a GC that begins now keeps them.
         self.space.committed(header.pages.into_iter());
         self.checkpoint_if_due().await;
@@ -682,6 +720,9 @@ impl<O: ObjectStore> S3Store<O> {
         let mut state = self.state_mut();
         for sequence in &segments {
             state.segments.remove(sequence);
+            if let Some(cache) = &self.options.disk_cache {
+                cache.forget(state.database, *sequence);
+            }
         }
         for sequence in &checkpoints {
             state.checkpoints.remove(sequence);
@@ -948,14 +989,16 @@ impl<O: ObjectStore> PageStore for S3Store<O> {
     }
 
     async fn read(&self, ids: &[PageId]) -> Result<Vec<Page>> {
-        let places = {
+        let (database, places) = {
             let state = self.state();
             let place = |id: &PageId| {
                 let location = *state.pages.get(id).ok_or(Error::PageNotFound(*id))?;
-                let header_length = state.segments[&location.segment].info.header_length;
-                Ok((location, header_length as usize))
+                let info = state.segments[&location.segment].info;
+                let length = info.header_length as u64 + info.slots as u64 * PAGE_SIZE as u64;
+                Ok((location, info.header_length as usize, length))
             };
-            ids.iter().map(place).collect::<Result<Vec<_>>>()?
+            let places = ids.iter().map(place).collect::<Result<Vec<_>>>()?;
+            (state.database, places)
         };
         // Pages next to each other in a segment are read with one request.
         let mut order: Vec<_> = (0..ids.len()).collect();
@@ -963,7 +1006,7 @@ impl<O: ObjectStore> PageStore for S3Store<O> {
         let mut pages = vec![None; ids.len()];
         let mut start = 0;
         while start < order.len() {
-            let (first, header_length) = places[order[start]];
+            let (first, header_length, segment_length) = places[order[start]];
             let mut end = start + 1;
             while end < order.len() {
                 let (next, previous) = (places[order[end]].0, places[order[end - 1]].0);
@@ -975,10 +1018,24 @@ impl<O: ObjectStore> PageStore for S3Store<O> {
             let count = (places[order[end - 1]].0.slot - first.slot + 1) as usize;
             let offset = segment::slot_offset(header_length, first.slot as usize);
             let key = segment_key(first.segment);
-            let bytes = self
-                .objects
-                .get_range(&key, offset, (count * PAGE_SIZE) as u64);
-            let Some(bytes) = bytes.await? else {
+            let length = (count * PAGE_SIZE) as u64;
+            let bytes = match &self.options.disk_cache {
+                Some(cache) => {
+                    let (segment, objects) = (first.segment, &self.objects);
+                    let read = cache.read(
+                        objects,
+                        &key,
+                        database,
+                        segment,
+                        segment_length,
+                        offset,
+                        length,
+                    );
+                    read.await?
+                }
+                None => self.objects.get_range(&key, offset, length).await?,
+            };
+            let Some(bytes) = bytes else {
                 return Err(self.missing_segment().await);
             };
             if bytes.len() != count * PAGE_SIZE {
