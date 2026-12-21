@@ -50,6 +50,7 @@ pub fn encode_row<'v>(values: impl IntoIterator<Item = &'v Value, IntoIter: Clon
             Value::Date(value) => INTEGER + integer_size(value.days()) as u64 - 1,
             Value::Real(_) => REAL,
             Value::Blob(bytes) => BLOB + 2 * bytes.len() as u64,
+            Value::Uuid(value) => BLOB + 2 * value.0.len() as u64,
             Value::Text(text) => TEXT + 2 * text.len() as u64,
         };
         write_varint(&mut row, tag);
@@ -74,6 +75,7 @@ pub fn encode_row<'v>(values: impl IntoIterator<Item = &'v Value, IntoIter: Clon
             }
             Value::Real(value) => row.extend_from_slice(&value.to_le_bytes()),
             Value::Blob(bytes) => row.extend_from_slice(bytes),
+            Value::Uuid(value) => row.extend_from_slice(&value.0),
             Value::Text(text) => row.extend_from_slice(text.as_bytes()),
         }
     }

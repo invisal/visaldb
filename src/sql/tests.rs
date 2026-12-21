@@ -35,6 +35,7 @@ fn show(value: &Value) -> String {
         Value::Decimal(value) => value.to_string(),
         Value::Timestamp(value) => value.to_string(),
         Value::Date(value) => value.to_string(),
+        Value::Uuid(value) => value.to_string(),
         Value::Instant(value) => format!("{value}+00"),
         Value::Text(value) => value.clone(),
         Value::Blob(value) => format!("{value:?}"),
@@ -264,7 +265,7 @@ fn tables_are_created_as_written() {
                 &*column.name,
                 column.column_type,
                 column.not_null,
-                show(&column.default.value(Default::default())),
+                show(&column.default.value(Default::default()).unwrap()),
             )
         })
         .collect();
@@ -4335,4 +4336,78 @@ fn integers_have_the_size_of_their_column() {
     run(&db, "SELECT setval('t_id_seq', 32767)").unwrap();
     let error = run(&db, "INSERT INTO t (s) VALUES (1)").unwrap_err();
     assert!(matches!(error, Error::NoNumbersLeft(_)), "{error}");
+}
+
+#[test]
+fn uuids_are_values() {
+    let db = Database::new(MemoryStore::new());
+    let (a, b) = (
+        "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+        "00000000-0000-0000-0000-0000000000ff",
+    );
+    for sql in [
+        "CREATE TABLE t (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), n INT, other UUID)",
+        &format!(
+            "INSERT INTO t VALUES ('{}', 1, '{b}'), ('{b}', 2, NULL)",
+            a.to_uppercase()
+        ),
+        "CREATE INDEX t_other ON t (other DESC, n)",
+        "CREATE TABLE child (t_id uuid REFERENCES t ON DELETE CASCADE, name TEXT)",
+        &format!("INSERT INTO child VALUES ('{{{a}}}', '{a}')"),
+    ] {
+        run(&db, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    assert_eq!(
+        rows(&db, "SELECT id FROM t ORDER BY id"),
+        format!("{b}, {a}")
+    );
+    for (condition, expected) in [
+        (format!("id = '{a}'"), "1"),
+        (format!("id > '{b}'"), "1"),
+        (format!("id IN ('{b}', '{a}')"), "1, 2"),
+        (format!("other = '{b}'"), "1"),
+        ("id = (SELECT other FROM t WHERE n = 1)".into(), "2"),
+        ("id IN (SELECT t_id FROM child)".into(), "1"),
+        (format!("CAST(id AS TEXT) = '{a}'"), "1"),
+        ("id = (SELECT CAST(name AS UUID) FROM child)".into(), "1"),
+    ] {
+        let sql = format!("SELECT n FROM t WHERE {condition} ORDER BY n");
+        assert_eq!(rows(&db, &sql), expected, "{condition}");
+    }
+
+    // Each row gets another one.
+    run(&db, "INSERT INTO t (n) VALUES (3), (4)").unwrap();
+    run(
+        &db,
+        "INSERT INTO t (id, n) VALUES (DEFAULT, 5), (gen_random_uuid(), 6)",
+    )
+    .unwrap();
+    run(
+        &db,
+        "INSERT INTO t (n, other) SELECT n + 10, gen_random_uuid() FROM t",
+    )
+    .unwrap();
+    let copy = db.prepare("COPY t (n) FROM STDIN").unwrap();
+    wait(db.connect(MAIN_BRANCH).copy(&copy, b"20\n21\n")).unwrap();
+    run(&db, "UPDATE t SET other = uuid_generate_v4()").unwrap();
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT COUNT(*), COUNT(DISTINCT id), COUNT(DISTINCT other) FROM t"
+        ),
+        "14|14|14"
+    );
+
+    for sql in [
+        "INSERT INTO t (id) VALUES ('a0eebc99')",
+        "INSERT INTO t (id) VALUES (5)",
+        "SELECT * FROM t WHERE id = 5",
+        "SELECT id FROM t JOIN child ON name = id",
+        "SELECT id + 1 FROM t",
+        "SELECT gen_random_uuid(1)",
+        "CREATE TABLE u (a TEXT DEFAULT gen_random_uuid())",
+        "ALTER TABLE t ADD x UUID DEFAULT gen_random_uuid()",
+    ] {
+        error(&db, sql);
+    }
 }

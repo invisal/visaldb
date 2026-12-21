@@ -3,7 +3,7 @@ use std::{borrow::Cow, fmt};
 use super::{Row, Value, encode_row};
 use crate::{Error, Result, btree::Order};
 
-use super::{Date, Decimal, MAX_DIGITS, Rounding, Timestamp};
+use super::{Date, Decimal, MAX_DIGITS, Rounding, Timestamp, Uuid};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Type {
@@ -20,6 +20,7 @@ pub enum Type {
     /// A text without spaces at its end. Its values are the same as for `Text`.
     Character,
     Blob,
+    Uuid,
     Timestamp,
     Date,
     /// TIMESTAMP WITH TIME ZONE. As in PostgreSQL, the zone is only used to find out the time
@@ -45,6 +46,8 @@ pub enum DefaultValue {
     Constant(Value),
     /// The time when the transaction started, or for a date its day.
     Now,
+    /// Another one for each row.
+    RandomUuid,
 }
 
 impl Default for DefaultValue {
@@ -61,11 +64,12 @@ impl From<Value> for DefaultValue {
 
 impl DefaultValue {
     /// Returns the value for a new row.
-    pub fn value(&self, now: Timestamp) -> Value {
-        match self {
+    pub fn value(&self, now: Timestamp) -> Result<Value> {
+        Ok(match self {
             Self::Constant(value) => value.clone(),
             Self::Now => Value::Timestamp(now),
-        }
+            Self::RandomUuid => Value::Uuid(Uuid::random()?),
+        })
     }
 
     /// Returns the value for a row from before there was this column. It is not known when
@@ -73,8 +77,51 @@ impl DefaultValue {
     pub(super) fn constant(&self) -> Value {
         match self {
             Self::Constant(value) => value.clone(),
-            Self::Now => Value::Null,
+            Self::Now | Self::RandomUuid => Value::Null,
         }
+    }
+}
+
+/// Gives the columns of new rows their defaults.
+pub struct Defaults {
+    /// For each column, but NULL if it is another one for each row.
+    values: Vec<Value>,
+    /// The columns for which it is another one.
+    random: Vec<usize>,
+}
+
+impl Defaults {
+    pub fn new(table: &Table, now: Timestamp) -> Self {
+        let columns = table.columns.iter().enumerate();
+        let is_random = |column: &Column| column.default == DefaultValue::RandomUuid;
+        let random = columns.filter(|(_, column)| is_random(column));
+        let values = table.columns.iter().map(|column| match &column.default {
+            DefaultValue::Now => Value::Timestamp(now),
+            other => other.constant(),
+        });
+        Self {
+            values: values.collect(),
+            random: random.map(|(position, _)| position).collect(),
+        }
+    }
+
+    /// Returns the value of one column for a new row.
+    pub fn value(&self, position: usize) -> Result<Value> {
+        match self.random.contains(&position) {
+            true => Ok(Value::Uuid(Uuid::random()?)),
+            false => Ok(self.values[position].clone()),
+        }
+    }
+
+    /// Returns a new row. The columns in `given` get their values later.
+    pub fn row(&self, given: &[usize]) -> Result<Vec<Value>> {
+        let mut row = self.values.clone();
+        for position in &self.random {
+            if !given.contains(position) {
+                row[*position] = self.value(*position)?;
+            }
+        }
+        Ok(row)
     }
 }
 
@@ -173,6 +220,7 @@ impl fmt::Display for Type {
             Type::Blob => "BLOB",
             Type::Timestamp => "TIMESTAMP",
             Type::Date => "DATE",
+            Type::Uuid => "UUID",
             Type::Instant => "TIMESTAMPTZ",
         })
     }
@@ -224,6 +272,7 @@ impl Type {
             | (Type::Blob, Value::Blob(_))
             | (Type::Timestamp, Value::Timestamp(_))
             | (Type::Date, Value::Date(_))
+            | (Type::Uuid, Value::Uuid(_))
             | (Type::Instant, Value::Instant(_))
             | (_, Value::Null) => Some(value),
             _ => None,
@@ -245,6 +294,7 @@ impl Type {
             Type::Instant => 10,
             Type::Int32 => 11,
             Type::Int16 => 12,
+            Type::Uuid => 13,
         }
     }
 
@@ -262,6 +312,7 @@ impl Type {
             Type::Instant,
             Type::Int32,
             Type::Int16,
+            Type::Uuid,
         ];
         all.into_iter().find(|each| each.code() == code)
     }
@@ -534,6 +585,10 @@ impl Column {
             (_, Value::Integer(days)) if self.column_type == Type::Date => {
                 Value::Date(Date::stored(days))
             }
+            (_, Value::Blob(bytes)) if self.column_type == Type::Uuid => {
+                // It was checked when the row was written.
+                Value::Uuid(Uuid(bytes.try_into().unwrap_or_default()))
+            }
             (_, value) => value,
         }
     }
@@ -595,7 +650,11 @@ impl Column {
                 Numbering::IfMissing => 1,
                 Numbering::Always => 2,
             }),
-            Value::Boolean(self.default == DefaultValue::Now),
+            match self.default {
+                DefaultValue::Constant(_) => Value::Boolean(false),
+                DefaultValue::Now => Value::Boolean(true),
+                DefaultValue::RandomUuid => Value::Integer(1),
+            },
         ]))
     }
 
@@ -647,9 +706,12 @@ impl Column {
             numbering,
         };
         // Tables from before there was this default do not have this field.
-        if row.get(6)? != Some(Value::Boolean(true)) {
-            column.default = column.read(default).into();
-        }
+        column.default = match row.get(6)? {
+            Some(Value::Boolean(true)) => DefaultValue::Now,
+            Some(Value::Integer(1)) => DefaultValue::RandomUuid,
+            None | Some(Value::Boolean(false)) => column.read(default).into(),
+            Some(_) => return Ok(None),
+        };
         Ok(Some(column))
     }
 }

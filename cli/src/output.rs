@@ -125,6 +125,7 @@ fn show(value: &Value) -> String {
         Value::Decimal(value) => value.to_string(),
         Value::Timestamp(value) => value.to_string(),
         Value::Date(value) => value.to_string(),
+        Value::Uuid(value) => value.to_string(),
         Value::Instant(value) => format!("{value}+00"),
         Value::Text(value) => value.clone(),
         Value::Blob(bytes) => {
@@ -230,6 +231,10 @@ pub fn show_schema(table: &Table, parents: &[Table], is_name: &impl Fn(&str) -> 
             }
             DefaultValue::Constant(Value::Instant(value)) => {
                 let _ = write!(text, " DEFAULT '{value}+00'");
+            }
+            DefaultValue::RandomUuid => text.push_str(" DEFAULT gen_random_uuid()"),
+            DefaultValue::Constant(Value::Uuid(value)) => {
+                let _ = write!(text, " DEFAULT '{value}'");
             }
             DefaultValue::Constant(Value::Date(value)) => {
                 let _ = write!(text, " DEFAULT '{value}'");

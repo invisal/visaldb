@@ -303,6 +303,7 @@ pub enum Expression {
     Parameter(usize),
     /// The time when the transaction started.
     Now,
+    RandomUuid,
     Column {
         table: Option<String>,
         name: String,
@@ -384,6 +385,7 @@ impl Expression {
             Expression::Constant(_)
             | Expression::Parameter(_)
             | Expression::Now
+            | Expression::RandomUuid
             | Expression::Column { .. } => {}
             Expression::Subquery(query) => visit(query),
             Expression::InSubquery(value, query) => {

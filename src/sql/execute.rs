@@ -30,7 +30,7 @@ use crate::{
     Error, Result,
     btree::{Order, Reader, WriteTxn},
     relational::{
-        self, Column, DefaultValue, NewForeignKey, Type, Value, encode_equal,
+        self, Column, DefaultValue, Defaults, NewForeignKey, Type, Value, encode_equal,
         rows::{self, Change},
     },
     store::PageStore,
@@ -654,9 +654,7 @@ async fn insert<S: PageStore>(
 ) -> Result<QueryResult> {
     let table = known.table(txn, &insert.table).await?;
     let positions = insert_positions(&table, insert)?;
-    let defaults = table.columns.iter();
-    let defaults = defaults.map(|column| column.default.value(inputs.now));
-    let defaults: Vec<_> = defaults.collect();
+    let defaults = Defaults::new(&table, inputs.now);
     let outputs = returning(&table, insert, inputs)?;
     let mut inserted = Vec::new();
     // All rows are read before the first one is added, as they can be from the same table.
@@ -670,7 +668,7 @@ async fn insert<S: PageStore>(
                         Some(value) => {
                             evaluate(value, table.columns[*position].column_type, inputs)
                         }
-                        None => Ok(defaults[*position].clone()),
+                        None => defaults.value(*position),
                     });
                 values.collect()
             };
@@ -684,7 +682,7 @@ async fn insert<S: PageStore>(
     };
     let count = new_rows.len();
     for values in new_rows {
-        let mut row = defaults.clone();
+        let mut row = defaults.row(&positions)?;
         for (position, value) in positions.iter().zip(values) {
             row[*position] = value;
         }
@@ -861,6 +859,7 @@ async fn add_foreign_key<S: PageStore>(
 fn new_column(column: &ColumnDefinition, inputs: Inputs<'_>) -> Result<Column> {
     let default = match &column.default {
         Some(syntax::Expression::Now) => DefaultValue::Now,
+        Some(syntax::Expression::RandomUuid) => DefaultValue::RandomUuid,
         Some(default) => evaluate(default, column.column_type, inputs)?.into(),
         None => DefaultValue::default(),
     };

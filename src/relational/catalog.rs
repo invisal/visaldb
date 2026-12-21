@@ -659,7 +659,11 @@ fn check_column(column: &mut Column) -> Result<()> {
             column.default = DefaultValue::Now;
             return Ok(());
         }
-        DefaultValue::Now => None,
+        DefaultValue::RandomUuid if column.column_type == Type::Uuid => {
+            column.default = DefaultValue::RandomUuid;
+            return Ok(());
+        }
+        DefaultValue::Now | DefaultValue::RandomUuid => None,
     };
     let mut default = match default {
         Some(default) => default.into_owned(),
@@ -699,8 +703,9 @@ pub async fn add_column<S: PageStore>(
     drop(rows);
     if has_rows {
         match column.default {
-            DefaultValue::Now => {
-                let reason = "a new column with the current time as default, in a table with rows";
+            DefaultValue::Now | DefaultValue::RandomUuid => {
+                let reason = "a new column with the time or a random UUID as default, in a table \
+                              with rows";
                 return Err(Error::Unsupported(reason.into()));
             }
             DefaultValue::Constant(Value::Null) if column.not_null => {

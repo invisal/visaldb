@@ -6,7 +6,7 @@ use super::syntax::{Arithmetic, Comparison};
 use crate::{
     Error, Result,
     relational::{
-        Column, Date, Decimal, Rounding, Size, Timestamp, Type, Value, cut_text, read_blob,
+        Column, Date, Decimal, Rounding, Size, Timestamp, Type, Uuid, Value, cut_text, read_blob,
         remove_spaces, show_blob, show_real,
     },
 };
@@ -17,6 +17,8 @@ pub enum Expression {
     Constant(Value),
     /// A column of the row, by its position.
     Column(usize),
+    /// Another one for each row.
+    RandomUuid,
     /// The result of a subquery that has to run for each row. The planner replaces this with
     /// a column.
     Subquery(usize),
@@ -107,6 +109,7 @@ impl Expression {
         match self {
             Expression::Constant(value) => Ok(Cow::Borrowed(value)),
             Expression::Column(index) => Ok(Cow::Borrowed(&row[*index])),
+            Expression::RandomUuid => Ok(Cow::Owned(Value::Uuid(Uuid::random()?))),
             Expression::Case(_) | Expression::Coalesce(_) | Expression::NullIf(..) => {
                 self.choose(row)
             }
@@ -217,6 +220,7 @@ impl Expression {
             Expression::InList(value, list) => list.contains(&*value.evaluate(row)?),
             Expression::Constant(_)
             | Expression::Column(_)
+            | Expression::RandomUuid
             | Expression::Subquery(_)
             | Expression::Outer(_)
             | Expression::Negate(_)
@@ -237,6 +241,7 @@ impl Expression {
         match self {
             Expression::Constant(_)
             | Expression::Column(_)
+            | Expression::RandomUuid
             | Expression::Subquery(_)
             | Expression::Outer(_) => {}
             Expression::Not(value)
@@ -318,6 +323,7 @@ impl Expression {
         match self {
             Expression::Constant(_)
             | Expression::Column(_)
+            | Expression::RandomUuid
             | Expression::Subquery(_)
             | Expression::Outer(_) => Ok(replace(self)),
             other => other.map_parts(&mut |part| part.try_replace_leaves(replace)),
@@ -330,6 +336,7 @@ impl Expression {
         Ok(match self {
             Expression::Constant(_)
             | Expression::Column(_)
+            | Expression::RandomUuid
             | Expression::Subquery(_)
             | Expression::Outer(_) => self,
             Expression::Not(value) => Expression::Not(one(value)?),
@@ -381,6 +388,7 @@ impl Expression {
             self,
             Expression::Constant(_)
                 | Expression::Column(_)
+                | Expression::RandomUuid
                 | Expression::Subquery(_)
                 | Expression::Outer(_)
         );
@@ -435,6 +443,9 @@ impl Comparison {
 /// Returns whether a value of one type can be made one of the other.
 pub fn can_cast(from: Type, to: Type) -> bool {
     match (from, to) {
+        (Type::Uuid, other) | (other, Type::Uuid) => {
+            matches!(other, Type::Uuid | Type::Text | Type::Character)
+        }
         (Type::Blob, other) | (other, Type::Blob) => {
             matches!(other, Type::Blob | Type::Text | Type::Character)
         }
@@ -498,6 +509,7 @@ fn cast_to_decimal(value: Cow<'_, Value>, size: Size) -> Result<Value> {
         | Value::Blob(_)
         | Value::Timestamp(_)
         | Value::Date(_)
+        | Value::Uuid(_)
         | Value::Instant(_) => {
             return Err(DOES_NOT_FIT);
         }
@@ -545,12 +557,11 @@ fn cast_to(value: Cow<'_, Value>, to: Type) -> Result<Value> {
         (Value::Instant(value), Type::Timestamp) => Value::Timestamp(*value),
         (Value::Timestamp(value), Type::Instant) => Value::Instant(*value),
         (Value::Date(value), Type::Instant) => Value::Instant(value.start()),
+        (Value::Uuid(value), Type::Text) => Value::Text(value.to_string()),
         (Value::Date(value), Type::Text) => Value::Text(value.to_string()),
         (Value::Date(value), Type::Timestamp) => Value::Timestamp(value.start()),
         (Value::Blob(bytes), Type::Text) => Value::Text(show_blob(bytes)),
-        (Value::Text(text), Type::Timestamp | Type::Date | Type::Instant | Type::Blob) => {
-            read_literal(text, to)?
-        }
+        (Value::Text(text), to) if has_literals(to) => read_literal(text, to)?,
         (Value::Text(text), Type::Integer | Type::Real | Type::Boolean) => {
             let value = parse_text(text.trim_ascii(), to)?;
             value.ok_or_else(|| Error::InvalidText {
@@ -575,7 +586,7 @@ pub fn read_text(text: String, column: &Column) -> Result<Value> {
 pub fn has_literals(value_type: Type) -> bool {
     matches!(
         value_type,
-        Type::Timestamp | Type::Date | Type::Instant | Type::Blob
+        Type::Timestamp | Type::Date | Type::Instant | Type::Blob | Type::Uuid
     )
 }
 
@@ -584,6 +595,7 @@ pub fn read_literal(text: &str, value_type: Type) -> Result<Value> {
     let value = match value_type {
         Type::Timestamp => Timestamp::parse(text).map(Value::Timestamp),
         Type::Date => Date::parse(text).map(Value::Date),
+        Type::Uuid => Uuid::parse(text).map(Value::Uuid),
         Type::Instant => Timestamp::parse_with_zone(text).map(Value::Instant),
         _ => read_blob(text).map(Value::Blob),
     };

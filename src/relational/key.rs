@@ -13,6 +13,7 @@
 //! Time     6 | microseconds since 1970, like an integer
 //! Date     7 | days since 1970, like an integer
 //! Instant  8 | like a time
+//! UUID     9 | 16 bytes
 //! Decimal  32 + scale | its digits, like an integer
 //! ```
 //!
@@ -28,7 +29,7 @@
 
 use std::ops::Bound;
 
-use super::{Date, Decimal, MAX_DIGITS, Timestamp, Value};
+use super::{Date, Decimal, MAX_DIGITS, Timestamp, Uuid, Value};
 use crate::{
     Error, Result,
     btree::{KeyRange, Order},
@@ -43,6 +44,7 @@ const BLOB: u8 = 5;
 const TIMESTAMP: u8 = 6;
 const DATE: u8 = 7;
 const INSTANT: u8 = 8;
+const UUID: u8 = 9;
 /// With scale 0. Those with other scales come after it.
 const DECIMAL: u8 = 32;
 const LAST_DECIMAL: u8 = DECIMAL + MAX_DIGITS;
@@ -56,6 +58,7 @@ const FLIPPED_BLOB: u8 = !BLOB;
 const FLIPPED_TIMESTAMP: u8 = !TIMESTAMP;
 const FLIPPED_DATE: u8 = !DATE;
 const FLIPPED_INSTANT: u8 = !INSTANT;
+const FLIPPED_UUID: u8 = !UUID;
 const FLIPPED_DECIMAL: u8 = !DECIMAL;
 const FLIPPED_LAST_DECIMAL: u8 = !LAST_DECIMAL;
 
@@ -120,6 +123,10 @@ pub(super) fn encode_value(key: &mut Vec<u8>, value: &Value) {
         Value::Date(value) => {
             key.push(DATE);
             key.extend_from_slice(&(value.days() as u64 ^ SIGN).to_be_bytes());
+        }
+        Value::Uuid(value) => {
+            key.push(UUID);
+            key.extend_from_slice(&value.0);
         }
         Value::Text(text) => {
             key.push(TEXT);
@@ -191,6 +198,8 @@ pub(super) fn decode_value(values: &mut &[u8]) -> Result<Value> {
             let micros = !u64::from_be_bytes(take(values)?) ^ SIGN;
             Value::Instant(Timestamp::stored(micros as i64))
         }
+        UUID => Value::Uuid(Uuid(take(values)?)),
+        FLIPPED_UUID => Value::Uuid(Uuid(take(values)?.map(|byte: u8| !byte))),
         DATE => {
             let days = u64::from_be_bytes(take(values)?) ^ SIGN;
             Value::Date(Date::stored(days as i64))
@@ -248,6 +257,9 @@ fn skip_rest(kind: u8, values: &mut &[u8]) -> Result<()> {
         | FLIPPED_REAL
         | FLIPPED_LAST_DECIMAL..=FLIPPED_DECIMAL => {
             take::<8>(values)?;
+        }
+        UUID | FLIPPED_UUID => {
+            take::<16>(values)?;
         }
         TEXT | BLOB => skip_bytes(values, 0)?,
         FLIPPED_TEXT | FLIPPED_BLOB => skip_bytes(values, !0)?,
@@ -385,6 +397,10 @@ mod tests {
             7 => Value::Instant(Timestamp::stored(
                 random.below(usize::MAX) as i64 >> random.below(64),
             )),
+            8 => {
+                let bytes = [random.below(3) as u8; 16];
+                Value::Uuid(Uuid(bytes))
+            }
             _ => Value::Blob(random.bytes(4)),
         }
     }
@@ -402,6 +418,7 @@ mod tests {
             (Value::Timestamp(a), Value::Timestamp(b)) => a.cmp(b),
             (Value::Date(a), Value::Date(b)) => a.cmp(b),
             (Value::Instant(a), Value::Instant(b)) => a.cmp(b),
+            (Value::Uuid(a), Value::Uuid(b)) => a.cmp(b),
             (Value::Text(a), Value::Text(b)) => a.as_bytes().cmp(b.as_bytes()),
             (Value::Blob(a), Value::Blob(b)) => a.cmp(b),
             _ => panic!("values of one column have the same type"),
@@ -421,7 +438,7 @@ mod tests {
     fn keys_round_trip_and_sort_like_their_values() {
         let mut random = Random(1);
         for _ in 0..200_000 {
-            let kinds = [random.below(9), random.below(9)];
+            let kinds = [random.below(10), random.below(10)];
             let orders = [(); 2].map(|()| match random.below(2) {
                 0 => Order::Ascending,
                 _ => Order::Descending,

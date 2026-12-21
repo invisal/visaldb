@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use super::{Date, Decimal, Timestamp, Type};
+use super::{Date, Decimal, Timestamp, Type, Uuid};
 
 /// The value of one column in one row.
 #[derive(Clone, Debug, PartialEq)]
@@ -14,6 +14,7 @@ pub enum Value {
     /// A moment, which is the same everywhere. The time is in UTC.
     Instant(Timestamp),
     Date(Date),
+    Uuid(Uuid),
     Text(String),
     Blob(Vec<u8>),
 }
@@ -30,6 +31,7 @@ impl Value {
             Value::Timestamp(_) => Type::Timestamp,
             Value::Instant(_) => Type::Instant,
             Value::Date(_) => Type::Date,
+            Value::Uuid(_) => Type::Uuid,
             Value::Text(_) => Type::Text,
             Value::Blob(_) => Type::Blob,
         })
@@ -59,6 +61,7 @@ impl Value {
             (Value::Date(a), Value::Date(b)) => a.cmp(b),
             (Value::Date(a), Value::Timestamp(b) | Value::Instant(b)) => a.start().cmp(b),
             (Value::Timestamp(a) | Value::Instant(a), Value::Date(b)) => a.cmp(&b.start()),
+            (Value::Uuid(a), Value::Uuid(b)) => a.cmp(b),
             (Value::Text(a), Value::Text(b)) => a.cmp(b),
             (Value::Blob(a), Value::Blob(b)) => a.cmp(b),
             _ => return None,

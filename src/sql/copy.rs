@@ -10,7 +10,7 @@ use super::{expression::read_text, prepared::Known};
 use crate::{
     Error, Result,
     btree::WriteTxn,
-    relational::{Table, Value, rows},
+    relational::{Defaults, Table, Value, rows},
     store::PageStore,
 };
 
@@ -68,8 +68,7 @@ async fn run_limited<S: PageStore>(
     let table = known.table(txn, &copy.table).await?;
     let positions = copy.positions(&table)?;
     let now = txn.started().into();
-    let defaults = table.columns.iter();
-    let defaults: Vec<_> = defaults.map(|column| column.default.value(now)).collect();
+    let defaults = Defaults::new(&table, now);
     let mut parents = Vec::new();
     for foreign_key in &table.foreign_keys {
         let parent = known.table(txn, &foreign_key.parent).await?;
@@ -88,7 +87,7 @@ async fn run_limited<S: PageStore>(
                 found: fields.len(),
             }));
         }
-        let mut row = defaults.clone();
+        let mut row = defaults.row(&positions)?;
         for (position, field) in positions.iter().zip(fields.drain(..)) {
             row[*position] = match field {
                 Some(text) => read_text(text, &table.columns[*position]).map_err(in_line)?,

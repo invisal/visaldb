@@ -563,8 +563,8 @@ pub struct Columns {
 struct Projection {
     key: Vec<Option<usize>>,
     value: Vec<Option<usize>>,
-    /// Those of `value` that are stored as integers, but are something else.
-    integers: Vec<usize>,
+    /// Those of `value` that are stored as an integer or a blob, but are something else.
+    converted: Vec<usize>,
 }
 
 impl Columns {
@@ -575,14 +575,14 @@ impl Columns {
         let project = |needed: &dyn Fn(usize) -> bool| Projection {
             key: targets(&table.primary_key, needed),
             value: targets(&stored, needed),
-            integers: (stored.iter().copied())
+            converted: (stored.iter().copied())
                 .filter(|column| {
                     let column_type = table.columns[*column].column_type;
-                    let is_integer = matches!(
+                    let is_converted = matches!(
                         column_type,
-                        Type::Decimal | Type::Timestamp | Type::Date | Type::Instant
+                        Type::Decimal | Type::Timestamp | Type::Date | Type::Instant | Type::Uuid
                     );
-                    needed(*column) && is_integer
+                    needed(*column) && is_converted
                 })
                 .collect(),
         };
@@ -611,7 +611,7 @@ impl Columns {
         let project = |needed: &dyn Fn(usize) -> bool| Projection {
             key: targets(&columns, needed),
             value: Vec::new(),
-            integers: Vec::new(),
+            converted: Vec::new(),
         };
         needed.all(has).then(|| Self {
             condition: project(&|column| condition[column]),
@@ -674,7 +674,7 @@ impl Projection {
             for target in self.value.iter().skip(count).flatten() {
                 row[*target] = table.columns[*target].default.constant();
             }
-            for column in &self.integers {
+            for column in &self.converted {
                 let value = std::mem::replace(&mut row[*column], Value::Null);
                 row[*column] = table.columns[*column].read(value);
             }
@@ -786,7 +786,7 @@ impl Table {
     pub fn row(&self, values: Vec<(&str, Value)>) -> Result<Vec<Value>> {
         let now = SystemTime::now().into();
         let defaults = self.columns.iter().map(|column| column.default.value(now));
-        let mut row: Vec<_> = defaults.collect();
+        let mut row = defaults.collect::<Result<Vec<_>>>()?;
         for (name, value) in values {
             let found = self
                 .columns

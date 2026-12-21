@@ -860,3 +860,48 @@ fn integers_are_sent_with_the_size_of_their_column() {
     let state = error(&mut client, "INSERT INTO t (s) VALUES (40000)");
     assert_eq!(state, SqlState::NUMERIC_VALUE_OUT_OF_RANGE);
 }
+
+#[test]
+fn uuids_have_their_own_type() {
+    #[derive(Debug, PartialEq)]
+    struct Id([u8; 16]);
+
+    impl ToSql for Id {
+        fn to_sql(
+            &self,
+            _: &Type,
+            out: &mut BytesMut,
+        ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+            out.extend_from_slice(&self.0);
+            Ok(IsNull::No)
+        }
+        fn accepts(found: &Type) -> bool {
+            *found == Type::UUID
+        }
+        to_sql_checked!();
+    }
+    impl<'a> FromSql<'a> for Id {
+        fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn Error + Sync + Send>> {
+            Ok(Self(raw.try_into()?))
+        }
+        fn accepts(found: &Type) -> bool {
+            *found == Type::UUID
+        }
+    }
+
+    let server = Server::start("uuid");
+    let mut client = server.connect();
+    query(
+        &mut client,
+        "CREATE TABLE t (id UUID DEFAULT gen_random_uuid() PRIMARY KEY, n INT)",
+    );
+    client
+        .execute("INSERT INTO t VALUES ($1, 1)", &[&Id([7; 16])])
+        .unwrap();
+    let row = client.query_one("SELECT id FROM t WHERE id = $1", &[&Id([7; 16])]);
+    assert_eq!(row.unwrap().get::<_, Id>(0), Id([7; 16]));
+    assert_eq!(
+        query(&mut client, "SELECT id FROM t"),
+        "07070707-0707-0707-0707-070707070707 (1)"
+    );
+}

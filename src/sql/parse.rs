@@ -1412,6 +1412,16 @@ impl Converter {
                 _ => Expression::Now,
             });
         }
+        // The second one is of the extension uuid-ossp.
+        let is_random = ["gen_random_uuid", "uuid_generate_v4"].iter().any(|each| {
+            let text = function.to_string().to_ascii_lowercase();
+            let text = text.strip_prefix("public.").unwrap_or(&text);
+            let text = text.strip_prefix("pg_catalog.").unwrap_or(text);
+            text.strip_suffix("()") == Some(each)
+        });
+        if is_random {
+            return Ok(Expression::RandomUuid);
+        }
         if lower_name == "current_date" {
             if !function.to_string().eq_ignore_ascii_case(&name) {
                 return unsupported(format!("this use of {name}"));
@@ -1996,6 +2006,7 @@ fn column_type(data_type: &ast::DataType) -> Result<(Type, Size)> {
             ast::TimezoneInfo::Tz | ast::TimezoneInfo::WithTimeZone,
         ) => Type::Instant,
         DataType::Date => Type::Date,
+        DataType::Uuid => Type::Uuid,
         other => return unsupported(format!("type {other}")),
     };
     Ok((column_type, Size::Any))

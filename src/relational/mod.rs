@@ -9,6 +9,7 @@ pub mod rows;
 mod sequence;
 mod table;
 mod timestamp;
+mod uuid;
 mod value;
 
 pub use catalog::{
@@ -27,7 +28,10 @@ pub use sequence::{
     own_sequence, set_sequence,
 };
 pub(crate) use table::remove_spaces;
-pub use table::{Column, DefaultValue, ForeignKey, Index, Numbering, OnDelete, Size, Table, Type};
+pub use table::{
+    Column, DefaultValue, Defaults, ForeignKey, Index, Numbering, OnDelete, Size, Table, Type,
+};
 pub use timestamp::{Date, Timestamp};
+pub use uuid::Uuid;
 pub use value::{Value, read_blob, show_real};
 pub(crate) use value::{cut_text, show_blob};

@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    relational::{Column, Date, Decimal, Size, Table, Timestamp, Type, Value},
+    relational::{Column, Date, Decimal, Size, Table, Timestamp, Type, Uuid, Value},
 };
 
 /// What an expression can refer to.
@@ -123,6 +123,7 @@ impl OuterColumn {
             Some(Type::Blob) => Value::Blob(Vec::new()),
             Some(Type::Timestamp) => Value::Timestamp(Timestamp::default()),
             Some(Type::Date) => Value::Date(Date::default()),
+            Some(Type::Uuid) => Value::Uuid(Uuid::default()),
             Some(Type::Instant) => Value::Instant(Timestamp::default()),
         }
     }
@@ -634,6 +635,7 @@ impl Scope<'_> {
                     (Expression::Constant(Value::Null), Some(Type::Instant))
                 }
             },
+            Syntax::RandomUuid => (Expression::RandomUuid, Some(Type::Uuid)),
             Syntax::Subquery(index) => {
                 let (found, value_type) = self.subquery(*index);
                 let value = match found {
