@@ -322,6 +322,7 @@ fn show_value(value: &Value, as_type: char) -> String {
         ('R', Value::Decimal(value)) => format!("{:.3}", value.to_real()),
         (_, Value::Decimal(value)) => value.to_string(),
         (_, Value::Timestamp(value)) => value.to_string(),
+        (_, Value::Date(value)) => value.to_string(),
         ('R', Value::Integer(value)) => format!("{:.3}", *value as f64),
         ('R', Value::Real(value)) => format!("{value:.3}"),
         (_, Value::Text(text)) if text.is_empty() => "(empty)".to_owned(),

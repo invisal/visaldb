@@ -1,4 +1,4 @@
-//! A date with a time, but without a time zone.
+//! Dates, and dates with a time but without a time zone.
 
 use std::{
     fmt,
@@ -82,6 +82,52 @@ impl Timestamp {
     }
 }
 
+/// A day, as the number of days since 1970-01-01. The years are from 1 to 9999.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Date(i64);
+
+impl Date {
+    /// Returns `None` if the year is not from 1 to 9999.
+    pub fn new(days: i64) -> Option<Self> {
+        let micros = days.checked_mul(DAY)?;
+        Timestamp::new(micros).map(Self::from)
+    }
+
+    /// For one that was checked before.
+    pub(super) fn stored(days: i64) -> Self {
+        Self(days)
+    }
+
+    /// Returns the days since 1970-01-01.
+    pub fn days(self) -> i64 {
+        self.0
+    }
+
+    /// Reads a text such as `2024-02-29`. As in PostgreSQL, a time after it is allowed, but
+    /// means nothing.
+    pub fn parse(text: &str) -> Option<Self> {
+        Timestamp::parse(text).map(Self::from)
+    }
+
+    /// Returns the time at which the day starts.
+    pub fn start(self) -> Timestamp {
+        Timestamp(self.0.saturating_mul(DAY))
+    }
+}
+
+impl From<Timestamp> for Date {
+    fn from(time: Timestamp) -> Self {
+        Self(time.0.div_euclid(DAY))
+    }
+}
+
+impl fmt::Display for Date {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (year, month, day) = date_of(self.0);
+        write!(f, "{year:04}-{month:02}-{day:02}")
+    }
+}
+
 impl From<SystemTime> for Timestamp {
     /// A clock that is completely wrong gives the closest time that is possible.
     fn from(time: SystemTime) -> Self {
@@ -96,14 +142,11 @@ impl From<SystemTime> for Timestamp {
 impl fmt::Display for Timestamp {
     /// Like PostgreSQL, such as `2024-02-29 12:30:00.5`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (year, month, day) = date_of(self.0.div_euclid(DAY));
         let time = self.0.rem_euclid(DAY);
         let (hour, minute) = (time / HOUR, time / MINUTE % 60);
         let (second, micros) = (time / SECOND % 60, time % SECOND);
-        write!(
-            f,
-            "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}"
-        )?;
+        let date = Date::from(*self);
+        write!(f, "{date} {hour:02}:{minute:02}:{second:02}")?;
         if micros > 0 {
             let digits = format!("{micros:06}");
             write!(f, ".{}", digits.trim_end_matches('0'))?;

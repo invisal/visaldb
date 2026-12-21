@@ -58,7 +58,7 @@ const SCHEMA: [&str; 7] = [
 ];
 
 /// Changes that are not checked for themselves, but must not disturb anything else.
-const OTHERS: [&str; 13] = [
+const OTHERS: [&str; 19] = [
     "CREATE INDEX extra1 ON notes (client, seq DESC)",
     "DROP INDEX extra1",
     "CREATE UNIQUE INDEX extra2 ON notes (seq, client)",
@@ -73,6 +73,13 @@ const OTHERS: [&str; 13] = [
     "ALTER TABLE accounts ADD COLUMN IF NOT EXISTS city TEXT DEFAULT 'pp'",
     "ALTER TABLE accounts ADD IF NOT EXISTS level INT NOT NULL DEFAULT 1, ADD IF NOT EXISTS x INT",
     "ALTER TABLE extra ADD b DECIMAL(5, 2) NOT NULL DEFAULT 1.5",
+    // Like a dump of PostgreSQL, which adds the keys after the rows.
+    "CREATE TABLE late (seq INT, client INT, day DATE DEFAULT CURRENT_DATE)",
+    "INSERT INTO late (client, seq) SELECT client, seq FROM transfers",
+    "ALTER TABLE late ADD PRIMARY KEY (client, seq)",
+    "ALTER TABLE late ADD CONSTRAINT late1 UNIQUE (seq, client)",
+    "ALTER TABLE late ADD CONSTRAINT late2 FOREIGN KEY (client, seq) REFERENCES transfers ON DELETE CASCADE",
+    "DROP TABLE late",
 ];
 
 type Store = Cache<Pausing>;
@@ -463,6 +470,13 @@ impl Client<'_> {
                 | Error::CommitUnknown,
             ) => {}
             Err(Error::DuplicateValue(_)) if sql.starts_with("INSERT") => {}
+            // It can have the rows twice, the key already, or rows whose parents are gone.
+            Err(
+                Error::DuplicateValue(_)
+                | Error::DuplicateKey(_)
+                | Error::MissingParent { .. }
+                | Error::InvalidTable(_),
+            ) if sql.contains(" late ") => {}
             Err(error) if is_simulated(&error) => {}
             Err(error) => panic!("{sql}: {error}"),
         }

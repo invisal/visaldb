@@ -17,10 +17,10 @@ use sqlparser::{
 
 use super::branch;
 use super::syntax::{
-    AlterTable, Arithmetic, ColumnDefinition, Combined, Comparison, CreateIndex, CreateTable,
-    CreateView, Delete, Direction, Drop, Expression, ForeignKeyDefinition, FromTable, Function,
-    Insert, InsertSource, MAX_DEPTH, Operation, OrderTerm, Parsed, Select, SelectItem, Statement,
-    Subquery, TableChange, TableReference, Unique, Update, Wanted,
+    AlterTable, Arithmetic, ColumnDefinition, Combined, Comparison, Constraint, CreateIndex,
+    CreateTable, CreateView, Delete, Direction, Drop, Expression, ForeignKeyDefinition, FromTable,
+    Function, Insert, InsertSource, MAX_DEPTH, Operation, OrderTerm, Parsed, Select, SelectItem,
+    Statement, Subquery, TableChange, TableReference, Unique, Update, Wanted,
 };
 use crate::{
     Error, Result,
@@ -572,39 +572,11 @@ impl Converter {
             table.foreign_keys.extend(constraints.foreign_keys);
             table.columns.push(definition);
         }
-        for constraint in constraints {
-            match constraint {
-                ast::TableConstraint::PrimaryKey(ast::PrimaryKeyConstraint {
-                    name: _, // We have no use for it, and nothing can refer to it.
-                    index_name: None,
-                    index_type: None,
-                    columns,
-                    include,
-                    index_options,
-                    characteristics: None,
-                }) if index_options.is_empty() && include.is_empty() => {
-                    set_primary_key(&mut table, index_columns(columns)?)?;
-                }
-                ast::TableConstraint::Unique(ast::UniqueConstraint {
-                    name,
-                    index_name: None,
-                    index_type_display: ast::KeyOrIndexDisplay::None,
-                    index_type: None,
-                    columns,
-                    include,
-                    index_options,
-                    characteristics: None,
-                    nulls_distinct: ast::NullsDistinctOption::None,
-                }) if index_options.is_empty() && include.is_empty() => {
-                    table.unique.push(Unique {
-                        name: name.map(|name| name.value),
-                        columns: index_columns(columns)?,
-                    });
-                }
-                ast::TableConstraint::ForeignKey(key) => {
-                    table.foreign_keys.push(foreign_key(key)?);
-                }
-                _ => return unsupported("this table constraint"),
+        for each in constraints {
+            match constraint(each)? {
+                Constraint::PrimaryKey(columns) => set_primary_key(&mut table, columns)?,
+                Constraint::Unique(unique) => table.unique.push(unique),
+                Constraint::ForeignKey(key) => table.foreign_keys.push(key),
             }
         }
         Ok(table)
@@ -637,6 +609,11 @@ impl Converter {
                 ast::ColumnOption::Default(value) => {
                     let times = self.times;
                     let default = self.expression(value)?;
+                    // A column with dates only takes the day of the time.
+                    let default = match column_type {
+                        Type::Date if default == today() => Expression::Now,
+                        _ => default,
+                    };
                     if self.times > times && default != Expression::Now {
                         return unsupported("a calculation with the time in DEFAULT");
                     }
@@ -703,6 +680,17 @@ impl Converter {
         let mut changes = Vec::new();
         for operation in operations {
             let if_not_exists = self.if_not_exists.next().unwrap_or(false);
+            if let ast::AlterTableOperation::AddConstraint {
+                constraint: added,
+                not_valid: false,
+            } = operation
+            {
+                if if_not_exists {
+                    return unsupported("IF NOT EXISTS for a constraint");
+                }
+                changes.push(TableChange::AddConstraint(constraint(added)?));
+                continue;
+            }
             let ast::AlterTableOperation::AddColumn {
                 column_keyword: _,
                 if_not_exists: _, // Never set in this dialect.
@@ -1289,7 +1277,9 @@ impl Converter {
             Expr::Cast { .. } => return unsupported("this kind of CAST"),
             Expr::TypedString(text) if !text.uses_odbc_syntax => {
                 let (to, size) = match text.data_type {
-                    ast::DataType::Timestamp(..) => column_type(&text.data_type)?,
+                    ast::DataType::Timestamp(..) | ast::DataType::Date => {
+                        column_type(&text.data_type)?
+                    }
                     other => return unsupported(format!("a text after {other}")),
                 };
                 let text = self.value(text.value.value, "")?;
@@ -1331,6 +1321,13 @@ impl Converter {
             }
             self.times += 1;
             return Ok(Expression::Now);
+        }
+        if lower_name == "current_date" {
+            if !function.to_string().eq_ignore_ascii_case(&name) {
+                return unsupported(format!("this use of {name}"));
+            }
+            self.times += 1;
+            return Ok(today());
         }
         let found = match lower_name.as_str() {
             "count" => Some(Function::Count),
@@ -1589,6 +1586,38 @@ fn create_index(mut create: ast::CreateIndex) -> Result<CreateIndex> {
     })
 }
 
+fn constraint(constraint: ast::TableConstraint) -> Result<Constraint> {
+    Ok(match constraint {
+        ast::TableConstraint::PrimaryKey(ast::PrimaryKeyConstraint {
+            name: _, // We have no use for it, and nothing can refer to it.
+            index_name: None,
+            index_type: None,
+            columns,
+            include,
+            index_options,
+            characteristics: None,
+        }) if index_options.is_empty() && include.is_empty() => {
+            Constraint::PrimaryKey(index_columns(columns)?)
+        }
+        ast::TableConstraint::Unique(ast::UniqueConstraint {
+            name,
+            index_name: None,
+            index_type_display: ast::KeyOrIndexDisplay::None,
+            index_type: None,
+            columns,
+            include,
+            index_options,
+            characteristics: None,
+            nulls_distinct: ast::NullsDistinctOption::None,
+        }) if index_options.is_empty() && include.is_empty() => Constraint::Unique(Unique {
+            name: name.map(|name| name.value),
+            columns: index_columns(columns)?,
+        }),
+        ast::TableConstraint::ForeignKey(key) => Constraint::ForeignKey(foreign_key(key)?),
+        _ => return unsupported("this table constraint"),
+    })
+}
+
 fn foreign_key(key: ast::ForeignKeyConstraint) -> Result<ForeignKeyDefinition> {
     use ast::{ConstraintReferenceMatchKind::Simple, ReferentialAction};
 
@@ -1683,6 +1712,11 @@ fn is_serial(data_type: &ast::DataType) -> bool {
     names.iter().any(|serial| name.eq_ignore_ascii_case(serial))
 }
 
+/// CURRENT_DATE.
+fn today() -> Expression {
+    Expression::Cast(Box::new(Expression::Now), Type::Date, Size::Any)
+}
+
 fn column_type(data_type: &ast::DataType) -> Result<(Type, Size)> {
     use ast::{CharLengthUnits, CharacterLength, DataType, ExactNumberInfo};
 
@@ -1760,6 +1794,7 @@ fn column_type(data_type: &ast::DataType) -> Result<(Type, Size)> {
             None | Some(6),
             ast::TimezoneInfo::None | ast::TimezoneInfo::WithoutTimeZone,
         ) => Type::Timestamp,
+        DataType::Date => Type::Date,
         other => return unsupported(format!("type {other}")),
     };
     Ok((column_type, Size::Any))
@@ -1902,7 +1937,7 @@ mod tests {
             "CREATE TABLE t (a TEXT COLLATE nocase)",
             "CREATE TABLE t (a VARCHAR(10 OCTETS))",
             "CREATE TABLE t (a CHAR(10 OCTETS))",
-            "CREATE TABLE t (a DATE)",
+            "CREATE TABLE t (a TIME)",
             "CREATE INDEX i ON t (a) WHERE a > 1",
             "CREATE INDEX i ON t (a DESC NULLS FIRST)",
             "CREATE INDEX i ON t (a NULLS LAST)",
@@ -1962,7 +1997,7 @@ mod tests {
                 "CREATE TABLE t (a INT CHECK (a > 1))",
                 "an option of column \"a\"",
             ),
-            ("CREATE TABLE t (a DATE)", "type DATE"),
+            ("CREATE TABLE t (a TIME)", "type TIME"),
         ] {
             assert_eq!(error(sql), format!("not supported: {expected}"));
         }

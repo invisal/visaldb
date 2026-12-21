@@ -71,11 +71,11 @@ pub fn combine(
     Ok(rows)
 }
 
-/// Returns the row with the types of the result, which can be another one for numbers.
+/// Returns the row with the types of the result, which can be another one for numbers and dates.
 fn convert(row: &[Value], columns: &[ResultColumn]) -> Vec<Value> {
     let values = row.iter().zip(columns);
     let values = values.map(|(value, column)| match (value, column.value_type) {
-        (Value::Integer(_) | Value::Decimal(_), Some(wanted)) => {
+        (Value::Integer(_) | Value::Decimal(_) | Value::Date(_), Some(wanted)) => {
             let accepted = wanted.accept(Cow::Borrowed(value));
             accepted.map_or(Value::Null, Cow::into_owned)
         }

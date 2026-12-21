@@ -6,7 +6,8 @@ use super::syntax::{Arithmetic, Comparison};
 use crate::{
     Error, Result,
     relational::{
-        Decimal, Rounding, Size, Timestamp, Type, Value, cut_text, remove_spaces, show_real,
+        Date, Decimal, Rounding, Size, Timestamp, Type, Value, cut_text, read_blob, remove_spaces,
+        show_blob, show_real,
     },
 };
 
@@ -434,9 +435,12 @@ impl Comparison {
 /// Returns whether a value of one type can be made one of the other.
 pub fn can_cast(from: Type, to: Type) -> bool {
     match (from, to) {
-        (Type::Blob, _) | (_, Type::Blob) => from == to,
-        (Type::Timestamp, other) | (other, Type::Timestamp) => {
-            matches!(other, Type::Timestamp | Type::Text | Type::Character)
+        (Type::Blob, other) | (other, Type::Blob) => {
+            matches!(other, Type::Blob | Type::Text | Type::Character)
+        }
+        (Type::Timestamp | Type::Date, other) | (other, Type::Timestamp | Type::Date) => {
+            use Type::{Character, Date, Text, Timestamp};
+            matches!(other, Timestamp | Date | Text | Character)
         }
         (Type::Boolean, Type::Real | Type::Decimal)
         | (Type::Real | Type::Decimal, Type::Boolean) => false,
@@ -482,7 +486,9 @@ fn cast_to_decimal(value: Cow<'_, Value>, size: Size) -> Result<Value> {
             })?;
             Decimal::new(i64::try_from(digits).map_err(|_| DOES_NOT_FIT)?, scale)
         }
-        Value::Boolean(_) | Value::Blob(_) | Value::Timestamp(_) => return Err(DOES_NOT_FIT),
+        Value::Boolean(_) | Value::Blob(_) | Value::Timestamp(_) | Value::Date(_) => {
+            return Err(DOES_NOT_FIT);
+        }
     };
     let Size::Digits { precision, scale } = size else {
         return Ok(Value::Decimal(number));
@@ -520,7 +526,11 @@ fn cast_to(value: Cow<'_, Value>, to: Type) -> Result<Value> {
         }
         (Value::Real(value), Type::Text) => Value::Text(show_real(*value)),
         (Value::Timestamp(value), Type::Text) => Value::Text(value.to_string()),
-        (Value::Text(text), Type::Timestamp) => Value::Timestamp(read_timestamp(text)?),
+        (Value::Timestamp(value), Type::Date) => Value::Date(Date::from(*value)),
+        (Value::Date(value), Type::Text) => Value::Text(value.to_string()),
+        (Value::Date(value), Type::Timestamp) => Value::Timestamp(value.start()),
+        (Value::Blob(bytes), Type::Text) => Value::Text(show_blob(bytes)),
+        (Value::Text(text), Type::Timestamp | Type::Date | Type::Blob) => read_literal(text, to)?,
         (Value::Text(text), Type::Integer | Type::Real | Type::Boolean) => {
             let value = parse_text(text.trim_ascii(), to)?;
             value.ok_or_else(|| Error::InvalidText {
@@ -532,10 +542,21 @@ fn cast_to(value: Cow<'_, Value>, to: Type) -> Result<Value> {
     })
 }
 
-pub fn read_timestamp(text: &str) -> Result<Timestamp> {
-    Timestamp::parse(text).ok_or_else(|| Error::InvalidText {
+/// Returns whether a text in a statement becomes a value of this type if it is used with one.
+pub fn has_literals(value_type: Type) -> bool {
+    matches!(value_type, Type::Timestamp | Type::Date | Type::Blob)
+}
+
+/// Only for types with `has_literals`.
+pub fn read_literal(text: &str, value_type: Type) -> Result<Value> {
+    let value = match value_type {
+        Type::Timestamp => Timestamp::parse(text).map(Value::Timestamp),
+        Type::Date => Date::parse(text).map(Value::Date),
+        _ => read_blob(text).map(Value::Blob),
+    };
+    value.ok_or_else(|| Error::InvalidText {
         text: text.to_owned(),
-        expected: Type::Timestamp,
+        expected: value_type,
     })
 }
 

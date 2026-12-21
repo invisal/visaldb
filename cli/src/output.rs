@@ -124,6 +124,7 @@ fn show(value: &Value) -> String {
         Value::Real(value) => format!("{value:?}"),
         Value::Decimal(value) => value.to_string(),
         Value::Timestamp(value) => value.to_string(),
+        Value::Date(value) => value.to_string(),
         Value::Text(value) => value.clone(),
         Value::Blob(bytes) => {
             let mut text = String::from("x'");
@@ -224,6 +225,9 @@ pub fn show_schema(table: &Table, parents: &[Table], is_name: &impl Fn(&str) -> 
             DefaultValue::Constant(Value::Null) => {}
             DefaultValue::Now => text.push_str(" DEFAULT CURRENT_TIMESTAMP"),
             DefaultValue::Constant(Value::Timestamp(value)) => {
+                let _ = write!(text, " DEFAULT '{value}'");
+            }
+            DefaultValue::Constant(Value::Date(value)) => {
                 let _ = write!(text, " DEFAULT '{value}'");
             }
             DefaultValue::Constant(Value::Text(value)) => {
@@ -349,7 +353,7 @@ mod tests {
             b TEXT, s INT, FOREIGN KEY (s, b) REFERENCES "odd ""name" ("select", b) ON DELETE CASCADE)"#;
         let grandchild = "CREATE TABLE a (id INT PRIMARY KEY REFERENCES child ON DELETE SET NULL, c INT REFERENCES child)";
         let own = "CREATE INDEX own ON a (c DESC, id)";
-        let numbers = "CREATE TABLE numbers (id SERIAL, b TEXT, c DECIMAL(8, 3) DEFAULT -1.5, d CHAR(2) DEFAULT 'a', e TIMESTAMP DEFAULT now(), f TIMESTAMP DEFAULT '2024-01-01 10:00', PRIMARY KEY (id, b))";
+        let numbers = "CREATE TABLE numbers (id SERIAL, b TEXT, c DECIMAL(8, 3) DEFAULT -1.5, d CHAR(2) DEFAULT 'a', e TIMESTAMP DEFAULT now(), f TIMESTAMP DEFAULT '2024-01-01 10:00', g DATE DEFAULT '2024-01-01', h DATE DEFAULT CURRENT_DATE, PRIMARY KEY (id, b))";
         let always = "CREATE TABLE always (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY)";
         let no_key = "CREATE TABLE no_key (a INT NOT NULL, b TEXT)";
         // In the order in which they are shown, so that the copy gets the same IDs.

@@ -12,7 +12,7 @@
 //! 1, 2         false and true, no data
 //! 3 to 10      integer in 1 to 8 bytes, little-endian. Also the digits of a decimal number,
 //!              whose scale is in the definition of the column, and the
-//!              microseconds of a time.
+//!              microseconds of a time, or the days of a date.
 //! 11           real, 8 bytes, little-endian
 //! 12 to 19     reserved for new types
 //! 20, 22, ...  blob of (tag - 20) / 2 bytes
@@ -45,6 +45,7 @@ pub fn encode_row<'v>(values: impl IntoIterator<Item = &'v Value, IntoIter: Clon
             Value::Integer(value) => INTEGER + integer_size(*value) as u64 - 1,
             Value::Decimal(value) => INTEGER + integer_size(value.digits()) as u64 - 1,
             Value::Timestamp(value) => INTEGER + integer_size(value.micros()) as u64 - 1,
+            Value::Date(value) => INTEGER + integer_size(value.days()) as u64 - 1,
             Value::Real(_) => REAL,
             Value::Blob(bytes) => BLOB + 2 * bytes.len() as u64,
             Value::Text(text) => TEXT + 2 * text.len() as u64,
@@ -64,6 +65,10 @@ pub fn encode_row<'v>(values: impl IntoIterator<Item = &'v Value, IntoIter: Clon
             Value::Timestamp(value) => {
                 let micros = value.micros();
                 row.extend_from_slice(&micros.to_le_bytes()[..integer_size(micros)]);
+            }
+            Value::Date(value) => {
+                let days = value.days();
+                row.extend_from_slice(&days.to_le_bytes()[..integer_size(days)]);
             }
             Value::Real(value) => row.extend_from_slice(&value.to_le_bytes()),
             Value::Blob(bytes) => row.extend_from_slice(bytes),

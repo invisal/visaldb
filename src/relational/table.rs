@@ -3,7 +3,7 @@ use std::{borrow::Cow, fmt};
 use super::{Row, Value, encode_row};
 use crate::{Error, Result, btree::Order};
 
-use super::{Decimal, MAX_DIGITS, Rounding, Timestamp};
+use super::{Date, Decimal, MAX_DIGITS, Rounding, Timestamp};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Type {
@@ -16,6 +16,7 @@ pub enum Type {
     Character,
     Blob,
     Timestamp,
+    Date,
 }
 
 /// Whether the database gives a column its values: 1, 2, 3 and so on. Some can be left
@@ -34,7 +35,7 @@ pub enum Numbering {
 #[derive(Clone, Debug, PartialEq)]
 pub enum DefaultValue {
     Constant(Value),
-    /// The time when the transaction started.
+    /// The time when the transaction started, or for a date its day.
     Now,
 }
 
@@ -161,6 +162,7 @@ impl fmt::Display for Type {
             Type::Character => "CHAR",
             Type::Blob => "BLOB",
             Type::Timestamp => "TIMESTAMP",
+            Type::Date => "DATE",
         })
     }
 }
@@ -180,6 +182,13 @@ impl Type {
             (Type::Decimal, Value::Real(value)) => {
                 Decimal::from_real(*value).map(|value| Cow::Owned(Value::Decimal(value)))
             }
+            (Type::Timestamp, Value::Date(date)) => {
+                Some(Cow::Owned(Value::Timestamp(date.start())))
+            }
+            // As in PostgreSQL, the time is lost.
+            (Type::Date, Value::Timestamp(time)) => {
+                Some(Cow::Owned(Value::Date(Date::from(*time))))
+            }
             (Type::Boolean, Value::Boolean(_))
             | (Type::Integer, Value::Integer(_))
             | (Type::Real, Value::Real(_))
@@ -187,6 +196,7 @@ impl Type {
             | (Type::Text | Type::Character, Value::Text(_))
             | (Type::Blob, Value::Blob(_))
             | (Type::Timestamp, Value::Timestamp(_))
+            | (Type::Date, Value::Date(_))
             | (_, Value::Null) => Some(value),
             _ => None,
         }
@@ -203,6 +213,7 @@ impl Type {
             Type::Decimal => 6,
             Type::Character => 7,
             Type::Timestamp => 8,
+            Type::Date => 9,
         }
     }
 
@@ -216,6 +227,7 @@ impl Type {
             Type::Decimal,
             Type::Character,
             Type::Timestamp,
+            Type::Date,
         ];
         all.into_iter().find(|each| each.code() == code)
     }
@@ -451,6 +463,11 @@ impl Column {
     /// have, as rounding it would find other rows. For the same reason, spaces at the end
     /// stay, also for CHAR.
     pub(super) fn accept_key<'v>(&self, value: Cow<'v, Value>) -> Result<Cow<'v, Value>> {
+        if let (Type::Date, Value::Timestamp(time)) = (self.column_type, &*value)
+            && Date::from(*time).start() != *time
+        {
+            return Err(Error::WrongType(self.name.clone()));
+        }
         let value = self.accept(value)?;
         if let (Size::Digits { scale, .. }, Value::Decimal(number)) = (self.size, &*value) {
             let number = number.with_scale(scale);
@@ -475,6 +492,9 @@ impl Column {
             }
             (_, Value::Integer(micros)) if self.column_type == Type::Timestamp => {
                 Value::Timestamp(Timestamp::stored(micros))
+            }
+            (_, Value::Integer(days)) if self.column_type == Type::Date => {
+                Value::Date(Date::stored(days))
             }
             (_, value) => value,
         }

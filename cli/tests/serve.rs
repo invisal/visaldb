@@ -552,6 +552,46 @@ fn times_are_sent_like_in_postgres() {
 }
 
 #[test]
+fn old_dumps_can_be_read() {
+    let server = Server::start("dump");
+    let mut client = server.connect();
+    // The parts of the Northwind example database that are special.
+    query(
+        &mut client,
+        r"SET check_function_bodies = false;
+          SET default_tablespace = '';
+          SET default_with_oids = false;
+          CREATE TABLE orders (
+              order_id smallint NOT NULL, order_date date, customer_id character varying(5)
+          );
+          CREATE TABLE customers (customer_id character varying(5) NOT NULL, picture bytea);
+          INSERT INTO orders VALUES (2, '1996-07-04', 'VINET');
+          INSERT INTO orders VALUES (1, '1996-07-05', NULL);
+          INSERT INTO customers VALUES ('VINET', '\x');
+          ALTER TABLE ONLY orders ADD CONSTRAINT pk_orders PRIMARY KEY (order_id);
+          ALTER TABLE ONLY customers ADD CONSTRAINT pk_customers PRIMARY KEY (customer_id);
+          ALTER TABLE ONLY orders
+              ADD CONSTRAINT fk FOREIGN KEY (customer_id) REFERENCES customers;",
+    );
+    let find = client
+        .prepare("SELECT order_id, order_date FROM orders WHERE order_date < $1")
+        .unwrap();
+    assert_eq!(find.params(), [Type::DATE]);
+    assert_eq!(find.columns()[1].type_(), &Type::DATE);
+    assert_eq!(
+        error(&mut client, "INSERT INTO orders VALUES (3, NULL, 'NOBOD')"),
+        SqlState::FOREIGN_KEY_VIOLATION
+    );
+    assert_eq!(
+        error(
+            &mut client,
+            "ALTER TABLE orders ADD UNIQUE (order_id), ADD PRIMARY KEY (order_date)"
+        ),
+        SqlState::INVALID_TABLE_DEFINITION
+    );
+}
+
+#[test]
 fn char_columns_have_their_own_type() {
     let server = Server::start("char");
     let mut client = server.connect();

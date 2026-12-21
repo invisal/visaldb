@@ -11,7 +11,7 @@ use pgwire::{
     error::PgWireResult,
 };
 use postgres_types::{IsNull, ToSql, to_sql_checked};
-use visaldb::relational::{Decimal, Timestamp, Type, Value, show_real};
+use visaldb::relational::{Date, Decimal, Timestamp, Type, Value, read_blob, show_real};
 
 use super::failure;
 
@@ -25,6 +25,7 @@ pub fn pg_type(value_type: Option<Type>) -> PgType {
         Some(Type::Decimal) => PgType::NUMERIC,
         Some(Type::Blob) => PgType::BYTEA,
         Some(Type::Timestamp) => PgType::TIMESTAMP,
+        Some(Type::Date) => PgType::DATE,
         Some(Type::Character) => PgType::BPCHAR,
         Some(Type::Text) | None => PgType::TEXT,
     }
@@ -41,6 +42,7 @@ pub fn chosen_type(chosen: &PgType) -> Option<Type> {
         PgType::BYTEA => Type::Blob,
         // Both are a time in UTC here.
         PgType::TIMESTAMP | PgType::TIMESTAMPTZ => Type::Timestamp,
+        PgType::DATE => Type::Date,
         _ => return None,
     })
 }
@@ -95,8 +97,9 @@ fn decode_text(text: &str, value_type: Type) -> Option<Value> {
         Type::Real => Value::Real(text.trim().parse().ok()?),
         Type::Decimal => decimal(text.trim())?,
         Type::Text | Type::Character => Value::Text(text.to_owned()),
-        Type::Blob => Value::Blob(decode_blob(text)?),
+        Type::Blob => Value::Blob(read_blob(text)?),
         Type::Timestamp => Value::Timestamp(Timestamp::parse(text)?),
+        Type::Date => Value::Date(Date::parse(text)?),
     })
 }
 
@@ -121,38 +124,6 @@ fn decode_boolean(text: &str) -> Option<bool> {
     }
 }
 
-/// Reads `\x00ff`, or the older form with `\\` and `\377`.
-fn decode_blob(text: &str) -> Option<Vec<u8>> {
-    if let Some(digits) = text.strip_prefix("\\x") {
-        let digit = |digit: u8| Some(char::from(digit).to_digit(16)? as u8);
-        let pairs = digits.as_bytes().chunks(2);
-        let bytes = pairs.map(|pair| match pair {
-            [high, low] => Some(digit(*high)? << 4 | digit(*low)?),
-            _ => None,
-        });
-        return bytes.collect();
-    }
-    let mut bytes = Vec::new();
-    let mut rest = text.as_bytes();
-    while let Some((first, after)) = rest.split_first() {
-        rest = after;
-        if *first != b'\\' {
-            bytes.push(*first);
-        } else if let Some(after) = rest.strip_prefix(b"\\") {
-            bytes.push(b'\\');
-            rest = after;
-        } else {
-            let (digits, after) = rest.split_at_checked(3)?;
-            if !digits.iter().all(|digit| matches!(digit, b'0'..=b'7')) {
-                return None;
-            }
-            bytes.push(u8::from_str_radix(std::str::from_utf8(digits).ok()?, 8).ok()?);
-            rest = after;
-        }
-    }
-    Some(bytes)
-}
-
 fn decode_binary(bytes: &[u8], pg_type: &PgType, value_type: Type) -> Option<Value> {
     Some(match (value_type, bytes.len()) {
         (Type::Boolean, 1) => Value::Boolean(bytes[0] != 0),
@@ -172,6 +143,10 @@ fn decode_binary(bytes: &[u8], pg_type: &PgType, value_type: Type) -> Option<Val
         (Type::Timestamp, 8) => {
             let micros = i64::from_be_bytes(bytes.try_into().ok()?);
             Value::Timestamp(Timestamp::new(micros.checked_add(START_OF_2000)?)?)
+        }
+        (Type::Date, 4) => {
+            let days = i32::from_be_bytes(bytes.try_into().ok()?);
+            Value::Date(Date::new(i64::from(days) + DAYS_TO_2000)?)
         }
         _ => return None,
     })
@@ -212,6 +187,8 @@ fn decode_numeric(bytes: &[u8]) -> Option<Value> {
 
 /// PostgreSQL counts the microseconds from here.
 const START_OF_2000: i64 = 946_684_800_000_000;
+/// And the days.
+const DAYS_TO_2000: i64 = 10_957;
 
 /// A time as it is sent.
 #[derive(Debug)]
@@ -242,6 +219,41 @@ impl ToSql for Time {
 
     fn accepts(pg_type: &PgType) -> bool {
         *pg_type == PgType::TIMESTAMP
+    }
+
+    to_sql_checked!();
+}
+
+/// A date as it is sent.
+#[derive(Debug)]
+struct Day(Date);
+
+impl ToSqlText for Day {
+    fn to_sql_text(
+        &self,
+        _: &PgType,
+        out: &mut BytesMut,
+        _: &FormatOptions,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        out.extend_from_slice(self.0.to_string().as_bytes());
+        Ok(IsNull::No)
+    }
+}
+
+impl ToSql for Day {
+    fn to_sql(
+        &self,
+        _: &PgType,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        // The years from 1 to 9999 always fit.
+        let days = (self.0.days() - DAYS_TO_2000) as i32;
+        out.extend_from_slice(&days.to_be_bytes());
+        Ok(IsNull::No)
+    }
+
+    fn accepts(pg_type: &PgType) -> bool {
+        *pg_type == PgType::DATE
     }
 
     to_sql_checked!();
@@ -317,6 +329,7 @@ pub fn encode(
             encoder.encode_field(value)
         }
         (Value::Timestamp(value), Some(Type::Timestamp)) => encoder.encode_field(&Time(*value)),
+        (Value::Date(value), Some(Type::Date)) => encoder.encode_field(&Day(*value)),
         (Value::Blob(value), Some(Type::Blob)) => encoder.encode_field(value),
         // The client would read it wrongly.
         _ => Err(failure("0A000", "the types of the result have changed")),
@@ -326,6 +339,34 @@ pub fn encode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dates_are_sent_like_in_postgres() {
+        for (text, days) in [
+            ("2000-01-01", 0),
+            ("1999-12-31", -1),
+            ("2024-02-29", 8825),
+            ("0001-01-01", -730_119),
+            ("9999-12-31", 2_921_939),
+        ] {
+            let bytes = i32::to_be_bytes(days);
+            let date = Date::parse(text).unwrap();
+            let mut sent = BytesMut::new();
+            Day(date).to_sql(&PgType::DATE, &mut sent).unwrap();
+            assert_eq!(sent[..], bytes, "{text}");
+            for (bytes, format) in [
+                (&bytes[..], FieldFormat::Binary),
+                (text.as_bytes(), FieldFormat::Text),
+            ] {
+                let found = decode(bytes, format, &PgType::DATE, 1).unwrap();
+                assert_eq!(found, Value::Date(date), "{text}");
+            }
+        }
+        for days in [-730_120, 2_921_940, i32::MIN, i32::MAX] {
+            let bytes = days.to_be_bytes();
+            assert!(decode(&bytes, FieldFormat::Binary, &PgType::DATE, 1).is_err());
+        }
+    }
 
     #[test]
     fn texts_are_read_like_in_postgres() {

@@ -264,8 +264,8 @@ pub struct NewForeignKey<'a> {
     pub on_delete: OnDelete,
 }
 
-/// Adds a foreign key to a table that has no rows yet. If no index can find the rows by
-/// its columns, this also creates one. Returns the new table definition.
+/// Adds a foreign key to a table, whose rows must all have their parents. If no index can
+/// find the rows by its columns, this also creates one. Returns the new table definition.
 ///
 /// If this fails, the transaction must not be committed.
 pub async fn add_foreign_key<S: PageStore>(
@@ -280,11 +280,6 @@ pub async fn add_foreign_key<S: PageStore>(
         )))
     };
     let mut table = find_table(txn, table_name).await?;
-    let mut rows = txn.scan(prefix_range(encode_key(table.id, &[]))).await?;
-    if rows.next().await?.is_some() {
-        return invalid("needs a table without rows");
-    }
-    drop(rows);
     let same_name = |each: &ForeignKey| each.name.eq_ignore_ascii_case(new.name);
     if new.name.is_empty() || table.foreign_keys.iter().any(same_name) {
         return invalid("needs a name that the table does not have yet");
@@ -326,17 +321,27 @@ pub async fn add_foreign_key<S: PageStore>(
         on_delete: new.on_delete,
     });
     adjust_indexes(txn, &mut table).await?;
+    let mut parent = parent;
     if parent.id == table.id {
         // The same definition has both sides.
         if !table.referenced_by.contains(&table.name) {
             table.referenced_by.push(table.name.clone());
         }
+        parent = table.clone();
     } else if !parent.referenced_by.contains(&table.name) {
-        let mut parent = parent;
         parent.referenced_by.push(table.name.clone());
         store(txn, &parent).await?;
     }
     store(txn, &table).await?;
+    let foreign_key = table.foreign_keys.last().expect("was added above");
+    let mut last_key = None;
+    loop {
+        let batch = next_rows(txn, &table, &mut last_key).await?;
+        if batch.is_empty() {
+            break;
+        }
+        rows::check_parents(txn, &table, foreign_key, &parent, &batch).await?;
+    }
     Ok(table)
 }
 
@@ -443,29 +448,40 @@ async fn fill_index<S: PageStore>(
     table: &Table,
     index: &Index,
 ) -> Result<()> {
-    let mut last_key: Option<Vec<Value>> = None;
+    let mut last_key = None;
     loop {
-        let start = last_key
-            .as_deref()
-            .map_or(Bound::Unbounded, Bound::Excluded);
-        let mut batch = Vec::new();
-        let mut cursor =
-            rows::scan(txn, table, None, start, Bound::Unbounded, Order::Ascending).await?;
-        while batch.len() < BATCH
-            && let Some(row) = cursor.next().await?
-        {
-            batch.push(row);
+        let batch = next_rows(txn, table, &mut last_key).await?;
+        if batch.is_empty() {
+            return Ok(());
         }
-        drop(cursor);
-        let Some(last) = batch.last() else {
-            break;
-        };
-        last_key = Some(table.key_of(last));
         for row in &batch {
             rows::add_to_index(txn, table, index, row).await?;
         }
     }
-    Ok(())
+}
+
+/// Reads some rows after `last_key`, and sets it to the key of the last of them. Returns none
+/// at the end.
+async fn next_rows<S: PageStore>(
+    txn: &WriteTxn<'_, S>,
+    table: &Table,
+    last_key: &mut Option<Vec<Value>>,
+) -> Result<Vec<Vec<Value>>> {
+    let start = last_key
+        .as_deref()
+        .map_or(Bound::Unbounded, Bound::Excluded);
+    let mut batch = Vec::new();
+    let mut cursor =
+        rows::scan(txn, table, None, start, Bound::Unbounded, Order::Ascending).await?;
+    while batch.len() < BATCH
+        && let Some(row) = cursor.next().await?
+    {
+        batch.push(row);
+    }
+    if let Some(last) = batch.last() {
+        *last_key = Some(table.key_of(last));
+    }
+    Ok(batch)
 }
 
 /// Deletes an index. Fails if a foreign key needs it, but if the index was only faster for
@@ -631,7 +647,7 @@ fn check_column(column: &mut Column) -> Result<()> {
     }
     let default = match std::mem::take(&mut column.default) {
         DefaultValue::Constant(default) => column.column_type.accept(Cow::Owned(default)),
-        DefaultValue::Now if column.column_type == Type::Timestamp => {
+        DefaultValue::Now if matches!(column.column_type, Type::Timestamp | Type::Date) => {
             column.default = DefaultValue::Now;
             return Ok(());
         }
@@ -699,6 +715,58 @@ pub async fn add_column<S: PageStore>(
     }
     store(txn, &table).await?;
     Ok(table)
+}
+
+/// Gives a table without a primary key one. Its columns cannot be NULL from then on. Rows are
+/// stored by their key, so this writes all rows and indexes again. Returns the new table
+/// definition.
+///
+/// If this fails, for example because two rows have the same key, the transaction must not be
+/// committed.
+pub async fn add_primary_key<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    table_name: &str,
+    columns: &[&str],
+) -> Result<Table> {
+    let old = find_table(txn, table_name).await?;
+    let invalid = |reason: &str| Err(Error::InvalidTable(reason.into()));
+    if !old.columns.last().is_some_and(Column::is_hidden) {
+        return invalid("there is more than one primary key");
+    }
+    if columns.is_empty() {
+        return invalid("a primary key needs a column");
+    }
+    let mut new = old.clone();
+    // It is the last one, so the others keep their positions.
+    new.columns.pop();
+    new.primary_key = find_columns(&new.columns, columns)?;
+    for column in &new.primary_key {
+        new.columns[*column].not_null = true;
+    }
+    new.id = next_id(txn).await?;
+    for index in &mut new.indexes {
+        index.id = next_id(txn).await?;
+    }
+    let mut last_key = None;
+    loop {
+        let batch = next_rows(txn, &old, &mut last_key).await?;
+        if batch.is_empty() {
+            break;
+        }
+        for mut row in batch {
+            row.pop();
+            rows::insert(txn, &new, row).await?;
+        }
+    }
+    delete_all(txn, old.id).await?;
+    for index in &old.indexes {
+        delete_all(txn, index.id).await?;
+    }
+    txn.delete(&numbers_key(old.id)).await?;
+    // The key can make an automatic index unnecessary.
+    adjust_indexes(txn, &mut new).await?;
+    store(txn, &new).await?;
+    Ok(new)
 }
 
 /// Returns the positions of columns by name. Each can be used only once.

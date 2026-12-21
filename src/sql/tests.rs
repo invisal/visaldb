@@ -34,6 +34,7 @@ fn show(value: &Value) -> String {
         Value::Real(value) => format!("{value:?}"),
         Value::Decimal(value) => value.to_string(),
         Value::Timestamp(value) => value.to_string(),
+        Value::Date(value) => value.to_string(),
         Value::Text(value) => value.clone(),
         Value::Blob(value) => format!("{value:?}"),
     }
@@ -1364,12 +1365,180 @@ fn times_are_values() {
         "SELECT SUM(at) FROM t",
         "SELECT CAST(at AS INT) FROM t",
         "SELECT CURRENT_TIMESTAMP(3)",
-        "SELECT DATE '2024-01-01'",
+        "SELECT TIME '10:00'",
         "CREATE TABLE u (a TIMESTAMP WITH TIME ZONE)",
         "CREATE TABLE u (a TIMESTAMP(3))",
         "CREATE TABLE u (a INT DEFAULT CURRENT_TIMESTAMP)",
         "CREATE TABLE u (a TEXT DEFAULT CAST(now() AS TEXT))",
         "CREATE TABLE u (a TIMESTAMP DEFAULT 'soon')",
+    ] {
+        error(&db, sql);
+    }
+}
+
+#[test]
+fn dates_are_values() {
+    let db = Database::new(MemoryStore::new());
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, day DATE, at TIMESTAMP, v TEXT DEFAULT 'x')",
+        // As in PostgreSQL, a time in a date means nothing.
+        "INSERT INTO t VALUES (1, '2024-02-29', '2024-02-29', '2024-02-29'), (2, DATE '1969-12-31', '1969-12-31 10:00', 'a')",
+        "INSERT INTO t (id, day, at) VALUES (3, '2024-03-01 23:59', DATE '2024-03-01'), (4, NULL, NULL), (5, CAST('2024-03-01' AS DATE), '2024-02-29 00:00:01')",
+        "INSERT INTO t (id, day) VALUES (6, '0001-01-01'), (7, '9999-12-31')",
+        "CREATE TABLE k (day DATE, n INT, PRIMARY KEY (day, n))",
+        "INSERT INTO k SELECT day, id FROM t WHERE day IS NOT NULL",
+        "CREATE TABLE times (at TIMESTAMP PRIMARY KEY)",
+        "INSERT INTO times VALUES ('2024-02-29'), ('2024-03-01 12:00')",
+        "CREATE TABLE days (day DATE PRIMARY KEY)",
+        "INSERT INTO days VALUES ('2024-02-29'), ('2024-03-01')",
+    ] {
+        run(&db, sql).unwrap();
+    }
+    let check = || {
+        for (condition, expected) in [
+            ("day = '2024-03-01'", "3, 5"),
+            ("day = '2024-03-01 05:00'", "3, 5"),
+            ("day > '2024-02-28'", "1, 3, 5, 7"),
+            ("day BETWEEN '1969-12-31' AND '2024-02-29'", "1, 2"),
+            ("day IN ('2024-02-29', '1969-12-31')", "1, 2"),
+            // A date is the time at which it starts.
+            ("day = at", "1, 3"),
+            ("day > at", "5"),
+            ("day = TIMESTAMP '2024-03-01'", "3, 5"),
+            ("day = TIMESTAMP '2024-03-01 12:00'", ""),
+            (
+                "day < TIMESTAMP '2024-03-01 12:00' AND day > '2000-01-01'",
+                "1, 3, 5",
+            ),
+            ("day <= TIMESTAMP '2024-02-29 23:59' AND id < 6", "1, 2"),
+            ("day > TIMESTAMP '2024-02-29 00:00'", "3, 5, 7"),
+            ("day > TIMESTAMP '2024-02-29 00:01' AND id < 6", "3, 5"),
+            ("day >= TIMESTAMP '2024-02-29 00:01' AND id < 6", "3, 5"),
+            ("day >= TIMESTAMP '9999-12-31 00:01'", ""),
+            ("at = DATE '2024-03-01'", "3"),
+            ("at >= DATE '2024-02-29' AND at < DATE '2024-03-01'", "1, 5"),
+            ("'2024-02-29' BETWEEN day AND at", "1"),
+            ("day IN (SELECT at FROM times)", "1"),
+            ("at IN (SELECT day FROM days)", "1, 3"),
+            ("EXISTS (SELECT 1 FROM times WHERE times.at = t.day)", "1"),
+            ("day = (SELECT MAX(day) FROM days)", "3, 5"),
+            ("COALESCE(day, at, '2000-01-01') = '2000-01-01'", "4"),
+            (
+                "CASE day WHEN '2024-03-01' THEN TRUE ELSE FALSE END",
+                "3, 5",
+            ),
+            (
+                "day <= CURRENT_DATE AND CURRENT_DATE <= now()",
+                "1, 2, 3, 5, 6",
+            ),
+            ("CAST(day AS TEXT) = v", "1"),
+            ("CAST(at AS DATE) = '2024-02-29'", "1, 5"),
+        ] {
+            let sql = format!("SELECT id FROM t WHERE {condition} ORDER BY id");
+            assert_eq!(rows(&db, &sql), expected, "{condition}");
+        }
+        for (sql, expected) in [
+            (
+                "SELECT id, times.at FROM t JOIN times ON times.at = t.day ORDER BY id",
+                "1|2024-02-29 00:00:00",
+            ),
+            (
+                "SELECT id, days.day FROM t JOIN days ON days.day = t.at ORDER BY id",
+                "1|2024-02-29, 3|2024-03-01",
+            ),
+        ] {
+            assert_eq!(rows(&db, sql), expected, "{sql}");
+        }
+    };
+    check();
+    run(&db, "CREATE INDEX by_day ON t (day DESC, v)").unwrap();
+    run(&db, "CREATE INDEX by_time ON t (at)").unwrap();
+    check();
+    for (sql, expected) in [
+        (
+            "SELECT day FROM t WHERE id > 5 ORDER BY day",
+            "0001-01-01, 9999-12-31",
+        ),
+        (
+            "SELECT day, COUNT(*) FROM k WHERE n < 6 GROUP BY day ORDER BY 1 DESC",
+            "2024-03-01|2, 2024-02-29|1, 1969-12-31|1",
+        ),
+        (
+            "SELECT MIN(day), MAX(day), COUNT(DISTINCT day) FROM t",
+            "0001-01-01|9999-12-31|5",
+        ),
+        // Equal ones are one row, with the type of both.
+        (
+            "SELECT day FROM days UNION SELECT at FROM times ORDER BY 1",
+            "2024-02-29 00:00:00, 2024-03-01 00:00:00, 2024-03-01 12:00:00",
+        ),
+        (
+            "SELECT COALESCE(day, at) FROM t WHERE id = 1",
+            "2024-02-29 00:00:00",
+        ),
+    ] {
+        assert_eq!(rows(&db, sql), expected, "{sql}");
+    }
+    run(&db, "UPDATE t SET day = '2030-01-01' WHERE id = 4").unwrap();
+    run(&db, "UPDATE t SET day = at, at = day WHERE id = 5").unwrap();
+    assert_eq!(
+        rows(&db, "SELECT day, at FROM t WHERE id IN (4, 5) ORDER BY id"),
+        "2030-01-01|NULL, 2024-02-29|2024-03-01 00:00:00"
+    );
+    run(&db, "CREATE TABLE d (id INT PRIMARY KEY, a DATE DEFAULT CURRENT_DATE, b DATE DEFAULT '2024-01-02', c DATE DEFAULT now())").unwrap();
+    run(&db, "INSERT INTO d (id) VALUES (1)").unwrap();
+    let defaults = "SELECT a = CURRENT_DATE, b, c = a FROM d";
+    // Unless it is midnight right now.
+    assert_eq!(rows(&db, defaults), "true|2024-01-02|true");
+    check_integrity(&db);
+    for sql in [
+        "INSERT INTO t (id, day) VALUES (9, '2024-02-30')",
+        "INSERT INTO t (id, day) VALUES (9, '10000-01-01')",
+        "INSERT INTO t (id, day) VALUES (9, 5)",
+        "INSERT INTO t (id, day) SELECT 9, v FROM t",
+        "SELECT id FROM t WHERE day = 'soon' AND id = 99",
+        "SELECT id FROM t WHERE day = v",
+        "SELECT id FROM t WHERE day > 5",
+        "SELECT SUM(day) FROM t",
+        "SELECT CAST(day AS INT) FROM t",
+        "SELECT CURRENT_DATE()",
+        "CREATE TABLE u (a INT DEFAULT CURRENT_DATE)",
+        "CREATE TABLE u (a TIMESTAMP DEFAULT CURRENT_DATE)",
+        "CREATE TABLE u (a DATE DEFAULT 'soon')",
+    ] {
+        error(&db, sql);
+    }
+}
+
+#[test]
+fn blobs_can_be_written_as_text() {
+    let db = Database::new(MemoryStore::new());
+    run(
+        &db,
+        "CREATE TABLE t (id INT PRIMARY KEY, b BYTEA DEFAULT '\\x07', v TEXT)",
+    )
+    .unwrap();
+    run(&db, r"INSERT INTO t VALUES (1, '\x', ''), (2, '\x00fF', '\x00ff'), (3, 'a\\\001', 'a'), (4, x'61', 'a')").unwrap();
+    run(&db, "INSERT INTO t (id) VALUES (5)").unwrap();
+    for (condition, expected) in [
+        (r"b = '\x'", "1"),
+        (r"b = '\x00ff'", "2"),
+        (r"b = x'615c01'", "3"),
+        ("b = 'a'", "4"),
+        (r"b IN ('\x07', 'a')", "4, 5"),
+        ("CAST(b AS TEXT) = v", "2"),
+        ("CAST(v AS BYTEA) = b", "1, 2, 4"),
+    ] {
+        let sql = format!("SELECT id FROM t WHERE {condition} ORDER BY id");
+        assert_eq!(rows(&db, &sql), expected, "{condition}");
+    }
+    for sql in [
+        r"INSERT INTO t VALUES (9, '\x0', '')",
+        r"INSERT INTO t VALUES (9, '\xzz', '')",
+        r"INSERT INTO t VALUES (9, 'a\b', '')",
+        "INSERT INTO t VALUES (9, 5, '')",
+        "INSERT INTO t SELECT 9, v, v FROM t",
+        "SELECT id FROM t WHERE b = v",
     ] {
         error(&db, sql);
     }
@@ -2178,9 +2347,9 @@ fn values_can_be_converted() {
         ("CAST('9223372036854775808' AS INT)", "too large"),
         ("CAST(9223372036854775808.0 AS INT)", "too large"),
         ("CAST('1e999' AS REAL)", "too large"),
-        ("CAST(x'00' AS TEXT)", "cannot convert BLOB to TEXT"),
+        ("CAST(x'00' AS INT)", "cannot convert BLOB to INTEGER"),
         ("CAST(1.5 AS BOOLEAN)", "cannot convert REAL to BOOLEAN"),
-        ("CAST(name AS BLOB)", "cannot convert TEXT to BLOB"),
+        ("CAST(1 AS BLOB)", "cannot convert INTEGER to BLOB"),
         ("ABS(name)", "cannot calculate with TEXT"),
         ("ABS(-9223372036854775808)", "too large"),
         ("ABS(1, 2)", "wrong number of arguments"),
@@ -3602,6 +3771,178 @@ fn added_columns_must_fit_the_rows() {
     assert!(error(&db, "INSERT INTO empty (id) VALUES (1)").contains("cannot be NULL"));
     run(&db, "INSERT INTO empty (id, x) VALUES (1, 5)").unwrap();
     assert_eq!(rows(&db, "SELECT x, t IS NOT NULL FROM empty"), "5|true");
+}
+
+#[test]
+fn constraints_can_be_added_to_tables_with_rows() {
+    let db = Database::new(MemoryStore::new());
+    for sql in [
+        "CREATE TABLE people (name TEXT, id INT, boss INT, city TEXT)",
+        "CREATE INDEX by_city ON people (city DESC)",
+        "CREATE TABLE pets (id INT, owner INT, kind TEXT, tag INT)",
+        "INSERT INTO pets VALUES (2, 10, 'cat', 1), (1, 30, 'dog', NULL), (1, NULL, 'cat', NULL)",
+    ] {
+        run(&db, sql).unwrap();
+    }
+    // Several batches, in another order than that of the key.
+    for start in (0..3000).step_by(100) {
+        let rows = (start..start + 100).map(|n| {
+            let (id, boss) = (
+                3000 - n,
+                if n % 3 == 0 {
+                    "NULL".into()
+                } else {
+                    (n + 1).to_string()
+                },
+            );
+            format!("('p{id}', {id}, {boss}, 'c{}')", id % 7)
+        });
+        let rows = rows.collect::<Vec<_>>().join(", ");
+        run(&db, &format!("INSERT INTO people VALUES {rows}")).unwrap();
+    }
+    run(&db, "ALTER TABLE people ADD level INT NOT NULL DEFAULT 5").unwrap();
+    let all = "SELECT COUNT(*), SUM(id), SUM(boss), MIN(name), COUNT(DISTINCT city), SUM(level) FROM people";
+    let before = rows(&db, all);
+
+    run(
+        &db,
+        "ALTER TABLE ONLY people ADD CONSTRAINT pk_people PRIMARY KEY (id)",
+    )
+    .unwrap();
+    assert_eq!(rows(&db, all), before);
+    check_integrity(&db);
+    assert_eq!(
+        rows(&db, "SELECT * FROM people LIMIT 2"),
+        "p1|1|3000|c1|5, p2|2|2999|c2|5"
+    );
+    let plan = rows(&db, "EXPLAIN SELECT name FROM people WHERE id = 7");
+    assert!(plan.contains("primary key (id =)"), "{plan}");
+    assert_eq!(
+        rows(&db, "SELECT COUNT(*) FROM people WHERE city = 'c0'"),
+        "428"
+    );
+    run(&db, "ALTER TABLE people ADD FOREIGN KEY (boss) REFERENCES people, ADD CONSTRAINT one_name UNIQUE (name)").unwrap();
+    run(&db, "ALTER TABLE pets ADD CONSTRAINT owner FOREIGN KEY (owner) REFERENCES people (id) ON DELETE CASCADE").unwrap();
+    run(&db, "ALTER TABLE pets ADD PRIMARY KEY (kind, id)").unwrap();
+    assert_eq!(
+        rows(&db, "SELECT kind, id, owner FROM pets"),
+        "cat|1|NULL, cat|2|10, dog|1|30"
+    );
+    check_integrity(&db);
+
+    // They are checked from now on.
+    for (sql, expected) in [
+        ("INSERT INTO people (name, id) VALUES ('x', 7)", "already"),
+        (
+            "INSERT INTO people (name, id) VALUES ('p7', 9000)",
+            "one_name",
+        ),
+        ("INSERT INTO people (name) VALUES ('x')", "cannot be NULL"),
+        (
+            "UPDATE people SET boss = 9000 WHERE id = 1",
+            "people_boss_fkey",
+        ),
+        ("INSERT INTO pets VALUES (9, 9000, 'cat', 1)", "owner"),
+        ("INSERT INTO pets VALUES (1, 10, 'cat', 1)", "already"),
+    ] {
+        let found = error(&db, sql);
+        assert!(found.contains(expected), "{sql}: {found}");
+    }
+    run(&db, "UPDATE people SET boss = NULL WHERE boss = 10").unwrap();
+    run(&db, "DELETE FROM people WHERE id = 10").unwrap();
+    assert_eq!(rows(&db, "SELECT COUNT(*) FROM pets"), "2");
+    check_integrity(&db);
+}
+
+#[test]
+fn added_constraints_must_fit_the_rows() {
+    let db = Database::new(MemoryStore::new());
+    for sql in [
+        "CREATE TABLE parent (id INT PRIMARY KEY, u INT UNIQUE, d DATE)",
+        "INSERT INTO parent VALUES (1, 1, '2024-01-01'), (2, NULL, '2024-01-02')",
+        "CREATE TABLE t (a INT, b INT, c INT, d TIMESTAMP)",
+        "INSERT INTO t VALUES (1, 1, 1, NULL), (1, 2, 3, NULL), (2, 2, NULL, NULL)",
+    ] {
+        run(&db, sql).unwrap();
+    }
+    let schema = || format!("{:?}", wait(db.connect(MAIN_BRANCH).tables()).unwrap());
+    let (before, content) = (schema(), rows(&db, "SELECT * FROM t"));
+    for (sql, expected) in [
+        ("ADD PRIMARY KEY (a)", "already"),
+        ("ADD PRIMARY KEY (c)", "cannot be NULL"),
+        ("ADD PRIMARY KEY (x)", "not found"),
+        ("ADD PRIMARY KEY (a, a)", "used twice"),
+        ("ADD UNIQUE (a)", "t_a_key"),
+        (
+            "ADD CONSTRAINT f FOREIGN KEY (c) REFERENCES parent",
+            "\"f\"",
+        ),
+        ("ADD FOREIGN KEY (b) REFERENCES parent (u)", "t_b_fkey"),
+        ("ADD FOREIGN KEY (a) REFERENCES parent (d)", "unique index"),
+        ("ADD FOREIGN KEY (a) REFERENCES t", "no primary key"),
+        ("ADD FOREIGN KEY (a) REFERENCES nothing", "not found"),
+        (
+            "ADD FOREIGN KEY (a) REFERENCES parent NOT VALID",
+            "not supported",
+        ),
+        ("ADD CHECK (a > 0)", "not supported"),
+        // The first of the two works, but must not stay.
+        ("ADD PRIMARY KEY (a, b), ADD UNIQUE (b)", "t_b_key"),
+        (
+            "ADD PRIMARY KEY (a, b), ADD PRIMARY KEY (b, a)",
+            "more than one",
+        ),
+    ] {
+        let found = error(&db, &format!("ALTER TABLE t {sql}"));
+        assert!(found.contains(expected), "{sql}: {found}");
+        assert_eq!(schema(), before, "{sql}");
+        assert_eq!(rows(&db, "SELECT * FROM t"), content, "{sql}");
+    }
+    let found = error(&db, "ALTER TABLE parent ADD PRIMARY KEY (u)");
+    assert!(found.contains("more than one"), "{found}");
+    run(&db, "ALTER TABLE IF EXISTS nothing ADD PRIMARY KEY (a)").unwrap();
+    error(&db, "ALTER TABLE nothing ADD PRIMARY KEY (a)");
+    check_integrity(&db);
+}
+
+#[test]
+fn a_new_key_conflicts_with_writers_of_the_table() {
+    for sql in [
+        "ALTER TABLE t ADD PRIMARY KEY (a)",
+        "ALTER TABLE t ADD UNIQUE (a)",
+        "ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES users (id)",
+    ] {
+        let db = users();
+        run(&db, "CREATE TABLE t (a INT)").unwrap();
+        run(&db, "INSERT INTO t VALUES (1), (2)").unwrap();
+        // One adds a row that the constraint does not allow, the other takes a parent away.
+        for change in [
+            "INSERT INTO t VALUES (1), (99)",
+            "DELETE FROM users WHERE id = 1",
+        ] {
+            if change.starts_with("DELETE") && !sql.contains("FOREIGN") {
+                continue;
+            }
+            let mut writer = db.connect(MAIN_BRANCH);
+            wait(writer.execute("BEGIN", &[])).unwrap();
+            wait(writer.execute(change, &[])).unwrap();
+            let mut other = db.connect(MAIN_BRANCH);
+            wait(other.execute("BEGIN", &[])).unwrap();
+            wait(other.execute(sql, &[])).unwrap();
+            wait(other.execute("COMMIT", &[])).unwrap();
+            let result = wait(writer.execute("COMMIT", &[]));
+            assert!(
+                matches!(result, Err(Error::Conflict { .. })),
+                "{sql}: {result:?}"
+            );
+            check_integrity(&db);
+            if change.starts_with("INSERT") && sql.contains("FOREIGN") {
+                run(&db, "DROP TABLE t").unwrap();
+                run(&db, "CREATE TABLE t (a INT)").unwrap();
+                run(&db, "INSERT INTO t VALUES (1), (2)").unwrap();
+            }
+        }
+    }
 }
 
 #[test]

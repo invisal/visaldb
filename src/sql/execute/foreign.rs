@@ -3,13 +3,13 @@
 //! This needs no locks. If someone else deletes the parent of a new row at the same time,
 //! they have changed what this transaction read, so one of the two cannot commit.
 
-use std::{collections::BTreeSet, ops::Bound, sync::Arc};
+use std::{ops::Bound, sync::Arc};
 
 use crate::{
     Error, Result,
     btree::{Order, WriteTxn},
     relational::{
-        ForeignKey, OnDelete, Table, Value, encode_key, prefix_range,
+        ForeignKey, OnDelete, Table, Value,
         rows::{self, Change},
     },
     sql::prepared::Known,
@@ -30,26 +30,7 @@ pub async fn check_parents<S: PageStore>(
             continue;
         }
         let parent = known.table(txn, &foreign_key.parent).await?;
-        // Many rows can have the same parent.
-        let mut keys = BTreeSet::new();
-        for row in new_rows {
-            let values = foreign_key.columns.iter().map(|column| {
-                let value = row[*column].clone();
-                table.columns[*column].stored(value)
-            });
-            let values = values.collect::<Result<Vec<_>>>()?;
-            if !values.contains(&Value::Null) {
-                keys.insert(row_key(&parent, &foreign_key.parent_columns, &values)?);
-            }
-        }
-        for key in keys {
-            if !exists(txn, key).await? {
-                return Err(Error::MissingParent {
-                    foreign_key: foreign_key.name.clone(),
-                    parent: parent.name.clone(),
-                });
-            }
-        }
+        rows::check_parents(txn, table, foreign_key, &parent, new_rows).await?;
     }
     Ok(())
 }
@@ -188,9 +169,13 @@ async fn check_gone<S: PageStore>(txn: &WriteTxn<'_, S>, gone: Vec<Gone>) -> Res
     {
         let foreign_key = &child.foreign_keys[foreign_key];
         for values in &values {
-            let is_needed = exists(txn, row_key(&child, &foreign_key.columns, values)?).await?;
-            let key = row_key(&parent, &foreign_key.parent_columns, values)?;
-            if is_needed && !exists(txn, key).await? {
+            let is_needed = rows::exists(
+                txn,
+                rows::start_of_keys(&child, &foreign_key.columns, values)?,
+            )
+            .await?;
+            let key = rows::start_of_keys(&parent, &foreign_key.parent_columns, values)?;
+            if is_needed && !rows::exists(txn, key).await? {
                 return Err(Error::StillReferenced {
                     foreign_key: foreign_key.name.clone(),
                     child: child.name.clone(),
@@ -227,43 +212,17 @@ async fn find_rows<S: PageStore>(
     values: &[Value],
     found: &mut Vec<Vec<Value>>,
 ) -> Result<()> {
-    let index = child.access_by(&foreign_key.columns).ok_or(NO_INDEX)?;
+    let index = child
+        .access_by(&foreign_key.columns)
+        .ok_or(rows::NO_INDEX)?;
     let key = index.map_or(&child.primary_key, |index| &index.columns);
-    let values = in_order(key, &foreign_key.columns, values)?;
+    let values = rows::in_order(key, &foreign_key.columns, values)?;
     let bound = Bound::Included(&values[..]);
     let mut cursor = rows::scan(txn, child, index, bound, bound, Order::Ascending).await?;
     while let Some(row) = cursor.next().await? {
         found.push(row);
     }
     Ok(())
-}
-
-/// Returns the start of the keys of all rows with these values: of the rows themselves, or
-/// of their entries in an index.
-fn row_key(table: &Table, columns: &[usize], values: &[Value]) -> Result<Vec<u8>> {
-    let index = table.access_by(columns).ok_or(NO_INDEX)?;
-    let key = index.map_or(&table.primary_key, |index| &index.columns);
-    let values = in_order(key, columns, values)?;
-    Ok(match index {
-        Some(index) => index.key_of(&values),
-        None => encode_key(table.id, &values),
-    })
-}
-
-/// Puts the values of `columns` in the order that they have in a key.
-fn in_order(key: &[usize], columns: &[usize], values: &[Value]) -> Result<Vec<Value>> {
-    let ordered = key.iter().take(columns.len()).map(|column| {
-        let position = columns.iter().position(|each| each == column);
-        position.map(|position| values[position].clone())
-    });
-    ordered.collect::<Option<_>>().ok_or(NO_INDEX)
-}
-
-const NO_INDEX: Error = Error::CorruptRow("a foreign key without an index");
-
-async fn exists<S: PageStore>(txn: &WriteTxn<'_, S>, key: Vec<u8>) -> Result<bool> {
-    let mut cursor = txn.scan(prefix_range(key)).await?;
-    Ok(cursor.next().await?.is_some())
 }
 
 fn overlaps(left: &[usize], right: &[usize]) -> bool {

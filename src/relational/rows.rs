@@ -11,10 +11,10 @@
 //!
 //! They do not check foreign keys, as that is only possible at the end of a statement.
 
-use std::{borrow::Cow, ops::Bound, time::SystemTime};
+use std::{borrow::Cow, collections::BTreeSet, ops::Bound, time::SystemTime};
 
 use super::{
-    Column, Index, Table, Type, Value,
+    Column, ForeignKey, Index, Table, Type, Value,
     catalog::numbers_key,
     decode_row, encode_key, encode_row,
     key::{
@@ -574,7 +574,9 @@ impl Columns {
             integers: (stored.iter().copied())
                 .filter(|column| {
                     let column_type = table.columns[*column].column_type;
-                    needed(*column) && matches!(column_type, Type::Decimal | Type::Timestamp)
+                    let is_integer =
+                        matches!(column_type, Type::Decimal | Type::Timestamp | Type::Date);
+                    needed(*column) && is_integer
                 })
                 .collect(),
         };
@@ -923,6 +925,66 @@ fn partial_key(table: &Table, index: Option<&Index>, values: &[Value]) -> Result
         Some(index) => index.key_of(values),
         None => encode_key(table.id, values),
     })
+}
+
+/// Checks that rows have their parents in a foreign key.
+pub(crate) async fn check_parents<S: PageStore>(
+    txn: &WriteTxn<'_, S>,
+    table: &Table,
+    foreign_key: &ForeignKey,
+    parent: &Table,
+    rows: &[Vec<Value>],
+) -> Result<()> {
+    // Many rows can have the same parent.
+    let mut keys = BTreeSet::new();
+    for row in rows {
+        let values = foreign_key.columns.iter().map(|column| {
+            let value = row[*column].clone();
+            table.columns[*column].stored(value)
+        });
+        let values = values.collect::<Result<Vec<_>>>()?;
+        if !values.contains(&Value::Null) {
+            keys.insert(start_of_keys(parent, &foreign_key.parent_columns, &values)?);
+        }
+    }
+    for key in keys {
+        if !exists(txn, key).await? {
+            return Err(Error::MissingParent {
+                foreign_key: foreign_key.name.clone(),
+                parent: parent.name.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Returns the start of the keys of all rows with these values: of the rows themselves, or
+/// of their entries in an index.
+pub(crate) fn start_of_keys(table: &Table, columns: &[usize], values: &[Value]) -> Result<Vec<u8>> {
+    let index = table.access_by(columns).ok_or(NO_INDEX)?;
+    let key = index.map_or(&table.primary_key, |index| &index.columns);
+    let values = in_order(key, columns, values)?;
+    Ok(match index {
+        Some(index) => index.key_of(&values),
+        None => encode_key(table.id, &values),
+    })
+}
+
+/// Puts the values of `columns` in the order that they have in a key.
+pub(crate) fn in_order(key: &[usize], columns: &[usize], values: &[Value]) -> Result<Vec<Value>> {
+    let ordered = key.iter().take(columns.len()).map(|column| {
+        let position = columns.iter().position(|each| each == column);
+        position.map(|position| values[position].clone())
+    });
+    ordered.collect::<Option<_>>().ok_or(NO_INDEX)
+}
+
+pub(crate) const NO_INDEX: Error = Error::CorruptRow("a foreign key without an index");
+
+/// Returns whether a key starts with this.
+pub(crate) async fn exists<S: PageStore>(txn: &WriteTxn<'_, S>, key: Vec<u8>) -> Result<bool> {
+    let mut cursor = txn.scan(prefix_range(key)).await?;
+    Ok(cursor.next().await?.is_some())
 }
 
 fn check_count(expected: usize, found: usize) -> Result<()> {

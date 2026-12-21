@@ -123,6 +123,15 @@ pub enum TableChange {
         column: ColumnDefinition,
         if_not_exists: bool,
     },
+    AddConstraint(Constraint),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Constraint {
+    /// The names of its columns.
+    PrimaryKey(Vec<String>),
+    Unique(Unique),
+    ForeignKey(ForeignKeyDefinition),
 }
 
 #[derive(Clone, Debug, PartialEq)]

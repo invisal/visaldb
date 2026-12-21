@@ -3,7 +3,7 @@
 use std::{cell::RefCell, sync::Arc};
 
 use super::{
-    expression::{Case, Expression, List, can_cast, read_timestamp},
+    expression::{Case, Expression, List, can_cast, has_literals, read_literal},
     group::Aggregate,
     plan::{Applied, Relation},
     prepared::Known,
@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    relational::{Column, Decimal, Size, Table, Timestamp, Type, Value},
+    relational::{Column, Date, Decimal, Size, Table, Timestamp, Type, Value},
 };
 
 /// What an expression can refer to.
@@ -122,6 +122,7 @@ impl OuterColumn {
             Some(Type::Text | Type::Character) => Value::Text(String::new()),
             Some(Type::Blob) => Value::Blob(Vec::new()),
             Some(Type::Timestamp) => Value::Timestamp(Timestamp::default()),
+            Some(Type::Date) => Value::Date(Date::default()),
         }
     }
 
@@ -248,13 +249,14 @@ impl<'a> ScopeTable<'a> {
 
 /// Returns the type for two types of which values are put together, if there is one.
 pub fn common_type(one: Type, other: Type) -> Option<Type> {
-    use Type::{Character, Decimal, Integer, Real, Text};
+    use Type::{Character, Date, Decimal, Integer, Real, Text, Timestamp};
 
     match (one, other) {
         _ if one == other => Some(one),
         (Real, Integer | Decimal) | (Integer | Decimal, Real) => Some(Real),
         (Decimal, Integer) | (Integer, Decimal) => Some(Decimal),
         (Text, Character) | (Character, Text) => Some(Text),
+        (Timestamp, Date) | (Date, Timestamp) => Some(Timestamp),
         _ => None,
     }
 }
@@ -309,8 +311,8 @@ impl Scope<'_> {
     pub fn assigned(&self, expression: &syntax::Expression, column: &Column) -> Result<Expression> {
         let scope = self.exact_for(Some(column.column_type));
         let mut bound = scope.bind(expression, 0)?;
-        if column.column_type == Type::Timestamp && is_literal(expression) {
-            read_time(&mut bound)?;
+        if has_literals(column.column_type) && is_literal(expression) {
+            as_literal(&mut bound, column.column_type)?;
         }
         let (bound, found) = bound;
         self.learn(expression, Some(column.column_type));
@@ -549,13 +551,19 @@ impl Scope<'_> {
         let others = bound.iter().zip(all.clone());
         let others = others.filter(|(_, each)| !is_literal(each));
         let mut types = others.filter_map(|((_, found), _)| *found);
-        let common = types
-            .next()
-            .filter(|first| types.all(|each| each == *first));
+        let first = types.next();
+        let common = types.fold(first, |common, each| {
+            let common = common?;
+            let is_time = |one| matches!(one, Type::Timestamp | Type::Date);
+            let fits = each == common || is_time(each) && is_time(common);
+            fits.then(|| common_type(each, common)).flatten()
+        });
         for (bound, expression) in bound.iter_mut().zip(all) {
             match common {
                 Some(Type::Character) if is_literal(expression) => as_character(bound),
-                Some(Type::Timestamp) if is_literal(expression) => read_time(bound)?,
+                Some(common) if has_literals(common) && is_literal(expression) => {
+                    as_literal(bound, common)?;
+                }
                 _ => {}
             }
         }
@@ -640,7 +648,9 @@ impl Scope<'_> {
                 let mut bound = scope.bind(value, depth + 1)?;
                 match value_type {
                     Some(Type::Character) => as_character(&mut bound),
-                    Some(Type::Timestamp) if is_literal(value) => read_time(&mut bound)?,
+                    Some(wanted) if has_literals(wanted) && is_literal(value) => {
+                        as_literal(&mut bound, wanted)?;
+                    }
                     _ => {}
                 }
                 let (bound, found) = bound;
@@ -1029,7 +1039,9 @@ pub fn expect_type_of(column: &Column, found: Option<Type>) -> Result<()> {
         | (Type::Real, Some(Type::Integer | Type::Decimal))
         | (Type::Decimal, Some(Type::Integer | Type::Real))
         | (Type::Text, Some(Type::Character))
-        | (Type::Character, Some(Type::Text)) => Ok(()),
+        | (Type::Character, Some(Type::Text))
+        | (Type::Timestamp, Some(Type::Date))
+        | (Type::Date, Some(Type::Timestamp)) => Ok(()),
         (expected, Some(found)) if expected == found => Ok(()),
         _ => Err(Error::WrongType(column.name.clone())),
     }
@@ -1079,8 +1091,8 @@ pub fn evaluate(
     };
     let value = scope.value(expression)?;
     match value {
-        Value::Text(text) if column_type == Type::Timestamp && is_literal(expression) => {
-            Ok(Value::Timestamp(read_timestamp(&text)?))
+        Value::Text(text) if has_literals(column_type) && is_literal(expression) => {
+            read_literal(&text, column_type)
         }
         value => Ok(value),
     }
@@ -1128,14 +1140,14 @@ fn as_character((expression, found): &mut Typed) {
     }
 }
 
-/// Makes a text a time. This is for one in the statement, so a mistake in it is found even
-/// if there are no rows.
-fn read_time((expression, found): &mut Typed) -> Result<()> {
+/// Makes a text a time, a date or a blob. This is for one in the statement, so a mistake in it
+/// is found even if there are no rows.
+fn as_literal((expression, found): &mut Typed, wanted: Type) -> Result<()> {
     if *found == Some(Type::Text) {
         if let Expression::Constant(Value::Text(text)) = expression {
-            *expression = Expression::Constant(Value::Timestamp(read_timestamp(text)?));
+            *expression = Expression::Constant(read_literal(text, wanted)?);
         }
-        *found = Some(Type::Timestamp);
+        *found = Some(wanted);
     }
     Ok(())
 }

@@ -22,10 +22,15 @@ const LEVELS: &[&str] = &[
 /// can have any, as it changes nothing here.
 const KNOWN: &[(&str, &str, &[&str])] = &[
     ("application_name", "", &[]),
+    // Functions and tablespaces do not exist here.
+    ("check_function_bodies", "on", &[]),
     ("client_encoding", "UTF8", &["utf8", "utf-8", "unicode"]),
     ("client_min_messages", "notice", &[]),
-    // There are no types for dates yet.
     ("datestyle", "ISO, MDY", &[]),
+    ("default_table_access_method", "heap", &["heap"]),
+    ("default_tablespace", "", &[""]),
+    // PostgreSQL 12 removed it, but older dumps still have it.
+    ("default_with_oids", "off", &["off", "false"]),
     ("intervalstyle", "postgres", &[]),
     ("timezone", "UTC", &[]),
     ("default_transaction_isolation", "serializable", LEVELS),
@@ -34,9 +39,12 @@ const KNOWN: &[(&str, &str, &[&str])] = &[
     ("extra_float_digits", "1", &["1", "2", "3"]),
     ("idle_in_transaction_session_timeout", "0", &["0"]),
     ("lock_timeout", "0", &["0"]),
+    ("row_security", "on", &[]),
     ("statement_timeout", "0", &["0"]),
+    ("transaction_timeout", "0", &["0"]),
     ("search_path", "public", &["public"]),
     ("standard_conforming_strings", "on", &["on", "true"]),
+    ("xmloption", "content", &["content"]),
     ("synchronous_commit", "on", &["on", "true"]),
     (ISOLATION, "serializable", LEVELS),
 ];
@@ -254,6 +262,12 @@ mod tests {
             ("SET client_encoding TO 'UTF8';", "client_encoding", "UTF8"),
             ("SET NAMES 'utf8'", "client_encoding", "utf8"),
             ("SET DateStyle=ISO, DMY", "datestyle", "ISO, DMY"),
+            ("SET default_tablespace = ''", "default_tablespace", ""),
+            (
+                "SET default_with_oids = false",
+                "default_with_oids",
+                "false",
+            ),
             (
                 "SET TIME ZONE 'Asia/Phnom_Penh'",
                 "timezone",
@@ -300,6 +314,8 @@ mod tests {
             ("SET client_encoding = 'LATIN1'", "0A000"),
             ("SET statement_timeout = 100", "0A000"),
             ("SET synchronous_commit = off", "0A000"),
+            ("SET default_tablespace = fast", "0A000"),
+            ("SET default_with_oids = true", "0A000"),
             ("SET LOCAL application_name = 'a'", "0A000"),
             (
                 "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",

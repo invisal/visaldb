@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use super::{Decimal, Timestamp, Type};
+use super::{Date, Decimal, Timestamp, Type};
 
 /// The value of one column in one row.
 #[derive(Clone, Debug, PartialEq)]
@@ -11,6 +11,7 @@ pub enum Value {
     Real(f64),
     Decimal(Decimal),
     Timestamp(Timestamp),
+    Date(Date),
     Text(String),
     Blob(Vec<u8>),
 }
@@ -25,13 +26,14 @@ impl Value {
             Value::Real(_) => Type::Real,
             Value::Decimal(_) => Type::Decimal,
             Value::Timestamp(_) => Type::Timestamp,
+            Value::Date(_) => Type::Date,
             Value::Text(_) => Type::Text,
             Value::Blob(_) => Type::Blob,
         })
     }
 
     /// Compares two values like SQL does. This is the same order as in a key, but
-    /// different kinds of numbers can be compared too.
+    /// different kinds of numbers can be compared too. A date is the time at which it starts.
     ///
     /// Returns `None` if one is NULL, or if the types cannot be compared.
     #[inline]
@@ -48,6 +50,9 @@ impl Value {
             (Value::Decimal(a), Value::Real(b)) => a.compare_real(*b),
             (Value::Real(a), Value::Decimal(b)) => b.compare_real(*a).reverse(),
             (Value::Timestamp(a), Value::Timestamp(b)) => a.cmp(b),
+            (Value::Date(a), Value::Date(b)) => a.cmp(b),
+            (Value::Date(a), Value::Timestamp(b)) => a.start().cmp(b),
+            (Value::Timestamp(a), Value::Date(b)) => a.cmp(&b.start()),
             (Value::Text(a), Value::Text(b)) => a.cmp(b),
             (Value::Blob(a), Value::Blob(b)) => a.cmp(b),
             _ => return None,
@@ -83,6 +88,50 @@ pub fn show_real(value: f64) -> String {
         }
         _ => value.to_string(),
     }
+}
+
+/// Reads a blob as PostgreSQL writes it: `\x00ff`, or the older form with `\\` and `\377`.
+pub fn read_blob(text: &str) -> Option<Vec<u8>> {
+    if let Some(digits) = text.strip_prefix("\\x") {
+        let digit = |digit: u8| Some(char::from(digit).to_digit(16)? as u8);
+        let pairs = digits.as_bytes().chunks(2);
+        let bytes = pairs.map(|pair| match pair {
+            [high, low] => Some(digit(*high)? << 4 | digit(*low)?),
+            _ => None,
+        });
+        return bytes.collect();
+    }
+    let mut bytes = Vec::new();
+    let mut rest = text.as_bytes();
+    while let Some((first, after)) = rest.split_first() {
+        rest = after;
+        if *first != b'\\' {
+            bytes.push(*first);
+        } else if let Some(after) = rest.strip_prefix(b"\\") {
+            bytes.push(b'\\');
+            rest = after;
+        } else {
+            let (digits, after) = rest.split_at_checked(3)?;
+            if !digits.iter().all(|digit| matches!(digit, b'0'..=b'7')) {
+                return None;
+            }
+            bytes.push(u8::from_str_radix(std::str::from_utf8(digits).ok()?, 8).ok()?);
+            rest = after;
+        }
+    }
+    Some(bytes)
+}
+
+/// Returns the text that `read_blob` reads, such as `\x00ff`.
+pub(crate) fn show_blob(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+
+    let mut text = String::with_capacity(2 + 2 * bytes.len());
+    text.push_str("\\x");
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
 }
 
 /// Removes the characters that are too many.

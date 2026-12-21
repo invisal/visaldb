@@ -17,8 +17,9 @@ use super::{
     },
     prepared::{Known, Prepared},
     syntax::{
-        self, AlterTable, ColumnDefinition, CreateIndex, CreateTable, CreateView, Delete,
-        Direction, Insert, InsertSource, Parsed, Select, Statement, TableChange, Update,
+        self, AlterTable, ColumnDefinition, Constraint, CreateIndex, CreateTable, CreateView,
+        Delete, Direction, ForeignKeyDefinition, Insert, InsertSource, Parsed, Select, Statement,
+        TableChange, Unique, Update,
     },
 };
 use join::read_joined;
@@ -815,24 +816,42 @@ async fn create_table<S: PageStore>(
         result => result?,
     };
     for unique in &create.unique {
-        let default_name = || format!("{}_{}_key", create.name, unique.columns.join("_"));
-        let name = unique.name.clone().unwrap_or_else(default_name);
-        let columns = names(&unique.columns).into_iter();
-        let columns: Vec<_> = columns.map(|name| (name, Order::Ascending)).collect();
-        relational::create_index(txn, &name, &create.name, &columns, true).await?;
+        add_unique(txn, &create.name, unique).await?;
     }
     for foreign_key in &create.foreign_keys {
-        let default_name = || format!("{}_{}_fkey", create.name, foreign_key.columns.join("_"));
-        let new = NewForeignKey {
-            name: &foreign_key.name.clone().unwrap_or_else(default_name),
-            columns: &names(&foreign_key.columns),
-            parent: &foreign_key.parent,
-            parent_columns: &names(&foreign_key.parent_columns),
-            on_delete: foreign_key.on_delete,
-        };
-        relational::add_foreign_key(txn, &create.name, new).await?;
+        add_foreign_key(txn, &create.name, foreign_key).await?;
     }
     Ok(QueryResult::default())
+}
+
+async fn add_unique<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    table: &str,
+    unique: &Unique,
+) -> Result<()> {
+    let default_name = || format!("{table}_{}_key", unique.columns.join("_"));
+    let name = unique.name.clone().unwrap_or_else(default_name);
+    let columns = names(&unique.columns).into_iter();
+    let columns: Vec<_> = columns.map(|name| (name, Order::Ascending)).collect();
+    relational::create_index(txn, &name, table, &columns, true).await?;
+    Ok(())
+}
+
+async fn add_foreign_key<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    table: &str,
+    foreign_key: &ForeignKeyDefinition,
+) -> Result<()> {
+    let default_name = || format!("{table}_{}_fkey", foreign_key.columns.join("_"));
+    let new = NewForeignKey {
+        name: &foreign_key.name.clone().unwrap_or_else(default_name),
+        columns: &names(&foreign_key.columns),
+        parent: &foreign_key.parent,
+        parent_columns: &names(&foreign_key.parent_columns),
+        on_delete: foreign_key.on_delete,
+    };
+    relational::add_foreign_key(txn, table, new).await?;
+    Ok(())
 }
 
 fn new_column(column: &ColumnDefinition, inputs: Inputs<'_>) -> Result<Column> {
@@ -856,17 +875,33 @@ async fn alter_table<S: PageStore>(
     alter: &AlterTable,
     inputs: Inputs<'_>,
 ) -> Result<QueryResult> {
+    if alter.if_exists
+        && let Err(Error::TableNotFound(_)) = relational::find_table(txn, &alter.name).await
+    {
+        return Ok(QueryResult::default());
+    }
     for change in &alter.changes {
-        let TableChange::AddColumn {
-            column,
-            if_not_exists,
-        } = change;
-        let column = new_column(column, inputs)?;
-        match relational::add_column(txn, &alter.name, column).await {
-            Err(Error::TableNotFound(_)) if alter.if_exists => break,
-            Err(Error::ColumnExists(_)) if *if_not_exists => {}
-            result => {
-                result?;
+        match change {
+            TableChange::AddColumn {
+                column,
+                if_not_exists,
+            } => {
+                let column = new_column(column, inputs)?;
+                match relational::add_column(txn, &alter.name, column).await {
+                    Err(Error::ColumnExists(_)) if *if_not_exists => {}
+                    result => {
+                        result?;
+                    }
+                }
+            }
+            TableChange::AddConstraint(Constraint::PrimaryKey(columns)) => {
+                relational::add_primary_key(txn, &alter.name, &names(columns)).await?;
+            }
+            TableChange::AddConstraint(Constraint::Unique(unique)) => {
+                add_unique(txn, &alter.name, unique).await?;
+            }
+            TableChange::AddConstraint(Constraint::ForeignKey(foreign_key)) => {
+                add_foreign_key(txn, &alter.name, foreign_key).await?;
             }
         }
     }

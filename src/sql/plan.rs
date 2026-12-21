@@ -37,7 +37,7 @@ use crate::{
     Error, Result,
     btree::{Order, Reader},
     relational::{
-        Column, Decimal, Index, Numbering, Rounding, Size, Table, Type, Value,
+        Column, Date, Decimal, Index, Numbering, Rounding, Size, Table, Type, Value,
         rows::{self, Columns},
     },
 };
@@ -1550,6 +1550,14 @@ fn convert(column_type: Type, size: Size, value: &Value, rounding: Rounding) -> 
             // Larger than all that a column can have, but still in order.
             let digits = digits.clamp(i64::MIN.into(), i64::MAX.into());
             Some(Value::Decimal(Decimal::new(digits as i64, scale)))
+        }
+        (Type::Timestamp, Value::Date(date)) => Some(Value::Timestamp(date.start())),
+        (Type::Date, Value::Timestamp(time)) => {
+            let date = Date::from(*time);
+            Some(Value::Date(match rounding {
+                Rounding::Up if date.start() < *time => Date::new(date.days() + 1)?,
+                _ => date,
+            }))
         }
         (_, Value::Null) => None,
         _ => Some(value.clone()),
