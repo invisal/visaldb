@@ -1,0 +1,47 @@
+# Runs the tests of the database, the command line program and the S3 crate, on Linux and macOS.
+#
+# The two tests that need a real S3 skip themselves without VISALDB_TEST_S3_BUCKET, and the long
+# simulations are in nightly.yml.
+
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Three crates, each a workspace of its own.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            cli -> target
+            s3 -> target
+
+      - name: Test the database
+        run: cargo test --locked
+
+      - name: Test the command line program
+        working-directory: cli
+        run: cargo test --locked
+
+      - name: Test the S3 crate
+        working-directory: s3
+        run: cargo test --locked

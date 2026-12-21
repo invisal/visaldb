@@ -1,0 +1,50 @@
+# Runs the long simulations every night, each with new seeds, to look for failures that the
+# fixed seeds of `cargo test` do not find. A failure prints its seed, and the summary of the run
+# lists it. To repeat one locally:
+#
+#   VISALDB_SIM_SEED=<seed> cargo test --release <simulation> -- --ignored --nocapture
+
+name: Nightly
+
+on:
+  schedule:
+    - cron: "0 19 * * *"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: Minutes for each simulation
+        default: "60"
+
+jobs:
+  simulate:
+    strategy:
+      fail-fast: false
+      matrix:
+        simulation: [simulate_store_for_long, simulate_sql_for_long, simulate_s3_for_long]
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo test --locked --release --no-run
+
+      - name: Simulate
+        env:
+          VISALDB_SIM_MINUTES: ${{ inputs.minutes || '60' }}
+        run: |
+          set -o pipefail
+          cargo test --locked --release ${{ matrix.simulation }} -- --ignored --nocapture 2>&1 | tee output.txt
+
+      - name: List the seeds that failed
+        if: failure()
+        run: |
+          {
+            echo "### ${{ matrix.simulation }} failed"
+            echo
+            grep -o "VISALDB_SIM_SEED=[0-9]*" output.txt | sort -u | sed 's/^/- `/; s/$/`/' || true
+          } >> "$GITHUB_STEP_SUMMARY"
