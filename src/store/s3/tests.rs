@@ -386,3 +386,132 @@ fn the_segment_of_another_writer_is_never_taken_for_ours() {
         put(&new, MAIN_BRANCH, b"a", b"new").unwrap();
     }
 }
+
+/// Reclaim deletes at once.
+fn no_retention() -> S3Options {
+    S3Options {
+        retention: Duration::ZERO,
+        ..S3Options::default()
+    }
+}
+
+fn exists(objects: &impl ObjectStore, key: &str) -> bool {
+    run(objects.get_range(key, 0, 0)).unwrap().is_some()
+}
+
+#[test]
+fn reclaim_deletes_dead_segments_and_opening_still_works() {
+    let objects = MemoryObjects::new();
+    let store = run(S3Store::open_with(objects.clone(), no_retention())).unwrap();
+    let sparse = sparse_segment(&store);
+    // GC compacts, and then reclaims.
+    run(collect_garbage(&store)).unwrap();
+    assert!(!exists(&objects, &segment_key(sparse)));
+    // The claim of opening died at once.
+    assert!(!exists(&objects, &segment_key(2)));
+    store.check();
+    drop(store);
+    let store = run(S3Store::open_with(objects, no_retention())).unwrap();
+    store.check();
+    assert_eq!(
+        get(&store, MAIN_BRANCH, b"y"),
+        Some(vec![2; 30 * PAGE_SIZE])
+    );
+    assert_eq!(get(&store, MAIN_BRANCH, b"x"), Some(b"small".to_vec()));
+}
+
+#[test]
+fn reclaim_keeps_what_died_within_the_retention() {
+    let objects = MemoryObjects::new();
+    let store = run(S3Store::open(objects.clone())).unwrap();
+    let sparse = sparse_segment(&store);
+    run(collect_garbage(&store)).unwrap();
+    assert!(store.state().segments[&sparse].info.died_at.is_some());
+    assert_eq!(run(store.reclaim()).unwrap(), 0);
+    assert!(exists(&objects, &segment_key(sparse)));
+}
+
+/// Opening stops at the first missing segment after the newest checkpoint.
+#[test]
+fn reclaim_only_deletes_what_a_checkpoint_covers() {
+    let store = run(S3Store::open_with(MemoryObjects::new(), no_retention())).unwrap();
+    sparse_segment(&store);
+    run(collect_garbage(&store)).unwrap();
+    for i in 0..3u8 {
+        run(store.create_branch(&format!("b{i}"), MAIN_BRANCH)).unwrap();
+    }
+    let state = store.state();
+    assert!(
+        state
+            .segments
+            .values()
+            .any(|segment| segment.info.died_at > Some(state.checkpoint))
+    );
+    let (segments, _) = state.to_reclaim(u64::MAX);
+    for sequence in segments {
+        assert!(state.segments[&sequence].info.died_at <= Some(state.checkpoint));
+    }
+}
+
+#[test]
+fn only_the_checkpoints_that_a_restore_can_need_are_kept() {
+    let options = |retention| S3Options {
+        retention,
+        checkpoint_every: 3,
+        ..S3Options::default()
+    };
+    for (retention, kept) in [(Duration::ZERO, 1), (Duration::from_secs(3600), 7)] {
+        let objects = MemoryObjects::new();
+        let store = run(S3Store::open_with(objects.clone(), options(retention))).unwrap();
+        for i in 0..20u8 {
+            put(&store, MAIN_BRANCH, &[i], b"value").unwrap();
+        }
+        run(store.reclaim()).unwrap();
+        let checkpoints = run(objects.list("checkpoint/", None)).unwrap();
+        assert_eq!(checkpoints.len(), kept, "{retention:?}: {checkpoints:?}");
+        drop(store);
+        let store = run(S3Store::open_with(objects, options(retention))).unwrap();
+        assert_eq!(get(&store, MAIN_BRANCH, &[19]), Some(b"value".to_vec()));
+    }
+}
+
+/// A writer that was paused for longer than the retention finds the place of its next segment
+/// free, as reclaim deleted the claim of the writer that replaced it.
+#[test]
+fn a_writer_back_from_a_long_pause_cannot_write_where_reclaim_deleted() {
+    let objects = MemoryObjects::new();
+    let old = run(S3Store::open_with(objects.clone(), no_retention())).unwrap();
+    put(&old, MAIN_BRANCH, b"a", b"old").unwrap();
+    let place = segment_key(old.sequence() + 1);
+    let new = run(S3Store::open_with(objects.clone(), no_retention())).unwrap();
+    put(&new, MAIN_BRANCH, b"b", b"new").unwrap();
+    run(new.reclaim()).unwrap();
+    assert!(!exists(&objects, &place));
+    let result = put(&old, MAIN_BRANCH, b"c", b"lost");
+    assert!(matches!(result, Err(Error::CommitUnknown)), "{result:?}");
+    assert!(matches!(
+        put(&old, MAIN_BRANCH, b"c", b"lost"),
+        Err(Error::TakenOver)
+    ));
+    assert_eq!(
+        run(old.reclaim()).err().map(|e| e.to_string()),
+        Some(Error::TakenOver.to_string())
+    );
+    drop(new);
+    let store = run(S3Store::open(objects)).unwrap();
+    assert_eq!(get(&store, MAIN_BRANCH, b"b"), Some(b"new".to_vec()));
+    assert_eq!(get(&store, MAIN_BRANCH, b"c"), None);
+}
+
+#[test]
+fn a_replaced_writer_that_reads_a_deleted_segment_learns_it_was_replaced() {
+    let objects = MemoryObjects::new();
+    let old = run(S3Store::open_with(objects.clone(), no_retention())).unwrap();
+    sparse_segment(&old);
+    let new = run(S3Store::open_with(objects, no_retention())).unwrap();
+    // Moves y, and deletes where the old writer still has it.
+    run(collect_garbage(&new)).unwrap();
+    let snapshot = run(Snapshot::open(&old, MAIN_BRANCH)).unwrap();
+    let error = run(read_all(&snapshot)).err().unwrap();
+    assert!(matches!(error, Error::TakenOver), "{error}");
+}

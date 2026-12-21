@@ -227,6 +227,10 @@ struct Counts {
     taken_over: usize,
     /// Pages that compaction moved into another segment.
     moved: usize,
+    /// Segments and checkpoints that reclaim deleted.
+    reclaimed: usize,
+    /// Segments that a replaced store created where reclaim had deleted one.
+    stale: usize,
 }
 
 /// So that compaction happens often.
@@ -235,6 +239,9 @@ fn options() -> S3Options {
         small_segment_bytes: 8 * PAGE_SIZE,
         small_segment_age: Duration::ZERO,
         compaction_bytes: 64 * PAGE_SIZE,
+        // So that reclaim deletes as soon as it may.
+        retention: Duration::ZERO,
+        checkpoint_every: 4,
     }
 }
 
@@ -274,19 +281,24 @@ fn simulate(seed: u64) -> Counts {
             }
             continue;
         };
-        if let Some(old) = &replaced {
+        // Now and then, so that the new store can go on, and reclaim where the old one writes.
+        if let Some(old) = replaced.as_ref().filter(|_| random.below(8) == 0) {
             // Its own unsure change can be in a segment that the new store read, and then it
             // is saved, and the commit that read the content before it conflicts.
             let was_unsure = old.unsure_sequence().is_some();
             let result = objects.without_faults(|| put(old, MAIN_BRANCH, b"old", b"writer", step));
-            let expected = matches!(result, Err(Error::TakenOver))
+            // Its segment can go where reclaim deleted one, and that must not count.
+            if matches!(result, Err(Error::CommitUnknown)) {
+                counts.stale += 1;
+            }
+            let expected = matches!(result, Err(Error::TakenOver | Error::CommitUnknown))
                 || was_unsure && matches!(result, Err(Error::Conflict { .. }));
             assert!(expected, "step {step}: {result:?}");
         }
         objects.take_happened();
         let names: Vec<_> = model.done.keys().cloned().collect();
         let name = names[random.below(names.len())].clone();
-        let (step_does, result) = match random.below(14) {
+        let (step_does, result) = match random.below(15) {
             0 => {
                 // A crash: what is not saved is lost.
                 store = None;
@@ -302,6 +314,11 @@ fn simulate(seed: u64) -> Counts {
                 let result = run(collect_garbage(open)).map(|_| ());
                 counts.moved += open.moved() - moved;
                 (Step::Gc, result)
+            }
+            14 => {
+                let result = run(open.reclaim());
+                counts.reclaimed += *result.as_ref().unwrap_or(&0);
+                (Step::Gc, result.map(|_| ()))
             }
             3 if names.len() < 4 => {
                 let new = format!("branch{step}");
@@ -449,6 +466,8 @@ fn simulate_s3_with_random_faults() {
         total.reopened += counts.reopened;
         total.taken_over += counts.taken_over;
         total.moved += counts.moved;
+        total.reclaimed += counts.reclaimed;
+        total.stale += counts.stale;
     }
     eprintln!("{total:?}");
     // So that the test does not pass by doing nothing.
@@ -458,6 +477,8 @@ fn simulate_s3_with_random_faults() {
     assert!(total.reopened > 500, "{total:?}");
     assert!(total.taken_over > 50, "{total:?}");
     assert!(total.moved > 1_000, "{total:?}");
+    assert!(total.reclaimed > 1_000, "{total:?}");
+    assert!(total.stale > 10, "{total:?}");
 }
 
 #[test]

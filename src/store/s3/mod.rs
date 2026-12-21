@@ -11,6 +11,12 @@
 //! first request could still arrive after. So unlike with the file store, a change whose
 //! commit failed with `CommitUnknown` is saved once the next change is. If that next change
 //! cannot send it, it fails with `Error::Io` without having sent itself.
+//!
+//! Reclaim deletes segments that died longer ago than the retention, once a checkpoint covers
+//! them. Then the place of a deleted segment is free again, and a writer that was away for
+//! longer than the retention, such as one that was paused, could create a segment there that
+//! nobody reads. So after half of the retention without proof that it is still the newest
+//! writer, a writer checks that no checkpoint is newer than its segment (see `contact`).
 
 mod checkpoint;
 mod encoding;
@@ -24,8 +30,9 @@ mod turn;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     hash::{BuildHasher, Hasher, RandomState},
+    sync::atomic::{AtomicBool, Ordering},
     sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use checkpoint::{Checkpoint, Location, SegmentInfo};
@@ -68,6 +75,12 @@ pub struct S3Options {
     pub small_segment_age: Duration,
     /// Most bytes that one compaction moves.
     pub compaction_bytes: usize,
+    /// How long a segment is kept after its last page died: what a restore can go back to.
+    /// It must be longer than any read takes, as a read can find a page where it was before
+    /// compaction moved it.
+    pub retention: Duration,
+    /// A checkpoint is written after this many segments.
+    pub checkpoint_every: u64,
 }
 
 impl Default for S3Options {
@@ -76,6 +89,8 @@ impl Default for S3Options {
             small_segment_bytes: 1 << 20,
             small_segment_age: Duration::from_secs(60 * 60),
             compaction_bytes: 16 << 20,
+            retention: Duration::from_secs(60 * 60),
+            checkpoint_every: CHECKPOINT_EVERY,
         }
     }
 }
@@ -85,6 +100,8 @@ pub struct S3Store<O> {
     options: S3Options,
     /// Put in every segment that this writes, so that its bytes are its own.
     writer: u64,
+    /// Set while reclaim runs, so that only one does.
+    reclaiming: AtomicBool,
     space: Space,
     /// Never locked while waiting for a request.
     state: RwLock<State>,
@@ -101,6 +118,12 @@ struct State {
     segments: BTreeMap<u64, Segment>,
     /// The sequence of the newest checkpoint, or 0.
     checkpoint: u64,
+    /// The sequences of all checkpoints in the objects.
+    checkpoints: BTreeSet<u64>,
+    /// When a request that proved this writer to be the newest was sent: one that created a
+    /// segment where the next one belongs. Until half of the retention after it, no segment
+    /// after this writer's newest one can have been deleted.
+    contact: Moment,
     /// Only changed by who has the turn.
     unsure: Option<Unsure>,
     taken_over: bool,
@@ -169,11 +192,54 @@ impl State {
 
     /// GC found these pages dead.
     fn forget(&mut self, ids: &[PageId]) {
+        // A checkpoint of the newest segment can already be on its way, without this. The
+        // next one is certainly made after it.
+        let at = self.sequence + 1;
         for id in ids {
             if let Some(location) = self.pages.remove(id) {
-                self.lose(location.segment, self.sequence);
+                self.lose(location.segment, at);
             }
         }
+    }
+
+    /// When the segment that made others dead was written, or `None` if it was deleted,
+    /// which it only is once it died longer ago than the retention.
+    fn time_of(&self, sequence: u64) -> Option<u64> {
+        self.segments
+            .get(&sequence)
+            .map(|segment| segment.info.time)
+    }
+
+    /// Whether segment `sequence`, which is dead, died at or before `before`, in milliseconds.
+    fn died_before(&self, segment: &Segment, before: u64) -> bool {
+        let Some(died_at) = segment.info.died_at else {
+            return false;
+        };
+        self.time_of(died_at).is_none_or(|time| time <= before)
+    }
+
+    /// The segments and checkpoints that reclaim may delete: segments that died at or before
+    /// `before`, in a segment that a checkpoint covers, and checkpoints that a restore to
+    /// `before` or later does not need.
+    fn to_reclaim(&self, before: u64) -> (Vec<u64>, Vec<u64>) {
+        let segments = self.segments.iter().filter(|(_, segment)| {
+            segment
+                .info
+                .died_at
+                .is_some_and(|died_at| died_at <= self.checkpoint)
+                && self.died_before(segment, before)
+        });
+        let segments = segments.map(|(sequence, _)| *sequence).collect();
+        // Those after the newest that is old enough. A checkpoint is as old as its segment.
+        let is_old = |sequence: &u64| self.time_of(*sequence).is_none_or(|time| time <= before);
+        let needed = self
+            .checkpoints
+            .iter()
+            .rev()
+            .find(|sequence| is_old(sequence));
+        let needed = needed.map_or(0, |sequence| (*sequence).min(self.checkpoint));
+        let checkpoints = self.checkpoints.range(..needed).copied().collect();
+        (segments, checkpoints)
     }
 
     /// One page of `segment` is no longer live. If it was the last, the segment died at `at`.
@@ -263,6 +329,30 @@ impl State {
     }
 }
 
+/// A time that is still right after the computer was suspended, or its clock was changed.
+#[derive(Clone, Copy, Debug)]
+struct Moment {
+    /// Does not count time in suspend, on Linux.
+    instant: Instant,
+    /// Can be set back.
+    system: SystemTime,
+}
+
+impl Moment {
+    fn now() -> Self {
+        Self {
+            instant: Instant::now(),
+            system: SystemTime::now(),
+        }
+    }
+
+    /// The longer of the two, so that neither can make it look shorter than it was.
+    fn elapsed(&self) -> Duration {
+        let system = self.system.elapsed().unwrap_or_default();
+        self.instant.elapsed().max(system)
+    }
+}
+
 /// Why a change failed.
 enum Sent {
     /// It was not saved, and will not be.
@@ -300,17 +390,21 @@ impl<O: ObjectStore> S3Store<O> {
         // Someone else may create or open it at the same time, and then this starts again.
         for _ in 0..3 {
             let writer = u64::from_le_bytes(random_bytes());
-            let loaded = match load(&objects).await? {
+            // What is loaded was the newest at some time after this.
+            let started = Moment::now();
+            let mut loaded = match load(&objects).await? {
                 Some(loaded) => loaded,
                 None => match create(&objects, writer).await? {
                     Some(loaded) => loaded,
                     None => continue,
                 },
             };
+            loaded.state.contact = started;
             let store = Self {
                 objects,
                 options: options.clone(),
                 writer,
+                reclaiming: AtomicBool::new(false),
                 space: Space::without_reuse(loaded.next_page_id),
                 state: RwLock::new(loaded.state),
                 turns: Turns::default(),
@@ -421,7 +515,11 @@ impl<O: ObjectStore> S3Store<O> {
             state.unsure.is_some()
         };
         if is_unsure {
-            self.send().await?;
+            match self.send().await {
+                // Only the unsure change is unknown. This one is not sent.
+                Err(Error::CommitUnknown) => return Err(Error::TakenOver),
+                result => result?,
+            }
         }
         Ok(())
     }
@@ -434,6 +532,7 @@ impl<O: ObjectStore> S3Store<O> {
             (segment_key(unsure.header.sequence), unsure.bytes.clone())
         };
         let length = SegmentHeader::length(&bytes)?;
+        let sent = Moment::now();
         if self.objects.put_new(&key, bytes.clone()).await? == Put::Exists {
             // It can be ours, from a try whose answer was lost.
             let found = self.objects.get(&key).await?;
@@ -442,10 +541,21 @@ impl<O: ObjectStore> S3Store<O> {
                 return Err(Error::TakenOver);
             }
         }
+        // The place was free, but it may be free because reclaim deleted the segment of a
+        // newer writer there. Reclaim only deletes what a checkpoint covers, and never the
+        // newest checkpoint, so then there is one.
+        // A variable, so that the lock is not held while waiting.
+        let since_contact = self.state().contact.elapsed();
+        if since_contact > self.options.retention / 2 && self.is_replaced().await? {
+            // That writer may have read this segment, or not.
+            self.state_mut().taken_over = true;
+            return Err(Error::CommitUnknown);
+        }
         let header = {
             let mut state = self.state_mut();
             let unsure = state.unsure.take().expect("a change to send");
             state.apply(&unsure.header, length, &unsure.moved);
+            state.contact = sent;
             unsure.header
         };
         // Only after the pages can be found, so that a GC that begins now keeps them.
@@ -454,13 +564,47 @@ impl<O: ObjectStore> S3Store<O> {
         Ok(())
     }
 
-    /// Saves the page map every `CHECKPOINT_EVERY` segments. A checkpoint only makes opening
-    /// faster, so if it fails, the next segment tries again.
+    /// Whether another writer has a checkpoint newer than the newest segment of this one.
+    async fn is_replaced(&self) -> Result<bool> {
+        let newest = self.state().sequence;
+        let newer = self
+            .objects
+            .list("checkpoint/", Some(&checkpoint_key(newest)))
+            .await?;
+        Ok(!newer.is_empty())
+    }
+
+    /// The error for a page whose segment is gone. A writer that was replaced reads where its
+    /// pages were, and the new one may have moved them, and deleted the segment.
+    async fn missing_segment(&self) -> Error {
+        match self.is_replaced().await {
+            Ok(true) => {
+                self.state_mut().taken_over = true;
+                Error::TakenOver
+            }
+            Ok(false) => Error::CorruptObject("a segment with live pages is missing"),
+            Err(error) => error,
+        }
+    }
+
+    /// Saves the page map every `checkpoint_every` segments. A checkpoint only makes opening
+    /// faster, and lets reclaim delete, so if it fails, the next segment tries again.
     async fn checkpoint_if_due(&self) {
+        let due = {
+            let state = self.state();
+            state.sequence - state.checkpoint >= self.options.checkpoint_every
+        };
+        if due {
+            let _ = self.write_checkpoint().await;
+        }
+    }
+
+    /// Saves the page map of the newest segment, unless there is a checkpoint of it already.
+    async fn write_checkpoint(&self) -> Result<()> {
         let checkpoint = {
             let state = self.state();
-            if state.sequence - state.checkpoint < CHECKPOINT_EVERY {
-                return;
+            if state.sequence == state.checkpoint {
+                return Ok(());
             }
             let mut pages: Vec<_> = state.pages.iter().map(|(id, at)| (*id, *at)).collect();
             pages.sort_unstable_by_key(|(id, _)| *id);
@@ -478,13 +622,71 @@ impl<O: ObjectStore> S3Store<O> {
                 pages,
             }
         };
-        let Ok(bytes) = checkpoint.encode() else {
-            return;
-        };
+        let bytes = checkpoint.encode()?;
         let key = checkpoint_key(checkpoint.sequence);
-        if let Ok(Put::Created) = self.objects.put_new(&key, bytes).await {
-            self.state_mut().checkpoint = checkpoint.sequence;
+        // Without the turn, so another can be writing the same. Both are right.
+        if self.objects.put_new(&key, bytes).await? == Put::Exists
+            && self.objects.get(&key).await?.is_none()
+        {
+            return Err(Error::CorruptObject("a checkpoint went missing"));
         }
+        let mut state = self.state_mut();
+        state.checkpoints.insert(checkpoint.sequence);
+        state.checkpoint = state.checkpoint.max(checkpoint.sequence);
+        Ok(())
+    }
+
+    /// Deletes the segments that died longer ago than the retention, and the checkpoints that
+    /// a restore within the retention does not need. Writes a checkpoint first, if that lets it
+    /// delete more. Returns how many objects it deleted.
+    ///
+    /// GC runs it, but a database that changes rarely does not run GC, so the server also
+    /// should, every few minutes.
+    pub async fn reclaim(&self) -> Result<usize> {
+        if self.reclaiming.swap(true, Ordering::Acquire) {
+            return Ok(0);
+        }
+        let result = self.reclaim_now().await;
+        self.reclaiming.store(false, Ordering::Release);
+        result
+    }
+
+    async fn reclaim_now(&self) -> Result<usize> {
+        if self.state().taken_over {
+            return Err(Error::TakenOver);
+        }
+        let retention = self.options.retention.as_millis() as u64;
+        let before = now().saturating_sub(retention);
+        let needs_checkpoint = {
+            let state = self.state();
+            let uncovered = |segment: &&Segment| {
+                segment
+                    .info
+                    .died_at
+                    .is_some_and(|died_at| died_at > state.checkpoint)
+            };
+            let mut segments = state.segments.values().filter(uncovered);
+            segments.any(|segment| state.died_before(segment, before))
+        };
+        if needs_checkpoint {
+            self.write_checkpoint().await?;
+        }
+        let (segments, checkpoints) = self.state().to_reclaim(before);
+        let segment_keys = segments.iter().map(|sequence| segment_key(*sequence));
+        let checkpoint_keys = checkpoints.iter().map(|sequence| checkpoint_key(*sequence));
+        let keys: Vec<_> = segment_keys.chain(checkpoint_keys).collect();
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        self.objects.delete(&keys).await?;
+        let mut state = self.state_mut();
+        for sequence in &segments {
+            state.segments.remove(sequence);
+        }
+        for sequence in &checkpoints {
+            state.checkpoints.remove(sequence);
+        }
+        Ok(keys.len())
     }
 }
 
@@ -567,11 +769,21 @@ async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
                 pages,
                 segments: checkpoint.segments.into_iter().map(segment).collect(),
                 checkpoint: checkpoint.sequence,
+                checkpoints: BTreeSet::new(),
+                contact: Moment::now(),
                 unsure: None,
                 taken_over: false,
                 #[cfg(test)]
                 moved: 0,
             };
+            let mut state = state;
+            for key in &checkpoints {
+                // Only ours are here, and `list` gives them sorted.
+                if let Some(sequence) = key.strip_prefix("checkpoint/").and_then(|s| s.parse().ok())
+                {
+                    state.checkpoints.insert(sequence);
+                }
+            }
             (state, checkpoint.next_page_id, Some(checkpoint.database))
         }
         None => {
@@ -582,6 +794,8 @@ async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
                 pages: HashMap::new(),
                 segments: BTreeMap::new(),
                 checkpoint: 0,
+                checkpoints: BTreeSet::new(),
+                contact: Moment::now(),
                 unsure: None,
                 taken_over: false,
                 #[cfg(test)]
@@ -663,6 +877,8 @@ async fn create(objects: &impl ObjectStore, writer: u64) -> Result<Option<Loaded
         pages: HashMap::new(),
         segments: BTreeMap::new(),
         checkpoint: 0,
+        checkpoints: BTreeSet::new(),
+        contact: Moment::now(),
         unsure: None,
         taken_over: false,
         #[cfg(test)]
@@ -762,8 +978,9 @@ impl<O: ObjectStore> PageStore for S3Store<O> {
             let bytes = self
                 .objects
                 .get_range(&key, offset, (count * PAGE_SIZE) as u64);
-            let missing = Error::CorruptObject("a segment with live pages is missing");
-            let bytes = bytes.await?.ok_or(missing)?;
+            let Some(bytes) = bytes.await? else {
+                return Err(self.missing_segment().await);
+            };
             if bytes.len() != count * PAGE_SIZE {
                 return Err(Error::CorruptObject(
                     "a segment has fewer pages than its header",
@@ -838,6 +1055,7 @@ impl<O: ObjectStore> PageStore for S3Store<O> {
         // Pages were freed, so segments may be sparse now. Compaction only saves space, so if
         // it fails, GC did not. If its segment may have arrived, the next change saves it.
         let _ = self.compact().await;
+        let _ = self.reclaim().await;
         Ok(dead)
     }
 }

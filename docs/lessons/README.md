@@ -13,6 +13,7 @@ that look unnecessary, and the damage only shows after a disk error or a power f
 | [Pages of a commit that failed](pages-of-a-failed-commit.md) | "Failed" can still mean that it is on the disk |
 | [Trying again what may be saved already](saved-twice.md) | Only try again what is certainly not saved |
 | [Knowing our own segment by its bytes](same-bytes.md) | What tells it is ours must be something only we could write |
+| [A deleted object frees its name](deleted-name.md) | A fence made of names stops working where names are deleted |
 | [A test that only proved itself](test-that-proves-itself.md) | Check for damage, not for our own rule |
 | [A test that did almost nothing](test-that-does-nothing.md) | Count what a random test really does |
 | [The parser can drop words without an error](parser-drops-words.md) | Try each optional part: it must work or be refused |
