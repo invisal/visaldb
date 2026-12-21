@@ -16,6 +16,7 @@ use visaldb::{
 };
 use visaldb_s3::S3Objects;
 
+use super::tls::Tls;
 use crate::{
     CACHE_BYTES, Failure, block_on,
     config::{Config, DatabaseConfig, Flush, Place, S3},
@@ -51,6 +52,7 @@ pub struct Served {
 
 pub struct Server {
     databases: Vec<Served>,
+    pub tls: Option<Tls>,
     /// Whether there is one database, which clients get whatever name they ask for.
     any_name: bool,
     stopping: AtomicBool,
@@ -68,9 +70,10 @@ impl Drop for Running {
 }
 
 impl Server {
-    fn new(databases: Vec<Served>, any_name: bool) -> Self {
+    fn new(databases: Vec<Served>, tls: Option<Tls>, any_name: bool) -> Self {
         Self {
             databases,
+            tls,
             any_name,
             stopping: AtomicBool::new(false),
             running: AtomicUsize::new(0),
@@ -86,11 +89,11 @@ impl Server {
             database: Database::new(Cache::with_pool(store, &pool)),
             users: None,
         };
-        Ok(Self::new(vec![served], true))
+        Ok(Self::new(vec![served], None, true))
     }
 
     /// Opens all databases, and prints where each is.
-    pub fn of_config(config: Config) -> Result<Self, Failure> {
+    pub fn of_config(config: Config, tls: Option<Tls>) -> Result<Self, Failure> {
         let pool = Arc::new(Pool::new(config.memory_cache));
         let is_used = |each: &DatabaseConfig| matches!(each.place, Place::S3 { .. });
         let s3 = match &config.s3 {
@@ -121,7 +124,7 @@ impl Server {
                 name,
             });
         }
-        Ok(Self::new(databases, false))
+        Ok(Self::new(databases, tls, false))
     }
 
     pub fn find(&self, name: &str) -> Option<&Served> {

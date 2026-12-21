@@ -10,6 +10,7 @@
 use std::{
     env, fs,
     io::{BufRead, BufReader, Write},
+    net::{IpAddr, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     thread,
@@ -17,6 +18,9 @@ use std::{
 };
 
 use postgres::{Client, NoTls, SimpleQueryMessage, error::SqlState};
+use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_ED25519, SignatureAlgorithm};
+use rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs};
+use tokio_postgres_rustls::MakeRustlsConnect;
 use visaldb::store::ObjectStore;
 use visaldb_s3::{Options, S3Objects};
 
@@ -170,7 +174,7 @@ fn a_wrong_config_starts_nothing() {
     let config = directory.write(
         r#"{ "listen": "0.0.0.0:0", "databases": [
             { "name": "a", "file": "a.db" },
-            { "name": "b", "file": "b.db", "auth": "none", "pitr": { "retention": "7d" } }
+            { "name": "b", "file": "b.db", "dangerous_allow_no_password": true, "pitr": { "retention": "7d" } }
         ] }"#,
     );
     let path = config.to_str().unwrap();
@@ -178,9 +182,10 @@ fn a_wrong_config_starts_nothing() {
     assert!(!output.status.success());
     let errors = text(&output.stderr);
     let lines: Vec<_> = errors.lines().collect();
-    assert_eq!(lines.len(), 2, "{errors}");
-    assert!(lines[0].contains("database \"a\"") && lines[0].contains("\"users\""));
-    assert!(lines[1].contains("\"pitr\" is only for databases in S3"));
+    assert_eq!(lines.len(), 3, "{errors}");
+    assert!(lines[0].contains("\"dangerous_allow_no_tls\""));
+    assert!(lines[1].contains("database \"a\"") && lines[1].contains("\"users\""));
+    assert!(lines[2].contains("\"pitr\" is only for databases in S3"));
     assert!(!directory.0.join("a.db").exists());
 
     // These would take a config for a database, or create one.
@@ -372,4 +377,213 @@ fn take_a_database(durability: &str) {
     let create = "CREATE TABLE u (id INT PRIMARY KEY); INSERT INTO u VALUES (1)";
     client.batch_execute(create).unwrap();
     assert_eq!(value(&mut client, "SELECT id FROM u").unwrap(), "1");
+}
+
+/// Writes a new certificate for this computer, and returns a client that only trusts that.
+fn new_certificate(directory: &Directory) -> MakeRustlsConnect {
+    certificate_of_kind(directory, &PKCS_ECDSA_P256_SHA256)
+}
+
+fn certificate_of_kind(
+    directory: &Directory,
+    kind: &'static SignatureAlgorithm,
+) -> MakeRustlsConnect {
+    let mut names = vec!["localhost".to_owned(), "127.0.0.1".to_owned()];
+    names.extend(own_address().map(|address| address.to_string()));
+    let signing_key = KeyPair::generate_for(kind).unwrap();
+    let parameters = CertificateParams::new(names).unwrap();
+    let cert = parameters.self_signed(&signing_key).unwrap();
+    fs::write(directory.0.join("server.crt"), cert.pem()).unwrap();
+    fs::write(directory.0.join("server.key"), signing_key.serialize_pem()).unwrap();
+    let mut trusted = RootCertStore::empty();
+    trusted.add(cert.der().clone()).unwrap();
+    let provider = aws_lc_rs::default_provider().into();
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(trusted)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"postgresql".to_vec()];
+    MakeRustlsConnect::new(config)
+}
+
+/// An address of this computer that is not the loopback, so that a client looks like one on
+/// another computer. Sends nothing.
+fn own_address() -> Option<IpAddr> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    let address = socket.local_addr().ok()?.ip();
+    (!address.is_loopback()).then_some(address)
+}
+
+fn tls_config(directory: &Directory, listen: &str, settings: &str) -> PathBuf {
+    directory.write(&format!(
+        r#"{{ "listen": "{listen}:0", {settings} "databases": [
+            {{ "name": "shop", "file": "shop.db",
+               "users": [{{ "user": "app", "password": "secret" }}] }}
+        ] }}"#
+    ))
+}
+
+const TLS: &str = r#""tls": { "cert": "server.crt", "key": "server.key" },"#;
+const NO_TLS: &str = r#""dangerous_allow_no_tls": true,"#;
+
+fn login(server: &Server, host: &str, options: &str) -> String {
+    let port = server.port;
+    format!("host={host} port={port} dbname=shop user=app password=secret {options}")
+}
+
+#[test]
+fn clients_can_check_the_certificate_and_bind_the_login_to_it() {
+    let directory = Directory::new("tls");
+    let trusting = new_certificate(&directory);
+    let server = Server::start(&tls_config(&directory, "127.0.0.1", TLS));
+    for options in [
+        "sslmode=require",
+        "sslmode=require channel_binding=require",
+        "sslmode=require channel_binding=disable",
+        "sslmode=require sslnegotiation=direct channel_binding=require",
+    ] {
+        let parameters = login(&server, "localhost", options);
+        let mut client = Client::connect(&parameters, trusting.clone()).expect(options);
+        assert_eq!(value(&mut client, "SELECT 1").unwrap(), "1", "{options}");
+        let large = "x".repeat(300_000);
+        let query = format!("SELECT '{large}'");
+        assert_eq!(value(&mut client, &query).unwrap(), large);
+    }
+    // The password still counts.
+    let wrong = login(&server, "localhost", "sslmode=require").replace("secret", "other");
+    let wrong = Client::connect(&wrong, trusting.clone());
+    assert_eq!(code(wrong), SqlState::INVALID_PASSWORD);
+    // One that trusts another certificate notices.
+    let other = Directory::new("tls-other");
+    let suspicious = new_certificate(&other);
+    let require = login(&server, "localhost", "sslmode=require");
+    assert!(Client::connect(&require, suspicious).is_err());
+    // On this computer it is not needed.
+    Client::connect(&login(&server, "127.0.0.1", ""), NoTls).unwrap();
+}
+
+#[test]
+fn other_computers_must_use_tls_unless_it_is_allowed_not_to() {
+    let Some(address) = own_address() else {
+        eprintln!("skipped: this computer has no network");
+        return;
+    };
+    let address = address.to_string();
+    let directory = Directory::new("tls-others");
+    let trusting = new_certificate(&directory);
+    let both = format!("{TLS} {NO_TLS}");
+    for (settings, with, without) in [
+        (TLS, true, false),
+        (NO_TLS, false, true),
+        (both.as_str(), true, true),
+    ] {
+        let server = Server::start(&tls_config(&directory, "0.0.0.0", settings));
+        let require = login(&server, &address, "sslmode=require");
+        let result = Client::connect(&require, trusting.clone());
+        assert_eq!(result.is_ok(), with, "{settings}: {:?}", result.err());
+        match Client::connect(&login(&server, &address, ""), NoTls) {
+            Ok(_) => assert!(without, "{settings}"),
+            Err(error) => {
+                assert!(!without, "{settings}: {error:?}");
+                let error = error.as_db_error().unwrap();
+                assert_eq!(*error.code(), SqlState::INVALID_AUTHORIZATION_SPECIFICATION);
+                assert!(error.message().contains("sslmode=require"), "{error}");
+            }
+        }
+        Client::connect(&login(&server, "127.0.0.1", ""), NoTls).unwrap();
+    }
+}
+
+#[test]
+fn a_renewed_certificate_is_used_without_a_restart() {
+    let directory = Directory::new("tls-renewed");
+    let old = new_certificate(&directory);
+    let server = Server::start(&tls_config(&directory, "127.0.0.1", TLS));
+    let parameters = login(
+        &server,
+        "localhost",
+        "sslmode=require channel_binding=require",
+    );
+    let connect = |trusting: &MakeRustlsConnect| Client::connect(&parameters, trusting.clone());
+    let wait = || thread::sleep(Duration::from_millis(1100));
+    let mut open = connect(&old).unwrap();
+
+    // Only half of the new one is there, and then a damaged one: the old one goes on.
+    let key = directory.0.join("server.key");
+    let old_key = fs::read(&key).unwrap();
+    let new = new_certificate(&directory);
+    let new_key = fs::read(&key).unwrap();
+    for broken in [old_key.as_slice(), b"nothing"] {
+        fs::write(&key, broken).unwrap();
+        wait();
+        connect(&old).unwrap();
+        assert!(connect(&new).is_err());
+    }
+    fs::remove_file(&key).unwrap();
+    wait();
+    connect(&old).unwrap();
+
+    fs::write(&key, new_key).unwrap();
+    wait();
+    connect(&new).unwrap();
+    assert!(connect(&old).is_err());
+    assert_eq!(value(&mut open, "SELECT 1").unwrap(), "1");
+}
+
+#[test]
+fn a_certificate_that_cannot_be_used_starts_nothing() {
+    let directory = Directory::new("tls-wrong");
+    let config = tls_config(&directory, "127.0.0.1", TLS);
+    let refused = |reason: &str| {
+        let output = visaldb(&[config.to_str().unwrap()], "");
+        let errors = text(&output.stderr);
+        assert!(
+            !output.status.success() && errors.contains(reason),
+            "{errors}"
+        );
+        assert!(!directory.0.join("shop.db").exists());
+    };
+    refused("tls: cannot read");
+    new_certificate(&directory);
+    let (certificate, key) = (
+        directory.0.join("server.crt"),
+        directory.0.join("server.key"),
+    );
+    let first = fs::read(&key).unwrap();
+    new_certificate(&directory);
+    fs::write(&key, first).unwrap();
+    refused("server.key: ");
+    fs::write(&key, "").unwrap();
+    refused("has no key in PEM");
+    fs::write(&certificate, "").unwrap();
+    refused("has no certificate in PEM");
+}
+
+#[test]
+fn a_certificate_that_a_login_cannot_be_bound_to_still_encrypts() {
+    let directory = Directory::new("tls-ed25519");
+    let trusting = certificate_of_kind(&directory, &PKCS_ED25519);
+    let server = Server::start(&tls_config(&directory, "127.0.0.1", TLS));
+    let parameters = login(&server, "localhost", "sslmode=require");
+    let mut client = Client::connect(&parameters, trusting).unwrap();
+    assert_eq!(value(&mut client, "SELECT 1").unwrap(), "1");
+}
+
+#[test]
+fn this_computer_is_known_on_a_socket_for_ipv4_and_ipv6() {
+    if std::net::TcpListener::bind("[::]:0").is_err() {
+        eprintln!("skipped: this computer has no IPv6");
+        return;
+    }
+    let directory = Directory::new("tls-ipv6");
+    new_certificate(&directory);
+    let server = Server::start(&tls_config(&directory, "[::]", TLS));
+    // Here the server sees ::ffff:127.0.0.1.
+    Client::connect(&login(&server, "127.0.0.1", ""), NoTls).unwrap();
+    if let Some(address) = own_address() {
+        let result = Client::connect(&login(&server, &address.to_string(), ""), NoTls);
+        assert_eq!(code(result), SqlState::INVALID_AUTHORIZATION_SPECIFICATION);
+    }
 }

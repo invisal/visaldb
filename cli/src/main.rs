@@ -48,6 +48,14 @@ config is JSON, and `visaldb CONFIG` does the same:
     ]
   }
 
+Other computers can connect if "listen" is an address that they can reach, such as
+"0.0.0.0:5432". Then it needs a certificate, and they must use TLS:
+
+    "tls": { "cert": "server.crt", "key": "server.key" }
+
+Without one, "dangerous_allow_no_tls": true sends everything unencrypted. A database
+without "users" needs "dangerous_allow_no_password": true, which lets everyone in.
+
 check reads everything, and looks for mistakes such as an index that does not match
 its table. It prints them, or nothing if there are none.
 

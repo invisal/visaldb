@@ -17,7 +17,11 @@ use std::{
 use serde_json::{Map, Value};
 use visaldb::store::{LocalLog, MIN_RETENTION, S3Options};
 
-use crate::{Failure, password::Verifier, serve::DEFAULT_PORT};
+use crate::{
+    Failure,
+    password::Verifier,
+    serve::{DEFAULT_PORT, TlsFiles},
+};
 
 const MEMORY_CACHE: u64 = 256 << 20;
 const DISK_CACHE: u64 = 128 << 20;
@@ -28,6 +32,9 @@ const MAX_NAME: usize = 63;
 #[derive(Debug)]
 pub struct Config {
     pub listen: SocketAddr,
+    pub tls: Option<TlsFiles>,
+    /// Other computers may connect without TLS.
+    pub allow_no_tls: bool,
     pub memory_cache: usize,
     pub s3: Option<S3>,
     pub databases: Vec<DatabaseConfig>,
@@ -149,6 +156,14 @@ impl<'a> Object<'a> {
         text
     }
 
+    fn needed_text(&self, key: &'static str) -> Option<&'a str> {
+        let text = self.text(key);
+        if !self.has(key) {
+            self.fail(format!("{key:?} is missing"));
+        }
+        text
+    }
+
     /// A text that `read` understands. `example` says what it looks like.
     fn parsed<T>(
         &self,
@@ -162,6 +177,17 @@ impl<'a> Object<'a> {
             self.fail(format!("{key:?} must look like {example}, not {value}"));
         }
         parsed
+    }
+
+    /// Without it, `false`.
+    fn flag(&self, key: &'static str) -> bool {
+        let value = self.get(key);
+        let flag = value.map_or(Some(false), Value::as_bool);
+        if flag.is_none() {
+            self.fail(format!("{key:?} must be true or false"));
+        }
+        // After a mistake, others that only follow from it do not help.
+        flag.unwrap_or(true)
     }
 
     fn list(&self, key: &'static str) -> Option<&'a Vec<Value>> {
@@ -201,6 +227,14 @@ fn read_config(json: &Value, directory: &Path, errors: &Errors) -> Option<Config
         text.replace("localhost:", "127.0.0.1:").parse().ok()
     });
     let listen = listen.unwrap_or(SocketAddr::from((Ipv4Addr::LOCALHOST, DEFAULT_PORT)));
+    let tls = object.object("tls").map(|tls| read_tls(&tls, directory));
+    let allow_no_tls = object.flag("dangerous_allow_no_tls");
+    if !object.has("tls") && !allow_no_tls && !listen.ip().is_loopback() {
+        object.fail(format!(
+            "other computers can connect to {listen}, so it needs \"tls\" with a certificate, or \
+             \"dangerous_allow_no_tls\": true to let everyone on the way read the data"
+        ));
+    }
     let memory_cache = object.parsed("memory_cache", "\"256MB\"", size);
     let s3 = object.object("s3").map(|s3| read_s3(&s3, directory));
     let mut databases = Vec::new();
@@ -236,22 +270,26 @@ fn read_config(json: &Value, directory: &Path, errors: &Errors) -> Option<Config
     object.finish();
     Some(Config {
         listen,
+        tls: tls.flatten(),
+        allow_no_tls,
         memory_cache: memory_cache.unwrap_or(MEMORY_CACHE) as usize,
         s3: s3.flatten(),
         databases,
     })
 }
 
+fn read_tls(object: &Object, directory: &Path) -> Option<TlsFiles> {
+    let (certificate, key) = (object.needed_text("cert"), object.needed_text("key"));
+    object.finish();
+    Some(TlsFiles {
+        certificate: directory.join(certificate?),
+        key: directory.join(key?),
+    })
+}
+
 fn read_s3(object: &Object, directory: &Path) -> Option<S3> {
-    let need = |key| {
-        let text = object.text(key);
-        if !object.has(key) {
-            object.fail(format!("{key:?} is missing"));
-        }
-        text
-    };
-    let bucket = need("bucket");
-    let local_path = need("local_path");
+    let bucket = object.needed_text("bucket");
+    let local_path = object.needed_text("local_path");
     let text = |key| object.text(key).map(str::to_owned);
     let mut prefix = text("prefix").unwrap_or_default();
     if !prefix.is_empty() && !prefix.ends_with('/') {
@@ -365,25 +403,18 @@ fn read_s3_place(object: &Object) -> Place {
 }
 
 fn read_users(object: &Object, listen: SocketAddr) -> Option<HashMap<String, Verifier>> {
-    let is_open = match object.text("auth") {
-        None => false,
-        Some("none") => true,
-        Some(other) => {
-            object.fail(format!("\"auth\" can only be \"none\", not {other:?}"));
-            true
-        }
-    };
+    let is_open = object.flag("dangerous_allow_no_password");
     if !object.has("users") {
         if !is_open && !listen.ip().is_loopback() {
             object.fail(format!(
                 "other computers can connect to {listen}, so it needs \"users\", or \
-                 \"auth\": \"none\" to let everyone in"
+                 \"dangerous_allow_no_password\": true to let everyone in"
             ));
         }
         return None;
     }
     if is_open {
-        object.fail("it can have \"users\" or \"auth\": \"none\", not both");
+        object.fail("it can have \"users\" or \"dangerous_allow_no_password\", not both");
     }
     let mut users = HashMap::new();
     for (index, value) in object.list("users")?.iter().enumerate() {
@@ -449,19 +480,25 @@ mod tests {
     fn a_config_can_mix_files_and_s3() {
         let text = r#"{
             "listen": "0.0.0.0:6000",
+            "tls": { "cert": "tls/server.crt", "key": "/keys/server.key" },
             "memory_cache": "1GB",
             "s3": { "bucket": "b", "prefix": "p", "region": "r", "local_path": "data",
                     "local_disk_cache": "512MB" },
             "databases": [
-                { "name": "dev", "file": "dev.db", "auth": "none" },
+                { "name": "dev", "file": "dev.db", "dangerous_allow_no_password": true },
                 { "name": "shop", "storage": "s3", "pitr": { "retention": "7d" },
                   "flush_interval": "1m",
                   "users": [{ "user": "app", "password": "secret" }] },
-                { "name": "bank", "storage": "s3", "durability": "s3", "auth": "none" }
+                { "name": "bank", "storage": "s3", "durability": "s3", "dangerous_allow_no_password": true }
             ]
         }"#;
         let config = parse(text, Path::new("/etc")).unwrap();
         assert_eq!(config.listen, "0.0.0.0:6000".parse().unwrap());
+        let tls = TlsFiles {
+            certificate: "/etc/tls/server.crt".into(),
+            key: "/keys/server.key".into(),
+        };
+        assert_eq!((config.tls, config.allow_no_tls), (Some(tls), false));
         assert_eq!(config.memory_cache, 1 << 30);
         let s3 = config.s3.unwrap();
         assert_eq!(s3.options.prefix, "p/");
@@ -501,14 +538,55 @@ mod tests {
     }
 
     #[test]
+    fn without_tls_other_computers_need_a_dangerous_setting() {
+        let start = |settings: &str| {
+            let database = r#"{"name": "a", "file": "a.db", "dangerous_allow_no_password": true}"#;
+            let text = format!(r#"{{{settings}, "databases": [{database}]}}"#);
+            parse(&text, Path::new("")).map(|config| config.allow_no_tls)
+        };
+        let tls = r#""tls": {"cert": "c", "key": "k"}"#;
+        for listen in ["0.0.0.0:1", "10.0.0.5:1", "[::]:1"] {
+            let listen = format!(r#""listen": "{listen}""#);
+            let refused = start(&listen).unwrap_err();
+            assert!(refused.len() == 1 && refused[0].contains("dangerous_allow_no_tls"));
+            let no = format!(r#"{listen}, "dangerous_allow_no_tls": false"#);
+            assert!(start(&no).is_err());
+            let yes = format!(r#"{listen}, "dangerous_allow_no_tls": true"#);
+            assert_eq!(start(&yes), Ok(true));
+            assert_eq!(start(&format!("{listen}, {tls}")), Ok(false));
+            assert_eq!(start(&format!("{yes}, {tls}")), Ok(true));
+        }
+        for listen in ["127.0.0.1:1", "localhost:1", "[::1]:1"] {
+            assert_eq!(start(&format!(r#""listen": "{listen}""#)), Ok(false));
+        }
+        for (settings, reason) in [
+            (
+                r#""dangerous_allow_no_tls": "yes""#,
+                "must be true or false",
+            ),
+            (r#""tls": {"cert": "c"}"#, "tls: \"key\" is missing"),
+            (
+                r#""tls": {"cert": "c", "key": "k", "ca": "x"}"#,
+                "unknown key \"ca\"",
+            ),
+        ] {
+            let errors = start(settings).unwrap_err();
+            assert!(
+                errors.len() == 1 && errors[0].contains(reason),
+                "{errors:?}"
+            );
+        }
+    }
+
+    #[test]
     fn every_mistake_is_reported() {
         let found = errors(
             r#"{
             "listen": "0.0.0.0:5432", "port": 1, "memory_cache": "lots",
             "databases": [
-                { "name": "dev", "file": "dev.db", "auth": "none", "pitr": { "retention": "7d" } },
+                { "name": "dev", "file": "dev.db", "dangerous_allow_no_password": true, "pitr": { "retention": "7d" } },
                 { "name": "shop", "storage": "s3", "pitr": { "retension": "7d" } },
-                { "name": "a/b", "file": "dev.db", "auth": "none" },
+                { "name": "a/b", "file": "dev.db", "dangerous_allow_no_password": true },
                 { "file": "x.db", "users": [{ "user": "u" }] }
             ]
         }"#,
@@ -516,10 +594,13 @@ mod tests {
         assert_eq!(
             found,
             [
+                "other computers can connect to 0.0.0.0:5432, so it needs \"tls\" with a \
+                 certificate, or \"dangerous_allow_no_tls\": true to let everyone on the way \
+                 read the data",
                 "\"memory_cache\" must look like \"256MB\", not \"lots\"",
                 "database \"dev\": \"pitr\" is only for databases in S3",
                 "database \"shop\": other computers can connect to 0.0.0.0:5432, so it needs \
-                 \"users\", or \"auth\": \"none\" to let everyone in",
+                 \"users\", or \"dangerous_allow_no_password\": true to let everyone in",
                 "database \"shop\": it is in S3, but the config has no \"s3\" with the bucket",
                 "database \"shop\": pitr: \"retention\" is missing",
                 "database \"shop\": pitr: unknown key \"retension\"",

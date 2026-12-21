@@ -5,6 +5,7 @@
 
 mod server;
 mod settings;
+mod tls;
 mod value;
 
 use std::{
@@ -58,6 +59,8 @@ use visaldb::{
 
 use server::{Running, Served, Server, Store};
 use settings::{Request, Settings};
+use tls::Tls;
+pub use tls::TlsFiles;
 use value::{chosen_type, decode, encode, formats, pg_type};
 
 use crate::{Failure, HELP, config, is_empty};
@@ -99,7 +102,10 @@ pub fn run(arguments: &[String]) -> Result<(), Failure> {
         if port.is_some() {
             return Err("with a config, the port is in its \"listen\", not in --port".into());
         }
-        (listen(config.listen)?, Server::of_config(config)?)
+        let tls = config.tls.clone();
+        let tls = tls.map(|files| Tls::load(files, config.allow_no_tls));
+        let tls = tls.transpose().map_err(|error| format!("tls: {error}"))?;
+        (listen(config.listen)?, Server::of_config(config, tls)?)
     } else {
         let address = (Ipv4Addr::LOCALHOST, port.unwrap_or(DEFAULT_PORT));
         (listen(address.into())?, Server::of_file(path)?)
@@ -171,13 +177,16 @@ fn serve(server: &'static Server, socket: TcpStream) -> std::io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let tls = server.tls.as_ref().map(Tls::identity);
+    let (acceptor, binding) = tls.map(|tls| (tls.acceptor, tls.binding)).unzip();
     let session = Arc::new(Session {
         server,
+        binding: binding.flatten(),
         state: Arc::new(Mutex::new(None)),
     });
     let serve = async {
         let socket = tokio::net::TcpStream::from_std(socket)?;
-        process_socket(socket, None, Handlers(session)).await
+        process_socket(socket, acceptor, Handlers(session)).await
     };
     // At the end, this drops the connection, which rolls back an open transaction.
     runtime.block_on(serve)
@@ -207,6 +216,8 @@ impl PgWireServerHandlers for Handlers {
 #[derive(Clone)]
 struct Session {
     server: &'static Server,
+    /// The certificate that this connection has, if it uses TLS and a login can be bound to it.
+    binding: Option<Arc<[u8]>>,
     /// `None` until the client has logged in. Never locked by two at the same time, as a
     /// client sends one query at a time.
     state: Arc<Mutex<Option<State>>>,
@@ -296,12 +307,23 @@ impl StartupHandler for Session {
         let last = match message {
             PgWireFrontendMessage::Startup(startup) => {
                 protocol_negotiation(client, &startup).await?;
+                if let Some(tls) = &self.server.tls
+                    && !client.is_secure()
+                    && tls.is_needed(client.socket_addr().ip())
+                {
+                    // Before the login, so that nothing about it is sent.
+                    let reason = "this server needs TLS: connect with sslmode=require";
+                    return Err(fatal("28000", reason));
+                }
                 save_startup_parameters_to_metadata(client, &startup);
                 match &self.chosen(client)?.users {
                     None => None,
                     Some(users) => {
-                        let mechanism = ScramAuth::new(users.clone()).create();
-                        driver.begin_authentication(client, mechanism).await?;
+                        let mut scram = ScramAuth::new(users.clone());
+                        if let Some(certificate) = &self.binding {
+                            scram.configure_certificate(certificate)?;
+                        }
+                        driver.begin_authentication(client, scram.create()).await?;
                         return Ok(());
                     }
                 }

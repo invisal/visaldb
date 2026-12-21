@@ -30,3 +30,6 @@ visaldb-s3 = { path = "../s3" }
 
 [dev-dependencies]
 postgres = "0.19"
+rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio-postgres-rustls = { version = "0.14", features = ["aws-lc-rs"] }
