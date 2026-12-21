@@ -18,6 +18,7 @@
 
 use std::collections::BTreeMap;
 
+use super::checkpoint::{Location, read_places, write_places};
 use super::encoding::{DatabaseId, Reader, Writer, check_kind, checked};
 use crate::store::{Error, PAGE_SIZE, Page, PageId, Result, Root};
 
@@ -34,6 +35,8 @@ const MAX_HEADER_LENGTH: usize = 16 << 20;
 /// What a section has. A version that does not know a kind refuses the segment, as it would
 /// misunderstand it.
 const PAGE_IDS: u32 = 1;
+/// Pages of older segments that a restore brings back, and where they are.
+const RESTORED: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SegmentHeader {
@@ -52,6 +55,9 @@ pub struct SegmentHeader {
     pub branches: BTreeMap<String, Root>,
     /// The page in each slot, in increasing order.
     pub pages: Vec<PageId>,
+    /// Pages in other segments that GC had forgotten, and that are needed again, in increasing
+    /// order of their IDs.
+    pub restored: Vec<(PageId, Location)>,
 }
 
 impl SegmentHeader {
@@ -70,12 +76,20 @@ impl SegmentHeader {
         writer.u64(self.next_page_id);
         writer.branches(&self.branches)?;
 
-        let mut section = Writer::default();
-        page_ids(&mut section, &self.pages)?;
-        writer.u32(1);
-        writer.u32(PAGE_IDS);
-        writer.u32(section.0.len() as u32);
-        writer.bytes(&section.0);
+        let mut page_list = Writer::default();
+        page_ids(&mut page_list, &self.pages)?;
+        let mut sections = vec![(PAGE_IDS, page_list)];
+        if !self.restored.is_empty() {
+            let mut places = Writer::default();
+            write_places(&mut places, &self.restored)?;
+            sections.push((RESTORED, places));
+        }
+        writer.u32(sections.len() as u32);
+        for (kind, section) in sections {
+            writer.u32(kind);
+            writer.u32(section.0.len() as u32);
+            writer.bytes(&section.0);
+        }
 
         let length = writer.0.len() + 4;
         if length > MAX_HEADER_LENGTH {
@@ -126,7 +140,7 @@ impl SegmentHeader {
         let time = reader.u64()?;
         let next_page_id = reader.u64()?;
         let branches = reader.branches()?;
-        let mut pages = None;
+        let (mut pages, mut restored) = (None, None);
         for _ in 0..reader.u32()? {
             let kind = reader.u32()?;
             let length = reader.u32()? as usize;
@@ -134,6 +148,8 @@ impl SegmentHeader {
             match kind {
                 PAGE_IDS if pages.is_none() => pages = Some(read_page_ids(&mut section)?),
                 PAGE_IDS => return Err(Error::CorruptObject("two lists of pages")),
+                RESTORED if restored.is_none() => restored = Some(read_places(&mut section)?),
+                RESTORED => return Err(Error::CorruptObject("two lists of restored pages")),
                 _ => {
                     return Err(Error::CorruptObject(
                         "it has a section that this version does not know",
@@ -152,6 +168,7 @@ impl SegmentHeader {
             next_page_id,
             branches,
             pages: pages.ok_or(Error::CorruptObject("it has no list of pages"))?,
+            restored: restored.unwrap_or_default(),
         })
     }
 }
@@ -260,7 +277,23 @@ mod tests {
                 ("ស្រុក".to_owned(), root(u64::MAX, Some(PageId(0)))),
             ]),
             pages,
+            restored: Vec::new(),
         }
+    }
+
+    #[test]
+    fn restored_pages_round_trip() {
+        let place = |segment, slot| Location { segment, slot };
+        let header = SegmentHeader {
+            restored: vec![
+                (PageId(3), place(40, 7)),
+                (PageId(4), place(2, 0)),
+                (PageId(1 << 33), place(41, u32::MAX)),
+            ],
+            ..header(vec![PageId(9)])
+        };
+        let bytes = encode(&header, &[page(1)]).unwrap();
+        assert_eq!(SegmentHeader::decode(&bytes).unwrap(), header);
     }
 
     fn page(fill: u8) -> Page {

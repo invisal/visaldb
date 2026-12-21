@@ -1,3 +1,4 @@
+use super::branch::BranchStatement;
 use super::{Description, Prepared, QueryResult, execute, syntax::Statement};
 use crate::{
     Database, Error, Result, Writer,
@@ -73,6 +74,9 @@ impl<'a, S: PageStore> Connection<'a, S> {
         {
             return Ok(Description::default());
         }
+        if let Statement::Branch(statement) = &prepared.parsed.statement {
+            return Ok(statement.describe());
+        }
         match self.take() {
             Transaction::None => {
                 let reader = self.database.read(&self.branch).await?;
@@ -117,6 +121,15 @@ impl<'a, S: PageStore> Connection<'a, S> {
             }
             (Transaction::None, Statement::Commit | Statement::Rollback) => {
                 return Err(Error::NoTransaction);
+            }
+            (Transaction::None, Statement::Branch(BranchStatement::Use(name))) => {
+                // Fails if it does not exist.
+                self.database.read(name).await?;
+                self.branch.clone_from(name);
+            }
+            (Transaction::Open(_), Statement::Branch(statement)) => {
+                let command = statement.command();
+                return Err(Error::Unsupported(format!("{command} in a transaction")));
             }
             (Transaction::None, _) => {
                 let database = self.database;

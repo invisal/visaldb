@@ -281,6 +281,42 @@ fn move_to_another_machine(durability: &str) {
 }
 
 #[test]
+fn a_mistake_can_be_undone_with_restore() {
+    let Some(bucket) = Bucket::new("restore") else {
+        return;
+    };
+    let directory = Directory::new("restore");
+    let server = bucket.start(&directory, "s3");
+    let mut client = server.connect("shop");
+    client.batch_execute(CREATE).unwrap();
+    // As someone would read it from a clock, in another time zone.
+    let time = "SELECT now()";
+    thread::sleep(Duration::from_millis(50));
+    let before = value(&mut client, time).unwrap();
+    thread::sleep(Duration::from_millis(50));
+    client.batch_execute("DELETE FROM t").unwrap();
+    assert_eq!(value(&mut client, COUNT).unwrap(), "0");
+
+    let look = format!("CREATE BRANCH fix FROM main AT '{before}'; USE BRANCH fix");
+    assert!(!value(&mut client, &look).unwrap().is_empty());
+    assert_eq!(value(&mut client, COUNT).unwrap(), "2");
+    let restore = format!("RESTORE main TO '{before}' KEEPING mistake");
+    // Also as a prepared statement, whose columns are described first.
+    let rows = client.query(&restore, &[]).unwrap();
+    assert_eq!(rows[0].columns()[0].name(), "last_change");
+    let mut other = server.connect("shop");
+    assert_eq!(value(&mut other, COUNT).unwrap(), "2");
+    assert_eq!(value(&mut other, "SHOW BRANCHES").unwrap(), "fix");
+    let branches = other.query("SHOW BRANCHES", &[]).unwrap();
+    assert_eq!(branches.len(), 3);
+    other.batch_execute("DROP BRANCH fix").unwrap();
+    let error = value(&mut client, COUNT).unwrap_err();
+    assert_eq!(error.code(), Some(&SqlState::UNDEFINED_OBJECT));
+    client.batch_execute("USE BRANCH mistake").unwrap();
+    assert_eq!(value(&mut client, COUNT).unwrap(), "0");
+}
+
+#[test]
 fn a_killed_server_finds_its_commits_in_the_local_log() {
     let Some(bucket) = Bucket::new("killed") else {
         return;

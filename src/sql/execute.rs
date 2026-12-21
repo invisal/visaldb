@@ -113,9 +113,9 @@ async fn run_parsed<S: PageStore>(
             }
             Ok(QueryResult::default())
         }
-        Statement::Begin | Statement::Commit | Statement::Rollback => Err(Error::Unsupported(
-            "BEGIN and COMMIT without a connection".into(),
-        )),
+        Statement::Begin | Statement::Commit | Statement::Rollback | Statement::Branch(_) => Err(
+            Error::Unsupported("BEGIN and COMMIT without a connection".into()),
+        ),
     }
 }
 

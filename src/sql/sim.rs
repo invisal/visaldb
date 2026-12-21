@@ -28,7 +28,7 @@ use crate::{
     relational::{Decimal, Value, check_integrity},
     store::{
         Cache, Commit, FileStore, Gc, MAIN_BRANCH, PAGE_SIZE, Page, PageId, PageStore, PinnedRoot,
-        Root, sim, sim::SimDisk,
+        Restore, Root, sim, sim::SimDisk,
     },
     test_util::{Random, run},
 };
@@ -105,6 +105,14 @@ async fn let_others_continue() {
 }
 
 impl PageStore for Pausing {
+    async fn branches(&self) -> Result<Vec<String>> {
+        self.store.branches().await
+    }
+
+    async fn restore(&self, restore: Restore<'_>) -> Result<u64> {
+        self.store.restore(restore).await
+    }
+
     async fn root(&self, branch: &str) -> Result<PinnedRoot> {
         self.pause().await;
         self.store.root(branch).await

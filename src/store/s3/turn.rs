@@ -60,6 +60,15 @@ impl Turns {
         Turn(self)
     }
 
+    /// Takes the turn if nobody has it.
+    pub fn try_take(&self) -> Option<Turn<'_>> {
+        let mut state = self.lock();
+        let is_free = !state.taken;
+        state.taken = true;
+        // `then` and not `then_some`, which would drop a turn that this does not have.
+        is_free.then(|| Turn(self))
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }

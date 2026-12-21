@@ -76,6 +76,10 @@ impl Request {
     pub fn parse(sql: &str) -> Option<PgWireResult<Self>> {
         let sql = sql.trim_end().trim_end_matches(';');
         let first = sql.split(|c: char| !c.is_ascii_alphabetic()).next()?;
+        if sql[first.len()..].trim().eq_ignore_ascii_case("branches") {
+            // SHOW BRANCHES is about the data.
+            return None;
+        }
         let read = match first.to_ascii_uppercase().as_str() {
             "SET" => set,
             "SHOW" => show,

@@ -51,7 +51,36 @@ pub struct Commit {
     pub pages: Vec<(PageId, Page)>,
 }
 
+/// Goes back to an earlier state of a branch.
+#[derive(Clone, Copy, Debug)]
+pub struct Restore<'a> {
+    /// The branch whose state it is. For a new branch, this one may be deleted by now.
+    pub from: &'a str,
+    /// In milliseconds since 1970, in UTC.
+    pub time: u64,
+    pub to: RestoreTo<'a>,
+}
+
+/// Where the state goes.
+#[derive(Clone, Copy, Debug)]
+pub enum RestoreTo<'a> {
+    /// Into a new branch with this name.
+    New(&'a str),
+    /// Into the same branch, whose state of now goes into a new branch with this name, if there
+    /// is one. Both happen in one step.
+    Same { keeping: Option<&'a str> },
+}
+
 pub trait PageStore: Send + Sync {
+    /// Returns the names of all branches, sorted.
+    fn branches(&self) -> impl Future<Output = Result<Vec<String>>> + Send;
+
+    /// Brings back the state that a branch had at a time, and returns the time of the newest
+    /// change that this state has, which can be a little earlier. Copies no pages.
+    ///
+    /// Open transactions of a branch that this changes can no longer commit.
+    fn restore(&self, restore: Restore<'_>) -> impl Future<Output = Result<u64>> + Send;
+
     /// Returns the latest committed root of `branch`. GC keeps its pages until
     /// the returned value is dropped.
     fn root(&self, branch: &str) -> impl Future<Output = Result<PinnedRoot>> + Send;

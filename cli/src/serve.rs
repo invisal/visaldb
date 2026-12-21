@@ -610,7 +610,12 @@ async fn run_all(
     let statements = split(query);
     let is_control = |statement: &&str| {
         let prepared = state.connection.prepare(statement);
-        prepared.is_ok_and(|each| matches!(each.command(), "BEGIN" | "COMMIT" | "ROLLBACK"))
+        prepared.is_ok_and(|each| {
+            // Statements about branches cannot be in a transaction.
+            let command = each.command();
+            matches!(command, "BEGIN" | "COMMIT" | "ROLLBACK" | "RESTORE")
+                || command.contains("BRANCH")
+        })
     };
     let is_together = statements.len() > 1
         && !state.connection.in_transaction()
@@ -717,6 +722,7 @@ async fn run_command(
         // The 0 was once the ID of the new row.
         "INSERT" => Response::Execution(changes.with_oid(0)),
         "UPDATE" | "DELETE" => Response::Execution(changes),
+        _ if !result.columns.is_empty() => Response::Query(rows(result, types, format, command)?),
         _ => Response::Execution(Tag::new(command)),
     })
 }
@@ -831,6 +837,9 @@ fn error_code(error: &Error) -> &'static str {
         Error::InvalidText { .. } => "22P02",
         Error::TooManyRows => "21000",
         Error::Io(_) => "58030",
+        Error::BranchNotFound(_) => "42704",
+        Error::BranchExists(_) => "42710",
+        Error::DeleteMainBranch => "2BP01",
         Error::CommitUnknown => "08007",
         // As when the server shuts down, so that clients connect again.
         Error::TakenOver => "57P01",

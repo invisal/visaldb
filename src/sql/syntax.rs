@@ -1,5 +1,6 @@
 //! What a SQL statement says, before we know whether it makes sense.
 
+use super::branch::BranchStatement;
 use crate::{
     btree::Order,
     relational::{Numbering, OnDelete, Size, Type, Value},
@@ -27,6 +28,7 @@ pub enum Statement {
     Begin,
     Commit,
     Rollback,
+    Branch(BranchStatement),
 }
 
 #[derive(Clone, Debug, PartialEq)]

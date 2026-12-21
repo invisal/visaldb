@@ -74,7 +74,7 @@ impl Prepared {
 
     /// Returns what kind of statement it is, such as `SELECT` or `CREATE TABLE`.
     pub fn command(&self) -> &'static str {
-        match self.parsed.statement {
+        match &self.parsed.statement {
             Statement::Select(_) => "SELECT",
             Statement::Explain(_) => "EXPLAIN",
             Statement::Insert(_) => "INSERT",
@@ -90,6 +90,7 @@ impl Prepared {
             Statement::Begin => "BEGIN",
             Statement::Commit => "COMMIT",
             Statement::Rollback => "ROLLBACK",
+            Statement::Branch(statement) => statement.command(),
         }
     }
 

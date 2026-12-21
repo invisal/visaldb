@@ -4,8 +4,8 @@ use std::{
 };
 
 use super::{
-    Commit, Error, Gc, MAIN_BRANCH, Page, PageId, PageStore, PinnedRoot, Result, Root, Version,
-    space::Space,
+    Commit, Error, Gc, MAIN_BRANCH, Page, PageId, PageStore, PinnedRoot, Restore, Result, Root,
+    Version, space::Space,
 };
 
 /// Keeps everything in memory.
@@ -64,6 +64,18 @@ impl Default for MemoryStore {
 }
 
 impl PageStore for MemoryStore {
+    async fn branches(&self) -> Result<Vec<String>> {
+        let mut names: Vec<_> = self.state().branches.keys().cloned().collect();
+        names.sort();
+        Ok(names)
+    }
+
+    async fn restore(&self, _restore: Restore<'_>) -> Result<u64> {
+        Err(Error::Unsupported(
+            "going back in time, as only databases in S3 keep their history".to_owned(),
+        ))
+    }
+
     async fn root(&self, branch: &str) -> Result<PinnedRoot> {
         let state = self.state();
         Ok(self.space.pin(state.root(branch)?))

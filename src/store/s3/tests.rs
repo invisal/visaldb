@@ -6,15 +6,20 @@ use std::{
 };
 
 use super::{
-    CHECKPOINT_EVERY, Durability, LocalLog, MIN_RETENTION, S3Options, S3Store,
+    CHECKPOINT_EVERY, CLOCK, Durability, LocalLog, MIN_RETENTION, S3Options, S3Store,
     disk_cache::{DiskCache, PIECE, TemporaryDirectory},
     now, segment_key,
     sim::{Hold, SimObjects, read_branches},
     unchanged,
 };
 use crate::{
+    Database,
     btree::{Snapshot, WriteTxn, collect_garbage},
-    store::{Error, MAIN_BRANCH, MemoryObjects, ObjectStore, PAGE_SIZE, PageId, PageStore, Root},
+    relational::Value,
+    store::{
+        Error, MAIN_BRANCH, MemoryObjects, ObjectStore, PAGE_SIZE, PageId, PageStore, Restore,
+        RestoreTo, Root,
+    },
     test_util::{read_all, run},
 };
 
@@ -922,4 +927,289 @@ fn a_failed_write_to_the_log_is_unknown_and_stops_changes() {
     // Half a record is cut off.
     assert_eq!(get(&store, MAIN_BRANCH, b"b"), None);
     put(&store, MAIN_BRANCH, b"c", b"3").unwrap();
+}
+
+const MINUTE: u64 = 60_000;
+
+/// Sets the clock of this thread to some minutes after a time.
+fn set_minute(minute: u64) {
+    CLOCK.set(Some(at_minute(minute)));
+}
+
+fn at_minute(minute: u64) -> u64 {
+    // 2027-01-15 08:00
+    1_800_000_000_000 + minute * MINUTE
+}
+
+fn to_new<'a>(name: &'a str, minute: u64) -> Restore<'a> {
+    Restore {
+        from: MAIN_BRANCH,
+        time: at_minute(minute),
+        to: RestoreTo::New(name),
+    }
+}
+
+/// A database with a retention of an hour, in which `a` was 1 at minute 0, and is 2 since
+/// minute 10. Nothing of the first state is in the page map any more.
+fn changed_at_ten<O: ObjectStore>(objects: O, options: S3Options) -> S3Store<O> {
+    set_minute(0);
+    let store = run(S3Store::open_with(objects, options)).unwrap();
+    put(&store, MAIN_BRANCH, b"a", b"1").unwrap();
+    run(store.flush()).unwrap();
+    set_minute(10);
+    put(&store, MAIN_BRANCH, b"a", b"2").unwrap();
+    run(store.flush()).unwrap();
+    set_minute(20);
+    assert_eq!(run(collect_garbage(&store)).unwrap(), 1);
+    store
+}
+
+#[test]
+fn a_restore_brings_back_what_gc_forgot_and_it_stays_after_opening() {
+    // Opening from the first segment, and from a checkpoint after the restore.
+    for checkpoint_every in [CHECKPOINT_EVERY, 1] {
+        let objects = MemoryObjects::new();
+        let options = || S3Options {
+            checkpoint_every,
+            ..S3Options::default()
+        };
+        let store = changed_at_ten(objects.clone(), options());
+        let changed = run(store.restore(to_new("fix", 5))).unwrap();
+        assert_eq!(changed, at_minute(0));
+        store.check();
+        for store in [store, run(S3Store::open_with(objects, options())).unwrap()] {
+            assert_eq!(get(&store, "fix", b"a"), Some(b"1".to_vec()));
+            assert_eq!(get(&store, MAIN_BRANCH, b"a"), Some(b"2".to_vec()));
+            // It is a branch like any other, also for GC and for changes.
+            assert_eq!(run(collect_garbage(&store)).unwrap(), 0);
+            store.check();
+            assert_eq!(get(&store, "fix", b"a"), Some(b"1".to_vec()));
+        }
+    }
+}
+
+#[test]
+fn a_restore_of_the_same_branch_can_keep_what_it_was_and_be_undone() {
+    let store = changed_at_ten(MemoryObjects::new(), S3Options::default());
+    let same = |minute, keeping| Restore {
+        from: MAIN_BRANCH,
+        time: at_minute(minute),
+        to: RestoreTo::Same { keeping },
+    };
+    let version = run(store.root(MAIN_BRANCH)).unwrap().version;
+    run(store.restore(same(5, Some("before")))).unwrap();
+    assert_eq!(get(&store, MAIN_BRANCH, b"a"), Some(b"1".to_vec()));
+    assert_eq!(get(&store, "before", b"a"), Some(b"2".to_vec()));
+    assert!(run(store.root(MAIN_BRANCH)).unwrap().version > version);
+    // Even without the branch, the time before the restore is still there.
+    run(store.delete_branch("before")).unwrap();
+    run(collect_garbage(&store)).unwrap();
+    set_minute(30);
+    run(store.restore(same(15, None))).unwrap();
+    assert_eq!(get(&store, MAIN_BRANCH, b"a"), Some(b"2".to_vec()));
+}
+
+#[test]
+fn open_transactions_cannot_commit_over_a_restore() {
+    let database = Database::new(changed_at_ten(MemoryObjects::new(), S3Options::default()));
+    // It touches nothing that the restore changes, but we do not know what that is.
+    let mut txn = run(database.write(MAIN_BRANCH)).unwrap();
+    run(txn.put(b"b", b"3")).unwrap();
+    let to = RestoreTo::Same { keeping: None };
+    run(database.restore(Restore {
+        to,
+        ..to_new("", 5)
+    }))
+    .unwrap();
+    let mut later = run(database.write(MAIN_BRANCH)).unwrap();
+    run(later.put(b"c", b"4")).unwrap();
+    run(later.commit()).unwrap();
+    let result = run(txn.commit());
+    assert!(matches!(result, Err(Error::Conflict { .. })), "{result:?}");
+    assert_eq!(
+        get(database.store(), MAIN_BRANCH, b"a"),
+        Some(b"1".to_vec())
+    );
+}
+
+#[test]
+fn a_restore_that_cannot_work_says_why_and_changes_nothing() {
+    let store = changed_at_ten(MemoryObjects::new(), S3Options::default());
+    set_minute(90);
+    let missing = Restore {
+        from: "missing",
+        ..to_new("fix", 80)
+    };
+    for (restore, reason) in [
+        (to_new("fix", 91), "in the future"),
+        (
+            to_new("fix", 29),
+            "the retention of this database, which is 60 minutes",
+        ),
+        (to_new(MAIN_BRANCH, 80), "exists"),
+        (missing, "missing"),
+    ] {
+        let error = run(store.restore(restore)).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+    }
+    assert_eq!(run(store.branches()).unwrap(), [MAIN_BRANCH]);
+
+    set_minute(100);
+    let young = run(S3Store::open(MemoryObjects::new())).unwrap();
+    let error = run(young.restore(to_new("fix", 99))).unwrap_err();
+    assert!(error.to_string().contains("did not exist"), "{error}");
+}
+
+/// A segment without pages is dead at once, but it can be the only one that knows what the
+/// branches were.
+#[test]
+fn reclaim_keeps_the_state_of_the_oldest_time_that_a_restore_can_go_back_to() {
+    let objects = MemoryObjects::new();
+    let store = changed_at_ten(objects.clone(), S3Options::default());
+    let mut txn = run(WriteTxn::begin(&store, MAIN_BRANCH)).unwrap();
+    run(txn.delete(b"a")).unwrap();
+    run(txn.commit()).unwrap();
+    let emptied = segment_key(store.sequence());
+    set_minute(200);
+    put(&store, MAIN_BRANCH, b"a", b"3").unwrap();
+    run(store.write_checkpoint()).unwrap();
+    run(store.reclaim()).unwrap();
+    assert!(exists(&objects, &emptied));
+    run(store.restore(to_new("fix", 180))).unwrap();
+    assert_eq!(get(&store, "fix", b"a"), None);
+
+    // Once that checkpoint is older than the retention, it is what a restore starts from.
+    set_minute(300);
+    run(store.reclaim()).unwrap();
+    assert!(!exists(&objects, &emptied));
+    run(store.restore(to_new("later", 250))).unwrap();
+    assert_eq!(get(&store, "later", b"a"), Some(b"3".to_vec()));
+}
+
+#[test]
+fn a_longer_retention_does_not_bring_back_what_was_deleted() {
+    let objects = MemoryObjects::new();
+    let store = changed_at_ten(objects.clone(), S3Options::default());
+    run(store.write_checkpoint()).unwrap();
+    set_minute(200);
+    assert!(run(store.reclaim()).unwrap() > 0);
+    drop(store);
+    let options = S3Options {
+        retention: Duration::from_secs(24 * 3600),
+        ..S3Options::default()
+    };
+    let store = run(S3Store::open_with(objects, options)).unwrap();
+    let error = run(store.restore(to_new("fix", 5))).unwrap_err();
+    assert!(error.to_string().contains("deleted"), "{error}");
+    run(store.restore(to_new("fix", 100))).unwrap();
+    assert_eq!(get(&store, "fix", b"a"), Some(b"2".to_vec()));
+}
+
+#[test]
+fn a_gc_that_runs_during_a_restore_keeps_its_pages() {
+    // GC has not forgotten the old page yet, or it has, and a second one runs.
+    for forgotten in [false, true] {
+        let store = changed_at_ten(MemoryObjects::new(), S3Options::default());
+        if !forgotten {
+            put(&store, MAIN_BRANCH, b"a", b"3").unwrap();
+        }
+        set_minute(25);
+        let gc = run(store.begin_gc()).unwrap();
+        // All that this GC finds.
+        let live: HashSet<_> = gc.roots.iter().copied().collect();
+        let minute = if forgotten { 5 } else { 15 };
+        run(store.restore(to_new("fix", minute))).unwrap();
+        run(store.finish_gc(gc, &live)).unwrap();
+        store.check();
+        let expected: &[u8] = if forgotten { b"1" } else { b"2" };
+        assert_eq!(get(&store, "fix", b"a"), Some(expected.to_vec()));
+    }
+}
+
+#[test]
+fn a_gc_that_begins_during_a_restore_keeps_its_pages() {
+    let objects = SimObjects::default();
+    let store = changed_at_ten(objects.clone(), S3Options::default());
+    objects.hold_next_put(Hold::BeforeArriving);
+    let mut restoring = pin!(store.restore(to_new("fix", 5)));
+    assert!(poll_once(restoring.as_mut()).is_pending());
+    // No branch has the old root yet.
+    run(collect_garbage(&store)).unwrap();
+    run(restoring).unwrap();
+    store.check();
+    assert_eq!(get(&store, "fix", b"a"), Some(b"1".to_vec()));
+}
+
+#[test]
+fn gc_keeps_what_a_restore_that_may_not_have_arrived_needs() {
+    let objects = SimObjects::default();
+    let store = changed_at_ten(objects.clone(), S3Options::default());
+    // The first PUT only brings back pages, so nothing has changed yet.
+    objects.fail_next_put(Hold::BeforeArriving);
+    let result = run(store.restore(to_new("fix", 5)));
+    assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
+    assert_eq!(run(store.branches()).unwrap(), [MAIN_BRANCH]);
+    // Now they are there, so there is only the one that creates the branch.
+    run(store.check_newest(Duration::ZERO)).unwrap();
+    objects.fail_next_put(Hold::BeforeArriving);
+    let result = run(store.restore(to_new("fix", 5)));
+    assert!(matches!(result, Err(Error::CommitUnknown)), "{result:?}");
+    run(collect_garbage(&store)).unwrap();
+    put(&store, MAIN_BRANCH, b"b", b"3").unwrap();
+    assert_eq!(get(&store, "fix", b"a"), Some(b"1".to_vec()));
+}
+
+#[test]
+fn a_restore_with_a_local_log_survives_a_crash() {
+    let directory = TemporaryDirectory::new("log-restore");
+    let objects = MemoryObjects::new();
+    let store = changed_at_ten(objects.clone(), local(&directory));
+    // Not in a segment yet, but a restore to now finds it.
+    put(&store, MAIN_BRANCH, b"a", b"3").unwrap();
+    run(store.restore(to_new("now", 20))).unwrap();
+    assert_eq!(get(&store, "now", b"a"), Some(b"3".to_vec()));
+    run(store.restore(to_new("fix", 5))).unwrap();
+    drop(store);
+    let store = run(S3Store::open_with(objects, local(&directory))).unwrap();
+    store.check();
+    assert_eq!(get(&store, "fix", b"a"), Some(b"1".to_vec()));
+    assert_eq!(get(&store, MAIN_BRANCH, b"a"), Some(b"3".to_vec()));
+}
+
+#[test]
+fn sql_restores_a_table_that_lost_its_rows() {
+    set_minute(0);
+    let database = Database::new(run(S3Store::open(MemoryObjects::new())).unwrap());
+    let mut connection = database.connect(MAIN_BRANCH);
+    let mut execute = |sql: &str| {
+        let result = run(connection.execute(sql, &[]));
+        result.map(|result| result.rows).map_err(|e| e.to_string())
+    };
+    let count = "SELECT count(*) FROM t";
+    let is = |count| Ok(vec![vec![Value::Integer(count)]]);
+    execute("CREATE TABLE t (id INT PRIMARY KEY)").unwrap();
+    execute("INSERT INTO t VALUES (1), (2)").unwrap();
+    set_minute(10);
+    execute("DELETE FROM t").unwrap();
+    set_minute(20);
+    // The time zone counts.
+    let rows = execute("CREATE BRANCH fix FROM main AT '2027-01-15 15:05+07'").unwrap();
+    let [Value::Timestamp(last_change)] = rows[0][..] else {
+        panic!("{rows:?}");
+    };
+    assert_eq!(last_change.to_string(), "2027-01-15 08:00:00");
+    assert_eq!(execute(count), is(0));
+    execute("USE BRANCH fix").unwrap();
+    assert_eq!(execute(count), is(2));
+    execute("USE BRANCH main").unwrap();
+    execute("RESTORE main TO '2027-01-15 08:05' KEEPING \"Before\"").unwrap();
+    assert_eq!(execute(count), is(2));
+    let branches = execute("SHOW BRANCHES").unwrap();
+    let names: Vec<_> = branches.iter().map(|row| row[0].clone()).collect();
+    assert_eq!(
+        names,
+        ["Before", "fix", "main"].map(|n| Value::Text(n.into()))
+    );
+    execute("DROP BRANCH \"Before\"").unwrap();
+    assert!(execute("USE BRANCH before").unwrap_err().contains("before"));
 }

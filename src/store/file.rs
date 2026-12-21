@@ -26,8 +26,8 @@ use std::{
 };
 
 use super::{
-    Commit, Error, Gc, MAIN_BRANCH, PAGE_SIZE, Page, PageId, PageStore, PinnedRoot, Result, Root,
-    Version, space::Space,
+    Commit, Error, Gc, MAIN_BRANCH, PAGE_SIZE, Page, PageId, PageStore, PinnedRoot, Restore,
+    Result, Root, Version, space::Space,
 };
 
 const MAGIC: &[u8; 8] = b"visaldb\0";
@@ -303,6 +303,16 @@ impl Written {
 }
 
 impl<D: Disk> PageStore for FileStore<D> {
+    async fn branches(&self) -> Result<Vec<String>> {
+        Ok(self.meta().branches.keys().cloned().collect())
+    }
+
+    async fn restore(&self, _restore: Restore<'_>) -> Result<u64> {
+        Err(Error::Unsupported(
+            "going back in time, as only databases in S3 keep their history".to_owned(),
+        ))
+    }
+
     async fn root(&self, branch: &str) -> Result<PinnedRoot> {
         let meta = self.meta();
         Ok(self.space.pin(meta.root(branch)?))

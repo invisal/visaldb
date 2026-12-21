@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use visaldb::{
     Result,
-    store::{Commit, FileStore, Gc, Page, PageId, PageStore, PinnedRoot, Root, S3Store},
+    store::{Commit, FileStore, Gc, Page, PageId, PageStore, PinnedRoot, Restore, Root, S3Store},
 };
 use visaldb_s3::S3Objects;
 
@@ -38,6 +38,14 @@ macro_rules! forward {
 }
 
 impl PageStore for Storage {
+    async fn branches(&self) -> Result<Vec<String>> {
+        forward!(self.branches())
+    }
+
+    async fn restore(&self, restore: Restore<'_>) -> Result<u64> {
+        forward!(self.restore(restore))
+    }
+
     async fn root(&self, branch: &str) -> Result<PinnedRoot> {
         forward!(self.root(branch))
     }

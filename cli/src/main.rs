@@ -51,6 +51,12 @@ config is JSON, and `visaldb CONFIG` does the same:
 check reads everything, and looks for mistakes such as an index that does not match
 its table. It prints them, or nothing if there are none.
 
+A database in S3 can go back to an earlier time, in UTC, as long ago as its
+"pitr": { "retention": "7d" } says:
+
+  CREATE BRANCH look FROM main AT '2026-12-20 14:03';
+  RESTORE main TO '2026-12-20 14:03' KEEPING main_before;
+
 password asks for a password, and prints what a config can have instead of it.
 
 query and serve create the file if it does not exist.

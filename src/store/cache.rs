@@ -7,7 +7,7 @@ use std::{
     },
 };
 
-use super::{Commit, Gc, PAGE_SIZE, Page, PageId, PageStore, PinnedRoot, Result, Root};
+use super::{Commit, Gc, PAGE_SIZE, Page, PageId, PageStore, PinnedRoot, Restore, Result, Root};
 
 /// Must be a power of two.
 const SHARDS: usize = 16;
@@ -150,6 +150,14 @@ impl Hasher for IdHasher {
 }
 
 impl<S: PageStore> PageStore for Cache<S> {
+    async fn branches(&self) -> Result<Vec<String>> {
+        self.store.branches().await
+    }
+
+    async fn restore(&self, restore: Restore<'_>) -> Result<u64> {
+        self.store.restore(restore).await
+    }
+
     async fn read(&self, ids: &[PageId]) -> Result<Vec<Page>> {
         let found: Vec<_> = ids
             .iter()

@@ -25,6 +25,7 @@ mod checkpoint;
 mod disk_cache;
 mod encoding;
 mod log;
+mod restore;
 mod segment;
 #[cfg(test)]
 pub(crate) mod sim;
@@ -38,7 +39,6 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::Mutex,
-    sync::atomic::{AtomicBool, Ordering},
     sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -51,7 +51,7 @@ use turn::Turns;
 
 use super::{
     Commit, Error, Gc, MAIN_BRANCH, ObjectStore, PAGE_SIZE, Page, PageId, PageStore, PinnedRoot,
-    Put, Result, Root, Version, space::Space,
+    Put, Restore, Result, Root, Version, space::Space,
 };
 pub use disk_cache::{DiskCache, PIECE};
 
@@ -71,8 +71,18 @@ fn checkpoint_key(sequence: u64) -> String {
 
 /// Milliseconds since 1970.
 fn now() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = CLOCK.get() {
+        return now;
+    }
     let time = SystemTime::now().duration_since(UNIX_EPOCH);
     time.map_or(0, |time| time.as_millis() as u64)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What `now` returns on this thread, for tests.
+    static CLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// How the store keeps its segments tidy.
@@ -169,8 +179,9 @@ pub struct S3Store<O> {
     options: S3Options,
     /// Put in every segment that this writes, so that its bytes are its own.
     writer: u64,
-    /// Set while reclaim runs, so that only one does.
-    reclaiming: AtomicBool,
+    /// Taken by reclaim, so that only one runs, and by a restore, so that none does. Before
+    /// `turns`.
+    reclaim_turns: Turns,
     space: Space,
     /// Never locked while waiting for a request.
     state: RwLock<State>,
@@ -233,6 +244,9 @@ enum Kind {
     Change,
     /// Moves pages. One that GC forgets meanwhile stays forgotten.
     Moved,
+    /// Brings pages back that a restore needs. They are in the page map already, unless GC
+    /// forgot them again, and then they stay forgotten.
+    Restored,
     /// Writes what the local log has, up to the file with this number.
     Flush { through: u64 },
 }
@@ -291,7 +305,7 @@ impl State {
         let mut live = 0;
         for (slot, id) in header.pages.iter().enumerate() {
             let known = match kind {
-                Kind::Change => true,
+                Kind::Change | Kind::Restored => true,
                 Kind::Moved => self.pages.contains_key(id),
                 Kind::Flush { .. } => {
                     let local = self.local.as_mut().expect("a log to flush");
@@ -323,6 +337,16 @@ impl State {
             died_at: (live == 0).then_some(sequence),
         };
         self.segments.insert(sequence, Segment { info, live });
+        for (id, location) in &header.restored {
+            // When opening, one whose segment was deleted was garbage since.
+            let is_needed = match kind {
+                Kind::Restored => self.pages.contains_key(id),
+                _ => self.segments.contains_key(&location.segment),
+            };
+            if is_needed {
+                self.bring_back(*id, *location, sequence);
+            }
+        }
         self.branches = header.branches.clone();
         self.sequence = sequence;
         self.newest_log = header.log;
@@ -358,18 +382,14 @@ impl State {
         self.time_of(died_at).is_none_or(|time| time <= before)
     }
 
-    /// The segments and checkpoints that reclaim may delete: segments that died at or before
-    /// `before`, in a segment that a checkpoint covers, and checkpoints that a restore to
-    /// `before` or later does not need.
+    /// The segments and checkpoints that reclaim may delete.
+    ///
+    /// A restore to `before` or later starts from the newest checkpoint that is not after
+    /// `before`, or from a later one. So the checkpoints before that one are not needed, and
+    /// neither are segments that had died by then, as that checkpoint has no page of them.
+    /// All segments after it are kept, also those without pages, as they can be the only ones
+    /// that know the branches of their time.
     fn to_reclaim(&self, before: u64) -> (Vec<u64>, Vec<u64>) {
-        let segments = self.segments.iter().filter(|(_, segment)| {
-            segment
-                .info
-                .died_at
-                .is_some_and(|died_at| died_at <= self.checkpoint)
-                && self.died_before(segment, before)
-        });
-        let segments = segments.map(|(sequence, _)| *sequence).collect();
         // Those after the newest that is old enough. A checkpoint is as old as its segment.
         let is_old = |sequence: &u64| self.time_of(*sequence).is_none_or(|time| time <= before);
         let needed = self
@@ -379,6 +399,11 @@ impl State {
             .find(|sequence| is_old(sequence));
         let needed = needed.map_or(0, |sequence| (*sequence).min(self.checkpoint));
         let checkpoints = self.checkpoints.range(..needed).copied().collect();
+        let segments = self.segments.iter().filter(|(_, segment)| {
+            let died_at = segment.info.died_at;
+            died_at.is_some_and(|died_at| died_at <= needed) && self.died_before(segment, before)
+        });
+        let segments = segments.map(|(sequence, _)| *sequence).collect();
         (segments, checkpoints)
     }
 
@@ -478,21 +503,21 @@ impl State {
 struct Moment {
     /// Does not count time in suspend, on Linux.
     instant: Instant,
-    /// Can be set back.
-    system: SystemTime,
+    /// Can be set back. Milliseconds since 1970.
+    system: u64,
 }
 
 impl Moment {
     fn now() -> Self {
         Self {
             instant: Instant::now(),
-            system: SystemTime::now(),
+            system: now(),
         }
     }
 
     /// The longer of the two, so that neither can make it look shorter than it was.
     fn elapsed(&self) -> Duration {
-        let system = self.system.elapsed().unwrap_or_default();
+        let system = Duration::from_millis(now().saturating_sub(self.system));
         self.instant.elapsed().max(system)
     }
 }
@@ -517,6 +542,8 @@ impl From<Sent> for Error {
 struct Change {
     branches: BTreeMap<String, Root>,
     pages: Vec<(PageId, Page)>,
+    /// Only for `Kind::Restored`.
+    restored: Vec<(PageId, Location)>,
     kind: Kind,
     /// Then no segment is sent.
     nothing: bool,
@@ -527,6 +554,7 @@ impl Change {
         Self {
             branches: branches.clone(),
             pages: Vec::new(),
+            restored: Vec::new(),
             kind: Kind::Change,
             nothing: false,
         }
@@ -569,7 +597,7 @@ impl<O: ObjectStore> S3Store<O> {
                 objects,
                 options: options.clone(),
                 writer,
-                reclaiming: AtomicBool::new(false),
+                reclaim_turns: Turns::default(),
                 space: Space::without_reuse(loaded.next_page_id),
                 state: RwLock::new(loaded.state),
                 turns: Turns::default(),
@@ -715,8 +743,10 @@ impl<O: ObjectStore> S3Store<O> {
         }
         let _turn = self.turns.take().await;
         self.settle().await?;
-        let (ids, at, branches, through) = {
+        let (ids, at, branches, through, time) = {
             let _log_turn = self.log_turns.take().await;
+            // What is changed after this is not in it.
+            let time = now();
             let (ids, at, branches) = {
                 let state = self.state();
                 let local = state.local.as_ref().expect("a log");
@@ -732,7 +762,7 @@ impl<O: ObjectStore> S3Store<O> {
             let database = self.state().database;
             let through = self.log().begin(&branches, database)?;
             self.state_mut().local.as_mut().expect("a log").since = None;
-            (ids, at, branches, through)
+            (ids, at, branches, through, time)
         };
         let pages = at.iter().map(|page| page.file.read_page(page.offset));
         let pages = pages.collect::<io::Result<Vec<_>>>()?;
@@ -741,10 +771,11 @@ impl<O: ObjectStore> S3Store<O> {
             sequence: self.state().sequence + 1,
             writer: self.writer,
             log: self.log_id,
-            time: now(),
+            time,
             next_page_id: self.space.next(),
             branches,
             pages: ids,
+            restored: Vec::new(),
         };
         let bytes = segment::encode(&header, &pages)?;
         let kind = Kind::Flush { through };
@@ -805,6 +836,7 @@ impl<O: ObjectStore> S3Store<O> {
             next_page_id: self.space.next(),
             branches: std::mem::take(&mut change.branches),
             pages: std::mem::take(&mut ids),
+            restored: std::mem::take(&mut change.restored),
         };
         let bytes = segment::encode(&header, &pages).map_err(Sent::No)?;
         // Before sending, so that if this future is dropped, the next change knows.
@@ -1015,12 +1047,10 @@ impl<O: ObjectStore> S3Store<O> {
     /// GC runs it, but a database that changes rarely does not run GC, so the server also
     /// should, every few minutes.
     pub async fn reclaim(&self) -> Result<usize> {
-        if self.reclaiming.swap(true, Ordering::Acquire) {
-            return Ok(0);
+        match self.reclaim_turns.try_take() {
+            Some(_turn) => self.reclaim_now().await,
+            None => Ok(0),
         }
-        let result = self.reclaim_now().await;
-        self.reclaiming.store(false, Ordering::Release);
-        result
     }
 
     async fn reclaim_now(&self) -> Result<usize> {
@@ -1044,13 +1074,18 @@ impl<O: ObjectStore> S3Store<O> {
             self.write_checkpoint().await?;
         }
         let (segments, checkpoints) = self.state().to_reclaim(before);
-        let segment_keys = segments.iter().map(|sequence| segment_key(*sequence));
-        let checkpoint_keys = checkpoints.iter().map(|sequence| checkpoint_key(*sequence));
-        let keys: Vec<_> = segment_keys.chain(checkpoint_keys).collect();
-        if keys.is_empty() {
-            return Ok(0);
+        let keys = |sequences: &[u64], key: fn(u64) -> String| -> Vec<_> {
+            sequences.iter().map(|sequence| key(*sequence)).collect()
+        };
+        // First these, and all of them: a restore must never start from a checkpoint with pages
+        // in a segment that is deleted.
+        if !checkpoints.is_empty() {
+            let keys = keys(&checkpoints, checkpoint_key);
+            self.objects.delete(&keys).await?;
         }
-        self.objects.delete(&keys).await?;
+        if !segments.is_empty() {
+            self.objects.delete(&keys(&segments, segment_key)).await?;
+        }
         let mut state = self.state_mut();
         for sequence in &segments {
             state.segments.remove(sequence);
@@ -1061,7 +1096,7 @@ impl<O: ObjectStore> S3Store<O> {
         for sequence in &checkpoints {
             state.checkpoints.remove(sequence);
         }
-        Ok(keys.len())
+        Ok(segments.len() + checkpoints.len())
     }
 }
 
@@ -1328,6 +1363,7 @@ async fn create(objects: &impl ObjectStore, writer: u64, log: u64) -> Result<Opt
         next_page_id: FIRST_PAGE_ID,
         branches: BTreeMap::from([(MAIN_BRANCH.to_owned(), empty)]),
         pages: Vec::new(),
+        restored: Vec::new(),
     };
     let bytes = segment::encode(&header, &[])?;
     let length = bytes.len();
@@ -1410,6 +1446,14 @@ fn random_bytes<const N: usize>() -> [u8; N] {
 }
 
 impl<O: ObjectStore> PageStore for S3Store<O> {
+    async fn branches(&self) -> Result<Vec<String>> {
+        Ok(self.state().current().keys().cloned().collect())
+    }
+
+    async fn restore(&self, restore: Restore<'_>) -> Result<u64> {
+        self.go_back(restore).await
+    }
+
     async fn root(&self, branch: &str) -> Result<PinnedRoot> {
         let state = self.state();
         Ok(self.space.pin(state.root(branch)?))
@@ -1492,19 +1536,15 @@ impl<O: ObjectStore> PageStore for S3Store<O> {
         let mut gc = self.space.begin_gc()?;
         // With a local log, also what the objects have, and what an unsure flush may have
         // made them have: if the disk is lost, that is the database. The pages of an unsure
-        // flush are still in the log. Those of another unsure segment are not anywhere yet,
-        // and nothing can forget them.
-        let unsure = state
-            .unsure
-            .as_ref()
-            .filter(|unsure| matches!(unsure.kind, Kind::Flush { .. }));
-        let unsure = unsure.map(|unsure| &unsure.header.branches);
+        // flush are still in the log. Without a log, an unsure change has either a new root,
+        // which is not anywhere yet, so nothing can forget it, or an old one that a restore
+        // brought back.
+        let unsure = state.unsure.as_ref().map(|unsure| &unsure.header.branches);
+        let unsure = unsure.into_iter().flat_map(|branches| branches.values());
+        let unsure = unsure.filter(|root| root.page.is_some_and(|page| state.has_page(page)));
         let local = state.local.as_ref().map(|local| &local.branches);
-        let all = [Some(&state.branches), local, unsure];
-        let roots = all
-            .into_iter()
-            .flatten()
-            .flat_map(|branches| branches.values());
+        let known = [Some(&state.branches), local].into_iter().flatten();
+        let roots = known.flat_map(|branches| branches.values()).chain(unsure);
         gc.roots.extend(roots.filter_map(|root| root.page));
         Ok(gc)
     }

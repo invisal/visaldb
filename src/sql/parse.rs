@@ -15,6 +15,7 @@ use sqlparser::{
     tokenizer::{Token, TokenWithSpan, Tokenizer},
 };
 
+use super::branch;
 use super::syntax::{
     AlterTable, Arithmetic, ColumnDefinition, Combined, Comparison, CreateIndex, CreateTable,
     CreateView, Delete, Direction, Drop, Expression, ForeignKeyDefinition, FromTable, Function,
@@ -37,6 +38,13 @@ const MAX_TOKENS: usize = 4_000;
 /// This needs so much stack for each level that it can overflow.
 pub fn parse(sql: &str) -> Result<Parsed> {
     let mut tokens = tokenize(sql)?;
+    if let Some(statement) = branch::parse(&tokens)? {
+        return Ok(Parsed {
+            statement: Statement::Branch(statement),
+            subqueries: Vec::new(),
+            parameters: 0,
+        });
+    }
     let view_query = view_query(sql, &tokens);
     let if_not_exists = take_if_not_exists(&mut tokens);
     let mut converter = Converter {

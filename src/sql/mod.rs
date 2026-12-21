@@ -5,6 +5,7 @@
 //! ```
 
 mod bind;
+mod branch;
 mod connection;
 mod execute;
 mod expression;
@@ -62,7 +63,8 @@ impl<S: PageStore> Database<S> {
         parameters: &[Value],
     ) -> Result<QueryResult> {
         prepared.check(parameters)?;
-        match prepared.parsed.statement {
+        match &prepared.parsed.statement {
+            Statement::Branch(statement) => branch::run(self, branch, statement).await,
             Statement::Select(_) | Statement::Explain(_) => {
                 let snapshot = self.read(branch).await?;
                 execute::run_read_only(&snapshot, prepared, parameters).await

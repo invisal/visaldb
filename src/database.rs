@@ -12,7 +12,7 @@ use crate::{
     branches::{Branches, Offer, Registration, Turn},
     btree::{Keys, Snapshot, Tracked, WriteTxn, collect_and_count_live},
     numbers::Numbers,
-    store::{PageStore, Root},
+    store::{PageStore, Restore, RestoreTo, Root},
 };
 
 /// How long a write transaction can be open, unless set otherwise.
@@ -77,6 +77,18 @@ impl<S: PageStore> Database<S> {
 
     pub fn store(&self) -> &S {
         &self.store
+    }
+
+    /// Goes back to an earlier state of a branch. See [`PageStore::restore`].
+    pub async fn restore(&self, restore: Restore<'_>) -> Result<u64> {
+        let changed = matches!(restore.to, RestoreTo::Same { .. }).then_some(restore.from);
+        let turn = changed.map(|branch| self.branches.join(branch));
+        if let Some(turn) = &turn {
+            // So that nobody commits meanwhile. We do not say which keys change, so open
+            // transactions get a conflict.
+            turn.wait().await;
+        }
+        self.store.restore(restore).await
     }
 
     /// Starts reading the latest version of `branch`.

@@ -104,17 +104,7 @@ impl Checkpoint {
             (sequence, time) = (Some(segment.sequence), segment.time);
         }
 
-        writer.varint(self.pages.len() as u64);
-        let (mut id, mut segment) = (None, 0);
-        for (page, location) in &self.pages {
-            if id.is_some_and(|id| page.0 <= id) {
-                return Err(Error::InvalidCommit("pages must be in increasing order"));
-            }
-            writer.varint(page.0 - id.unwrap_or(0));
-            writer.signed(location.segment.wrapping_sub(segment) as i64);
-            writer.varint(location.slot.into());
-            (id, segment) = (Some(page.0), location.segment);
-        }
+        write_places(&mut writer, &self.pages)?;
         writer.checksum();
         Ok(writer.0)
     }
@@ -173,35 +163,19 @@ impl Checkpoint {
             });
         }
 
-        let count = reader.count()?;
-        let mut pages: Vec<(PageId, Location)> = Vec::with_capacity(count);
-        for _ in 0..count {
-            let previous = pages.last();
-            let step = reader.varint()?;
-            if step == 0 && previous.is_some() {
-                return Err(Error::CorruptObject("its pages are not in order"));
-            }
-            let id = previous
-                .map_or(0, |previous| previous.0.0)
-                .checked_add(step)
-                .ok_or(Error::CorruptObject("a page ID is too large"))?;
-            let segment = previous
-                .map_or(0, |previous| previous.1.segment)
-                .wrapping_add(reader.signed()? as u64);
-            let slot = u32::try_from(reader.varint()?)
-                .map_err(|_| Error::CorruptObject("a slot is too large"))?;
+        let pages = read_places(&mut reader)?;
+        for (_, Location { segment, slot }) in &pages {
             // Every page must be in a segment that it knows, in a slot that it has.
             let index = segments
-                .binary_search_by_key(&segment, |info| info.sequence)
+                .binary_search_by_key(segment, |info| info.sequence)
                 .map_err(|_| {
                     Error::CorruptObject("a page is in a segment that it does not know")
                 })?;
-            if slot >= segments[index].slots {
+            if *slot >= segments[index].slots {
                 return Err(Error::CorruptObject(
                     "a page is in a slot that its segment lacks",
                 ));
             }
-            pages.push((PageId(id), Location { segment, slot }));
         }
         reader.end()?;
         Ok(Self {
@@ -215,6 +189,46 @@ impl Checkpoint {
             pages,
         })
     }
+}
+
+/// Writes where pages are, in increasing order of their IDs.
+pub fn write_places(writer: &mut Writer, pages: &[(PageId, Location)]) -> Result<()> {
+    writer.varint(pages.len() as u64);
+    let (mut id, mut segment) = (None, 0);
+    for (page, location) in pages {
+        if id.is_some_and(|id| page.0 <= id) {
+            return Err(Error::InvalidCommit("pages must be in increasing order"));
+        }
+        writer.varint(page.0 - id.unwrap_or(0));
+        writer.signed(location.segment.wrapping_sub(segment) as i64);
+        writer.varint(location.slot.into());
+        (id, segment) = (Some(page.0), location.segment);
+    }
+    Ok(())
+}
+
+/// Reads what [`write_places`] wrote.
+pub fn read_places(reader: &mut Reader) -> Result<Vec<(PageId, Location)>> {
+    let count = reader.count()?;
+    let mut pages: Vec<(PageId, Location)> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let previous = pages.last();
+        let step = reader.varint()?;
+        if step == 0 && previous.is_some() {
+            return Err(Error::CorruptObject("its pages are not in order"));
+        }
+        let id = previous
+            .map_or(0, |previous| previous.0.0)
+            .checked_add(step)
+            .ok_or(Error::CorruptObject("a page ID is too large"))?;
+        let segment = previous
+            .map_or(0, |previous| previous.1.segment)
+            .wrapping_add(reader.signed()? as u64);
+        let slot = u32::try_from(reader.varint()?)
+            .map_err(|_| Error::CorruptObject("a slot is too large"))?;
+        pages.push((PageId(id), Location { segment, slot }));
+    }
+    Ok(pages)
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ use std::{
 
 use crate::{
     btree::Snapshot,
-    store::{Commit, Gc, MemoryStore, Page, PageId, PageStore, PinnedRoot, Result, Root},
+    store::{Commit, Gc, MemoryStore, Page, PageId, PageStore, PinnedRoot, Restore, Result, Root},
 };
 
 /// Runs a future that uses a local store. Those never return `Pending`, so the
@@ -99,6 +99,14 @@ impl CountingStore {
 }
 
 impl PageStore for CountingStore {
+    async fn branches(&self) -> Result<Vec<String>> {
+        self.inner.branches().await
+    }
+
+    async fn restore(&self, restore: Restore<'_>) -> Result<u64> {
+        self.inner.restore(restore).await
+    }
+
     async fn root(&self, branch: &str) -> Result<PinnedRoot> {
         self.inner.root(branch).await
     }
