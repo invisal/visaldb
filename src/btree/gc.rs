@@ -221,10 +221,10 @@ mod tests {
         }
         run(txn.commit()).unwrap();
 
-        // Of the 286 leaves and 3 internal nodes, only the latter are read.
-        assert_eq!(store.inner.page_count(), 289);
+        // Of the 286 leaves and 4 internal nodes, only the latter are read.
+        assert_eq!(store.inner.page_count(), 290);
         assert_eq!(run(collect_garbage(&store)).unwrap(), 0);
-        assert_eq!(store.take_reads(), 3);
+        assert_eq!(store.take_reads(), 4);
     }
 
     /// Multi-threaded async runtimes can only run futures that are `Send`.

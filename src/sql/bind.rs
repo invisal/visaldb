@@ -7,7 +7,8 @@ use super::{
     group::Aggregate,
     plan::{Applied, Relation},
     prepared::Known,
-    syntax::{self, Comparison, Function, MAX_DEPTH, SelectItem},
+    size::Sizes,
+    syntax::{self, Comparison, Function, MAX_DEPTH, SelectItem, SizeFunction},
     text::{Argument, TextFunction},
 };
 use crate::{
@@ -83,6 +84,8 @@ impl Inputs<'_> {
 /// All about the subqueries of a statement.
 pub struct Context<'a> {
     pub known: &'a Known,
+    /// If the statement uses a function for sizes.
+    pub sizes: Option<&'a Sizes>,
     pub subqueries: &'a [syntax::Subquery],
     pub infos: &'a [SubqueryInfo],
 }
@@ -824,6 +827,7 @@ impl Scope<'_> {
                 (Expression::Cast(Box::new(bound), *to, *size), Some(*to))
             }
             Syntax::Text(function, arguments) => self.text_function(*function, arguments, depth)?,
+            Syntax::Size(function, name) => self.size(*function, name, depth)?,
             Syntax::Absolute(value) => {
                 let (value, found) = bind(value)?;
                 expect_number(found)?;
@@ -928,6 +932,44 @@ impl Scope<'_> {
                 return self.aggregate(*function, argument, *distinct, depth);
             }
         })
+    }
+
+    /// Binds a function for sizes to its result, which the statement found before it ran.
+    fn size(
+        &self,
+        function: SizeFunction,
+        name: &syntax::Expression,
+        depth: usize,
+    ) -> Result<Typed> {
+        self.learn(name, Some(Type::Text));
+        let (name, found) = self.bind(name, depth + 1)?;
+        if let Some(found) = found.filter(|found| !matches!(found, Type::Text | Type::Character)) {
+            return invalid(&format!("the name of a table must be text, not {found}"));
+        }
+        let Parameters::Values(inputs) = self.parameters else {
+            return Ok((Expression::Constant(Value::Null), Some(Type::Integer)));
+        };
+        let size = match name {
+            Expression::Constant(Value::Null) => {
+                return Ok((Expression::Constant(Value::Null), Some(Type::Integer)));
+            }
+            Expression::Constant(Value::Text(name)) => {
+                let sizes = inputs.context.and_then(|context| context.sizes);
+                let Some(sizes) = sizes else {
+                    return Err(Error::Unsupported("a function for sizes here".into()));
+                };
+                sizes.get(function, &name)?
+            }
+            _ => {
+                return Err(Error::Unsupported(
+                    "a size of a name that is not given".into(),
+                ));
+            }
+        };
+        Ok((
+            Expression::Constant(Value::Integer(size as i64)),
+            Some(Type::Integer),
+        ))
     }
 
     fn text_function(

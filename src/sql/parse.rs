@@ -24,8 +24,8 @@ use super::syntax::{
     AlterTable, Arithmetic, CheckDefinition, ColumnDefinition, Combined, Comparison,
     ConflictTarget, ConflictUpdate, Constraint, CreateIndex, CreateTable, CreateView, Delete,
     Direction, Drop, Expression, ForeignKeyDefinition, FromTable, Function, Insert, InsertSource,
-    MAX_DEPTH, OnConflict, Operation, OrderTerm, Parsed, Select, SelectItem, Statement, Subquery,
-    TableChange, TableReference, Unique, Update, Wanted,
+    MAX_DEPTH, OnConflict, Operation, OrderTerm, Parsed, Select, SelectItem, SizeFunction,
+    Statement, Subquery, TableChange, TableReference, Unique, Update, Wanted,
 };
 use super::text::{Side, TextFunction};
 use crate::{
@@ -49,6 +49,7 @@ pub fn parse(sql: &str) -> Result<Parsed> {
             statement,
             subqueries: Vec::new(),
             parameters: 0,
+            uses_sizes: false,
         });
     }
     let view_query = view_query(sql, &tokens);
@@ -76,6 +77,7 @@ pub fn parse(sql: &str) -> Result<Parsed> {
         statement,
         subqueries: converter.subqueries,
         parameters: converter.parameters,
+        uses_sizes: converter.uses_sizes,
     };
     if parsed
         .subqueries
@@ -808,6 +810,8 @@ struct Converter {
     times: usize,
     /// How often there was a random value so far.
     randoms: usize,
+    /// Whether there was a function for sizes.
+    uses_sizes: bool,
     /// For each ADD in ALTER TABLE, whether it had IF NOT EXISTS.
     if_not_exists: std::vec::IntoIter<bool>,
     /// Set by the first parameter: whether they have numbers.
@@ -1979,7 +1983,7 @@ impl Converter {
             "min" => Some(Function::Min),
             "max" => Some(Function::Max),
             "coalesce" | "nullif" | "abs" => None,
-            name if text_function(name).is_some() => None,
+            name if text_function(name).is_some() || size_function(name).is_some() => None,
             _ => return unsupported(format!("function {name}")),
         };
         let ast::Function {
@@ -2000,11 +2004,26 @@ impl Converter {
             if has_more || list.duplicate_treatment.is_some() {
                 return unsupported(format!("this use of {name}"));
             }
+            let is_size = size_function(&lower_name).is_some();
             let arguments = list.args.into_iter().map(|argument| match argument {
+                // A name of a table as PostgreSQL has it: 'users'::regclass.
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Cast {
+                    expr, data_type, ..
+                })) if is_size && data_type.to_string().eq_ignore_ascii_case("regclass") => {
+                    self.expression(*expr)
+                }
                 FunctionArg::Unnamed(FunctionArgExpr::Expr(argument)) => self.expression(argument),
                 _ => unsupported(format!("this argument of {name}")),
             });
             let mut arguments: Vec<_> = arguments.collect::<Result<_>>()?;
+            if let Some(function) = size_function(&lower_name) {
+                let (Some(argument), true) = (arguments.pop(), arguments.is_empty()) else {
+                    let reason = format!("{name} has the wrong number of arguments");
+                    return Err(Error::InvalidQuery(reason));
+                };
+                self.uses_sizes = true;
+                return Ok(Expression::Size(function, Box::new(argument)));
+            }
             if let Some(function) = text_function(&lower_name) {
                 return match function.arguments(arguments.len()) {
                     Some(_) => Ok(Expression::Text(function, arguments)),
@@ -2287,6 +2306,18 @@ fn combine(left: Expression, op: ast::BinaryOperator, right: Expression) -> Resu
         Op::Arrow => Expression::Member(Box::new(left), Box::new(right)),
         Op::LongArrow => Expression::MemberText(Box::new(left), Box::new(right)),
         other => return unsupported(format!("operator {other}")),
+    })
+}
+
+fn size_function(name: &str) -> Option<SizeFunction> {
+    let name = name.strip_prefix("pg_catalog.").unwrap_or(name);
+    Some(match name {
+        "pg_database_size" => SizeFunction::Database,
+        "pg_table_size" => SizeFunction::Table,
+        "pg_indexes_size" => SizeFunction::Indexes,
+        "pg_relation_size" => SizeFunction::Relation,
+        "pg_total_relation_size" => SizeFunction::TotalRelation,
+        _ => return None,
     })
 }
 

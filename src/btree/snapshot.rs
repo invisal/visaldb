@@ -1,6 +1,6 @@
 use std::{ops::RangeBounds, time::SystemTime};
 
-use super::{Cursor, KeyRange, Order, count, find, load_value, sample};
+use super::{Cursor, KeyRange, Order, count, find, load_value, sample, size};
 use crate::store::{PageStore, PinnedRoot, Result};
 
 /// A read-only view of a branch at one version. Later commits do not affect it.
@@ -50,6 +50,12 @@ impl<'a, S: PageStore> Snapshot<'a, S> {
         count(self.store, self.root.page, range).await
     }
 
+    /// Returns about how many bytes of pages the records in `range` take, without reading
+    /// them all. For everything, this is the size of the whole tree.
+    pub async fn size(&self, range: &KeyRange) -> Result<u64> {
+        size(self.store, self.root.page, range).await
+    }
+
     /// Starts reading the records whose keys are in `range`, in key order. Use
     /// `..` for all of them.
     pub async fn scan(&self, range: impl RangeBounds<Vec<u8>>) -> Result<Cursor<'a, S>> {
@@ -87,7 +93,7 @@ mod tests {
             WriteTxn,
             node::{Child, NodeBuf, Summary, ValueRef},
         },
-        store::{Commit, Error, MAIN_BRANCH, MemoryStore, Page, PageId},
+        store::{Commit, Error, MAIN_BRANCH, MemoryStore, PAGE_SIZE, Page, PageId},
         test_util::{Random, read_all, run},
     };
 
@@ -109,10 +115,7 @@ mod tests {
             // `get` does not look at the summary.
             let child = Child {
                 page: PageId(*page),
-                summary: Summary {
-                    count: 0,
-                    no_overflow: true,
-                },
+                summary: Summary::EMPTY,
             };
             assert!(node.insert_child(node.len(), key.as_bytes(), child));
         }
@@ -217,5 +220,37 @@ mod tests {
             let found = run(snapshot.estimate(&range)).unwrap();
             assert_eq!(found, expected as u64, "{range:?}");
         }
+    }
+
+    #[test]
+    fn size_counts_the_pages_of_a_range() {
+        let store = MemoryStore::new();
+        let mut txn = run(WriteTxn::begin(&store, MAIN_BRANCH)).unwrap();
+        // Small records under "a", and under "b" values of 3 overflow pages each.
+        for i in 0..2_000u32 {
+            run(txn.put(&[b"a", &i.to_be_bytes()[..]].concat(), &[1; 100])).unwrap();
+        }
+        for i in 0..50u32 {
+            run(txn.put(&[b"b", &i.to_be_bytes()[..]].concat(), &[2; 10_000])).unwrap();
+        }
+        run(txn.commit()).unwrap();
+        let snapshot = run(Snapshot::open(&store, MAIN_BRANCH)).unwrap();
+        let pages = |range: (Bound<&[u8]>, Bound<&[u8]>)| {
+            let range = (range.0.map(<[u8]>::to_vec), range.1.map(<[u8]>::to_vec));
+            run(snapshot.size(&range)).unwrap() as f64 / PAGE_SIZE as f64
+        };
+
+        // Everything is exact: only this one version was written.
+        let all = pages((Bound::Unbounded, Bound::Unbounded));
+        assert_eq!(all, store.page_count() as f64);
+        let a = pages((Bound::Unbounded, Bound::Excluded(b"b")));
+        let b = pages((Bound::Included(b"b"), Bound::Unbounded));
+        // Each leaf has about 36 of the small records.
+        assert!((55.0..=60.0).contains(&a), "{a}");
+        // The overflow pages, and the leaves that point to them.
+        assert!((150.0..=160.0).contains(&b), "{b}");
+        // Only the internal nodes of the paths down are not counted.
+        assert!(a + b <= all && a + b >= all - 3.0, "{a} + {b} of {all}");
+        assert_eq!(pages((Bound::Included(b"c"), Bound::Unbounded)), 0.0);
     }
 }

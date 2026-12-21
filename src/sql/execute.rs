@@ -18,6 +18,7 @@ use super::{
     },
     prepared::{Known, Prepared},
     sequence,
+    size::Sizes,
     syntax::{
         self, AlterTable, ColumnDefinition, Constraint, CreateIndex, CreateTable, CreateView,
         Delete, Direction, ForeignKeyDefinition, Insert, InsertSource, Parsed, Select, Statement,
@@ -65,7 +66,8 @@ async fn run_parsed<S: PageStore>(
 ) -> Result<QueryResult> {
     // These are all read before the statement changes anything.
     let infos = analyze_subqueries(txn, parsed, known, parameters).await?;
-    let context = context(parsed, known, &infos);
+    let sizes = measure(txn, parsed).await?;
+    let context = context(parsed, known, &infos, sizes.as_ref());
     let subqueries = run_subqueries(txn, &context, parameters).await?;
     let inputs = Inputs {
         parameters,
@@ -150,7 +152,8 @@ async fn read_parsed(
     parameters: &[Value],
 ) -> Result<QueryResult> {
     let infos = analyze_subqueries(reader, parsed, known, parameters).await?;
-    let context = context(parsed, known, &infos);
+    let sizes = measure(reader, parsed).await?;
+    let context = context(parsed, known, &infos, sizes.as_ref());
     let subqueries = run_subqueries(reader, &context, parameters).await?;
     let inputs = Inputs {
         parameters,
@@ -173,9 +176,23 @@ async fn analyze_subqueries(
     analyze(reader, known, &from, &parsed.subqueries, &mut types).await
 }
 
-fn context<'a>(parsed: &'a Parsed, known: &'a Known, infos: &'a [SubqueryInfo]) -> Context<'a> {
+/// Finds the sizes of everything, if the statement has a function for them.
+async fn measure(reader: &impl Reader, parsed: &Parsed) -> Result<Option<Sizes>> {
+    match parsed.uses_sizes {
+        true => Ok(Some(Sizes::measure(reader).await?)),
+        false => Ok(None),
+    }
+}
+
+fn context<'a>(
+    parsed: &'a Parsed,
+    known: &'a Known,
+    infos: &'a [SubqueryInfo],
+    sizes: Option<&'a Sizes>,
+) -> Context<'a> {
     Context {
         known,
+        sizes,
         subqueries: &parsed.subqueries,
         infos,
     }

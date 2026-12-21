@@ -20,7 +20,7 @@ pub use write::WriteTxn;
 
 use std::{borrow::Cow, ops::Bound};
 
-use crate::store::{Error, PageId, PageStore, Result};
+use crate::store::{Error, PAGE_SIZE, PageId, PageStore, Result};
 use node::{Leaf, Node, OVERFLOW_CAPACITY, Overflow, ValueRef, open_overflow};
 
 /// Reads a node. `level` is the level its parent expects, or `None` for a root.
@@ -94,6 +94,83 @@ async fn count<S: PageStore>(store: &S, root: Option<PageId>, range: &KeyRange) 
         Bound::Excluded(key) => count_before(store, root, key, false).await?,
     };
     Ok(end.saturating_sub(start))
+}
+
+/// Returns about how many bytes of pages the records in `range` take, overflow pages
+/// included. Like `count`, this needs only two paths down the tree. A leaf counts in part,
+/// for the part of its records that is in the range, so a range that shares leaves with
+/// others gets a part of them. The internal nodes of the two paths are not counted, except
+/// for the root when the range is everything, which then gives the size of the whole tree.
+async fn size<S: PageStore>(store: &S, root: Option<PageId>, range: &KeyRange) -> Result<u64> {
+    let Some(root) = root else {
+        return Ok(0);
+    };
+    if range == &(Bound::Unbounded, Bound::Unbounded) {
+        return Ok(total_pages(store, root).await? * PAGE_SIZE as u64);
+    }
+    let start = match &range.0 {
+        Bound::Unbounded => 0.0,
+        Bound::Included(key) => pages_before(store, root, key, false).await?,
+        Bound::Excluded(key) => pages_before(store, root, key, true).await?,
+    };
+    let end = match &range.1 {
+        Bound::Unbounded => pages_before(store, root, &[0xff; MAX_KEY_SIZE + 1], false).await?,
+        Bound::Included(key) => pages_before(store, root, key, true).await?,
+        Bound::Excluded(key) => pages_before(store, root, key, false).await?,
+    };
+    Ok(((end - start).max(0.0) * PAGE_SIZE as f64).round() as u64)
+}
+
+/// Returns how many pages the tree has, from its root alone.
+async fn total_pages<S: PageStore>(store: &S, root: PageId) -> Result<u64> {
+    Ok(match load(store, root, None).await? {
+        Node::Leaf(leaf) => {
+            let leaf = leaf.view();
+            let overflow = (0..leaf.len()).filter_map(|index| leaf.overflow(index));
+            1 + overflow.map(Overflow::page_count).sum::<u64>()
+        }
+        Node::Internal(node) => {
+            let node = node.view();
+            1 + (0..node.len())
+                .map(|index| node.get(index).1.summary.pages)
+                .sum::<u64>()
+        }
+    })
+}
+
+/// Returns the pages of the records before `key`, and also of `key` itself if `with_key`.
+/// The leaf that has `key` counts for the part of its records before it.
+async fn pages_before<S: PageStore>(
+    store: &S,
+    mut id: PageId,
+    key: &[u8],
+    with_key: bool,
+) -> Result<f64> {
+    let mut pages = 0;
+    let mut level = None;
+    loop {
+        match load(store, id, level).await? {
+            Node::Leaf(leaf) => {
+                let leaf = leaf.view();
+                let index = match leaf.search(key) {
+                    Ok(index) => index + usize::from(with_key),
+                    Err(index) => index,
+                };
+                let overflow = (0..index).filter_map(|index| leaf.overflow(index));
+                pages += overflow.map(Overflow::page_count).sum::<u64>();
+                let part = index as f64 / leaf.len().max(1) as f64;
+                return Ok(pages as f64 + part);
+            }
+            Node::Internal(node) => {
+                let node = node.view();
+                let index = node.search(key);
+                let before = (0..index).map(|index| node.get(index).1.summary.pages);
+                pages += before.sum::<u64>();
+                level = Some(node.level() - 1);
+                id = node.page(index);
+            }
+        }
+    }
 }
 
 /// Returns a key from about this part of the range: 0.5 is the middle. This takes every

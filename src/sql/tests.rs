@@ -5403,3 +5403,85 @@ fn indexes_can_have_expressions() {
         assert!(found.contains(expected), "{parts}: {found}");
     }
 }
+
+#[test]
+fn sizes_are_found_from_the_tree() {
+    let db = Database::new(MemoryStore::new());
+    run(
+        &db,
+        "CREATE TABLE items (id INT PRIMARY KEY, name TEXT, body TEXT)",
+    )
+    .unwrap();
+    run(&db, "CREATE INDEX items_name ON items (name)").unwrap();
+    run(&db, "CREATE TABLE docs (id INT PRIMARY KEY, body TEXT)").unwrap();
+    for id in 0..2_000 {
+        let row = [
+            Value::Integer(id),
+            Value::Text(format!("item {id}")),
+            Value::Text("x".repeat(200)),
+        ];
+        run_with(&db, "INSERT INTO items VALUES (?, ?, ?)", &row).unwrap();
+    }
+    // Each body is in 13 overflow pages.
+    for id in 0..10 {
+        let row = [Value::Integer(id), Value::Text("y".repeat(50_000))];
+        run_with(&db, "INSERT INTO docs VALUES (?, ?)", &row).unwrap();
+    }
+    let size = |sql: &str| match &run(&db, sql).unwrap().rows[..] {
+        [row] => match row[..] {
+            [Value::Integer(size)] => size,
+            _ => panic!("{sql}: {row:?}"),
+        },
+        rows => panic!("{sql}: {rows:?}"),
+    };
+
+    // 2000 rows of about 230 bytes, and an index with 2000 short names.
+    let table = size("SELECT pg_table_size('items')");
+    assert!((450_000..650_000).contains(&table), "{table}");
+    let indexes = size("SELECT pg_indexes_size('items')");
+    assert!((40_000..120_000).contains(&indexes), "{indexes}");
+    assert_eq!(size("SELECT pg_relation_size('items')"), table);
+    assert_eq!(size("SELECT pg_relation_size('items_name')"), indexes);
+    assert_eq!(
+        size("SELECT pg_total_relation_size('items')"),
+        table + indexes
+    );
+    let docs = size("SELECT pg_table_size('docs')");
+    assert!((10 * 13 * 4096..11 * 14 * 4096).contains(&docs), "{docs}");
+    assert_eq!(size("SELECT pg_indexes_size('docs')"), 0);
+
+    // The database is the whole tree, which also has the catalog.
+    let database = size("SELECT pg_database_size('visaldb')");
+    assert_eq!(database % 4096, 0);
+    assert!(database >= table + indexes + docs, "{database}");
+    assert!(database < table + indexes + docs + 20 * 4096, "{database}");
+
+    // As PostgreSQL and `pg_dump` write the names.
+    for sql in [
+        "SELECT pg_catalog.pg_table_size('items'::regclass)",
+        "SELECT pg_table_size('public.items')",
+        "SELECT pg_table_size('ITEMS')",
+        "SELECT (SELECT pg_table_size('items')) WHERE pg_table_size('items') > 0",
+    ] {
+        assert_eq!(size(sql), table, "{sql}");
+    }
+    let found = run_with(
+        &db,
+        "SELECT pg_table_size(?)",
+        &[Value::Text("items".into())],
+    );
+    assert_eq!(found.unwrap().rows, [[Value::Integer(table)]]);
+    assert_eq!(rows(&db, "SELECT pg_table_size(NULL)"), "NULL");
+    assert_eq!(
+        error(&db, "SELECT pg_table_size('nope')"),
+        "table \"nope\" not found"
+    );
+    assert!(error(&db, "SELECT pg_table_size(name) FROM items").contains("not given"));
+    assert!(error(&db, "SELECT pg_table_size(1)").contains("must be text"));
+    assert!(error(&db, "SELECT pg_table_size()").contains("wrong number"));
+
+    // Smaller after deleting, at once and without GC.
+    run(&db, "DELETE FROM items WHERE id >= 1000").unwrap();
+    let after = size("SELECT pg_table_size('items')");
+    assert!(after < table * 6 / 10, "{after} of {table}");
+}

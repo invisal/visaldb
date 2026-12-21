@@ -45,6 +45,8 @@ pub struct Parsed {
     pub subqueries: Vec<Subquery>,
     /// The number of parameters.
     pub parameters: usize,
+    /// It uses a function for sizes, so these have to be found before it runs.
+    pub uses_sizes: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -390,6 +392,8 @@ pub enum Expression {
     Absolute(Box<Expression>),
     /// `||` or a function for texts.
     Text(TextFunction, Vec<Expression>),
+    /// The size in bytes of the database, or of what the argument names.
+    Size(SizeFunction, Box<Expression>),
     /// A member of a JSON object or array: `->`.
     Member(Box<Expression>, Box<Expression>),
     /// The same as a text: `->>`.
@@ -405,6 +409,20 @@ pub enum Expression {
         argument: Option<Box<Expression>>,
         distinct: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SizeFunction {
+    /// `pg_database_size`.
+    Database,
+    /// `pg_table_size`: the rows, overflow pages included, but not the indexes.
+    Table,
+    /// `pg_indexes_size`: all indexes of a table.
+    Indexes,
+    /// `pg_relation_size`: a table without its indexes, or an index.
+    Relation,
+    /// `pg_total_relation_size`: a table with its indexes.
+    TotalRelation,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -454,6 +472,7 @@ impl Expression {
             | Expression::Negate(value)
             | Expression::IsNull(value)
             | Expression::Absolute(value)
+            | Expression::Size(_, value)
             | Expression::Cast(value, ..) => value.for_each_query(visit),
             Expression::And(all)
             | Expression::Or(all)

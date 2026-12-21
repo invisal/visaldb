@@ -11,7 +11,7 @@ use super::{
         CAPACITY, Child, InternalRef, MAX_KEY_SIZE, NodeBuf, OFFSET_SIZE, Overflow, Summary,
         ValueRef, internal_record, leaf_record, needs_overflow, overflow_pages,
     },
-    sample,
+    sample, size,
     track::{Keys, Tracked, Tracker},
 };
 use crate::{
@@ -293,6 +293,12 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
     /// changed anything. Does not count as reading them.
     pub async fn estimate(&self, range: &KeyRange) -> Result<u64> {
         count(self.store, self.base.page, range).await
+    }
+
+    /// Like `Snapshot::size`, before this transaction changed anything. Does not count as
+    /// reading.
+    pub async fn size(&self, range: &KeyRange) -> Result<u64> {
+        size(self.store, self.base.page, range).await
     }
 
     /// Returns a key from about this part of the range, before this transaction changed
@@ -832,6 +838,7 @@ impl Changes {
                     continue;
                 };
                 summary.no_overflow = false;
+                summary.pages += overflow.page_count();
                 if let Some(value) = changed_index(overflow.first) {
                     overflow.first = ids.next().expect(COUNTED);
                     pages.extend(overflow_pages(overflow.first, &self.large_values[value]));
@@ -847,9 +854,11 @@ impl Changes {
                     self.nodes[node].set_child(index, child);
                 }
                 summary.count += child.summary.count;
+                summary.pages += child.summary.pages;
                 summary.no_overflow &= child.summary.no_overflow;
             }
         }
+        summary.pages += 1; // This node.
         let page = ids.next().expect(COUNTED);
         pages.push((page, self.nodes[node].finish(page)));
         Child { page, summary }
@@ -903,7 +912,7 @@ mod tests {
     use super::*;
     use crate::{
         btree::{
-            Snapshot,
+            Snapshot, collect_garbage,
             node::{MAX_INLINE_SIZE, Node, OVERFLOW_CAPACITY},
         },
         store::{MAIN_BRANCH, MemoryStore, Version},
@@ -927,6 +936,8 @@ mod tests {
         records: Model,
         leaves: usize,
         height: u8,
+        /// Every page, also the overflow pages.
+        pages: u64,
     }
 
     /// Reads the whole tree, checking every rule it must follow.
@@ -934,7 +945,8 @@ mod tests {
         let mut tree = Tree::default();
         if let Some(id) = root.page {
             tree.height = run(load(store, id, None)).unwrap().level() + 1;
-            check_node(store, id, None, &[], None, &mut tree);
+            let summary = check_node(store, id, None, &[], None, &mut tree);
+            assert_eq!(summary.pages, tree.pages, "pages of the whole tree");
         }
         tree
     }
@@ -950,8 +962,10 @@ mod tests {
     ) -> Summary {
         let mut summary = Summary {
             count: 0,
+            pages: 1,
             no_overflow: true,
         };
+        tree.pages += 1;
         match run(load(store, id, level)).unwrap() {
             Node::Leaf(leaf) => {
                 let leaf = leaf.view();
@@ -963,6 +977,10 @@ mod tests {
                         assert!(previous.as_slice() < key, "keys out of order");
                     }
                     summary.no_overflow &= matches!(value, ValueRef::Inline(_));
+                    if let ValueRef::Overflow(overflow) = value {
+                        summary.pages += overflow.page_count();
+                        tree.pages += overflow.page_count();
+                    }
                     let value = run(load_value(store, value)).unwrap().into_owned();
                     tree.records.insert(key.to_vec(), value);
                 }
@@ -985,6 +1003,7 @@ mod tests {
                     let actual = check_node(store, child.page, level, low, high, tree);
                     assert_eq!(child.summary, actual);
                     summary.count += actual.count;
+                    summary.pages += actual.pages;
                     summary.no_overflow &= actual.no_overflow;
                 }
             }
@@ -1041,6 +1060,10 @@ mod tests {
             for (key, value) in &model {
                 assert_eq!(get(&store, key).as_ref(), Some(value));
             }
+            // Only the newest version is kept, and its root knows how many pages it has.
+            run(collect_garbage(&store)).unwrap();
+            let pages = check(&store, versions.last().unwrap().0).pages;
+            assert_eq!(store.page_count() as u64, pages);
 
             let mut txn = begin(&store);
             for key in model.keys() {

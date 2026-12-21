@@ -17,6 +17,7 @@ mod parse;
 mod plan;
 mod prepared;
 mod sequence;
+mod size;
 mod split;
 mod syntax;
 mod text;

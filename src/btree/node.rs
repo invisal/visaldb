@@ -6,8 +6,9 @@
 //! Header:    level(1) | format version(1) | record count(2) | records start(2)
 //!            | prefix length(2) | checksum(4)
 //! Leaf:      flags(1) | key length(2) | value length(2) | key | value
-//! Internal:  child page ID(8) | flags(1 byte) + record count(7 bytes)
-//!            | key length(2) | key
+//! Internal:  child page ID(8) | summary(12) | key length(2) | key
+//! Summary:   u64: flags(bits 0-3) | record count(bits 4-54) | page count, high
+//!            9 bits(bits 55-63), then u32: page count, low 32 bits
 //! Overflow:  value bytes, directly after the header
 //! ```
 //!
@@ -56,7 +57,7 @@ const OVERFLOW_LEVEL: u8 = u8::MAX;
 /// Flag of a leaf record whose value is in overflow pages.
 const OVERFLOW: u8 = 1;
 
-const FORMAT_VERSION: u8 = 1;
+const FORMAT_VERSION: u8 = 2;
 const HEADER_SIZE: usize = 12;
 const COUNT_AT: usize = 2;
 const RECORDS_START_AT: usize = 4;
@@ -65,8 +66,10 @@ const CHECKSUM: Range<usize> = 8..12;
 /// Bytes before the key in each kind of record, and where the key length is.
 const LEAF_HEAD: usize = 5;
 const LEAF_KEY_LENGTH_AT: usize = 1;
-const INTERNAL_HEAD: usize = 18;
-const INTERNAL_KEY_LENGTH_AT: usize = 16;
+const INTERNAL_HEAD: usize = 22;
+const INTERNAL_KEY_LENGTH_AT: usize = 20;
+/// Where the summary of an internal record is, after the child page ID.
+const SUMMARY: Range<usize> = 8..20;
 
 type Bytes = [u8; PAGE_SIZE];
 
@@ -75,6 +78,8 @@ type Bytes = [u8; PAGE_SIZE];
 pub struct Summary {
     /// Number of leaf records.
     pub count: u64,
+    /// Number of pages: the nodes, and the overflow pages of their values.
+    pub pages: u64,
     /// True only if no leaf record points to overflow pages. GC relies on this
     /// to skip reading leaves, so when unsure it must be false.
     pub no_overflow: bool,
@@ -83,25 +88,41 @@ pub struct Summary {
 impl Summary {
     pub const EMPTY: Self = Self {
         count: 0,
+        pages: 0,
         no_overflow: true,
     };
-    const MAX_COUNT: u64 = (1 << 56) - 1;
-    const NO_OVERFLOW: u64 = 1 << 56;
+    /// A record takes at least 7 bytes of a page, so a page can hold about 2^9
+    /// records. The count has 10 bits more, so that both run out at about the
+    /// same size of a tree, in the petabytes.
+    const MAX_COUNT: u64 = (1 << 51) - 1;
+    const MAX_PAGES: u64 = (1 << 41) - 1;
+    const NO_OVERFLOW: u64 = 1;
+    /// The other 3 bits of flags are reserved, and always 0.
+    const FLAG_BITS: u32 = 4;
+    const COUNT_END: u32 = Self::FLAG_BITS + 51;
 
-    fn encode(self) -> u64 {
+    fn encode(self) -> [u8; 12] {
         assert!(self.count <= Self::MAX_COUNT, "record count overflow");
-        self.count
-            | if self.no_overflow {
-                Self::NO_OVERFLOW
-            } else {
-                0
-            }
+        assert!(self.pages <= Self::MAX_PAGES, "page count overflow");
+        let flags = if self.no_overflow {
+            Self::NO_OVERFLOW
+        } else {
+            0
+        };
+        let high = flags | self.count << Self::FLAG_BITS | (self.pages >> 32) << Self::COUNT_END;
+        let mut bytes = [0; 12];
+        bytes[..8].copy_from_slice(&high.to_le_bytes());
+        bytes[8..].copy_from_slice(&(self.pages as u32).to_le_bytes());
+        bytes
     }
 
-    fn decode(bits: u64) -> Self {
+    fn decode(bytes: &[u8]) -> Self {
+        let high = read_u64(bytes, 0);
+        let low = u64::from(u32::from_le_bytes(bytes[8..12].try_into().unwrap()));
         Self {
-            count: bits & Self::MAX_COUNT,
-            no_overflow: bits & Self::NO_OVERFLOW != 0,
+            count: (high >> Self::FLAG_BITS) & Self::MAX_COUNT,
+            pages: (high >> Self::COUNT_END) << 32 | low,
+            no_overflow: high & Self::NO_OVERFLOW != 0,
         }
     }
 }
@@ -256,7 +277,7 @@ impl<'p> InternalRef<'p> {
         let offset = record_offset(self.0, index);
         let child = Child {
             page: PageId(read_u64(self.0, offset)),
-            summary: Summary::decode(read_u64(self.0, offset + 8)),
+            summary: Summary::decode(&self.0[offset + SUMMARY.start..offset + SUMMARY.end]),
         };
         let key = key_at(self.0, index, INTERNAL_HEAD, INTERNAL_KEY_LENGTH_AT);
         (key, child)
@@ -429,7 +450,8 @@ impl NodeBuf {
 
     pub fn set_child(&mut self, index: usize, child: Child) {
         let offset = record_offset(&self.0, index);
-        self.0[offset..offset + 16].copy_from_slice(&internal_head(&[], child)[..16]);
+        let head = internal_head(&[], child);
+        self.0[offset..offset + SUMMARY.end].copy_from_slice(&head[..SUMMARY.end]);
     }
 
     /// Makes the first key of an internal node empty.
@@ -495,8 +517,8 @@ fn internal_head(key: &[u8], child: Child) -> [u8; INTERNAL_HEAD] {
     debug_assert!(key.len() <= MAX_KEY_SIZE);
     let mut head = [0; INTERNAL_HEAD];
     head[0..8].copy_from_slice(&child.page.0.to_le_bytes());
-    head[8..16].copy_from_slice(&child.summary.encode().to_le_bytes());
-    head[16..18].copy_from_slice(&(key.len() as u16).to_le_bytes());
+    head[SUMMARY].copy_from_slice(&child.summary.encode());
+    head[INTERNAL_KEY_LENGTH_AT..].copy_from_slice(&(key.len() as u16).to_le_bytes());
     head
 }
 
@@ -661,9 +683,14 @@ mod tests {
     }
 
     fn child(page: u64, count: u64, no_overflow: bool) -> Child {
+        let pages = count.min(Summary::MAX_PAGES);
         Child {
             page: PageId(page),
-            summary: Summary { count, no_overflow },
+            summary: Summary {
+                count,
+                pages,
+                no_overflow,
+            },
         }
     }
 
@@ -714,6 +741,46 @@ mod tests {
         for (i, expected) in children.iter().enumerate() {
             assert_eq!(node.view().get(i), *expected);
         }
+    }
+
+    #[test]
+    fn summary_round_trip() {
+        let values = [0, 1, 0xff, 1 << 31, 1 << 32, 0x123_4567_89ab];
+        let counts = values.iter().copied().chain([Summary::MAX_COUNT]);
+        for count in counts {
+            let pages = values.iter().copied().chain([Summary::MAX_PAGES]);
+            for (pages, no_overflow) in pages.flat_map(|pages| [(pages, true), (pages, false)]) {
+                let summary = Summary {
+                    count,
+                    pages,
+                    no_overflow,
+                };
+                let bytes = summary.encode();
+                assert_eq!(Summary::decode(&bytes), summary);
+                // The reserved flags stay 0.
+                assert_eq!(bytes[0] & 0b1110, 0);
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "record count overflow")]
+    fn too_many_records_are_rejected() {
+        let summary = Summary {
+            count: Summary::MAX_COUNT + 1,
+            ..Summary::EMPTY
+        };
+        summary.encode();
+    }
+
+    #[test]
+    #[should_panic(expected = "page count overflow")]
+    fn too_many_pages_are_rejected() {
+        let summary = Summary {
+            pages: Summary::MAX_PAGES + 1,
+            ..Summary::EMPTY
+        };
+        summary.encode();
     }
 
     #[test]
