@@ -18,7 +18,7 @@ use std::{
 use std::time::Duration;
 
 use super::{
-    S3Options, S3Store,
+    Durability, LocalLog, S3Options, S3Store,
     disk_cache::{DiskCache, PIECE, TemporaryDirectory},
 };
 use crate::{
@@ -191,7 +191,7 @@ type Records = BTreeMap<Vec<u8>, Vec<u8>>;
 type Branches = BTreeMap<String, Records>;
 
 pub fn read_branches<O: ObjectStore>(store: &S3Store<O>) -> Branches {
-    let names: Vec<_> = store.state().branches.keys().cloned().collect();
+    let names: Vec<_> = store.state().current().keys().cloned().collect();
     let read = |name: &String| {
         let snapshot = run(Snapshot::open(store, name)).unwrap();
         (name.clone(), run(read_all(&snapshot)).unwrap())
@@ -236,10 +236,17 @@ struct Counts {
     stale: usize,
     /// Reads from the disk cache.
     cached: u64,
+    /// Flushes of a local log.
+    flushed: usize,
+    /// Times that a store with a local log opened again on the same machine, and found
+    /// changes in it that no segment had.
+    recovered: usize,
+    /// Times that another machine took over, and changes in the old log were lost.
+    lost: usize,
 }
 
 /// So that compaction, reclaim and eviction happen often.
-fn options(cache: &DiskCache) -> S3Options {
+fn options(cache: &DiskCache, log: Option<&TemporaryDirectory>) -> S3Options {
     S3Options {
         small_segment_bytes: 8 * PAGE_SIZE,
         small_segment_age: Duration::ZERO,
@@ -248,6 +255,10 @@ fn options(cache: &DiskCache) -> S3Options {
         retention: Duration::ZERO,
         checkpoint_every: 4,
         disk_cache: Some(cache.clone()),
+        durability: match log {
+            Some(directory) => Durability::Local(LocalLog::new(directory.path())),
+            None => Durability::S3,
+        },
     }
 }
 
@@ -270,14 +281,51 @@ fn simulate(seed: u64) -> Counts {
     // Shared by all stores, like by the databases of a server.
     let directory = TemporaryDirectory::new("sim-cache");
     let cache = DiskCache::open(directory.path(), 3 * PIECE).unwrap();
+    // With a local log, there are two machines, each with a log of its own. Another server
+    // that takes over is on the other machine.
+    let local = seed % 2 == 1;
+    let machines = [
+        TemporaryDirectory::new("sim-log-a"),
+        TemporaryDirectory::new("sim-log-b"),
+    ];
+    let mut machine = 0;
+    let log = |machine: usize| local.then(|| &machines[machine]);
+    // With a local log, what the objects may have: the content since the last flush that
+    // certainly worked. Another machine that takes over finds one of these.
+    let mut flushable = vec![model.done.clone()];
     for step in 0..150 {
         let Some(open) = &store else {
-            match run(S3Store::open_with(objects.clone(), options(&cache))) {
+            let taking_over = replacing.is_some();
+            match run(S3Store::open_with(
+                objects.clone(),
+                options(&cache, log(machine)),
+            )) {
                 Ok(opened) => {
                     opened.check();
-                    // What failed before may have arrived or not.
                     let found = objects.without_faults(|| read_branches(&opened));
-                    model.settle_to(found, step);
+                    if !local {
+                        // What failed before may have arrived or not.
+                        model.settle_to(found, step);
+                    } else if taking_over {
+                        assert!(
+                            flushable.contains(&found),
+                            "a state that was never flushed in step {step}"
+                        );
+                        if found != model.done {
+                            counts.lost += 1;
+                        }
+                        model.done = found;
+                        flushable = vec![model.done.clone()];
+                    } else {
+                        // The same machine: the log has everything.
+                        assert!(
+                            found == model.done,
+                            "a change of the log is lost in step {step}"
+                        );
+                        if flushable.len() > 1 {
+                            counts.recovered += 1;
+                        }
+                    }
                     store = Some(opened);
                     counts.reopened += 1;
                     if let Some(old) = replacing.take() {
@@ -291,7 +339,24 @@ fn simulate(seed: u64) -> Counts {
             continue;
         };
         // Now and then, so that the new store can go on, and reclaim where the old one writes.
-        if let Some(old) = replaced.as_ref().filter(|_| random.below(8) == 0) {
+        let old = replaced.as_ref().filter(|_| random.below(8) == 0);
+        if let Some(old) = old.filter(|_| local) {
+            // It does not know yet that it was replaced, so it still logs. But what it logs
+            // never gets into the objects.
+            let result = objects.without_faults(|| put(old, MAIN_BRANCH, b"old", b"writer", step));
+            assert!(
+                matches!(result, Ok(()) | Err(Error::TakenOver)),
+                "step {step}: {result:?}"
+            );
+            let flushed = objects.without_faults(|| run(old.flush()));
+            assert!(
+                !matches!(flushed, Ok(true)),
+                "step {step}: the old store flushed"
+            );
+            if matches!(flushed, Err(Error::CommitUnknown)) {
+                counts.stale += 1;
+            }
+        } else if let Some(old) = old {
             // Its own unsure change can be in a segment that the new store read, and then it
             // is saved, and the commit that read the content before it conflicts.
             let was_unsure = old.unsure_sequence().is_some();
@@ -316,6 +381,11 @@ fn simulate(seed: u64) -> Counts {
             1 => {
                 // Another server opens it.
                 replacing = store.take();
+                if local {
+                    machine = 1 - machine;
+                    // The machine of the store that was replaced before restarts.
+                    replaced = None;
+                }
                 continue;
             }
             2 => {
@@ -323,6 +393,14 @@ fn simulate(seed: u64) -> Counts {
                 let result = run(collect_garbage(open)).map(|_| ());
                 counts.moved += open.moved() - moved;
                 (Step::Gc, result)
+            }
+            13 if local => {
+                let result = run(open.flush());
+                if result.is_ok() {
+                    counts.flushed += 1;
+                    flushable = vec![model.done.clone()];
+                }
+                (Step::Gc, result.map(|_| ()))
             }
             14 => {
                 let result = run(open.reclaim());
@@ -341,10 +419,12 @@ fn simulate(seed: u64) -> Counts {
                 (Step::Commit(records), result)
             }
         };
-        // An unsure change is always saved before the next one.
+        // An unsure change is always saved before the next one. With a local log, segments
+        // never change what the store has.
         let before = model.done.clone();
         if let Some((sequence, _)) = model.unsure
             && open.sequence() >= sequence
+            && !local
         {
             model.done = model.unsure.take().unwrap().1;
             counts.settled += 1;
@@ -354,6 +434,10 @@ fn simulate(seed: u64) -> Counts {
         // The step happens after the settled change, so a copy has what it saved.
         let mut next = model.done.clone();
         let is_commit = matches!(step_does, Step::Commit(_));
+        let step_does_kind = match step_does {
+            Step::Gc => StepKind::Segments,
+            _ => StepKind::Content,
+        };
         match step_does {
             Step::Gc => {}
             Step::Create(new) => {
@@ -376,15 +460,22 @@ fn simulate(seed: u64) -> Counts {
                 );
                 model.done = next;
                 counts.changes += 1;
-                // Compaction after GC fails quietly, and may leave an unsure change behind.
-                let known = model.unsure.as_ref().map(|(sequence, _)| *sequence);
-                if let Some(sequence) = open.unsure_sequence()
-                    && Some(sequence) != known
+                if local {
+                    if flushable.last() != Some(&model.done) {
+                        flushable.push(model.done.clone());
+                    }
+                } else if let Some(sequence) = open.unsure_sequence()
+                    && Some(sequence) != model.unsure.as_ref().map(|(sequence, _)| *sequence)
                 {
+                    // Compaction after GC fails quietly, and may leave an unsure change behind.
                     assert!(model.unsure.is_none(), "two unsure changes in step {step}");
                     assert!(objects.take_happened(), "step {step}");
                     model.unsure = Some((sequence, model.done.clone()));
                 }
+            }
+            // A segment of compaction, reclaim or a flush failed. That changes nothing here.
+            Err(_) if local && matches!(step_does_kind, StepKind::Segments) => {
+                assert!(objects.take_happened(), "step {step}");
             }
             // It read the content from before the settled change.
             Err(Error::Conflict { .. }) if touched && is_commit => counts.conflicts += 1,
@@ -411,6 +502,12 @@ fn simulate(seed: u64) -> Counts {
     }
     counts.cached = cache.hits();
     counts
+}
+
+/// Whether a step writes segments only, or changes the content.
+enum StepKind {
+    Segments,
+    Content,
 }
 
 /// What a step does to the content, if it works.
@@ -479,6 +576,9 @@ fn simulate_s3_with_random_faults() {
         total.reclaimed += counts.reclaimed;
         total.stale += counts.stale;
         total.cached += counts.cached;
+        total.flushed += counts.flushed;
+        total.recovered += counts.recovered;
+        total.lost += counts.lost;
     }
     eprintln!("{total:?}");
     // So that the test does not pass by doing nothing.
@@ -491,6 +591,9 @@ fn simulate_s3_with_random_faults() {
     assert!(total.reclaimed > 1_000, "{total:?}");
     assert!(total.stale > 10, "{total:?}");
     assert!(total.cached > 10_000, "{total:?}");
+    assert!(total.flushed > 100, "{total:?}");
+    assert!(total.recovered > 50, "{total:?}");
+    assert!(total.lost > 20, "{total:?}");
 }
 
 #[test]

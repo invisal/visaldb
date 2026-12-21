@@ -12,6 +12,9 @@
 //! commit failed with `CommitUnknown` is saved once the next change is. If that next change
 //! cannot send it, it fails with `Error::Io` without having sent itself.
 //!
+//! With [`Durability::Local`], a change is safe once it is in a log on a local disk, and
+//! `flush` writes what the log has into one segment. See `log.rs`.
+//!
 //! Reclaim deletes segments that died longer ago than the retention, once a checkpoint covers
 //! them. Then the place of a deleted segment is free again, and a writer that was away for
 //! longer than the retention, such as one that was paused, could create a segment there that
@@ -21,6 +24,7 @@
 mod checkpoint;
 mod disk_cache;
 mod encoding;
+mod log;
 mod segment;
 #[cfg(test)]
 pub(crate) mod sim;
@@ -31,6 +35,9 @@ mod turn;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     hash::{BuildHasher, Hasher, RandomState},
+    io,
+    path::{Path, PathBuf},
+    sync::Mutex,
     sync::atomic::{AtomicBool, Ordering},
     sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -38,6 +45,7 @@ use std::{
 
 use checkpoint::{Checkpoint, Location, SegmentInfo};
 use encoding::DatabaseId;
+use log::{Log, LogPage};
 use segment::SegmentHeader;
 use turn::Turns;
 
@@ -86,6 +94,39 @@ pub struct S3Options {
     /// Where pieces of segments are kept, so that reading them again needs no request. One
     /// can be shared by all databases.
     pub disk_cache: Option<DiskCache>,
+    pub durability: Durability,
+}
+
+/// When a change is safe.
+#[derive(Clone, Debug, Default)]
+pub enum Durability {
+    /// Once its segment is in the objects. Each change is one PUT.
+    #[default]
+    S3,
+    /// Once it is in a log on a local disk, after one sync. [`S3Store::flush`] writes what the
+    /// log has into one segment. If the disk is lost, what was not flushed is lost.
+    Local(LocalLog),
+}
+
+/// Where the local log is, and when [`S3Store::flush_if_due`] flushes.
+#[derive(Clone, Debug)]
+pub struct LocalLog {
+    /// Shared by all databases of a server, each in a directory of its own.
+    pub directory: PathBuf,
+    /// Once the oldest change that is not in a segment is this old,
+    pub flush_interval: Duration,
+    /// or once this many bytes of pages wait.
+    pub flush_size: u64,
+}
+
+impl LocalLog {
+    pub fn new(directory: impl Into<PathBuf>) -> Self {
+        Self {
+            directory: directory.into(),
+            flush_interval: Duration::from_secs(10),
+            flush_size: 16 << 20,
+        }
+    }
 }
 
 /// A read that takes longer is very unlikely.
@@ -118,6 +159,7 @@ impl Default for S3Options {
             retention: Duration::from_secs(60 * 60),
             checkpoint_every: CHECKPOINT_EVERY,
             disk_cache: None,
+            durability: Durability::S3,
         }
     }
 }
@@ -132,13 +174,23 @@ pub struct S3Store<O> {
     space: Space,
     /// Never locked while waiting for a request.
     state: RwLock<State>,
+    /// Taken by whoever writes a segment.
     turns: Turns,
+    /// With a local log, taken by whoever writes to it. A flush takes it after `turns`, and
+    /// only to begin a new file, so a slow PUT does not hold up changes.
+    log_turns: Turns,
+    log: Option<Mutex<Log>>,
+    /// The ID of the local log, or 0.
+    log_id: u64,
 }
 
 struct State {
     database: DatabaseId,
     /// The newest segment.
     sequence: u64,
+    /// The log of the writer of the newest segment.
+    newest_log: u64,
+    /// As of the newest segment. With a local log, `local` has the newest.
     branches: BTreeMap<String, Root>,
     /// Where each page is. The newest record of an ID wins.
     pages: HashMap<PageId, Location>,
@@ -154,6 +206,8 @@ struct State {
     /// Only changed by who has the turn.
     unsure: Option<Unsure>,
     taken_over: bool,
+    /// What the local log has that no segment has yet.
+    local: Option<Local>,
     /// How many pages compaction moved, for tests.
     #[cfg(test)]
     moved: usize,
@@ -170,25 +224,81 @@ struct Segment {
 struct Unsure {
     header: SegmentHeader,
     bytes: Vec<u8>,
-    /// Pages that compaction moved into it.
-    moved: HashSet<PageId>,
+    kind: Kind,
+}
+
+/// What a segment does.
+enum Kind {
+    /// Changes branches, or writes new pages.
+    Change,
+    /// Moves pages. One that GC forgets meanwhile stays forgotten.
+    Moved,
+    /// Writes what the local log has, up to the file with this number.
+    Flush { through: u64 },
+}
+
+/// The changes in the local log that are not in a segment yet.
+struct Local {
+    /// After all of them.
+    branches: BTreeMap<String, Root>,
+    /// Their pages, which are read from the log.
+    pages: HashMap<PageId, LogPage>,
+    /// When the oldest of them that the next flush takes was made.
+    since: Option<Moment>,
+    /// Writing to the log failed. What it has is unknown, so it is not written to any more.
+    failed: bool,
+}
+
+impl Local {
+    fn new(branches: BTreeMap<String, Root>) -> Self {
+        Self {
+            branches,
+            pages: HashMap::new(),
+            since: None,
+            failed: false,
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        (self.pages.len() * PAGE_SIZE) as u64
+    }
 }
 
 impl State {
+    /// The newest branches: those of the log, or of the newest segment.
+    fn current(&self) -> &BTreeMap<String, Root> {
+        self.local
+            .as_ref()
+            .map_or(&self.branches, |local| &local.branches)
+    }
+
+    fn has_page(&self, id: PageId) -> bool {
+        let in_log = |local: &Local| local.pages.contains_key(&id);
+        self.pages.contains_key(&id) || self.local.as_ref().is_some_and(in_log)
+    }
+
     fn root(&self, branch: &str) -> Result<Root> {
-        self.branches
+        self.current()
             .get(branch)
             .copied()
             .ok_or_else(|| Error::BranchNotFound(branch.to_owned()))
     }
 
-    /// Takes what a segment has, after the ones before it. A page in `moved` that GC forgot
-    /// meanwhile stays forgotten.
-    fn apply(&mut self, header: &SegmentHeader, header_length: usize, moved: &HashSet<PageId>) {
+    /// Takes what a segment has, after the ones before it. A page that GC forgot meanwhile
+    /// stays forgotten, if the segment moved it or flushed it.
+    fn apply(&mut self, header: &SegmentHeader, header_length: usize, kind: &Kind) {
         let sequence = header.sequence;
         let mut live = 0;
         for (slot, id) in header.pages.iter().enumerate() {
-            if moved.contains(id) && !self.pages.contains_key(id) {
+            let known = match kind {
+                Kind::Change => true,
+                Kind::Moved => self.pages.contains_key(id),
+                Kind::Flush { .. } => {
+                    let local = self.local.as_mut().expect("a log to flush");
+                    local.pages.remove(id).is_some()
+                }
+            };
+            if !known {
                 continue;
             }
             let location = Location {
@@ -200,7 +310,7 @@ impl State {
             }
             live += 1;
             #[cfg(test)]
-            if moved.contains(id) {
+            if matches!(kind, Kind::Moved) {
                 self.moved += 1;
             }
         }
@@ -215,6 +325,7 @@ impl State {
         self.segments.insert(sequence, Segment { info, live });
         self.branches = header.branches.clone();
         self.sequence = sequence;
+        self.newest_log = header.log;
     }
 
     /// GC found these pages dead.
@@ -225,6 +336,8 @@ impl State {
         for id in ids {
             if let Some(location) = self.pages.remove(id) {
                 self.lose(location.segment, at);
+            } else if let Some(local) = &mut self.local {
+                local.pages.remove(id);
             }
         }
     }
@@ -344,6 +457,10 @@ impl State {
             );
             *live.entry(location.segment).or_default() += 1;
         }
+        if let Some(local) = &self.local {
+            let both = local.pages.keys().find(|id| self.pages.contains_key(id));
+            assert!(both.is_none(), "a page both in a segment and in the log");
+        }
         for (sequence, segment) in &self.segments {
             let expected = live.get(sequence).copied().unwrap_or(0);
             assert_eq!(segment.live, expected, "live pages of segment {sequence}");
@@ -400,10 +517,20 @@ impl From<Sent> for Error {
 struct Change {
     branches: BTreeMap<String, Root>,
     pages: Vec<(PageId, Page)>,
-    /// Those of `pages` that compaction moved, and which are not new.
-    moved: HashSet<PageId>,
+    kind: Kind,
     /// Then no segment is sent.
     nothing: bool,
+}
+
+impl Change {
+    fn of(branches: &BTreeMap<String, Root>) -> Self {
+        Self {
+            branches: branches.clone(),
+            pages: Vec::new(),
+            kind: Kind::Change,
+            nothing: false,
+        }
+    }
 }
 
 impl<O: ObjectStore> S3Store<O> {
@@ -418,18 +545,26 @@ impl<O: ObjectStore> S3Store<O> {
         #[cfg(not(test))]
         options.check()?;
         // Someone else may create or open it at the same time, and then this starts again.
+        let log_id = match &options.durability {
+            Durability::Local(local) => log::log_id(&local.directory)?,
+            Durability::S3 => 0,
+        };
         for _ in 0..3 {
             let writer = u64::from_le_bytes(random_bytes());
             // What is loaded was the newest at some time after this.
             let started = Moment::now();
             let mut loaded = match load(&objects).await? {
                 Some(loaded) => loaded,
-                None => match create(&objects, writer).await? {
+                None => match create(&objects, writer, log_id).await? {
                     Some(loaded) => loaded,
                     None => continue,
                 },
             };
             loaded.state.contact = started;
+            let log = match &options.durability {
+                Durability::Local(local) => Some(recover(&local.directory, &mut loaded)?),
+                Durability::S3 => None,
+            };
             let store = Self {
                 objects,
                 options: options.clone(),
@@ -438,13 +573,20 @@ impl<O: ObjectStore> S3Store<O> {
                 space: Space::without_reuse(loaded.next_page_id),
                 state: RwLock::new(loaded.state),
                 turns: Turns::default(),
+                log_turns: Turns::default(),
+                log: log.map(Mutex::new),
+                log_id,
             };
             // A segment that changes nothing, so that an older writer can no longer write.
-            let claim = store.change_reporting(|state| Ok((unchanged(state), ())));
+            let claim = store.segment_change(|state| Ok((unchanged(state), ())));
             match claim.await {
                 Err(Sent::No(Error::TakenOver)) => objects = store.objects,
                 Err(failed) => return Err(failed.into()),
-                Ok(()) => return Ok(store),
+                Ok(()) => {
+                    // What the log had is uploaded now. If that fails, the log still has it.
+                    let _ = store.flush().await;
+                    return Ok(store);
+                }
             }
         }
         Err(Error::TakenOver)
@@ -474,6 +616,18 @@ impl<O: ObjectStore> S3Store<O> {
         self.state().moved
     }
 
+    /// Makes the next write to the local log fail, for tests.
+    #[cfg(test)]
+    fn fail_next_log_write(&self) {
+        self.log().fail_next = true;
+    }
+
+    /// Bytes of pages in the local log that are not in a segment yet, for tests.
+    #[cfg(test)]
+    fn waiting(&self) -> u64 {
+        self.state().local.as_ref().map_or(0, Local::bytes)
+    }
+
     /// The segment of the unsure change, for tests.
     #[cfg(test)]
     fn unsure_sequence(&self) -> Option<u64> {
@@ -481,19 +635,153 @@ impl<O: ObjectStore> S3Store<O> {
         state.unsure.as_ref().map(|unsure| unsure.header.sequence)
     }
 
-    /// Waits for the turn, settles an unsure change, and then saves the change that `decide`
-    /// returns. If `decide` fails, nothing is sent.
+    /// Saves the change that `decide` returns: in the local log if there is one, or else in a
+    /// segment. If `decide` fails, nothing is saved.
     async fn change<T>(&self, decide: impl FnOnce(&State) -> Result<(Change, T)>) -> Result<T> {
-        match self.change_reporting(decide).await {
+        if self.log.is_some() {
+            return self.log_change(decide).await;
+        }
+        self.write_segment(decide).await
+    }
+
+    /// Waits for the turn, settles an unsure change, and then writes the change that `decide`
+    /// returns as a segment.
+    async fn write_segment<T>(
+        &self,
+        decide: impl FnOnce(&State) -> Result<(Change, T)>,
+    ) -> Result<T> {
+        match self.segment_change(decide).await {
             Err(Sent::Unsure(_)) => Err(Error::CommitUnknown),
             Err(Sent::No(error)) => Err(error),
             Ok(value) => Ok(value),
         }
     }
 
-    /// Like `change`, but says why it is unsure. Opening uses this, as trying again to open
+    /// Saves a change in the local log.
+    async fn log_change<T>(&self, decide: impl FnOnce(&State) -> Result<(Change, T)>) -> Result<T> {
+        let _turn = self.log_turns.take().await;
+        {
+            let state = self.state();
+            if state.taken_over {
+                return Err(Error::TakenOver);
+            }
+            if state.local.as_ref().is_some_and(|local| local.failed) {
+                let reason = "the local log failed, so the database must be opened again";
+                return Err(Error::Io(io::Error::other(reason)));
+            }
+        }
+        let (mut change, value) = decide(&self.state())?;
+        if change.nothing {
+            return Ok(value);
+        }
+        change.pages.sort_by_key(|(id, _)| *id);
+        let next_page_id = self.space.next();
+        let appended = self
+            .log()
+            .append(&change.branches, next_page_id, &change.pages);
+        let logged = match appended {
+            Ok(logged) => logged,
+            // It may be on the disk or not, so it must not be tried again
+            // (see docs/lessons/saved-twice.md).
+            Err(Error::Io(_)) => {
+                let mut state = self.state_mut();
+                state.local.as_mut().expect("a log").failed = true;
+                return Err(Error::CommitUnknown);
+            }
+            Err(error) => return Err(error),
+        };
+        {
+            let mut state = self.state_mut();
+            let local = state.local.as_mut().expect("a log");
+            local.branches = change.branches;
+            local.pages.extend(logged);
+            local.since.get_or_insert_with(Moment::now);
+        }
+        // Only after the pages can be found, so that a GC that begins now keeps them.
+        self.space.committed(change.pages.iter().map(|(id, _)| *id));
+        Ok(value)
+    }
+
+    fn log(&self) -> std::sync::MutexGuard<'_, Log> {
+        let log = self.log.as_ref().expect("a log");
+        log.lock().expect("log lock poisoned")
+    }
+
+    /// Writes what the local log has into one segment, unless there is nothing. Returns
+    /// whether it wrote one. If that fails, the log still has everything.
+    pub async fn flush(&self) -> Result<bool> {
+        if self.log.is_none() {
+            return Ok(false);
+        }
+        let _turn = self.turns.take().await;
+        self.settle().await?;
+        let (ids, at, branches, through) = {
+            let _log_turn = self.log_turns.take().await;
+            let (ids, at, branches) = {
+                let state = self.state();
+                let local = state.local.as_ref().expect("a log");
+                if local.pages.is_empty() && local.branches == state.branches {
+                    return Ok(false);
+                }
+                let mut ids: Vec<_> = local.pages.keys().copied().collect();
+                ids.sort_unstable();
+                let at: Vec<_> = ids.iter().map(|id| local.pages[id].clone()).collect();
+                (ids, at, local.branches.clone())
+            };
+            // Changes from now on go into a new file, which this flush does not need.
+            let database = self.state().database;
+            let through = self.log().begin(&branches, database)?;
+            self.state_mut().local.as_mut().expect("a log").since = None;
+            (ids, at, branches, through)
+        };
+        let pages = at.iter().map(|page| page.file.read_page(page.offset));
+        let pages = pages.collect::<io::Result<Vec<_>>>()?;
+        let header = SegmentHeader {
+            database: self.state().database,
+            sequence: self.state().sequence + 1,
+            writer: self.writer,
+            log: self.log_id,
+            time: now(),
+            next_page_id: self.space.next(),
+            branches,
+            pages: ids,
+        };
+        let bytes = segment::encode(&header, &pages)?;
+        let kind = Kind::Flush { through };
+        self.state_mut().unsure = Some(Unsure {
+            header,
+            bytes,
+            kind,
+        });
+        // If it is unsure, the next segment sends it again.
+        self.send().await?;
+        Ok(true)
+    }
+
+    /// Flushes if the oldest change that is not in a segment is older than `flush_interval`,
+    /// or `flush_size` bytes of pages wait, or a flush may not have arrived. The server calls
+    /// this often, such as every second.
+    pub async fn flush_if_due(&self) -> Result<bool> {
+        let Durability::Local(options) = &self.options.durability else {
+            return Ok(false);
+        };
+        let due = {
+            let state = self.state();
+            let local = state.local.as_ref().expect("a log");
+            let is_old = |since: Moment| since.elapsed() >= options.flush_interval;
+            state.unsure.is_some()
+                || local.bytes() >= options.flush_size
+                || local.since.is_some_and(is_old)
+        };
+        if !due {
+            return Ok(false);
+        }
+        self.flush().await
+    }
+
+    /// Writes a segment. Says why it is unsure. Opening uses this, as trying again to open
     /// does no harm.
-    async fn change_reporting<T>(
+    async fn segment_change<T>(
         &self,
         decide: impl FnOnce(&State) -> Result<(Change, T)>,
     ) -> std::result::Result<T, Sent> {
@@ -512,6 +800,7 @@ impl<O: ObjectStore> S3Store<O> {
             database: self.state().database,
             sequence: self.state().sequence + 1,
             writer: self.writer,
+            log: self.log_id,
             time: now(),
             next_page_id: self.space.next(),
             branches: std::mem::take(&mut change.branches),
@@ -519,11 +808,11 @@ impl<O: ObjectStore> S3Store<O> {
         };
         let bytes = segment::encode(&header, &pages).map_err(Sent::No)?;
         // Before sending, so that if this future is dropped, the next change knows.
-        let moved = change.moved;
+        let kind = change.kind;
         self.state_mut().unsure = Some(Unsure {
             header,
             bytes,
-            moved,
+            kind,
         });
         match self.send().await {
             // Someone else's segment is where this one should be, so it was not saved.
@@ -581,18 +870,22 @@ impl<O: ObjectStore> S3Store<O> {
             self.state_mut().taken_over = true;
             return Err(Error::CommitUnknown);
         }
-        let (header, database, moved) = {
+        let (header, database, kind) = {
             let mut state = self.state_mut();
             let unsure = state.unsure.take().expect("a change to send");
-            state.apply(&unsure.header, length, &unsure.moved);
+            state.apply(&unsure.header, length, &unsure.kind);
             state.contact = sent;
-            (unsure.header, state.database, !unsure.moved.is_empty())
+            (unsure.header, state.database, unsure.kind)
         };
+        if let Kind::Flush { through } = kind {
+            // If this fails, opening finds that a segment has what they have.
+            let _ = self.log().delete_before(through);
+        }
         if let Some(cache) = &self.options.disk_cache {
             // The name may have been used before, by a segment that reclaim deleted.
             cache.forget(database, header.sequence);
             // What was just written is read soon, but what compaction moved is old.
-            if !moved {
+            if !matches!(kind, Kind::Moved) {
                 cache.store_segment(database, header.sequence, &bytes);
             }
         }
@@ -649,6 +942,7 @@ impl<O: ObjectStore> S3Store<O> {
             Checkpoint {
                 database: state.database,
                 sequence: state.sequence,
+                log: state.newest_log,
                 time: now(),
                 next_page_id: self.space.next(),
                 branches: state.branches.clone(),
@@ -732,263 +1026,29 @@ impl<O: ObjectStore> S3Store<O> {
 }
 
 impl<O: ObjectStore> S3Store<O> {
-    /// Moves the live pages of sparse and small segments into a new one, so that reclaim can
-    /// delete them. Returns how many pages it moved.
-    async fn compact(&self) -> Result<usize> {
-        let chosen = self.state().to_compact(now(), &self.options);
-        if chosen.is_empty() {
-            return Ok(0);
+    /// Reads pages from the local log, or from segments.
+    async fn read_any(&self, ids: &[PageId]) -> Result<Vec<Page>> {
+        let logged: Vec<_> = {
+            let state = self.state();
+            let local = state.local.as_ref();
+            let at = |id| local.and_then(|local: &Local| local.pages.get(id).cloned());
+            ids.iter().map(at).collect()
+        };
+        if logged.iter().all(Option::is_none) {
+            return self.read_segments(ids).await;
         }
-        self.move_pages(chosen).await
+        let others = ids.iter().zip(&logged).filter(|(_, at)| at.is_none());
+        let others: Vec<_> = others.map(|(id, _)| *id).collect();
+        let mut others = self.read_segments(&others).await?.into_iter();
+        let page = |at: Option<LogPage>| match at {
+            Some(at) => Ok(at.file.read_page(at.offset)?),
+            None => Ok(others.next().expect("one for each")),
+        };
+        logged.into_iter().map(page).collect()
     }
 
-    /// Writes these pages into a new segment, unless they moved or GC forgot them meanwhile.
-    async fn move_pages(&self, chosen: Vec<(PageId, Location)>) -> Result<usize> {
-        let ids: Vec<_> = chosen.iter().map(|(id, _)| *id).collect();
-        let pages = self.read(&ids).await?;
-        self.change(|state| {
-            // Only those that are still where they were: GC may have forgotten some since.
-            let mut change = unchanged(state);
-            for ((id, location), page) in chosen.into_iter().zip(pages) {
-                if state.pages.get(&id) == Some(&location) {
-                    change.moved.insert(id);
-                    change.pages.push((id, page));
-                }
-            }
-            let count = change.pages.len();
-            // All of them were forgotten or moved: there is nothing to save.
-            change.nothing = count == 0;
-            Ok((change, count))
-        })
-        .await
-    }
-}
-
-fn unchanged(state: &State) -> Change {
-    Change {
-        branches: state.branches.clone(),
-        pages: Vec::new(),
-        moved: HashSet::new(),
-        nothing: false,
-    }
-}
-
-/// What opening found.
-struct Loaded {
-    state: State,
-    next_page_id: u64,
-}
-
-/// Reads the newest checkpoint and the segments after it. Returns `None` if there is nothing.
-async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
-    let checkpoints = objects.list("checkpoint/", None).await?;
-    let (mut state, mut next_page_id, mut database) = match checkpoints.last() {
-        Some(key) => {
-            let missing = Error::CorruptObject("the newest checkpoint went missing");
-            let checkpoint = Checkpoint::decode(&objects.get(key).await?.ok_or(missing)?)?;
-            if *key != checkpoint_key(checkpoint.sequence) {
-                return Err(Error::CorruptObject("a checkpoint has the wrong name"));
-            }
-            let pages: HashMap<_, _> = checkpoint.pages.into_iter().collect();
-            let mut live: HashMap<u64, u32> = HashMap::new();
-            for location in pages.values() {
-                *live.entry(location.segment).or_default() += 1;
-            }
-            let segment = |mut info: SegmentInfo| {
-                let live = live.get(&info.sequence).copied().unwrap_or(0);
-                // When it died is only known if it is in the checkpoint.
-                info.died_at = match live {
-                    0 => Some(info.died_at.unwrap_or(checkpoint.sequence)),
-                    _ => None,
-                };
-                (info.sequence, Segment { info, live })
-            };
-            let state = State {
-                database: checkpoint.database,
-                sequence: checkpoint.sequence,
-                branches: checkpoint.branches,
-                pages,
-                segments: checkpoint.segments.into_iter().map(segment).collect(),
-                checkpoint: checkpoint.sequence,
-                checkpoints: BTreeSet::new(),
-                contact: Moment::now(),
-                unsure: None,
-                taken_over: false,
-                #[cfg(test)]
-                moved: 0,
-            };
-            let mut state = state;
-            for key in &checkpoints {
-                // Only ours are here, and `list` gives them sorted.
-                if let Some(sequence) = key.strip_prefix("checkpoint/").and_then(|s| s.parse().ok())
-                {
-                    state.checkpoints.insert(sequence);
-                }
-            }
-            (state, checkpoint.next_page_id, Some(checkpoint.database))
-        }
-        None => {
-            let state = State {
-                database: DatabaseId([0; 16]),
-                sequence: 0,
-                branches: BTreeMap::new(),
-                pages: HashMap::new(),
-                segments: BTreeMap::new(),
-                checkpoint: 0,
-                checkpoints: BTreeSet::new(),
-                contact: Moment::now(),
-                unsure: None,
-                taken_over: false,
-                #[cfg(test)]
-                moved: 0,
-            };
-            (state, FIRST_PAGE_ID, None)
-        }
-    };
-    while let Some((header, length)) = read_header(objects, state.sequence + 1).await? {
-        if header.sequence != state.sequence + 1 {
-            return Err(Error::CorruptObject("a segment has the wrong name"));
-        }
-        if *database.get_or_insert(header.database) != header.database {
-            return Err(Error::CorruptObject("a segment is from another database"));
-        }
-        next_page_id = header.next_page_id;
-        state.apply(&header, length, &HashSet::new());
-    }
-    // A segment after the last one found would be lost without this.
-    let after = (state.sequence > 0).then(|| segment_key(state.sequence));
-    if !objects.list("segment/", after.as_deref()).await?.is_empty() {
-        return Err(Error::CorruptObject(
-            "a segment is missing, although later ones exist",
-        ));
-    }
-    let Some(database) = database else {
-        return Ok(None);
-    };
-    state.database = database;
-    Ok(Some(Loaded {
-        state,
-        next_page_id,
-    }))
-}
-
-/// Returns the header of a segment and its length, or `None` if there is no such segment.
-async fn read_header(
-    objects: &impl ObjectStore,
-    sequence: u64,
-) -> Result<Option<(SegmentHeader, usize)>> {
-    let key = segment_key(sequence);
-    let Some(start) = objects.get_range(&key, 0, PAGE_SIZE as u64).await? else {
-        return Ok(None);
-    };
-    let length = SegmentHeader::length(&start)?;
-    let bytes = if length <= start.len() {
-        start
-    } else {
-        let bytes = objects.get_range(&key, 0, length as u64).await?;
-        bytes.ok_or(Error::CorruptObject("a segment went missing"))?
-    };
-    Ok(Some((SegmentHeader::decode(&bytes)?, length)))
-}
-
-/// Creates a database with an empty main branch. Returns `None` if someone else was faster.
-async fn create(objects: &impl ObjectStore, writer: u64) -> Result<Option<Loaded>> {
-    let empty = Root {
-        version: Version(0),
-        page: None,
-    };
-    let header = SegmentHeader {
-        database: DatabaseId(random_bytes()),
-        sequence: 1,
-        writer,
-        time: now(),
-        next_page_id: FIRST_PAGE_ID,
-        branches: BTreeMap::from([(MAIN_BRANCH.to_owned(), empty)]),
-        pages: Vec::new(),
-    };
-    let bytes = segment::encode(&header, &[])?;
-    let length = bytes.len();
-    if objects.put_new(&segment_key(1), bytes).await? == Put::Exists {
-        return Ok(None);
-    }
-    let mut state = State {
-        database: header.database,
-        sequence: 0,
-        branches: BTreeMap::new(),
-        pages: HashMap::new(),
-        segments: BTreeMap::new(),
-        checkpoint: 0,
-        checkpoints: BTreeSet::new(),
-        contact: Moment::now(),
-        unsure: None,
-        taken_over: false,
-        #[cfg(test)]
-        moved: 0,
-    };
-    state.apply(&header, length, &HashSet::new());
-    Ok(Some(Loaded {
-        state,
-        next_page_id: FIRST_PAGE_ID,
-    }))
-}
-
-/// Random enough that two databases, or writers, never get the same.
-fn random_bytes<const N: usize>() -> [u8; N] {
-    const { assert!(N.is_multiple_of(8)) };
-    let mut bytes = [0; N];
-    for (index, half) in bytes.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-        // Each of these has keys of its own, from the randomness of the system.
-        let mut hasher = RandomState::new().build_hasher();
-        hasher.write_u128(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos(),
-        );
-        hasher.write_u32(std::process::id());
-        hasher.write_usize(index);
-        *half = hasher.finish().to_le_bytes();
-    }
-    bytes
-}
-
-impl<O: ObjectStore> PageStore for S3Store<O> {
-    async fn root(&self, branch: &str) -> Result<PinnedRoot> {
-        let state = self.state();
-        Ok(self.space.pin(state.root(branch)?))
-    }
-
-    async fn create_branch(&self, name: &str, from: &str) -> Result<Root> {
-        self.change(|state| {
-            let root = state.root(from)?;
-            if state.branches.contains_key(name) {
-                return Err(Error::BranchExists(name.to_owned()));
-            }
-            let mut change = unchanged(state);
-            change.branches.insert(name.to_owned(), root);
-            Ok((change, root))
-        })
-        .await
-    }
-
-    async fn delete_branch(&self, name: &str) -> Result<()> {
-        if name == MAIN_BRANCH {
-            return Err(Error::DeleteMainBranch);
-        }
-        self.change(|state| {
-            state.root(name)?;
-            let mut change = unchanged(state);
-            change.branches.remove(name);
-            Ok((change, ()))
-        })
-        .await
-    }
-
-    async fn allocate(&self, runs: &[u64]) -> Result<Vec<PageId>> {
-        Ok(self.space.allocate(runs))
-    }
-
-    async fn read(&self, ids: &[PageId]) -> Result<Vec<Page>> {
+    /// Reads pages that are in segments.
+    async fn read_segments(&self, ids: &[PageId]) -> Result<Vec<Page>> {
         let (database, places) = {
             let state = self.state();
             let place = |id: &PageId| {
@@ -1053,6 +1113,302 @@ impl<O: ObjectStore> PageStore for S3Store<O> {
         Ok(pages.into_iter().map(|page| page.expect("read")).collect())
     }
 
+    /// Moves the live pages of sparse and small segments into a new one, so that reclaim can
+    /// delete them. Returns how many pages it moved.
+    async fn compact(&self) -> Result<usize> {
+        let chosen = self.state().to_compact(now(), &self.options);
+        if chosen.is_empty() {
+            return Ok(0);
+        }
+        self.move_pages(chosen).await
+    }
+
+    /// Writes these pages into a new segment, unless they moved or GC forgot them meanwhile.
+    async fn move_pages(&self, chosen: Vec<(PageId, Location)>) -> Result<usize> {
+        let ids: Vec<_> = chosen.iter().map(|(id, _)| *id).collect();
+        let pages = self.read_segments(&ids).await?;
+        self.write_segment(|state| {
+            // Only those that are still where they were: GC may have forgotten some since.
+            let mut change = unchanged(state);
+            change.kind = Kind::Moved;
+            for ((id, location), page) in chosen.into_iter().zip(pages) {
+                if state.pages.get(&id) == Some(&location) {
+                    change.pages.push((id, page));
+                }
+            }
+            let count = change.pages.len();
+            // All of them were forgotten or moved: there is nothing to save.
+            change.nothing = count == 0;
+            Ok((change, count))
+        })
+        .await
+    }
+}
+
+/// A segment that changes no branch. With a local log, it has the branches of the newest
+/// segment, not those of the log.
+fn unchanged(state: &State) -> Change {
+    Change::of(&state.branches)
+}
+
+/// What opening found.
+struct Loaded {
+    state: State,
+    next_page_id: u64,
+}
+
+/// Reads the newest checkpoint and the segments after it. Returns `None` if there is nothing.
+async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
+    let checkpoints = objects.list("checkpoint/", None).await?;
+    let (mut state, mut next_page_id, mut database) = match checkpoints.last() {
+        Some(key) => {
+            let missing = Error::CorruptObject("the newest checkpoint went missing");
+            let checkpoint = Checkpoint::decode(&objects.get(key).await?.ok_or(missing)?)?;
+            if *key != checkpoint_key(checkpoint.sequence) {
+                return Err(Error::CorruptObject("a checkpoint has the wrong name"));
+            }
+            let pages: HashMap<_, _> = checkpoint.pages.into_iter().collect();
+            let mut live: HashMap<u64, u32> = HashMap::new();
+            for location in pages.values() {
+                *live.entry(location.segment).or_default() += 1;
+            }
+            let segment = |mut info: SegmentInfo| {
+                let live = live.get(&info.sequence).copied().unwrap_or(0);
+                // When it died is only known if it is in the checkpoint.
+                info.died_at = match live {
+                    0 => Some(info.died_at.unwrap_or(checkpoint.sequence)),
+                    _ => None,
+                };
+                (info.sequence, Segment { info, live })
+            };
+            let state = State {
+                database: checkpoint.database,
+                sequence: checkpoint.sequence,
+                newest_log: checkpoint.log,
+                branches: checkpoint.branches,
+                pages,
+                segments: checkpoint.segments.into_iter().map(segment).collect(),
+                checkpoint: checkpoint.sequence,
+                checkpoints: BTreeSet::new(),
+                contact: Moment::now(),
+                unsure: None,
+                taken_over: false,
+                local: None,
+                #[cfg(test)]
+                moved: 0,
+            };
+            let mut state = state;
+            for key in &checkpoints {
+                // Only ours are here, and `list` gives them sorted.
+                if let Some(sequence) = key.strip_prefix("checkpoint/").and_then(|s| s.parse().ok())
+                {
+                    state.checkpoints.insert(sequence);
+                }
+            }
+            (state, checkpoint.next_page_id, Some(checkpoint.database))
+        }
+        None => {
+            let state = State {
+                database: DatabaseId([0; 16]),
+                sequence: 0,
+                newest_log: 0,
+                branches: BTreeMap::new(),
+                pages: HashMap::new(),
+                segments: BTreeMap::new(),
+                checkpoint: 0,
+                checkpoints: BTreeSet::new(),
+                contact: Moment::now(),
+                unsure: None,
+                taken_over: false,
+                local: None,
+                #[cfg(test)]
+                moved: 0,
+            };
+            (state, FIRST_PAGE_ID, None)
+        }
+    };
+    while let Some((header, length)) = read_header(objects, state.sequence + 1).await? {
+        if header.sequence != state.sequence + 1 {
+            return Err(Error::CorruptObject("a segment has the wrong name"));
+        }
+        if *database.get_or_insert(header.database) != header.database {
+            return Err(Error::CorruptObject("a segment is from another database"));
+        }
+        next_page_id = header.next_page_id;
+        state.apply(&header, length, &Kind::Change);
+    }
+    // A segment after the last one found would be lost without this.
+    let after = (state.sequence > 0).then(|| segment_key(state.sequence));
+    if !objects.list("segment/", after.as_deref()).await?.is_empty() {
+        return Err(Error::CorruptObject(
+            "a segment is missing, although later ones exist",
+        ));
+    }
+    let Some(database) = database else {
+        return Ok(None);
+    };
+    state.database = database;
+    Ok(Some(Loaded {
+        state,
+        next_page_id,
+    }))
+}
+
+/// Returns the header of a segment and its length, or `None` if there is no such segment.
+async fn read_header(
+    objects: &impl ObjectStore,
+    sequence: u64,
+) -> Result<Option<(SegmentHeader, usize)>> {
+    let key = segment_key(sequence);
+    let Some(start) = objects.get_range(&key, 0, PAGE_SIZE as u64).await? else {
+        return Ok(None);
+    };
+    let length = SegmentHeader::length(&start)?;
+    let bytes = if length <= start.len() {
+        start
+    } else {
+        let bytes = objects.get_range(&key, 0, length as u64).await?;
+        bytes.ok_or(Error::CorruptObject("a segment went missing"))?
+    };
+    Ok(Some((SegmentHeader::decode(&bytes)?, length)))
+}
+
+/// Creates a database with an empty main branch. Returns `None` if someone else was faster.
+async fn create(objects: &impl ObjectStore, writer: u64, log: u64) -> Result<Option<Loaded>> {
+    let empty = Root {
+        version: Version(0),
+        page: None,
+    };
+    let header = SegmentHeader {
+        database: DatabaseId(random_bytes()),
+        sequence: 1,
+        writer,
+        log,
+        time: now(),
+        next_page_id: FIRST_PAGE_ID,
+        branches: BTreeMap::from([(MAIN_BRANCH.to_owned(), empty)]),
+        pages: Vec::new(),
+    };
+    let bytes = segment::encode(&header, &[])?;
+    let length = bytes.len();
+    if objects.put_new(&segment_key(1), bytes).await? == Put::Exists {
+        return Ok(None);
+    }
+    let mut state = State {
+        database: header.database,
+        sequence: 0,
+        newest_log: 0,
+        branches: BTreeMap::new(),
+        pages: HashMap::new(),
+        segments: BTreeMap::new(),
+        checkpoint: 0,
+        checkpoints: BTreeSet::new(),
+        contact: Moment::now(),
+        unsure: None,
+        taken_over: false,
+        local: None,
+        #[cfg(test)]
+        moved: 0,
+    };
+    state.apply(&header, length, &Kind::Change);
+    Ok(Some(Loaded {
+        state,
+        next_page_id: FIRST_PAGE_ID,
+    }))
+}
+
+/// Opens the local log, and takes what it has that the objects do not have yet. If another
+/// writer wrote after the last segment of this log, what the log has is lost, and it is set
+/// aside. Then a new file begins.
+fn recover(directory: &Path, loaded: &mut Loaded) -> Result<Log> {
+    let state = &mut loaded.state;
+    let (mut log, recovered) = Log::open(directory, state.database)?;
+    let mut local = Local::new(state.branches.clone());
+    if !recovered.states.is_empty() {
+        // The newest state that the objects have. States can repeat, for example when a branch
+        // is created and deleted again, and then what comes after either is the same.
+        let is_newest = |(branches, _): &(BTreeMap<String, Root>, _)| *branches == state.branches;
+        let found = recovered.states.iter().rposition(is_newest);
+        match found.filter(|_| state.newest_log == recovered.id) {
+            Some(index) => {
+                for (_, logged) in recovered.states.into_iter().skip(index + 1) {
+                    let Some(logged) = logged else { continue };
+                    local.branches = logged.branches;
+                    local.pages.extend(logged.pages);
+                    loaded.next_page_id = loaded.next_page_id.max(logged.next_page_id);
+                }
+                if !local.pages.is_empty() || local.branches != state.branches {
+                    local.since = Some(Moment::now());
+                }
+            }
+            None => log.set_aside()?,
+        }
+    }
+    log.begin(&local.branches, state.database)?;
+    state.local = Some(local);
+    Ok(log)
+}
+
+/// Random enough that two databases, or writers, never get the same.
+fn random_bytes<const N: usize>() -> [u8; N] {
+    const { assert!(N.is_multiple_of(8)) };
+    let mut bytes = [0; N];
+    for (index, half) in bytes.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        // Each of these has keys of its own, from the randomness of the system.
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u128(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        );
+        hasher.write_u32(std::process::id());
+        hasher.write_usize(index);
+        *half = hasher.finish().to_le_bytes();
+    }
+    bytes
+}
+
+impl<O: ObjectStore> PageStore for S3Store<O> {
+    async fn root(&self, branch: &str) -> Result<PinnedRoot> {
+        let state = self.state();
+        Ok(self.space.pin(state.root(branch)?))
+    }
+
+    async fn create_branch(&self, name: &str, from: &str) -> Result<Root> {
+        self.change(|state| {
+            let root = state.root(from)?;
+            if state.current().contains_key(name) {
+                return Err(Error::BranchExists(name.to_owned()));
+            }
+            let mut change = Change::of(state.current());
+            change.branches.insert(name.to_owned(), root);
+            Ok((change, root))
+        })
+        .await
+    }
+
+    async fn delete_branch(&self, name: &str) -> Result<()> {
+        if name == MAIN_BRANCH {
+            return Err(Error::DeleteMainBranch);
+        }
+        self.change(|state| {
+            state.root(name)?;
+            let mut change = Change::of(state.current());
+            change.branches.remove(name);
+            Ok((change, ()))
+        })
+        .await
+    }
+
+    async fn allocate(&self, runs: &[u64]) -> Result<Vec<PageId>> {
+        Ok(self.space.allocate(runs))
+    }
+
+    async fn read(&self, ids: &[PageId]) -> Result<Vec<Page>> {
+        self.read_any(ids).await
+    }
+
     async fn commit(&self, branch: &str, commit: Commit) -> Result<Root> {
         self.change(|state| {
             // Check everything first, so that a failed commit changes nothing.
@@ -1069,7 +1425,7 @@ impl<O: ObjectStore> PageStore for S3Store<O> {
             let is_new = |id| commit.pages.iter().any(|(each, _)| *each == id);
             if let Some(id) = commit.root
                 && !is_new(id)
-                && !state.pages.contains_key(&id)
+                && !state.has_page(id)
             {
                 return Err(Error::InvalidCommit("root page does not exist"));
             }
@@ -1077,35 +1433,56 @@ impl<O: ObjectStore> PageStore for S3Store<O> {
                 version: Version(commit.base.version.0 + 1),
                 page: commit.root,
             };
-            let mut branches = state.branches.clone();
-            branches.insert(branch.to_owned(), root);
-            let change = Change {
-                branches,
-                pages: commit.pages,
-                moved: HashSet::new(),
-                nothing: false,
-            };
+            let mut change = Change::of(state.current());
+            change.branches.insert(branch.to_owned(), root);
+            change.pages = commit.pages;
             Ok((change, root))
         })
         .await
     }
 
     async fn used_pages(&self) -> Result<u64> {
-        Ok(self.state().pages.len() as u64)
+        let state = self.state();
+        let local = state.local.as_ref().map_or(0, |local| local.pages.len());
+        Ok((state.pages.len() + local) as u64)
     }
 
     async fn begin_gc(&self) -> Result<Gc> {
         let state = self.state();
         let mut gc = self.space.begin_gc()?;
-        gc.roots
-            .extend(state.branches.values().filter_map(|root| root.page));
+        // With a local log, also what the objects have, and what an unsure flush may have
+        // made them have: if the disk is lost, that is the database. The pages of an unsure
+        // flush are still in the log. Those of another unsure segment are not anywhere yet,
+        // and nothing can forget them.
+        let unsure = state
+            .unsure
+            .as_ref()
+            .filter(|unsure| matches!(unsure.kind, Kind::Flush { .. }));
+        let unsure = unsure.map(|unsure| &unsure.header.branches);
+        let local = state.local.as_ref().map(|local| &local.branches);
+        let all = [Some(&state.branches), local, unsure];
+        let roots = all
+            .into_iter()
+            .flatten()
+            .flat_map(|branches| branches.values());
+        gc.roots.extend(roots.filter_map(|root| root.page));
         Ok(gc)
     }
 
     async fn finish_gc(&self, gc: Gc, live: &HashSet<PageId>) -> Result<u64> {
         let dead = {
             let mut state = self.state_mut();
-            let dead = self.space.dead(gc, live, state.pages.keys().copied());
+            let local = state
+                .local
+                .as_ref()
+                .map(|local| local.pages.keys().copied());
+            let stored = state
+                .pages
+                .keys()
+                .copied()
+                .chain(local.into_iter().flatten());
+            let stored: Vec<_> = stored.collect();
+            let dead = self.space.dead(gc, live, stored.into_iter());
             state.forget(&dead);
             dead.len() as u64
         };

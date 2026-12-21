@@ -6,7 +6,7 @@ use std::{
 };
 
 use super::{
-    CHECKPOINT_EVERY, MIN_RETENTION, S3Options, S3Store,
+    CHECKPOINT_EVERY, Durability, LocalLog, MIN_RETENTION, S3Options, S3Store,
     disk_cache::{DiskCache, PIECE, TemporaryDirectory},
     now, segment_key,
     sim::{Hold, SimObjects, read_branches},
@@ -581,4 +581,304 @@ fn what_compaction_moved_is_not_written_to_the_disk_cache_and_what_reclaim_delet
         get(&store, MAIN_BRANCH, b"y"),
         Some(vec![2; 30 * PAGE_SIZE])
     );
+}
+
+fn local(directory: &TemporaryDirectory) -> S3Options {
+    S3Options {
+        durability: Durability::Local(LocalLog::new(directory.path())),
+        ..S3Options::default()
+    }
+}
+
+/// The log files of the only database in `directory`, with their extensions.
+fn log_files(directory: &TemporaryDirectory) -> Vec<String> {
+    let mut files = Vec::new();
+    for database in std::fs::read_dir(directory.path()).unwrap() {
+        let database = database.unwrap();
+        if !database.file_type().unwrap().is_dir() {
+            continue;
+        }
+        for file in std::fs::read_dir(database.path()).unwrap() {
+            let name = file.unwrap().file_name().to_string_lossy().into_owned();
+            if name != "lock" {
+                files.push(name);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+#[test]
+fn with_a_local_log_a_commit_needs_no_request_and_a_flush_writes_one_segment() {
+    let directory = TemporaryDirectory::new("log-flush");
+    let objects = MemoryObjects::new();
+    let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+    let before = objects.requests();
+    for i in 0..20u8 {
+        put(&store, MAIN_BRANCH, &[i], &[i; 100]).unwrap();
+    }
+    run(store.create_branch("dev", MAIN_BRANCH)).unwrap();
+    assert_eq!(objects.requests(), before);
+    assert_eq!(get(&store, "dev", &[7]), Some(vec![7; 100]));
+    assert!(store.waiting() > 0);
+    let sequence = store.sequence();
+    assert!(run(store.flush()).unwrap());
+    assert_eq!(objects.requests().puts, before.puts + 1);
+    assert_eq!(store.sequence(), sequence + 1);
+    assert_eq!(store.waiting(), 0);
+    assert!(!run(store.flush()).unwrap());
+    store.check();
+    // Only the file that the next changes go to.
+    assert_eq!(
+        log_files(&directory).len(),
+        1,
+        "{:?}",
+        log_files(&directory)
+    );
+    drop(store);
+    // Another machine, without this log.
+    let elsewhere = TemporaryDirectory::new("log-flush-elsewhere");
+    let store = run(S3Store::open_with(objects, local(&elsewhere))).unwrap();
+    assert_eq!(get(&store, "dev", &[19]), Some(vec![19; 100]));
+}
+
+#[test]
+fn what_the_log_has_is_uploaded_after_a_crash() {
+    let directory = TemporaryDirectory::new("log-crash");
+    let objects = MemoryObjects::new();
+    {
+        let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+        put(&store, MAIN_BRANCH, b"flushed", b"1").unwrap();
+        run(store.flush()).unwrap();
+        put(&store, MAIN_BRANCH, b"logged", b"2").unwrap();
+        run(store.create_branch("dev", MAIN_BRANCH)).unwrap();
+        put(&store, "dev", b"large", &vec![3; 10 * PAGE_SIZE]).unwrap();
+        // A crash: no flush.
+    }
+    let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+    store.check();
+    // Opening uploaded it.
+    assert_eq!(store.waiting(), 0);
+    drop(store);
+    let elsewhere = TemporaryDirectory::new("log-crash-elsewhere");
+    let store = run(S3Store::open_with(objects, local(&elsewhere))).unwrap();
+    assert_eq!(get(&store, MAIN_BRANCH, b"flushed"), Some(b"1".to_vec()));
+    assert_eq!(get(&store, MAIN_BRANCH, b"logged"), Some(b"2".to_vec()));
+    assert_eq!(get(&store, "dev", b"large"), Some(vec![3; 10 * PAGE_SIZE]));
+}
+
+#[test]
+fn a_record_that_a_crash_cut_off_is_dropped() {
+    let directory = TemporaryDirectory::new("log-torn");
+    let objects = MemoryObjects::new();
+    let path = {
+        let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+        put(&store, MAIN_BRANCH, b"a", b"saved").unwrap();
+        put(&store, MAIN_BRANCH, b"b", b"torn").unwrap();
+        let database = store.state().database;
+        let hex: String = database
+            .0
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let name = log_files(&directory).pop().unwrap();
+        directory.path().join(hex).join(name)
+    };
+    // A few bytes of the end of the last record are missing.
+    let length = std::fs::metadata(&path).unwrap().len();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(length - 5)
+        .unwrap();
+    let store = run(S3Store::open_with(objects, local(&directory))).unwrap();
+    assert_eq!(get(&store, MAIN_BRANCH, b"a"), Some(b"saved".to_vec()));
+    assert_eq!(get(&store, MAIN_BRANCH, b"b"), None);
+    put(&store, MAIN_BRANCH, b"c", b"after").unwrap();
+    store.check();
+}
+
+/// The doc says: when the machine changes, what the old log has is lost, and if that disk
+/// comes back, it must be thrown away.
+#[test]
+fn a_log_is_set_aside_if_another_machine_wrote_after_it() {
+    let (here, there) = (
+        TemporaryDirectory::new("log-here"),
+        TemporaryDirectory::new("log-there"),
+    );
+    let objects = MemoryObjects::new();
+    {
+        let store = run(S3Store::open_with(objects.clone(), local(&here))).unwrap();
+        put(&store, MAIN_BRANCH, b"a", b"flushed").unwrap();
+        run(store.flush()).unwrap();
+        put(&store, MAIN_BRANCH, b"b", b"only in the log").unwrap();
+    }
+    // The other machine only opens it.
+    drop(run(S3Store::open_with(objects.clone(), local(&there))).unwrap());
+    let store = run(S3Store::open_with(objects, local(&here))).unwrap();
+    assert_eq!(get(&store, MAIN_BRANCH, b"a"), Some(b"flushed".to_vec()));
+    assert_eq!(get(&store, MAIN_BRANCH, b"b"), None);
+    let files = log_files(&here);
+    assert!(
+        files.iter().any(|name| name.ends_with(".lost")),
+        "{files:?}"
+    );
+    store.check();
+}
+
+#[test]
+fn a_log_whose_changes_repeat_a_state_is_still_read_right() {
+    let directory = TemporaryDirectory::new("log-repeat");
+    let objects = MemoryObjects::new();
+    {
+        let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+        run(store.create_branch("dev", MAIN_BRANCH)).unwrap();
+        run(store.delete_branch("dev")).unwrap();
+        run(store.flush()).unwrap();
+        // The same branches again, and then a change.
+        run(store.create_branch("dev", MAIN_BRANCH)).unwrap();
+        run(store.delete_branch("dev")).unwrap();
+        put(&store, MAIN_BRANCH, b"a", b"1").unwrap();
+    }
+    let store = run(S3Store::open_with(objects, local(&directory))).unwrap();
+    assert_eq!(get(&store, MAIN_BRANCH, b"a"), Some(b"1".to_vec()));
+    assert!(matches!(
+        run(store.root("dev")),
+        Err(Error::BranchNotFound(_))
+    ));
+}
+
+/// If the disk is lost, the database is what the objects have. So GC must not forget what
+/// it needs, although the log has newer branches.
+#[test]
+fn gc_keeps_what_the_objects_need_if_the_disk_is_lost() {
+    let directory = TemporaryDirectory::new("log-gc");
+    let objects = MemoryObjects::new();
+    let mut options = local(&directory);
+    options.retention = Duration::ZERO;
+    {
+        let store = run(S3Store::open_with(objects.clone(), options)).unwrap();
+        let large = vec![1; 30 * PAGE_SIZE];
+        put(&store, MAIN_BRANCH, b"large", &large).unwrap();
+        run(store.flush()).unwrap();
+        // Only in the log: replaces every page of what was flushed.
+        put(&store, MAIN_BRANCH, b"large", b"small").unwrap();
+        run(collect_garbage(&store)).unwrap();
+        run(store.reclaim()).unwrap();
+        store.check();
+        // The checkpoint must have the pages of what was flushed.
+        run(store.write_checkpoint()).unwrap();
+        run(store.reclaim()).unwrap();
+    }
+    // The disk is lost.
+    drop(directory);
+    let elsewhere = TemporaryDirectory::new("log-gc-elsewhere");
+    let store = run(S3Store::open_with(objects, local(&elsewhere))).unwrap();
+    assert_eq!(
+        get(&store, MAIN_BRANCH, b"large"),
+        Some(vec![1; 30 * PAGE_SIZE])
+    );
+}
+
+#[test]
+fn a_flush_that_may_not_have_arrived_is_sent_again() {
+    let directory = TemporaryDirectory::new("log-unsure");
+    for when in [Hold::BeforeArriving, Hold::AfterArriving] {
+        let objects = SimObjects::default();
+        let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+        put(&store, MAIN_BRANCH, b"a", b"1").unwrap();
+        objects.fail_next_put(when);
+        assert!(run(store.flush()).is_err());
+        // Changes still work meanwhile.
+        put(&store, MAIN_BRANCH, b"b", b"2").unwrap();
+        assert!(run(store.flush_if_due()).unwrap());
+        // The first sent the unsure one again, so this takes the second change.
+        run(store.flush()).unwrap();
+        assert_eq!(store.waiting(), 0);
+        store.check();
+        drop(store);
+        let elsewhere = TemporaryDirectory::new("log-unsure-elsewhere");
+        let store = run(S3Store::open_with(objects, local(&elsewhere))).unwrap();
+        assert_eq!(
+            get(&store, MAIN_BRANCH, b"a"),
+            Some(b"1".to_vec()),
+            "{when:?}"
+        );
+        assert_eq!(
+            get(&store, MAIN_BRANCH, b"b"),
+            Some(b"2".to_vec()),
+            "{when:?}"
+        );
+    }
+}
+
+#[test]
+fn a_flush_is_due_after_its_interval_or_its_size() {
+    let directory = TemporaryDirectory::new("log-due");
+    let mut log = LocalLog::new(directory.path());
+    log.flush_interval = Duration::from_secs(3600);
+    log.flush_size = 8 * PAGE_SIZE as u64;
+    let options = S3Options {
+        durability: Durability::Local(log.clone()),
+        ..S3Options::default()
+    };
+    let objects = MemoryObjects::new();
+    let store = run(S3Store::open_with(objects.clone(), options)).unwrap();
+    put(&store, MAIN_BRANCH, b"a", b"small").unwrap();
+    assert!(!run(store.flush_if_due()).unwrap());
+    put(&store, MAIN_BRANCH, b"b", &vec![0; 10 * PAGE_SIZE]).unwrap();
+    assert!(run(store.flush_if_due()).unwrap());
+    drop(store);
+    log.flush_interval = Duration::ZERO;
+    let options = S3Options {
+        durability: Durability::Local(log),
+        ..S3Options::default()
+    };
+    let store = run(S3Store::open_with(objects, options)).unwrap();
+    assert!(!run(store.flush_if_due()).unwrap());
+    put(&store, MAIN_BRANCH, b"c", b"small").unwrap();
+    assert!(run(store.flush_if_due()).unwrap());
+}
+
+#[test]
+fn two_stores_cannot_share_a_log() {
+    let directory = TemporaryDirectory::new("log-lock");
+    let objects = MemoryObjects::new();
+    let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+    let error = run(S3Store::open_with(objects.clone(), local(&directory)))
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("another process"), "{error}");
+    drop(store);
+    run(S3Store::open_with(objects, local(&directory))).unwrap();
+}
+
+/// After a failed write, the log may have the change or not.
+#[test]
+fn a_failed_write_to_the_log_is_unknown_and_stops_changes() {
+    let directory = TemporaryDirectory::new("log-fail");
+    let objects = MemoryObjects::new();
+    {
+        let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+        put(&store, MAIN_BRANCH, b"a", b"1").unwrap();
+        store.fail_next_log_write();
+        assert!(matches!(
+            put(&store, MAIN_BRANCH, b"b", b"2"),
+            Err(Error::CommitUnknown)
+        ));
+        assert_eq!(get(&store, MAIN_BRANCH, b"b"), None);
+        assert!(matches!(
+            put(&store, MAIN_BRANCH, b"c", b"3"),
+            Err(Error::Io(_))
+        ));
+        // What is in the log can still be flushed.
+        run(store.flush()).unwrap();
+    }
+    let store = run(S3Store::open_with(objects, local(&directory))).unwrap();
+    assert_eq!(get(&store, MAIN_BRANCH, b"a"), Some(b"1".to_vec()));
+    // Half a record is cut off.
+    assert_eq!(get(&store, MAIN_BRANCH, b"b"), None);
+    put(&store, MAIN_BRANCH, b"c", b"3").unwrap();
 }

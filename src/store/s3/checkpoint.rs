@@ -52,6 +52,8 @@ pub struct Checkpoint {
     pub database: DatabaseId,
     /// The last segment that this has.
     pub sequence: u64,
+    /// The log of the writer of that segment, as in its header.
+    pub log: u64,
     pub time: u64,
     pub next_page_id: u64,
     pub branches: BTreeMap<String, Root>,
@@ -68,6 +70,7 @@ impl Checkpoint {
         writer.u32(FORMAT_VERSION);
         writer.bytes(&self.database.0);
         writer.u64(self.sequence);
+        writer.u64(self.log);
         writer.u64(self.time);
         writer.u64(self.next_page_id);
         writer.branches(&self.branches)?;
@@ -122,6 +125,7 @@ impl Checkpoint {
         let mut reader = Reader(&checked(bytes)?[12..]);
         let database = DatabaseId(reader.array()?);
         let sequence = reader.u64()?;
+        let log = reader.u64()?;
         let time = reader.u64()?;
         let next_page_id = reader.u64()?;
         let branches = reader.branches()?;
@@ -203,6 +207,7 @@ impl Checkpoint {
         Ok(Self {
             database,
             sequence,
+            log,
             time,
             next_page_id,
             branches,
@@ -221,6 +226,7 @@ mod tests {
         Checkpoint {
             database: DatabaseId([3; 16]),
             sequence: segments.last().map_or(0, |segment| segment.sequence),
+            log: 0xabcd,
             time: 1_766_000_000_000,
             next_page_id: 1 << 20,
             branches: BTreeMap::from([(

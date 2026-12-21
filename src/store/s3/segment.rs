@@ -3,7 +3,7 @@
 //! ```text
 //! header, padded with zeros to a multiple of PAGE_SIZE
 //!   magic, format version, length of the header without padding
-//!   database, sequence, writer, time, next page ID, branches
+//!   database, sequence, writer, log, time, next page ID, branches
 //!   sections: kind, length, content
 //!   CRC-32 of all of the above
 //! page slots, PAGE_SIZE bytes each
@@ -42,6 +42,9 @@ pub struct SegmentHeader {
     /// Random, and different for each time the database is opened. A writer knows its own
     /// segment by its bytes, so another writer must never make the same ones.
     pub writer: u64,
+    /// The random ID of the local log of the writer, or 0 if it has none. With it, a log
+    /// knows on the next start whether another writer wrote after it.
+    pub log: u64,
     /// Milliseconds since 1970, when the flush began. Only for finding the segment of a time.
     pub time: u64,
     /// No page of any branch has this ID or a higher one.
@@ -62,6 +65,7 @@ impl SegmentHeader {
         writer.bytes(&self.database.0);
         writer.u64(self.sequence);
         writer.u64(self.writer);
+        writer.u64(self.log);
         writer.u64(self.time);
         writer.u64(self.next_page_id);
         writer.branches(&self.branches)?;
@@ -118,6 +122,7 @@ impl SegmentHeader {
         let database = DatabaseId(reader.array()?);
         let sequence = reader.u64()?;
         let writer = reader.u64()?;
+        let log = reader.u64()?;
         let time = reader.u64()?;
         let next_page_id = reader.u64()?;
         let branches = reader.branches()?;
@@ -142,6 +147,7 @@ impl SegmentHeader {
             database,
             sequence,
             writer,
+            log,
             time,
             next_page_id,
             branches,
@@ -245,6 +251,7 @@ mod tests {
             database: DatabaseId([7; 16]),
             sequence: 42,
             writer: 0x1234_5678_9abc_def0,
+            log: 0x0fed_cba9_8765_4321,
             time: 1_766_000_000_000,
             next_page_id: 1 << 40,
             branches: BTreeMap::from([
