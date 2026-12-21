@@ -30,17 +30,21 @@ use pgwire::{
             mechanism::AuthMechanismFactory, protocol_negotiation, sasl::scram::ScramAuth,
             save_startup_parameters_to_metadata,
         },
+        copy::CopyHandler,
         portal::{Format, Portal},
         query::{
             ExtendedQueryHandler, SimpleQueryHandler, send_execution_response, send_query_response,
         },
-        results::{DataRowEncoder, FieldFormat, FieldInfo, QueryResponse, Response, Tag},
+        results::{
+            CopyResponse, DataRowEncoder, FieldFormat, FieldInfo, QueryResponse, Response, Tag,
+        },
         stmt::{QueryParser, StoredStatement},
         store::{Entry, PortalStore},
     },
     error::{ErrorInfo, PgWireError, PgWireResult},
     messages::{
         PgWireBackendMessage, PgWireFrontendMessage,
+        copy::{CopyData, CopyDone, CopyFail},
         data::{NoData, ParameterDescription},
         extendedquery::{
             Close, CloseComplete, Describe, Parse, ParseComplete, TARGET_TYPE_BYTE_STATEMENT,
@@ -207,6 +211,10 @@ impl PgWireServerHandlers for Handlers {
         self.0.clone()
     }
 
+    fn copy_handler(&self) -> Arc<impl CopyHandler> {
+        self.0.clone()
+    }
+
     fn error_handler(&self) -> Arc<impl ErrorHandler> {
         self.0.clone()
     }
@@ -276,7 +284,18 @@ struct State {
     prepared: HashSet<String>,
     /// Those that DEALLOCATE has closed, but that are still stored.
     closed: Vec<String>,
+    copy: Option<Incoming>,
 }
+
+/// A COPY whose data is on its way.
+struct Incoming {
+    prepared: Arc<Prepared>,
+    data: Vec<u8>,
+}
+
+/// Most data of one COPY. All of it is one transaction, whose changes are in memory until the
+/// end.
+const MAX_COPY: usize = 256 << 20;
 
 /// A statement that the client has prepared.
 struct Statement {
@@ -287,7 +306,7 @@ struct Statement {
 }
 
 enum Command {
-    Sql(Box<Prepared>),
+    Sql(Arc<Prepared>),
     Setting(Request),
 }
 
@@ -351,6 +370,7 @@ impl StartupHandler for Session {
             settings: Settings::default(),
             prepared: HashSet::new(),
             closed: Vec::new(),
+            copy: None,
         });
         driver.complete_authentication(client, last).await
     }
@@ -382,6 +402,7 @@ impl ErrorHandler for Session {
             && let Some(state) = &mut *state
         {
             state.connection.fail();
+            state.copy = None;
         }
     }
 }
@@ -622,6 +643,58 @@ fn read_parameters(portal: &Portal<Arc<Statement>>) -> PgWireResult<Vec<Value>> 
     values.collect()
 }
 
+/// The rows of a COPY, which the client sends in pieces after the statement. They are only
+/// added once all are here, so that a slow client does not keep a transaction open.
+#[async_trait]
+impl CopyHandler for Session {
+    async fn on_copy_data<C>(&self, _client: &mut C, message: CopyData) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let state = &mut *self.state().await?;
+        let Some(Incoming { data, .. }) = &mut state.copy else {
+            return Err(failure("08P01", "data without COPY"));
+        };
+        if data.len() + message.data.len() > MAX_COPY {
+            let reason = format!(
+                "one COPY can have at most {} MB of data, so split it into several",
+                MAX_COPY >> 20
+            );
+            return Err(failure("54000", reason));
+        }
+        data.extend_from_slice(&message.data);
+        Ok(())
+    }
+
+    async fn on_copy_done<C>(&self, client: &mut C, _done: CopyDone) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let count = {
+            let state = &mut *self.state().await?;
+            let Some(Incoming { prepared, data }) = state.copy.take() else {
+                return Err(failure("08P01", "the end of data without COPY"));
+            };
+            let count = state.connection.copy(&prepared, &data).await;
+            count.map_err(|error| sql_failure(&error))?
+        };
+        send_execution_response(client, Tag::new("COPY").with_rows(count as usize)).await
+    }
+
+    async fn on_copy_fail<C>(&self, _client: &mut C, message: CopyFail) -> PgWireError
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        failure("57014", format!("COPY was stopped: {}", message.message))
+    }
+}
+
 /// Runs all statements of a query. As in PostgreSQL, they are one transaction, unless
 /// the query has BEGIN, COMMIT or ROLLBACK itself.
 async fn run_all(
@@ -630,18 +703,25 @@ async fn run_all(
     responses: &mut Vec<Response>,
 ) -> PgWireResult<()> {
     let statements = split(query);
-    let is_control = |statement: &&str| {
+    let is_one = statements.len() <= 1;
+    // Mistakes are reported once it is the turn of the statement.
+    let several = if is_one { &[] } else { &statements[..] };
+    let commands = several.iter().map(|statement| {
         let prepared = state.connection.prepare(statement);
-        prepared.is_ok_and(|each| {
-            // Statements about branches cannot be in a transaction.
-            let command = each.command();
-            matches!(command, "BEGIN" | "COMMIT" | "ROLLBACK" | "RESTORE")
-                || command.contains("BRANCH")
-        })
+        prepared.map_or("", |prepared| prepared.command())
+    });
+    let commands: Vec<_> = commands.collect();
+    if commands.contains(&"COPY") {
+        let reason = "not supported: COPY in one query with other statements";
+        return Err(failure("0A000", reason));
+    }
+    let is_control = |command: &&str| {
+        // Statements about branches cannot be in a transaction.
+        matches!(*command, "BEGIN" | "COMMIT" | "ROLLBACK" | "RESTORE")
+            || command.contains("BRANCH")
     };
-    let is_together = statements.len() > 1
-        && !state.connection.in_transaction()
-        && !statements.iter().any(is_control);
+    let is_together =
+        !is_one && !state.connection.in_transaction() && !commands.iter().any(is_control);
     if !is_together {
         for statement in statements {
             responses.push(run_one(state, statement).await?);
@@ -683,7 +763,7 @@ fn parse(state: &State, sql: &str) -> PgWireResult<Command> {
     }
     let prepared = state.connection.prepare(sql);
     prepared
-        .map(|prepared| Command::Sql(Box::new(prepared)))
+        .map(|prepared| Command::Sql(Arc::new(prepared)))
         .map_err(|error| sql_failure(&error))
 }
 
@@ -713,18 +793,40 @@ async fn run_command(
             state.closed.push(name);
             return Ok(Response::Execution(Tag::new("DEALLOCATE")));
         }
-        Command::Setting(request @ Request::Show(name)) => {
+        Command::Setting(request @ (Request::Show(_) | Request::SetConfig(..))) => {
+            let (value, tag) = match request {
+                Request::Show(name) => (state.settings.get(name), "SHOW"),
+                Request::SetConfig(name, value) => {
+                    state.settings.set(name, value);
+                    (value.clone(), "SELECT")
+                }
+                _ => unreachable!("was checked above"),
+            };
             let Description { columns, types, .. } = request.describe();
             let result = QueryResult {
                 columns,
-                rows: vec![vec![Value::Text(state.settings.get(name))]],
+                rows: vec![vec![Value::Text(value)]],
                 types,
                 changes: 0,
             };
-            return Ok(Response::Query(rows(result, None, format, "SHOW")?));
+            return Ok(Response::Query(rows(result, None, format, tag)?));
         }
     };
     let command = prepared.command();
+    if command == "COPY" {
+        let columns = state.connection.begin_copy(prepared).await;
+        let columns = columns.map_err(|error| sql_failure(&error))?;
+        state.copy = Some(Incoming {
+            prepared: prepared.clone(),
+            data: Vec::new(),
+        });
+        // 0 is text, which CSV also is.
+        return Ok(Response::CopyIn(CopyResponse::new(
+            0,
+            columns,
+            stream::empty(),
+        )));
+    }
     let result = match (command, state.connection.run(prepared, parameters).await) {
         // PostgreSQL only warns about these.
         ("COMMIT" | "ROLLBACK", Err(Error::NoTransaction)) => QueryResult::default(),
@@ -831,8 +933,14 @@ fn split(mut query: &str) -> Vec<&str> {
 fn error_code(error: &Error) -> &'static str {
     match error {
         Error::Conflict { .. } => "40001",
+        Error::InCopy { error, .. } => match **error {
+            // The data is wrong, not the statement.
+            Error::InvalidQuery(_) | Error::WrongValueCount { .. } => "22P04",
+            ref error => error_code(error),
+        },
         Error::TransactionFailed => "25P02",
         Error::TransactionExpired => "25P03",
+        Error::TransactionTooLarge => "54000",
         Error::TransactionOpen => "25001",
         Error::NoTransaction => "25P01",
         Error::DuplicateKey(_) | Error::DuplicateValue(_) => "23505",

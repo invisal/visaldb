@@ -591,6 +591,121 @@ fn old_dumps_can_be_read() {
     );
 }
 
+/// Sends rows with COPY, and returns how many were added.
+fn copy(client: &mut Client, sql: &str, rows: &str) -> Result<u64, postgres::Error> {
+    let mut writer = client.copy_in(sql)?;
+    writer.write_all(rows.as_bytes()).unwrap();
+    writer.finish()
+}
+
+#[test]
+fn pg_dump_files_can_be_read() {
+    let server = Server::start("pg_dump");
+    let mut client = server.connect();
+    query(
+        &mut client,
+        "SELECT pg_catalog.set_config('search_path', '', false);
+         CREATE TABLE public.b (id integer NOT NULL, a integer, t text);
+         ALTER TABLE public.b OWNER TO postgres;
+         CREATE TABLE public.a (id integer NOT NULL);
+         ALTER TABLE public.a OWNER TO postgres;",
+    );
+    let rows = "1\t\\N\tone\\ntwo\n2\t7\t\n";
+    assert_eq!(
+        copy(&mut client, "COPY public.b (id, a, t) FROM stdin;", rows).unwrap(),
+        2
+    );
+    assert_eq!(
+        copy(&mut client, "COPY public.a (id) FROM stdin", "7\n").unwrap(),
+        1
+    );
+    query(
+        &mut client,
+        "ALTER TABLE ONLY public.b ADD CONSTRAINT b_pkey PRIMARY KEY (id);
+         ALTER TABLE ONLY public.a ADD CONSTRAINT a_pkey PRIMARY KEY (id);
+         CREATE INDEX b_t ON public.b USING btree (t);
+         ALTER TABLE ONLY public.b
+             ADD CONSTRAINT b_a_fkey FOREIGN KEY (a) REFERENCES public.a(id);",
+    );
+    let rows = client
+        .query("SELECT id, a, t FROM b ORDER BY id", &[])
+        .unwrap();
+    let rows: Vec<(i64, Option<i64>, String)> = rows
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    assert_eq!(
+        rows,
+        [(1, None, "one\ntwo".into()), (2, Some(7), "".into())]
+    );
+}
+
+#[test]
+fn a_failed_copy_adds_nothing() {
+    let server = Server::start("copy");
+    let mut client = server.connect();
+    query(&mut client, "CREATE TABLE t (id INT PRIMARY KEY, a INT)");
+    for (rows, state) in [
+        ("1\t1\n2\n", SqlState::BAD_COPY_FILE_FORMAT),
+        ("1\t1\n2\tx\n", SqlState::INVALID_TEXT_REPRESENTATION),
+        ("1\t1\n1\t2\n", SqlState::UNIQUE_VIOLATION),
+    ] {
+        let error = copy(&mut client, "COPY t FROM STDIN", rows).unwrap_err();
+        assert_eq!(error.code(), Some(&state), "{rows:?}");
+        assert_eq!(query(&mut client, "SELECT count(*) FROM t"), "0 (1)");
+    }
+    // The client stops without the end.
+    let mut writer = client.copy_in("COPY t FROM STDIN").unwrap();
+    writer.write_all(b"1\t1\n").unwrap();
+    drop(writer);
+    assert_eq!(query(&mut client, "SELECT count(*) FROM t"), "0 (1)");
+    for sql in [
+        "SELECT 1; COPY t FROM STDIN",
+        "COPY t TO STDOUT",
+        "COPY t FROM '/etc/passwd'",
+        "COPY t FROM PROGRAM 'ls'",
+    ] {
+        assert_eq!(
+            error(&mut client, sql),
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "{sql}"
+        );
+    }
+
+    let mut transaction = client.transaction().unwrap();
+    let mut writer = transaction.copy_in("COPY t FROM STDIN").unwrap();
+    // In pieces that do not end where a row ends.
+    for piece in ["1\t", "1\n2", "\t2\n"] {
+        writer.write_all(piece.as_bytes()).unwrap();
+        writer.flush().unwrap();
+    }
+    assert_eq!(writer.finish().unwrap(), 2);
+    transaction.rollback().unwrap();
+    assert_eq!(query(&mut client, "SELECT count(*) FROM t"), "0 (1)");
+
+    let mut transaction = client.transaction().unwrap();
+    let writer = transaction.copy_in("COPY t FROM STDIN");
+    let mut writer = writer.unwrap();
+    writer.write_all(b"x\n").unwrap();
+    writer.finish().unwrap_err();
+    let failed = transaction.query("SELECT 1", &[]).unwrap_err();
+    assert_eq!(failed.code(), Some(&SqlState::IN_FAILED_SQL_TRANSACTION));
+    transaction.rollback().unwrap();
+}
+
+#[test]
+fn a_slow_copy_blocks_nobody() {
+    let server = Server::start("slow_copy");
+    let (mut one, mut other) = (server.connect(), server.connect());
+    query(&mut one, "CREATE TABLE t (id INT PRIMARY KEY)");
+    let mut writer = one.copy_in("COPY t FROM STDIN").unwrap();
+    writer.write_all(b"1\n").unwrap();
+    writer.flush().unwrap();
+    query(&mut other, "INSERT INTO t VALUES (2)");
+    assert_eq!(writer.finish().unwrap(), 1);
+    assert_eq!(query(&mut other, "SELECT count(*) FROM t"), "2 (1)");
+}
+
 #[test]
 fn char_columns_have_their_own_type() {
     let server = Server::start("char");

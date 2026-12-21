@@ -42,7 +42,12 @@ const KNOWN: &[(&str, &str, &[&str])] = &[
     ("row_security", "on", &[]),
     ("statement_timeout", "0", &["0"]),
     ("transaction_timeout", "0", &["0"]),
-    ("search_path", "public", &["public"]),
+    // PostgreSQL has no default schema with "". Names without one then mean `public` here.
+    (
+        "search_path",
+        "public",
+        &["public", "", "$user, public", "public, pg_catalog"],
+    ),
     ("standard_conforming_strings", "on", &["on", "true"]),
     ("xmloption", "content", &["content"]),
     ("synchronous_commit", "on", &["on", "true"]),
@@ -57,6 +62,8 @@ pub struct Settings(HashMap<&'static str, String>);
 pub enum Request {
     Set(&'static str, String),
     Show(&'static str),
+    /// Like `Set`, but as a function, so it returns the value.
+    SetConfig(&'static str, String),
     /// Forget the prepared statement with this name, or all of them.
     Deallocate(Option<String>),
 }
@@ -91,6 +98,7 @@ impl Request {
         let read = match first.to_ascii_uppercase().as_str() {
             "SET" => set,
             "SHOW" => show,
+            "SELECT" => return set_config(sql),
             "DEALLOCATE" => deallocate,
             _ => return None,
         };
@@ -100,16 +108,48 @@ impl Request {
         Some(read(&words.iter().map(String::as_str).collect::<Vec<_>>()))
     }
 
+    /// The name of the only column of the result.
+    fn column(&self) -> &'static str {
+        match self {
+            Request::Show(name) => name,
+            _ => "set_config",
+        }
+    }
+
     pub fn describe(&self) -> Description {
         match self {
             Request::Set(..) | Request::Deallocate(_) => Description::default(),
-            Request::Show(name) => Description {
-                columns: vec![(*name).to_owned()],
+            Request::Show(_) | Request::SetConfig(..) => Description {
+                columns: vec![self.column().to_owned()],
                 types: vec![Some(Type::Text)],
                 ..Description::default()
             },
         }
     }
+}
+
+/// Reads the SELECT with which every file of `pg_dump` begins. Returns `None` for any other.
+fn set_config(sql: &str) -> Option<PgWireResult<Request>> {
+    const CALL: &str = "pg_catalog.set_config(";
+
+    let call = sql["SELECT".len()..].trim();
+    let (start, arguments) = call.split_at_checked(CALL.len())?;
+    if !start.eq_ignore_ascii_case(CALL) {
+        return None;
+    }
+    let words = words(arguments.strip_suffix(')')?)?;
+    let words: Vec<_> = words.iter().map(String::as_str).collect();
+    let [name, ",", value, ",", is_local] = words[..] else {
+        return None;
+    };
+    if !is_local.eq_ignore_ascii_case("false") {
+        let reason = "not supported: set_config for one transaction";
+        return Some(Err(failure("0A000", reason)));
+    }
+    Some(set(&[name, "=", value]).map(|request| match request {
+        Request::Set(name, value) => Request::SetConfig(name, value),
+        other => other,
+    }))
 }
 
 fn set(words: &[&str]) -> PgWireResult<Request> {
@@ -294,6 +334,9 @@ mod tests {
         ] {
             assert_eq!(Request::parse(sql).unwrap().unwrap(), Request::Show(name));
         }
+        let first = "SELECT pg_catalog.set_config('search_path', '', false);";
+        let found = Request::parse(first).unwrap().unwrap();
+        assert_eq!(found, Request::SetConfig("search_path", String::new()));
         for (sql, name) in [
             ("DEALLOCATE ALL", None),
             ("DEALLOCATE PREPARE \"a b\"", Some("a b".to_owned())),
@@ -301,7 +344,14 @@ mod tests {
             let found = Request::parse(sql).unwrap().unwrap();
             assert_eq!(found, Request::Deallocate(name));
         }
-        for other in ["SELECT 1", "SETTLE", "", "ស"] {
+        for other in [
+            "SELECT 1",
+            "SELECT",
+            "SELECT 'ស ស ស ស ស ស ស ស ស ស'",
+            "SETTLE",
+            "",
+            "ស",
+        ] {
             assert!(Request::parse(other).is_none(), "{other}");
         }
     }
@@ -325,6 +375,14 @@ mod tests {
             ("SET application_name =", "42601"),
             ("SET application_name = 'a", "42601"),
             ("SHOW", "42601"),
+            (
+                "SELECT pg_catalog.set_config('search_path', 'a', false)",
+                "0A000",
+            ),
+            (
+                "SELECT pg_catalog.set_config('search_path', '', true)",
+                "0A000",
+            ),
         ] {
             assert_eq!(code(sql), expected, "{sql}");
         }

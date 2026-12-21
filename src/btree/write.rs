@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     numbers::Numbers,
-    store::{Commit, Error, Page, PageId, PageStore, PinnedRoot, Result, Root},
+    store::{Commit, Error, PAGE_SIZE, Page, PageId, PageStore, PinnedRoot, Result, Root},
 };
 
 /// A node smaller than this is merged with a neighbor if both fit in one page.
@@ -233,6 +233,11 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
             }
         }
         self.put(&change.key, value).await
+    }
+
+    /// Returns about how much memory the changed nodes need, without large values.
+    pub(crate) fn changed_bytes(&self) -> usize {
+        self.changes.nodes.len() * PAGE_SIZE
     }
 
     fn check_time(&self) -> Result<()> {

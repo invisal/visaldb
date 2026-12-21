@@ -16,6 +16,7 @@ use sqlparser::{
 };
 
 use super::branch;
+use super::copy::{Copy, Format};
 use super::syntax::{
     AlterTable, Arithmetic, ColumnDefinition, Combined, Comparison, Constraint, CreateIndex,
     CreateTable, CreateView, Delete, Direction, Drop, Expression, ForeignKeyDefinition, FromTable,
@@ -41,6 +42,13 @@ pub fn parse(sql: &str) -> Result<Parsed> {
     if let Some(statement) = branch::parse(&tokens)? {
         return Ok(Parsed {
             statement: Statement::Branch(statement),
+            subqueries: Vec::new(),
+            parameters: 0,
+        });
+    }
+    if let Some(statement) = new_owner(&tokens) {
+        return Ok(Parsed {
+            statement,
             subqueries: Vec::new(),
             parameters: 0,
         });
@@ -154,6 +162,54 @@ fn take_if_not_exists(tokens: &mut Vec<TokenWithSpan>) -> Vec<bool> {
         !removed.contains(&(index - 1))
     });
     found.into_iter().map(|(_, has)| has).collect()
+}
+
+/// Reads ALTER TABLE or VIEW ... OWNER TO, which the parser does not know. It changes nothing,
+/// as tables have no owner here.
+fn new_owner(tokens: &[TokenWithSpan]) -> Option<Statement> {
+    if !["ALTER TABLE", "ALTER VIEW"].contains(&start(tokens).as_str()) {
+        return None;
+    }
+    let tokens = tokens.iter().map(|token| &token.token);
+    let is_empty = |token: &&Token| matches!(token, Token::Whitespace(_) | Token::EOF);
+    let mut tokens: Vec<_> = tokens.filter(|token| !is_empty(token)).collect();
+    tokens.pop_if(|last| **last == Token::SemiColon);
+    let mut rest = &tokens[..];
+    let end = [Keyword::OWNER, Keyword::TO];
+    let (Token::Word(_), others) = rest.split_last()? else {
+        return None;
+    };
+    rest = others;
+    for keyword in end.iter().rev() {
+        let (last, others) = rest.split_last()?;
+        rest = others;
+        is_keyword(last, *keyword).then_some(())?;
+    }
+    rest = rest.get(2..)?;
+    let if_exists = matches!(rest, [a, b, _, ..] if is_keyword(a, Keyword::IF) && is_keyword(b, Keyword::EXISTS));
+    if if_exists {
+        rest = &rest[2..];
+    }
+    if let [only, name @ ..] = rest
+        && is_keyword(only, Keyword::ONLY)
+        && !name.is_empty()
+    {
+        rest = name;
+    }
+    let name = match rest {
+        [Token::Word(name)] => name,
+        [Token::Word(schema), Token::Period, Token::Word(name)]
+            if schema.value.eq_ignore_ascii_case("public") =>
+        {
+            name
+        }
+        _ => return None,
+    };
+    Some(Statement::AlterTable(AlterTable {
+        name: name.value.clone(),
+        if_exists,
+        changes: Vec::new(),
+    }))
 }
 
 fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<Vec<ast::Statement>> {
@@ -449,7 +505,7 @@ impl Converter {
                 temporary: false,
                 table: None,
             } => {
-                let names = names.into_iter().map(single_name);
+                let names = names.into_iter().map(table_name);
                 let drop = Drop {
                     names: names.collect::<Result<_>>()?,
                     if_exists,
@@ -463,6 +519,25 @@ impl Converter {
                 }
             }
             ast::Statement::Insert(insert) => Statement::Insert(self.insert(insert)?),
+            ast::Statement::Copy {
+                source:
+                    ast::CopySource::Table {
+                        table_name: name,
+                        columns,
+                    },
+                to: false,
+                target: ast::CopyTarget::Stdin,
+                options,
+                legacy_options,
+                payload: None,
+            } => Statement::Copy(Copy {
+                table: table_name(name)?,
+                columns: columns.into_iter().map(|column| column.value).collect(),
+                format: copy_format(options, legacy_options)?,
+            }),
+            ast::Statement::Copy { .. } => {
+                return unsupported("COPY with anything else than FROM STDIN");
+            }
             ast::Statement::Update(update) => Statement::Update(self.update(update)?),
             ast::Statement::Delete(delete) => Statement::Delete(self.delete(delete)?),
             ast::Statement::Query(query) => Statement::Select(self.query(*query)?),
@@ -531,7 +606,7 @@ impl Converter {
         }
         let columns = create.columns.into_iter();
         Ok(CreateView {
-            name: single_name(create.name)?,
+            name: table_name(create.name)?,
             columns: columns.map(|column| column.name.value).collect(),
             query,
             if_not_exists: create.if_not_exists,
@@ -547,7 +622,7 @@ impl Converter {
         check_rest(&create, &EMPTY.create_table, "CREATE TABLE")?;
 
         let mut table = CreateTable {
-            name: single_name(name)?,
+            name: table_name(name)?,
             if_not_exists,
             columns: Vec::new(),
             primary_key: Vec::new(),
@@ -713,7 +788,7 @@ impl Converter {
             });
         }
         Ok(AlterTable {
-            name: single_name(name)?,
+            name: table_name(name)?,
             if_exists,
             changes,
         })
@@ -758,7 +833,7 @@ impl Converter {
             _ => InsertSource::Query(Box::new(self.query(*source)?)),
         };
         Ok(Insert {
-            table: single_name(table)?,
+            table: table_name(table)?,
             columns: (!columns.is_empty()).then_some(columns),
             source,
             // After the source, as this also numbers the parameters.
@@ -1168,7 +1243,7 @@ impl Converter {
                 options,
             ) if options == ast::WildcardAdditionalOptions::default() => {
                 self.item_names.next();
-                SelectItem::AllOf(single_name(name)?)
+                SelectItem::AllOf(table_name(name)?)
             }
             _ => return unsupported("this kind of SELECT item"),
         })
@@ -1197,7 +1272,9 @@ impl Converter {
                 table: None,
                 name: name.value,
             },
-            Expr::CompoundIdentifier(mut parts) if parts.len() == 2 => {
+            Expr::CompoundIdentifier(mut parts)
+                if parts.len() == 2 || parts.len() == 3 && is_public(&parts[0]) =>
+            {
                 let name = parts.pop().map(|part| part.value).unwrap_or_default();
                 let table = parts.pop().map(|part| part.value);
                 Expression::Column { table, name }
@@ -1562,9 +1639,92 @@ fn table_reference(mut relation: ast::TableFactor) -> Result<TableReference> {
         return unsupported(alias);
     }
     Ok(TableReference {
-        name: single_name(name)?,
+        name: table_name(name)?,
         alias: alias.map(|alias| alias.name.value),
     })
+}
+
+fn copy_format(
+    options: Vec<ast::CopyOption>,
+    legacy_options: Vec<ast::CopyLegacyOption>,
+) -> Result<Format> {
+    use ast::{CopyLegacyCsvOption as Csv, CopyLegacyOption as Legacy, CopyOption as Option};
+
+    // The older form has the same options.
+    let mut options = options;
+    for option in legacy_options {
+        match option {
+            Legacy::Delimiter(delimiter) => options.push(Option::Delimiter(delimiter)),
+            Legacy::Null(null) => options.push(Option::Null(null)),
+            Legacy::Header => options.push(Option::Header(true)),
+            Legacy::Csv(all) => {
+                options.push(Option::Format(Ident::new("csv")));
+                for each in all {
+                    options.push(match each {
+                        Csv::Header => Option::Header(true),
+                        Csv::Quote(quote) => Option::Quote(quote),
+                        Csv::Escape(escape) => Option::Escape(escape),
+                        other => return unsupported(format!("{other} in COPY")),
+                    });
+                }
+            }
+            other => return unsupported(format!("{other} in COPY")),
+        }
+    }
+    let mut is_csv = false;
+    let (mut delimiter, mut null, mut quote, mut escape) = (None, None, None, None);
+    let mut has_header = false;
+    let byte = |name: &str, value: char| match u8::try_from(value) {
+        Ok(byte) if byte.is_ascii() && !matches!(byte, b'\n' | b'\r') => Ok(Some(byte)),
+        _ => Err(Error::Syntax(format!("{name} of COPY cannot be {value:?}"))),
+    };
+    for option in options {
+        match option {
+            Option::Format(name) if name.value.eq_ignore_ascii_case("text") => is_csv = false,
+            Option::Format(name) if name.value.eq_ignore_ascii_case("csv") => is_csv = true,
+            Option::Delimiter(value) => delimiter = byte("DELIMITER", value)?,
+            Option::Null(value) => null = Some(value),
+            Option::Header(value) => has_header = value,
+            Option::Quote(value) => quote = byte("QUOTE", value)?,
+            Option::Escape(value) => escape = byte("ESCAPE", value)?,
+            Option::Encoding(name)
+                if ["utf8", "utf-8"].contains(&name.to_ascii_lowercase().as_str()) => {}
+            other => return unsupported(format!("{other} in COPY")),
+        }
+    }
+    if !is_csv && (quote.is_some() || escape.is_some()) {
+        return Err(Error::Syntax(
+            "QUOTE and ESCAPE of COPY need FORMAT csv".into(),
+        ));
+    }
+    let quote = quote.unwrap_or(b'"');
+    let format = Format {
+        is_csv,
+        delimiter: delimiter.unwrap_or(if is_csv { b',' } else { b'\t' }),
+        null: null.unwrap_or_else(|| if is_csv { "" } else { "\\N" }.to_owned()),
+        has_header,
+        quote,
+        escape: escape.unwrap_or(quote),
+    };
+    // As in PostgreSQL, those that could mean something else.
+    let is_bad = match is_csv {
+        true => format.delimiter == quote,
+        false => {
+            let delimiter = format.delimiter;
+            delimiter.is_ascii_lowercase()
+                || delimiter.is_ascii_digit()
+                || matches!(delimiter, b'\\' | b'.')
+        }
+    };
+    if is_bad
+        || format
+            .null
+            .contains(['\n', '\r', char::from(format.delimiter)])
+    {
+        let reason = "this DELIMITER of COPY can also mean something else";
+        return Err(Error::Syntax(reason.into()));
+    }
+    Ok(format)
 }
 
 fn create_index(mut create: ast::CreateIndex) -> Result<CreateIndex> {
@@ -1573,13 +1733,17 @@ fn create_index(mut create: ast::CreateIndex) -> Result<CreateIndex> {
     let columns = std::mem::take(&mut create.columns);
     let unique = std::mem::take(&mut create.unique);
     let if_not_exists = std::mem::take(&mut create.if_not_exists);
+    // This is how all our indexes work, and `pg_dump` always writes it.
+    create
+        .using
+        .take_if(|using| *using == ast::IndexType::BTree);
     check_rest(&create, &EMPTY.create_index, "CREATE INDEX")?;
     let Some(name) = name else {
         return unsupported("CREATE INDEX without a name");
     };
     Ok(CreateIndex {
         name: single_name(name)?,
-        table: single_name(table)?,
+        table: table_name(table)?,
         columns: ordered_columns(columns)?,
         unique,
         if_not_exists,
@@ -1639,7 +1803,7 @@ fn foreign_key(key: ast::ForeignKeyConstraint) -> Result<ForeignKeyDefinition> {
     Ok(ForeignKeyDefinition {
         name: name.map(|name| name.value),
         columns: names(columns),
-        parent: single_name(foreign_table)?,
+        parent: table_name(foreign_table)?,
         parent_columns: names(referred_columns),
         on_delete: match on_delete {
             // RESTRICT should check before the end of the statement. This can only matter
@@ -1689,6 +1853,21 @@ fn ordered_columns(columns: Vec<ast::IndexColumn>) -> Result<Vec<(String, Order)
         _ => unsupported("a key with something else than plain columns"),
     });
     columns.collect()
+}
+
+/// Like `single_name`, but it can be in the schema `public`, where PostgreSQL has everything
+/// that is in no other one. We have no others.
+fn table_name(mut name: ObjectName) -> Result<String> {
+    if let [ObjectNamePart::Identifier(schema), _] = name.0.as_slice()
+        && is_public(schema)
+    {
+        name.0.remove(0);
+    }
+    single_name(name)
+}
+
+fn is_public(schema: &Ident) -> bool {
+    schema.value.eq_ignore_ascii_case("public")
 }
 
 fn single_name(name: ObjectName) -> Result<String> {

@@ -79,6 +79,7 @@ async fn run_parsed<S: PageStore>(
         Statement::Insert(statement) => insert(txn, statement, inputs, known).await,
         Statement::Update(statement) => update(txn, statement, inputs, known).await,
         Statement::Delete(statement) => delete(txn, statement, inputs, known).await,
+        Statement::Copy(_) => Err(Error::Unsupported("COPY without its data".into())),
         Statement::CreateTable(statement) => create_table(txn, statement, inputs).await,
         Statement::AlterTable(statement) => alter_table(txn, statement, inputs).await,
         Statement::CreateIndex(statement) => create_index(txn, statement).await,
@@ -875,10 +876,15 @@ async fn alter_table<S: PageStore>(
     alter: &AlterTable,
     inputs: Inputs<'_>,
 ) -> Result<QueryResult> {
-    if alter.if_exists
-        && let Err(Error::TableNotFound(_)) = relational::find_table(txn, &alter.name).await
-    {
-        return Ok(QueryResult::default());
+    match relational::find_table(txn, &alter.name).await {
+        Err(Error::TableNotFound(_)) if alter.if_exists => return Ok(QueryResult::default()),
+        // OWNER TO, which changes nothing, can also be for a view.
+        Err(Error::TableNotFound(_))
+            if alter.changes.is_empty()
+                && relational::find_view(txn, &alter.name).await?.is_some() => {}
+        result => {
+            result?;
+        }
     }
     for change in &alter.changes {
         match change {

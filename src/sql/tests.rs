@@ -4021,3 +4021,52 @@ fn values_can_be_left_to_their_defaults() {
     let given = error(&db, "INSERT INTO n VALUES (DEFAULT, 1), (9, 2)");
     assert!(given.contains("always gets its number"), "{given}");
 }
+
+#[test]
+fn statements_of_pg_dump_work() {
+    let db = Database::new(MemoryStore::new());
+    for sql in [
+        "CREATE TABLE public.a (id integer NOT NULL, t text)",
+        "ALTER TABLE public.a OWNER TO postgres;",
+        "ALTER TABLE ONLY public.a OWNER TO \"some one\"",
+        "ALTER TABLE IF EXISTS missing OWNER TO postgres",
+        "ALTER TABLE ONLY public.a ADD CONSTRAINT a_pkey PRIMARY KEY (id)",
+        "CREATE INDEX a_t ON public.a USING btree (t)",
+        "CREATE VIEW public.v AS SELECT a.id FROM public.a",
+        "ALTER VIEW public.v OWNER TO postgres",
+        "INSERT INTO public.a VALUES (1, 'x'), (2, 'y')",
+        "UPDATE public.a SET t = 'z' WHERE public.a.id = 2",
+        "DELETE FROM public.a WHERE a.id = 1",
+    ] {
+        run(&db, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    assert_eq!(
+        rows(&db, "SELECT public.a.*, v.id FROM public.v, a"),
+        "2|z|2"
+    );
+    run(&db, "DROP VIEW public.v").unwrap();
+    run(&db, "DROP INDEX public.a_t").unwrap();
+    run(&db, "DROP TABLE public.a").unwrap();
+
+    let missing = run(&db, "ALTER TABLE public.a OWNER TO postgres");
+    assert!(matches!(missing, Err(Error::TableNotFound(_))));
+    for sql in [
+        "CREATE TABLE other.a (id INT)",
+        "ALTER TABLE other.a OWNER TO postgres",
+        "CREATE INDEX i ON a USING hash (t)",
+        "COPY a FROM STDIN (FORMAT binary)",
+        "COPY a FROM STDIN (FREEZE)",
+        "COPY a TO STDOUT",
+        "COPY a FROM 'file'",
+        "COPY a FROM STDIN (DELIMITER 'é')",
+        "COPY a FROM STDIN (DELIMITER 'x')",
+        "COPY a FROM STDIN (QUOTE '\"')",
+        "COPY a FROM STDIN (FORMAT csv, QUOTE ',')",
+    ] {
+        let error = run(&db, sql).expect_err(sql);
+        assert!(
+            matches!(error, Error::Unsupported(_) | Error::Syntax(_)),
+            "{sql}: {error}"
+        );
+    }
+}

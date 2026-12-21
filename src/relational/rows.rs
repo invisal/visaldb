@@ -938,15 +938,36 @@ pub(crate) async fn check_parents<S: PageStore>(
     // Many rows can have the same parent.
     let mut keys = BTreeSet::new();
     for row in rows {
-        let values = foreign_key.columns.iter().map(|column| {
-            let value = row[*column].clone();
-            table.columns[*column].stored(value)
-        });
-        let values = values.collect::<Result<Vec<_>>>()?;
-        if !values.contains(&Value::Null) {
-            keys.insert(start_of_keys(parent, &foreign_key.parent_columns, &values)?);
-        }
+        add_parent_key(table, foreign_key, parent, row, &mut keys)?;
     }
+    check_parent_keys(txn, foreign_key, parent, keys).await
+}
+
+/// Adds the key that the parent of a row must have, for `check_parent_keys`.
+pub(crate) fn add_parent_key(
+    table: &Table,
+    foreign_key: &ForeignKey,
+    parent: &Table,
+    row: &[Value],
+    keys: &mut BTreeSet<Vec<u8>>,
+) -> Result<()> {
+    let values = foreign_key.columns.iter().map(|column| {
+        let value = row[*column].clone();
+        table.columns[*column].stored(value)
+    });
+    let values = values.collect::<Result<Vec<_>>>()?;
+    if !values.contains(&Value::Null) {
+        keys.insert(start_of_keys(parent, &foreign_key.parent_columns, &values)?);
+    }
+    Ok(())
+}
+
+pub(crate) async fn check_parent_keys<S: PageStore>(
+    txn: &WriteTxn<'_, S>,
+    foreign_key: &ForeignKey,
+    parent: &Table,
+    keys: BTreeSet<Vec<u8>>,
+) -> Result<()> {
     for key in keys {
         if !exists(txn, key).await? {
             return Err(Error::MissingParent {

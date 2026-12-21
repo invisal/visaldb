@@ -1,6 +1,6 @@
 //! What a SQL statement says, before we know whether it makes sense.
 
-use super::branch::BranchStatement;
+use super::{branch::BranchStatement, copy::Copy};
 use crate::{
     btree::Order,
     relational::{Numbering, OnDelete, Size, Type, Value},
@@ -20,6 +20,7 @@ pub enum Statement {
     CreateView(CreateView),
     DropView(Drop),
     Insert(Insert),
+    Copy(Copy),
     Update(Update),
     Delete(Delete),
     Select(Select),
@@ -55,6 +56,21 @@ pub struct Subquery {
     pub columns: Vec<String>,
     /// This is the query of a view, which can only use its own tables.
     pub is_view: bool,
+}
+
+impl Statement {
+    /// Returns whether this can take long, or change a lot, so that it should have a
+    /// transaction without a time limit.
+    pub fn is_long(&self) -> bool {
+        match self {
+            Statement::CreateIndex(_) | Statement::DropTable(_) | Statement::DropIndex(_) => true,
+            Statement::AlterTable(alter) => {
+                let mut changes = alter.changes.iter();
+                changes.any(|change| matches!(change, TableChange::AddConstraint(_)))
+            }
+            _ => false,
+        }
+    }
 }
 
 /// One of the queries of a UNION, EXCEPT or INTERSECT.

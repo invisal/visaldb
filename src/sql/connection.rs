@@ -1,5 +1,10 @@
 use super::branch::BranchStatement;
-use super::{Description, Prepared, QueryResult, execute, syntax::Statement};
+use super::{
+    Description, Prepared, QueryResult,
+    copy::{self, Copy},
+    execute,
+    syntax::Statement,
+};
 use crate::{
     Database, Error, Result, Writer,
     relational::{Table, Type, Value, View, list_tables, list_views},
@@ -155,6 +160,58 @@ impl<'a, S: PageStore> Connection<'a, S> {
         Ok(QueryResult::default())
     }
 
+    /// Checks that COPY can begin, and returns how many columns each row of its data has. As
+    /// with `run`, an error fails the transaction.
+    pub async fn begin_copy(&mut self, prepared: &Prepared) -> Result<usize> {
+        let copy = copy_of(prepared)?;
+        match self.take() {
+            Transaction::None => {
+                let reader = self.database.read(&self.branch).await?;
+                let table = prepared.known.table(&reader, &copy.table).await?;
+                Ok(copy.positions(&table)?.len())
+            }
+            Transaction::Open(txn) => {
+                let table = prepared.known.table(&**txn, &copy.table).await?;
+                let count = copy.positions(&table)?.len();
+                self.transaction = Transaction::Open(txn);
+                Ok(count)
+            }
+            Transaction::Failed => Err(Error::TransactionFailed),
+        }
+    }
+
+    /// Adds the rows in `data`, for a COPY from [`Database::prepare`]. Either all of them are
+    /// added or none. Returns how many these are.
+    pub async fn copy(&mut self, prepared: &Prepared, data: &[u8]) -> Result<u64> {
+        let copy = copy_of(prepared)?;
+        let known = &prepared.known;
+        match self.take() {
+            Transaction::Open(mut txn) => {
+                let count = copy::run(&mut txn, copy, data, known).await?;
+                self.transaction = Transaction::Open(txn);
+                Ok(count)
+            }
+            Transaction::None if data.len() > LARGE_COPY => {
+                let mut txn = self.database.write_exclusive(&self.branch).await?;
+                let count = copy::run(&mut txn, copy, data, known).await?;
+                txn.commit().await?;
+                Ok(count)
+            }
+            Transaction::None => {
+                let mut attempt = 0;
+                loop {
+                    let mut txn = self.database.begin_attempt(&self.branch, attempt).await?;
+                    let count = copy::run(&mut txn, copy, data, known).await?;
+                    match txn.commit().await {
+                        Ok(_) => return Ok(count),
+                        Err(error) => self.database.check_retry(error, &mut attempt)?,
+                    }
+                }
+            }
+            Transaction::Failed => Err(Error::TransactionFailed),
+        }
+    }
+
     /// Returns all tables, sorted by name, with the changes of the open transaction.
     pub async fn tables(&self) -> Result<Vec<Table>> {
         match &self.transaction {
@@ -176,6 +233,19 @@ impl<'a, S: PageStore> Connection<'a, S> {
     /// Returns whether a transaction was started and not ended yet, also if it failed.
     pub fn in_transaction(&self) -> bool {
         !matches!(self.transaction, Transaction::None)
+    }
+}
+
+/// More data than this can take longer than a transaction has time. Then others wait with
+/// their changes.
+const LARGE_COPY: usize = 1 << 20;
+
+fn copy_of(prepared: &Prepared) -> Result<&Copy> {
+    match &prepared.parsed.statement {
+        Statement::Copy(copy) => Ok(copy),
+        _ => Err(Error::Unsupported(
+            "data for another statement than COPY".into(),
+        )),
     }
 }
 
@@ -211,6 +281,58 @@ mod tests {
 
     fn fail(connection: &mut Connection<MemoryStore>, sql: &str) -> Error {
         wait(connection.execute(sql, &[])).expect_err(sql)
+    }
+
+    #[test]
+    fn copy_adds_all_rows_or_none() {
+        let db = Database::new(MemoryStore::new());
+        let mut connection = db.connect(MAIN_BRANCH);
+        run(
+            &mut connection,
+            "CREATE TABLE t (id INT PRIMARY KEY, parent INT REFERENCES t, n INT DEFAULT 5)",
+        );
+        let copy = connection
+            .prepare("COPY public.t (parent, id) FROM STDIN")
+            .unwrap();
+        assert_eq!(wait(connection.begin_copy(&copy)).unwrap(), 2);
+        // The parent can come later.
+        let count = wait(connection.copy(&copy, b"2\t1\n\\N\t2\n")).unwrap();
+        assert_eq!(count, 2);
+        let error = wait(connection.copy(&copy, b"1\t3\n9\t4\n")).unwrap_err();
+        assert!(matches!(error, Error::MissingParent { .. }), "{error}");
+        let error = wait(connection.copy(&copy, b"1\t3\n1\n")).unwrap_err();
+        assert!(matches!(error, Error::InCopy { line: 2, .. }), "{error}");
+        let rows = run(&mut connection, "SELECT id, n FROM t ORDER BY id").rows;
+        assert_eq!(
+            rows,
+            [1, 2].map(|id| vec![Value::Integer(id), Value::Integer(5)])
+        );
+
+        // Larger than what is done while others can also write.
+        let rows: String = (10..150_000).map(|id| format!("1\t{id}\n")).collect();
+        assert!(rows.len() > LARGE_COPY);
+        assert_eq!(
+            wait(connection.copy(&copy, rows.as_bytes())).unwrap(),
+            149_990
+        );
+
+        run(&mut connection, "BEGIN");
+        wait(connection.copy(&copy, b"1\t3\n")).unwrap();
+        wait(connection.copy(&copy, b"1\tx\n")).unwrap_err();
+        let error = wait(connection.copy(&copy, b"1\t4\n")).unwrap_err();
+        assert!(matches!(error, Error::TransactionFailed));
+        let error = wait(connection.begin_copy(&copy)).unwrap_err();
+        assert!(matches!(error, Error::TransactionFailed));
+        run(&mut connection, "ROLLBACK");
+        assert!(
+            run(&mut connection, "SELECT id FROM t WHERE id = 3")
+                .rows
+                .is_empty()
+        );
+
+        let other = connection.prepare("SELECT 1").unwrap();
+        wait(connection.copy(&other, b"")).unwrap_err();
+        fail(&mut connection, "COPY t FROM STDIN");
     }
 
     fn money(connection: &mut Connection<MemoryStore>) -> Vec<i64> {

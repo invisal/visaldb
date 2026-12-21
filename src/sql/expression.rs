@@ -6,8 +6,8 @@ use super::syntax::{Arithmetic, Comparison};
 use crate::{
     Error, Result,
     relational::{
-        Date, Decimal, Rounding, Size, Timestamp, Type, Value, cut_text, read_blob, remove_spaces,
-        show_blob, show_real,
+        Column, Date, Decimal, Rounding, Size, Timestamp, Type, Value, cut_text, read_blob,
+        remove_spaces, show_blob, show_real,
     },
 };
 
@@ -540,6 +540,15 @@ fn cast_to(value: Cow<'_, Value>, to: Type) -> Result<Value> {
         }
         _ => value.into_owned(),
     })
+}
+
+/// Reads a value for a column from a text of a client.
+pub fn read_text(text: String, column: &Column) -> Result<Value> {
+    match column.column_type {
+        // The column checks the length.
+        Type::Text | Type::Character => Ok(Value::Text(text)),
+        other => cast(Cow::Owned(Value::Text(text)), other, column.size),
+    }
 }
 
 /// Returns whether a text in a statement becomes a value of this type if it is used with one.

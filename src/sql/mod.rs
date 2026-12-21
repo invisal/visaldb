@@ -7,6 +7,7 @@
 mod bind;
 mod branch;
 mod connection;
+mod copy;
 mod execute;
 mod expression;
 mod group;
@@ -69,7 +70,7 @@ impl<S: PageStore> Database<S> {
                 let snapshot = self.read(branch).await?;
                 execute::run_read_only(&snapshot, prepared, parameters).await
             }
-            Statement::CreateIndex(_) | Statement::DropTable(_) | Statement::DropIndex(_) => {
+            statement if statement.is_long() => {
                 // These can take long, and change a lot.
                 let mut txn = self.write_exclusive(branch).await?;
                 let result = execute::run(&mut txn, prepared, parameters).await?;

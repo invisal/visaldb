@@ -78,6 +78,7 @@ impl Prepared {
             Statement::Select(_) => "SELECT",
             Statement::Explain(_) => "EXPLAIN",
             Statement::Insert(_) => "INSERT",
+            Statement::Copy(_) => "COPY",
             Statement::Update(_) => "UPDATE",
             Statement::Delete(_) => "DELETE",
             Statement::CreateTable(_) => "CREATE TABLE",

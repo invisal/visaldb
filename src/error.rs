@@ -21,6 +21,8 @@ pub enum Error {
     },
     /// The transaction was open for longer than its time limit.
     TransactionExpired,
+    /// COPY changed more in one transaction than should be in memory.
+    TransactionTooLarge,
     /// An earlier statement of the transaction failed, so it can only be rolled back.
     TransactionFailed,
     /// BEGIN inside a transaction.
@@ -43,6 +45,11 @@ pub enum Error {
     InvalidText {
         text: String,
         expected: Type,
+    },
+    /// The rows that start at this line of the data of COPY have a mistake.
+    InCopy {
+        line: u64,
+        error: Box<Error>,
     },
     /// The column with this name had the highest possible number.
     NoNumbersLeft(String),
@@ -142,6 +149,7 @@ impl fmt::Display for Error {
             Error::InvalidText { text, expected } => {
                 write!(f, "{text:?} is not a valid {expected}")
             }
+            Error::InCopy { line, error } => write!(f, "line {line}: {error}"),
             Error::NoNumbersLeft(column) => write!(f, "no numbers left for column {column:?}"),
             Error::DeleteMainBranch => f.write_str("the main branch cannot be deleted"),
             Error::DuplicateKey(table) => {
@@ -192,6 +200,9 @@ impl fmt::Display for Error {
             Error::IndexNotFound(name) => write!(f, "index {name:?} not found"),
             Error::IndexExists(name) => write!(f, "index {name:?} already exists"),
             Error::InvalidTable(reason) => write!(f, "invalid table: {reason}"),
+            Error::TransactionTooLarge => {
+                f.write_str("this changes too much for one transaction, so copy fewer rows at once")
+            }
             Error::TransactionExpired => f.write_str("the transaction was open for too long"),
             Error::GcRunning => f.write_str("GC is already running"),
             Error::BranchTableFull => f.write_str("no space for another branch"),
