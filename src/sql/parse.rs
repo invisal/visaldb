@@ -21,11 +21,11 @@ use super::like::Like;
 use super::sequence;
 use super::split::is_array;
 use super::syntax::{
-    AlterTable, Arithmetic, CheckDefinition, ColumnDefinition, Combined, Comparison, Constraint,
-    CreateIndex, CreateTable, CreateView, Delete, Direction, Drop, Expression,
-    ForeignKeyDefinition, FromTable, Function, Insert, InsertSource, MAX_DEPTH, Operation,
-    OrderTerm, Parsed, Select, SelectItem, Statement, Subquery, TableChange, TableReference,
-    Unique, Update, Wanted,
+    AlterTable, Arithmetic, CheckDefinition, ColumnDefinition, Combined, Comparison,
+    ConflictTarget, ConflictUpdate, Constraint, CreateIndex, CreateTable, CreateView, Delete,
+    Direction, Drop, Expression, ForeignKeyDefinition, FromTable, Function, Insert, InsertSource,
+    MAX_DEPTH, OnConflict, Operation, OrderTerm, Parsed, Select, SelectItem, Statement, Subquery,
+    TableChange, TableReference, Unique, Update, Wanted,
 };
 use super::text::{Side, TextFunction};
 use crate::{
@@ -326,10 +326,40 @@ fn parse_tokens(mut tokens: Vec<TokenWithSpan>) -> Result<Vec<ast::Statement>> {
             _ => {}
         }
     }
+    enclose_query(&mut tokens);
     let parser = Parser::new(&SQLiteDialect {}).with_recursion_limit(MAX_PARSER_DEPTH);
     let mut parser = parser.with_tokens_with_locations(tokens);
     let statements = parser.parse_statements();
     statements.map_err(|error| Error::Syntax(error.to_string()))
+}
+
+/// Puts parentheses around the query in `INSERT INTO t SELECT ... ON CONFLICT`. In this dialect,
+/// there can be ON after `FROM a, b`, so the parser would take it for a part of the query.
+fn enclose_query(tokens: &mut Vec<TokenWithSpan>) {
+    let mut depth = 0;
+    let mut query = None;
+    for (position, token) in tokens.iter().enumerate() {
+        match &token.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            token if depth == 0 && query.is_none() && is_keyword(token, Keyword::SELECT) => {
+                query = Some(position);
+            }
+            token if depth == 0 && is_keyword(token, Keyword::ON) => {
+                let mut next = tokens[position + 1..].iter().map(|next| &next.token);
+                let next = next.find(|next| !matches!(next, Token::Whitespace(_)));
+                let Some(query) = query else { continue };
+                if next.is_some_and(|next| is_keyword(next, Keyword::CONFLICT)) {
+                    let parenthesis = |token| TokenWithSpan::new(token, tokens[position].span);
+                    let (open, close) = (parenthesis(Token::LParen), parenthesis(Token::RParen));
+                    tokens.insert(position, close);
+                    tokens.insert(query, open);
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Returns the first two words, such as `DROP TABLE`.
@@ -1079,6 +1109,11 @@ impl Converter {
         let columns = std::mem::take(&mut insert.columns);
         let source = insert.source.take();
         let returning = insert.returning.take().unwrap_or_default();
+        let on_conflict = match insert.on.take() {
+            Some(ast::OnInsert::OnConflict(conflict)) => Some(conflict),
+            None => None,
+            _ => return unsupported("ON DUPLICATE KEY UPDATE"),
+        };
         check_rest(&insert, &EMPTY.insert, "INSERT")?;
 
         let ast::TableObject::TableName(table) = table else {
@@ -1116,11 +1151,55 @@ impl Converter {
             table: table_name(table)?,
             columns: (!columns.is_empty()).then_some(columns),
             source,
-            // After the source, as this also numbers the parameters.
+            // After the source, as these also number the parameters.
+            on_conflict: (on_conflict.map(|conflict| self.on_conflict(conflict))).transpose()?,
             returning: (returning.into_iter())
                 .map(|item| self.select_item(item))
                 .collect::<Result<_>>()?,
         })
+    }
+
+    fn on_conflict(&mut self, conflict: ast::OnConflict) -> Result<OnConflict> {
+        let target = match conflict.conflict_target {
+            None => None,
+            Some(ast::ConflictTarget::OnConstraint(name)) => {
+                Some(ConflictTarget::Constraint(single_name(name)?))
+            }
+            Some(ast::ConflictTarget::Columns { columns, predicate }) => {
+                let condition = predicate.map(|condition| self.expression(condition));
+                Some(ConflictTarget::Columns {
+                    names: columns.into_iter().map(|name| name.value).collect(),
+                    condition: condition.transpose()?,
+                })
+            }
+        };
+        let update = match conflict.action {
+            ast::OnConflictAction::DoNothing => None,
+            ast::OnConflictAction::DoUpdate(_) if target.is_none() => {
+                let reason = "ON CONFLICT DO UPDATE needs the columns of a unique index";
+                return Err(Error::Syntax(reason.into()));
+            }
+            ast::OnConflictAction::DoUpdate(update) => Some(ConflictUpdate {
+                assignments: self.assignments(update.assignments)?,
+                filter: (update.selection)
+                    .map(|filter| self.expression(filter))
+                    .transpose()?,
+            }),
+        };
+        Ok(OnConflict { target, update })
+    }
+
+    fn assignments(
+        &mut self,
+        assignments: Vec<ast::Assignment>,
+    ) -> Result<Vec<(String, Expression)>> {
+        let assignments = assignments.into_iter().map(|assignment| {
+            let ast::AssignmentTarget::ColumnName(column) = assignment.target else {
+                return unsupported("setting several columns at once");
+            };
+            Ok((single_name(column)?, self.expression(assignment.value)?))
+        });
+        assignments.collect()
     }
 
     fn update(&mut self, mut update: ast::Update) -> Result<Update> {
@@ -1129,14 +1208,8 @@ impl Converter {
         let filter = update.selection.take();
         check_rest(&update, &EMPTY.update, "UPDATE")?;
 
-        let assignments = assignments.into_iter().map(|assignment| {
-            let ast::AssignmentTarget::ColumnName(column) = assignment.target else {
-                return unsupported("setting several columns at once");
-            };
-            Ok((single_name(column)?, self.expression(assignment.value)?))
-        });
         Ok(Update {
-            assignments: assignments.collect::<Result<_>>()?,
+            assignments: self.assignments(assignments)?,
             table: without_joins(table)?,
             filter: filter.map(|filter| self.expression(filter)).transpose()?,
         })
@@ -2696,7 +2769,8 @@ mod tests {
             "INSERT OR REPLACE INTO t VALUES (1)",
             "REPLACE INTO t VALUES (1)",
             "INSERT INTO t DEFAULT VALUES",
-            "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING",
+            "INSERT OR IGNORE INTO t VALUES (1)",
+            "INSERT INTO t VALUES (1) ON DUPLICATE KEY UPDATE a = 1",
             "INSERT INTO t VALUES (1) LIMIT 1",
             "INSERT INTO t AS x VALUES (1)",
             "CREATE TEMPORARY TABLE t (a INT)",

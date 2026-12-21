@@ -41,15 +41,7 @@ pub async fn insert<S: PageStore>(
     table: &Table,
     mut row: Vec<Value>,
 ) -> Result<Vec<Value>> {
-    if table.numbered_column().is_some()
-        && let Some(value) = row.get_mut(table.primary_key[0])
-    {
-        match value {
-            Value::Null => *value = Value::Integer(next_number(txn, table).await?),
-            Value::Integer(number) => txn.skip_number(table.id, *number, false),
-            _ => {} // This is an error below.
-        }
-    }
+    set_number(txn, table, &mut row).await?;
     check_missing(table, &row)?;
     let new = encode(table, row)?;
     check_unique(txn, table, &new, None).await?;
@@ -60,6 +52,70 @@ pub async fn insert<S: PageStore>(
         txn.put(key, &[]).await?;
     }
     Ok(new.row)
+}
+
+/// Returns a new row as `insert` would store it, but does not add it.
+pub(crate) async fn complete<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    table: &Table,
+    mut row: Vec<Value>,
+) -> Result<Vec<Value>> {
+    set_number(txn, table, &mut row).await?;
+    check_missing(table, &row)?;
+    Ok(encode_record(table, row)?.2)
+}
+
+/// Returns the row that has the same values in a unique index, or in the primary key if
+/// there is no index. The new row must be from `complete`.
+pub(crate) async fn find_conflict<S: PageStore>(
+    txn: &WriteTxn<'_, S>,
+    table: &Table,
+    index: Option<&Index>,
+    row: &[Value],
+) -> Result<Option<Vec<Value>>> {
+    let Some(index) = index else {
+        let key = key(table, row);
+        return txn.read(&key, |value| decode(table, &key, value)).await;
+    };
+    let mut values = index.columns.iter().map(|column| &row[*column]);
+    if values.any(|value| *value == Value::Null) || index_key(table, index, row)?.is_none() {
+        return Ok(None);
+    }
+    let values = index.columns.iter().map(|column| &row[*column]);
+    let mut cursor = txn.scan(prefix_range(index.key_of(values))).await?;
+    let key = match cursor.next().await? {
+        Some(entry) => row_key(table, index, entry.key())?,
+        None => return Ok(None),
+    };
+    let found = txn.read(&key, |value| decode(table, &key, value)).await?;
+    found.ok_or(NO_ROW).map(Some)
+}
+
+/// Returns the key of a row, which must be as the table stores it.
+pub(crate) fn key(table: &Table, row: &[Value]) -> Vec<u8> {
+    encode_key(
+        table.id,
+        table.primary_key.iter().map(|column| &row[*column]),
+    )
+}
+
+/// If the table gives numbers to its rows, this gives one to the row, or remembers the one
+/// that it has.
+async fn set_number<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    table: &Table,
+    row: &mut [Value],
+) -> Result<()> {
+    if table.numbered_column().is_some()
+        && let Some(value) = row.get_mut(table.primary_key[0])
+    {
+        match value {
+            Value::Null => *value = Value::Integer(next_number(txn, table).await?),
+            Value::Integer(number) => txn.skip_number(table.id, *number, false),
+            _ => {} // This is an error below.
+        }
+    }
+    Ok(())
 }
 
 /// Returns a number for a new row that no row ever had.

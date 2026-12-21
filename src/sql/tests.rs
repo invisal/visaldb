@@ -5092,3 +5092,162 @@ fn texts_can_be_changed() {
     let expected = [Some(Type::Text), Some(Type::Int32), Some(Type::Text)];
     assert_eq!(described.parameters, expected);
 }
+
+#[test]
+fn insert_can_update_or_skip_rows_that_are_there() {
+    let db = Db::new(MemoryStore::new());
+    run(
+        &db,
+        "CREATE TABLE t (id INT PRIMARY KEY, a TEXT, n INT NOT NULL DEFAULT 1 CHECK (n < 100))",
+    )
+    .unwrap();
+    run(&db, "CREATE UNIQUE INDEX ta ON t (a)").unwrap();
+    run(&db, "CREATE UNIQUE INDEX positive ON t (n) WHERE a IS NULL").unwrap();
+    run(&db, "INSERT INTO t VALUES (1, 'a', 1), (2, 'b', 2)").unwrap();
+
+    let changes = |sql: &str| run(&db, sql).unwrap().changes;
+    // Any unique index counts, and also a row of the same statement.
+    let sql = "INSERT INTO t VALUES (1, 'x', 5), (3, 'b', 5), (4, 'd', 5), (4, 'e', 5) ON CONFLICT DO NOTHING";
+    assert_eq!(changes(sql), 1);
+    assert_eq!(rows(&db, "SELECT * FROM t"), "1|a|1, 2|b|2, 4|d|5");
+
+    let sql = "INSERT INTO t (id, a) VALUES (1, 'new'), (5, 'e') ON CONFLICT (id)
+               DO UPDATE SET n = t.n + excluded.n * 10, a = excluded.a || t.a RETURNING *";
+    assert_eq!(rows(&db, sql), "1|newa|11, 5|e|1");
+    // The key can change too, and DEFAULT is a value like others.
+    let sql = "INSERT INTO t VALUES (9, 'b', DEFAULT) ON CONFLICT ON CONSTRAINT ta DO UPDATE SET id = excluded.id, n = 50 WHERE t.n < 3 RETURNING id, n";
+    assert_eq!(rows(&db, sql), "9|50");
+    assert_eq!(rows(&db, sql), ""); // Is 50 now.
+    assert_eq!(rows(&db, "SELECT id FROM t WHERE a = 'b'"), "9");
+    assert_eq!(rows(&db, "SELECT count(*) FROM t WHERE id = 2"), "0");
+
+    // A partial index needs the condition, and only has some rows.
+    run(&db, "INSERT INTO t VALUES (20, NULL, 60)").unwrap();
+    let sql = "INSERT INTO t VALUES (21, NULL, 60), (22, 'z', 60) ON CONFLICT (n) WHERE a IS NULL DO UPDATE SET n = 61";
+    assert_eq!(changes(sql), 2);
+    assert_eq!(
+        rows(&db, "SELECT id, n FROM t WHERE n >= 60"),
+        "20|61, 22|60"
+    );
+
+    for (rest, expected) in [
+        (
+            "(1, 'q'), (1, 'q') ON CONFLICT (id) DO UPDATE SET a = 'q'",
+            "same row twice",
+        ),
+        (
+            "(70, 'q'), (70, 'q') ON CONFLICT (id) DO UPDATE SET a = 'q'",
+            "same row twice",
+        ),
+        ("(1, 'q') ON CONFLICT (n) DO NOTHING", "no unique index"),
+        (
+            "(1, 'q') ON CONFLICT ON CONSTRAINT positive DO NOTHING",
+            "no unique index",
+        ),
+        ("(1, 'q') ON CONFLICT (id, a) DO NOTHING", "no unique index"),
+        ("(1, 'q') ON CONFLICT (nope) DO NOTHING", "nope"),
+        (
+            "(1, 'q') ON CONFLICT DO UPDATE SET a = 'q'",
+            "needs the columns",
+        ),
+        (
+            "(1, 'q') ON CONFLICT (id) DO UPDATE SET n = n + 1",
+            "more than one table",
+        ),
+        ("(1, 'q') ON CONFLICT (id) DO UPDATE SET a = 'e'", "\"ta\""),
+        (
+            "(1, 'e') ON CONFLICT (id) DO NOTHING; SELECT 1",
+            "one statement",
+        ),
+        (
+            "(1, 'q') ON CONFLICT (id) DO UPDATE SET n = 100",
+            "t_n_check",
+        ),
+        ("(1, 'q') ON CONFLICT (id) DO UPDATE SET n = NULL", "NULL"),
+        ("(8, 'e') ON CONFLICT (id) DO NOTHING", "\"ta\""),
+        (
+            "(1, 'q') ON CONFLICT (id) DO UPDATE SET a = (SELECT excluded.a)",
+            "excluded.a",
+        ),
+    ] {
+        let before = rows(&db, "SELECT * FROM t");
+        let found = error(&db, &format!("INSERT INTO t (id, a) VALUES {rest}"));
+        assert!(found.contains(expected), "{rest}: {found}");
+        assert_eq!(rows(&db, "SELECT * FROM t"), before);
+    }
+    // ON does not belong to the query.
+    run(&db, "CREATE TABLE copy (id INT PRIMARY KEY, a TEXT)").unwrap();
+    for from in [
+        "t",
+        "t x",
+        "t x, t y",
+        "t x JOIN t y ON x.id = y.id",
+        "t UNION SELECT 1, 'a' FROM t x, t y",
+    ] {
+        let column = if from.contains(" y ON") || from == "t x, t y" {
+            "x.id"
+        } else {
+            "id"
+        };
+        let sql = format!(
+            "INSERT INTO copy (id, a) SELECT {column}, 'a' FROM {from} ON CONFLICT DO NOTHING"
+        );
+        run(&db, &sql).unwrap();
+        let count = "SELECT (SELECT count(*) FROM copy) >= (SELECT count(*) FROM t)";
+        assert_eq!(rows(&db, count), "true", "{sql}");
+        run(&db, "DELETE FROM copy").unwrap();
+    }
+    // The new row must be valid even if it is left out.
+    let found = error(
+        &db,
+        "INSERT INTO t VALUES (1, 'q', 100) ON CONFLICT DO NOTHING",
+    );
+    assert!(found.contains("t_n_check"), "{found}");
+
+    let sql = "INSERT INTO t (id, a) SELECT id, 'q' FROM t WHERE id = 1 ON CONFLICT (id) DO UPDATE SET n = (SELECT max(id) FROM t), a = $1 WHERE t.n < $2 RETURNING n + $3";
+    let prepared = db.prepare(sql).unwrap();
+    let described = wait(db.connect(MAIN_BRANCH).describe(&prepared, &[])).unwrap();
+    assert_eq!(
+        described.parameters,
+        [Some(Type::Text), Some(Type::Int32), Some(Type::Int32)]
+    );
+    let values = [
+        Value::Text("p".into()),
+        Value::Integer(90),
+        Value::Integer(1),
+    ];
+    assert_eq!(
+        run_with(&db, sql, &values).unwrap().rows,
+        [[Value::Integer(23)]]
+    );
+}
+
+#[test]
+fn upsert_checks_foreign_keys() {
+    let db = Db::new(MemoryStore::new());
+    run(&db, "CREATE TABLE p (id INT PRIMARY KEY, code INT UNIQUE)").unwrap();
+    run(
+        &db,
+        "CREATE TABLE c (id SERIAL PRIMARY KEY, code INT UNIQUE REFERENCES p (code))",
+    )
+    .unwrap();
+    run(&db, "INSERT INTO p VALUES (1, 10), (2, 20)").unwrap();
+    run(&db, "INSERT INTO c (code) VALUES (10)").unwrap();
+    let to = |id, code| {
+        format!("INSERT INTO p VALUES ({id}, 0) ON CONFLICT (id) DO UPDATE SET code = {code}")
+    };
+    error(&db, &to(1, 11)); // The child needs 10.
+    run(&db, &to(2, 21)).unwrap();
+    // Another row takes over what the child needs.
+    run(
+        &db,
+        "INSERT INTO p VALUES (1, 11), (3, 10) ON CONFLICT (id) DO UPDATE SET code = excluded.code",
+    )
+    .unwrap();
+    error(
+        &db,
+        "INSERT INTO c (code) VALUES (10) ON CONFLICT (code) DO UPDATE SET code = 99",
+    );
+    let sql = "INSERT INTO c (code) VALUES (10), (11) ON CONFLICT (code) DO UPDATE SET code = 21 RETURNING code";
+    assert_eq!(rows(&db, sql), "21, 11");
+}

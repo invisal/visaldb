@@ -27,6 +27,7 @@ use super::{
         self, Comparison, Delete, Direction, FromTable, Function, Insert, InsertSource, Select,
         Statement, Subquery, TableReference, Update,
     },
+    upsert::Upsert,
 };
 pub use from::Relation;
 use from::{Conditions, Tables, bind_from, described, find_tables, read_tables};
@@ -341,7 +342,7 @@ pub async fn plan_update(
         let Some(table) = scope.tables.first().and_then(ScopeTable::table) else {
             return Ok(Shape::unsorted(Vec::new()));
         };
-        let assigned = assigned_columns(table, update)?;
+        let assigned = assigned_columns(table, &update.assignments)?;
         let mut outputs = old_row(table, &assigned);
         let new_row = outputs.len();
         outputs.extend((0..table.columns.len()).map(|column| column_output(table, column)));
@@ -362,8 +363,11 @@ pub async fn plan_update(
     .await
 }
 
-pub fn assigned_columns(table: &Table, update: &Update) -> Result<Vec<usize>> {
-    let names = update.assignments.iter().map(|(name, _)| name);
+pub fn assigned_columns(
+    table: &Table,
+    assignments: &[(String, syntax::Expression)],
+) -> Result<Vec<usize>> {
+    let names = assignments.iter().map(|(name, _)| name);
     let positions = table.positions(&names.collect::<Vec<_>>())?;
     check_numbers(table, &positions)?;
     Ok(positions)
@@ -526,7 +530,7 @@ pub async fn describe(
     let outputs = |scope: &Scope<'_>| match (statement, &tables[..]) {
         (Statement::Select(select), _) => shape(select, scope),
         (Statement::Update(update), [Some(table)]) => {
-            let assigned = assigned_columns(table, update)?;
+            let assigned = assigned_columns(table, &update.assignments)?;
             for (column, (_, value)) in assigned.into_iter().zip(&update.assignments) {
                 scope.assigned(value, &table.columns[column])?;
             }
@@ -535,6 +539,9 @@ pub async fn describe(
         (Statement::Insert(insert), [Some(table)]) => {
             let positions = insert_positions(table, insert)?;
             let returning = scope.outputs(&insert.returning)?;
+            if let Some(conflict) = &insert.on_conflict {
+                Upsert::new(table, conflict, scope.parameters)?;
+            }
             let scope = Scope {
                 tables: &[],
                 ..*scope
@@ -1274,7 +1281,7 @@ impl Access {
 
 /// What the condition says about each column of the table.
 #[derive(Clone)]
-struct Limits<'t> {
+pub struct Limits<'t> {
     table: &'t Table,
     columns: Vec<ColumnLimit>,
     /// All that has to be true. Only partial indexes need this, so without any, it is empty.
@@ -1295,7 +1302,7 @@ struct ColumnLimit {
 }
 
 impl<'t> Limits<'t> {
-    fn none(table: &'t Table) -> Self {
+    pub fn none(table: &'t Table) -> Self {
         let limit = ColumnLimit {
             values: None,
             start: Bound::Unbounded,
@@ -1312,7 +1319,7 @@ impl<'t> Limits<'t> {
 
     /// Adds what follows from a condition that has to be true. Conditions that are
     /// not understood are skipped, as they are checked for each row anyway.
-    fn add(&mut self, condition: &Expression) {
+    pub fn add(&mut self, condition: &Expression) {
         use Expression as E;
 
         let mut indexes = self.table.indexes.iter();

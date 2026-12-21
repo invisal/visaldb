@@ -1,5 +1,5 @@
 mod combine;
-mod foreign;
+pub mod foreign;
 mod join;
 mod subquery;
 
@@ -7,7 +7,7 @@ use std::{cmp::Ordering, collections::HashSet};
 
 use super::{
     QueryResult,
-    bind::{Context, Inputs, OuterColumn, SubqueryInfo, evaluate},
+    bind::{Context, Inputs, OuterColumn, Parameters, SubqueryInfo, evaluate},
     check::{self, Checks},
     expression::Expression,
     group::{Grouping, Groups},
@@ -23,6 +23,7 @@ use super::{
         Delete, Direction, ForeignKeyDefinition, Insert, InsertSource, Parsed, Select, Statement,
         TableChange, Unique, Update,
     },
+    upsert::{Progress, Upsert},
 };
 use join::read_joined;
 use subquery::run_subqueries;
@@ -658,6 +659,11 @@ async fn insert<S: PageStore>(
     let defaults = Defaults::new(&table, inputs.now);
     let outputs = returning(&table, insert, inputs)?;
     let checks = Checks::new(txn, &table, known)?;
+    let on_conflict = insert.on_conflict.as_ref();
+    let upsert =
+        on_conflict.map(|conflict| Upsert::new(&table, conflict, Parameters::Values(inputs)));
+    let upsert = upsert.transpose()?;
+    let mut progress = Progress::default();
     let mut inserted = Vec::new();
     // All rows are read before the first one is added, as they can be from the same table.
     let new_rows: Vec<Vec<Value>> = match &insert.source {
@@ -682,20 +688,32 @@ async fn insert<S: PageStore>(
             result.rows
         }
     };
-    let count = new_rows.len();
+    let mut count = 0;
     for values in new_rows {
         let mut row = defaults.row(&positions)?;
         for (position, value) in positions.iter().zip(values) {
             row[*position] = value;
         }
-        let row = rows::insert(txn, &table, row).await?;
-        checks.row(&row)?;
+        let row = match &upsert {
+            None => {
+                let row = rows::insert(txn, &table, row).await?;
+                checks.row(&row)?;
+                row
+            }
+            Some(upsert) => {
+                let applied = upsert.apply(txn, known, &table, &checks, row, &mut progress);
+                let Some(row) = applied.await? else { continue };
+                row
+            }
+        };
+        count += 1;
         if !table.foreign_keys.is_empty() || !outputs.is_empty() {
             inserted.push(row);
         }
     }
     // After all rows, as they can refer to each other.
     foreign::check_parents(txn, known, &table, None, &inserted).await?;
+    progress.finish(txn).await?;
     if outputs.is_empty() {
         inserted.clear();
     }
@@ -707,7 +725,7 @@ async fn insert<S: PageStore>(
         columns: outputs.iter().map(|output| output.name.clone()).collect(),
         types: outputs.iter().map(|output| output.value_type).collect(),
         rows: returned.collect::<Result<_>>()?,
-        changes: count as u64,
+        changes: count,
     })
 }
 
@@ -729,7 +747,7 @@ async fn update<S: PageStore>(
         let new = old.split_off(old.len() - table.columns.len());
         Change { old, new }
     });
-    let assigned = assigned_columns(table, update)?;
+    let assigned = assigned_columns(table, &update.assignments)?;
     let mut changes: Vec<_> = changes.collect();
     Checks::new(txn, table, known)?.changes(&assigned, &mut changes)?;
     let new_rows = match table.foreign_keys.is_empty() {

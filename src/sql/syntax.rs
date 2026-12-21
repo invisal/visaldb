@@ -232,8 +232,37 @@ pub struct Insert {
     /// `None` means all columns, in the order of the table.
     pub columns: Option<Vec<String>>,
     pub source: InsertSource,
+    pub on_conflict: Option<OnConflict>,
     /// What to return for each new row.
     pub returning: Vec<SelectItem>,
+}
+
+/// What to do if there already is a row with the same values in a unique index.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OnConflict {
+    /// Without this, any unique index counts.
+    pub target: Option<ConflictTarget>,
+    /// Without this, the new row is left out.
+    pub update: Option<ConflictUpdate>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConflictTarget {
+    /// The columns of a unique index. The condition is for a partial one.
+    Columns {
+        names: Vec<String>,
+        condition: Option<Expression>,
+    },
+    /// The name of a unique index or primary key.
+    Constraint(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConflictUpdate {
+    /// The new value for each column that changes.
+    pub assignments: Vec<(String, Expression)>,
+    /// If this is not true, the old row stays as it is.
+    pub filter: Option<Expression>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -518,6 +547,21 @@ impl Statement {
                     InsertSource::Query(select) => select.for_each_query(visit),
                     InsertSource::Values(rows) => {
                         let values = rows.iter_mut().flatten().flatten();
+                        values.for_each(|value| value.for_each_query(visit));
+                    }
+                }
+                if let Some(OnConflict { target, update }) = &mut insert.on_conflict {
+                    if let Some(ConflictTarget::Columns { condition, .. }) = target {
+                        let condition = condition.iter_mut();
+                        condition.for_each(|each| each.for_each_query(visit));
+                    }
+                    if let Some(ConflictUpdate {
+                        assignments,
+                        filter,
+                    }) = update
+                    {
+                        let values = assignments.iter_mut().map(|(_, value)| value);
+                        let values = values.chain(filter);
                         values.for_each(|value| value.for_each_query(visit));
                     }
                 }

@@ -20,6 +20,7 @@ mod sequence;
 mod split;
 mod syntax;
 mod text;
+mod upsert;
 mod view;
 mod words;
 

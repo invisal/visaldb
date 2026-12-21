@@ -41,6 +41,10 @@ pub enum Error {
     GcRunning,
     /// A subquery that stands for one value returned more than one row.
     TooManyRows,
+    /// ON CONFLICT DO UPDATE found a row that the same statement added or changed.
+    ChangedTwice,
+    /// The table with this name has no unique index as ON CONFLICT says.
+    NoUniqueIndex(String),
     /// A text that should be converted is not a value of the type.
     InvalidText {
         text: String,
@@ -150,6 +154,13 @@ impl fmt::Display for Error {
             Error::CorruptKey(reason) => write!(f, "corrupt key: {reason}"),
             Error::CorruptObject(reason) => write!(f, "corrupt object: {reason}"),
             Error::KeyTooLarge(size) => write!(f, "key of {size} bytes is too large"),
+            Error::ChangedTwice => {
+                f.write_str("ON CONFLICT DO UPDATE cannot change the same row twice")
+            }
+            Error::NoUniqueIndex(table) => write!(
+                f,
+                "table {table:?} has no unique index or primary key as ON CONFLICT says"
+            ),
             Error::TooManyRows => {
                 f.write_str("a subquery that is used as a value returned more than one row")
             }
