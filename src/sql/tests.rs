@@ -3902,7 +3902,7 @@ fn added_constraints_must_fit_the_rows() {
             "ADD FOREIGN KEY (a) REFERENCES parent NOT VALID",
             "not supported",
         ),
-        ("ADD CHECK (a > 0)", "not supported"),
+        ("ADD CHECK (a > 1)", "t_a_check"),
         // The first of the two works, but must not stay.
         ("ADD PRIMARY KEY (a, b), ADD UNIQUE (b)", "t_b_key"),
         (
@@ -4712,5 +4712,96 @@ fn indexes_find_the_same_numbers_as_reading_all() {
             run(&db, "DELETE FROM t WHERE a > 0").unwrap();
             check_integrity(&db);
         }
+    }
+}
+
+#[test]
+fn checks_refuse_rows_for_which_they_are_false() {
+    let db = Db::new(MemoryStore::new());
+    for sql in [
+        "CREATE TABLE p (id INT PRIMARY KEY)",
+        "INSERT INTO p VALUES (1), (2)",
+        "CREATE TABLE t (
+             id INT PRIMARY KEY, a INT CHECK (a > 0), b DECIMAL(4, 1) CONSTRAINT small CHECK (b < 10),
+             c CHAR(3) DEFAULT 'x' CHECK (c = ANY ((ARRAY['x'::varchar, 'y]'::character varying])::text[]) AND c <> 'q  '::bpchar),
+             p INT REFERENCES p ON DELETE SET NULL,
+             CHECK (a <> b), CONSTRAINT has_one CHECK (p IS NOT NULL OR a = 1))",
+        "INSERT INTO t VALUES (1, 1, 2, 'x', 1), (2, 2, NULL, DEFAULT, 2), (3, 1, 0, NULL, NULL)",
+    ] {
+        run(&db, sql).unwrap();
+    }
+    let before = rows(&db, "SELECT * FROM t");
+    for (sql, check) in [
+        ("INSERT INTO t VALUES (4, 0, 1, 'x', 1)", "t_a_check"),
+        (
+            "INSERT INTO t VALUES (4, 1, 2, 'x', 1), (5, -1, 1, 'x', 1)",
+            "t_a_check",
+        ),
+        // The value counts as the column stores it, so 9.96 is 10.0.
+        ("INSERT INTO t VALUES (4, 1, 9.96, 'x', 1)", "small"),
+        ("INSERT INTO t VALUES (4, 1, 1.04, 'x', 1)", "t_check"),
+        ("INSERT INTO t VALUES (4, 1, 2, 'z', 1)", "t_c_check"),
+        ("INSERT INTO t VALUES (4, 1, 2, 'q', 1)", "t_c_check"),
+        ("INSERT INTO t (id, a) SELECT id + 5, 5 FROM t", "has_one"),
+        ("UPDATE t SET a = a - 1", "t_a_check"),
+        ("UPDATE t SET b = 9.96 WHERE id = 1", "small"),
+        // The other column of the check stays the same.
+        ("UPDATE t SET b = 1 WHERE id = 1", "t_check"),
+        ("UPDATE t SET p = NULL WHERE id = 2", "has_one"),
+        ("DELETE FROM p WHERE id = 2", "has_one"),
+    ] {
+        assert_eq!(
+            error(&db, sql),
+            format!("a row of table \"t\" breaks its check {check:?}"),
+            "{sql}"
+        );
+        assert_eq!(rows(&db, "SELECT * FROM t"), before, "{sql}");
+    }
+    run(&db, "DELETE FROM p WHERE id = 1").unwrap();
+    run(&db, "UPDATE t SET b = NULL, c = 'y]' WHERE id = 1").unwrap();
+    assert_eq!(
+        rows(&db, "SELECT id FROM t WHERE p IS NULL AND c = 'y]'"),
+        "1"
+    );
+}
+
+#[test]
+fn checks_can_be_added_later() {
+    let db = Db::new(MemoryStore::new());
+    run(&db, "CREATE TABLE t (a INT, b INT)").unwrap();
+    run(&db, "INSERT INTO t VALUES (1, 1), (2, NULL)").unwrap();
+    let broken = "a row of table \"t\" breaks its check";
+    let add = |check: &str| format!("ALTER TABLE t ADD {check}");
+    let refused = error(&db, &add("CONSTRAINT x CHECK (a < 2)"));
+    assert_eq!(refused, format!("{broken} \"x\""));
+    run(&db, "INSERT INTO t VALUES (3, 3)").unwrap();
+    for check in [
+        "CHECK (b < 4)",
+        "CHECK ((b > 0))",
+        "CONSTRAINT x CHECK (a + b < 7)",
+    ] {
+        run(&db, &add(check)).unwrap();
+    }
+    for (values, name) in [("0, 4", "t_b_check"), ("0, 0", "t_b_check1"), ("6, 1", "x")] {
+        let refused = error(&db, &format!("INSERT INTO t VALUES ({values})"));
+        assert_eq!(refused, format!("{broken} {name:?}"));
+    }
+    let refused = error(&db, &add("COLUMN c INT DEFAULT 5 CHECK (c < 5)"));
+    assert_eq!(refused, format!("{broken} \"t_c_check\""));
+    run(&db, &add("COLUMN c INT DEFAULT 5 CHECK (c > b)")).unwrap();
+    // The other checks still find their columns.
+    run(&db, &add("PRIMARY KEY (a)")).unwrap();
+    let refused = error(&db, "INSERT INTO t VALUES (4, 3, 3)");
+    assert_eq!(refused, format!("{broken} \"t_check\""));
+
+    for wrong in [
+        "CHECK (d > 1)",
+        "CHECK (a)",
+        "CHECK (sum(a) > 1)",
+        "CONSTRAINT x CHECK (a > 0)",
+        "CHECK (other.a > 1)",
+    ] {
+        let message = error(&db, &add(wrong));
+        assert!(!message.starts_with(broken), "{wrong}: {message}");
     }
 }

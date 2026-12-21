@@ -12,6 +12,8 @@ pub fn statement_end(sql: &str) -> Option<usize> {
             b';' => return Some(position + 1),
             // In a pair of quotes, '' starts another text right away, which is the same.
             quote @ (b'\'' | b'"' | b'`') => after(&rest[1..], char::from(quote))? + 1,
+            // Otherwise it is a name.
+            b'[' if is_array(&sql[..position]) => 1,
             b'[' => after(rest, ']')?,
             b'-' if rest.starts_with("--") => after(rest, '\n')?,
             b'/' if rest.starts_with("/*") => rest[2..].find("*/")? + 4,
@@ -21,6 +23,14 @@ pub fn statement_end(sql: &str) -> Option<usize> {
         position += length;
     }
     None
+}
+
+/// Returns whether a `[` after this text starts the values of an `ARRAY[1, 2]`, and not a
+/// name.
+pub fn is_array(before: &str) -> bool {
+    let before = before.trim_end().as_bytes();
+    let start = before.len().saturating_sub(5);
+    before[start..].eq_ignore_ascii_case(b"array")
 }
 
 fn after(text: &str, end: char) -> Option<usize> {
@@ -41,6 +51,7 @@ mod tests {
             "SELECT 1 -- it's; \n + 2;",
             "SELECT /* ; ' */ 4 / 2 - 1;",
             "SELECT 'សួស្តី;' AS ភាសា;",
+            "SELECT a = ANY (ARRAY['];', 'b']);",
         ] {
             let both = format!("{first} SELECT ';' ;");
             assert_eq!(statement_end(&both), Some(first.len()), "{first}");

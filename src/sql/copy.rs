@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{expression::read_text, prepared::Known};
+use super::{check::Checks, expression::read_text, prepared::Known};
 use crate::{
     Error, Result,
     btree::WriteTxn,
@@ -69,6 +69,7 @@ async fn run_limited<S: PageStore>(
     let positions = copy.positions(&table)?;
     let now = txn.started().into();
     let defaults = Defaults::new(&table, now);
+    let checks = Checks::new(txn, &table, known)?;
     let mut parents = Vec::new();
     for foreign_key in &table.foreign_keys {
         let parent = known.table(txn, &foreign_key.parent).await?;
@@ -95,6 +96,7 @@ async fn run_limited<S: PageStore>(
             };
         }
         let row = rows::insert(txn, &table, row).await.map_err(in_line)?;
+        checks.row(&row).map_err(in_line)?;
         for (foreign_key, parent, keys) in &mut parents {
             rows::add_parent_key(&table, foreign_key, parent, &row, keys)?;
         }

@@ -6,6 +6,7 @@
 
 mod bind;
 mod branch;
+mod check;
 mod connection;
 mod copy;
 mod execute;

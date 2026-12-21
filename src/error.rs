@@ -62,6 +62,11 @@ pub enum Error {
         foreign_key: String,
         parent: String,
     },
+    /// A condition of the table is false for a row.
+    CheckFailed {
+        check: String,
+        table: String,
+    },
     /// Rows of the other table need a row that was deleted or changed.
     StillReferenced {
         foreign_key: String,
@@ -175,6 +180,9 @@ impl fmt::Display for Error {
                 f,
                 "foreign key {foreign_key:?}: table {parent:?} has no row with these values"
             ),
+            Error::CheckFailed { check, table } => {
+                write!(f, "a row of table {table:?} breaks its check {check:?}")
+            }
             Error::StillReferenced { foreign_key, child } => write!(
                 f,
                 "foreign key {foreign_key:?}: rows of table {child:?} still need this row"

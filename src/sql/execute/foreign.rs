@@ -12,7 +12,7 @@ use crate::{
         ForeignKey, OnDelete, Table, Value,
         rows::{self, Change},
     },
-    sql::prepared::Known,
+    sql::{check::Checks, prepared::Known},
     store::PageStore,
 };
 
@@ -93,9 +93,10 @@ pub async fn after_delete<S: PageStore>(
                 }
                 Change { old, new }
             });
-            let changes: Vec<_> = changes.collect();
+            let mut changes: Vec<_> = changes.collect();
             // Others can refer to the columns that are NULL now.
             let columns = &foreign_key.columns;
+            Checks::new(txn, &child, known)?.changes(columns, &mut changes)?;
             gone.extend(changed_values(txn, known, &child, columns, &changes).await?);
             rows::update_all(txn, &child, columns, changes).await?;
         }

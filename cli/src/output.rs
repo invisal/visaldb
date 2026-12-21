@@ -274,6 +274,10 @@ pub fn show_schema(table: &Table, parents: &[Table], is_name: &impl Fn(&str) -> 
             }
         );
     }
+    for check in &table.checks {
+        let (name, condition) = (quote(&check.name), &check.condition);
+        let _ = write!(text, ",\n    CONSTRAINT {name} CHECK ({condition})");
+    }
     text.push_str("\n);\n");
     // The foreign keys create the automatic ones.
     for index in table.indexes.iter().filter(|index| !index.is_automatic) {
@@ -365,7 +369,7 @@ mod tests {
             (text.collect::<String>(), tables)
         };
         let child = r#"CREATE TABLE child (id INT PRIMARY KEY, up INT CONSTRAINT "my up" REFERENCES child,
-            b TEXT, s INT, FOREIGN KEY (s, b) REFERENCES "odd ""name" ("select", b) ON DELETE CASCADE)"#;
+            b TEXT CHECK (b <> 'it''s'), s INT, CONSTRAINT "the sum" CHECK (id + s > 0 OR s IS NULL), FOREIGN KEY (s, b) REFERENCES "odd ""name" ("select", b) ON DELETE CASCADE)"#;
         let grandchild = "CREATE TABLE a (id INT PRIMARY KEY REFERENCES child ON DELETE SET NULL, c INT REFERENCES child)";
         let own = "CREATE INDEX own ON a (c DESC, id)";
         let numbers = "CREATE TABLE numbers (id SERIAL, b TEXT, c DECIMAL(8, 3) DEFAULT -1.5, d CHAR(2) DEFAULT 'a', e TIMESTAMP DEFAULT now(), f TIMESTAMP DEFAULT '2024-01-01 10:00', g DATE DEFAULT '2024-01-01', h DATE DEFAULT CURRENT_DATE, PRIMARY KEY (id, b))";

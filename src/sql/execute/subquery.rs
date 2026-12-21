@@ -164,6 +164,7 @@ fn result_table(subquery: &Subquery, columns: &[ResultColumn]) -> Table {
         columns,
         indexes: Vec::new(),
         foreign_keys: Vec::new(),
+        checks: Vec::new(),
         referenced_by: Vec::new(),
     }
 }

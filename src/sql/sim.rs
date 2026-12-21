@@ -40,7 +40,8 @@ const START: i64 = 10_000;
 
 const SCHEMA: [&str; 7] = [
     "CREATE TABLE accounts (
-         id INTEGER PRIMARY KEY, name VARCHAR(20) NOT NULL UNIQUE, balance DECIMAL(12, 2) NOT NULL
+         id INTEGER PRIMARY KEY, name VARCHAR(20) NOT NULL UNIQUE, balance DECIMAL(12, 2) NOT NULL,
+         CHECK (balance IS NOT NULL AND id IN (1, 2, 3, 4, 5, 6))
      )",
     "CREATE TABLE transfers (client INT, seq INT, PRIMARY KEY (client, seq))",
     "CREATE TABLE entries (
@@ -58,7 +59,7 @@ const SCHEMA: [&str; 7] = [
 ];
 
 /// Changes that are not checked for themselves, but must not disturb anything else.
-const OTHERS: [&str; 19] = [
+const OTHERS: [&str; 20] = [
     "CREATE INDEX extra1 ON notes (client, seq DESC)",
     "DROP INDEX extra1",
     "CREATE UNIQUE INDEX extra2 ON notes (seq, client)",
@@ -79,6 +80,7 @@ const OTHERS: [&str; 19] = [
     "ALTER TABLE late ADD PRIMARY KEY (client, seq)",
     "ALTER TABLE late ADD CONSTRAINT late1 UNIQUE (seq, client)",
     "ALTER TABLE late ADD CONSTRAINT late2 FOREIGN KEY (client, seq) REFERENCES transfers ON DELETE CASCADE",
+    "ALTER TABLE late ADD CONSTRAINT late3 CHECK (seq >= 0 AND client >= 0)",
     "DROP TABLE late",
 ];
 

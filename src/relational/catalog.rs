@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::{borrow::Cow, collections::HashSet, ops::Bound};
 
 use super::{
-    Column, DefaultValue, ForeignKey, Index, Numbering, OnDelete, Row, Size, Table, Type, Value,
-    decode_row, encode_key, encode_row, prefix_range, rows, sequence::drop_sequences_of,
+    Check, Column, DefaultValue, ForeignKey, Index, Numbering, OnDelete, Row, Size, Table, Type,
+    Value, decode_row, encode_key, encode_row, prefix_range, rows, sequence::drop_sequences_of,
 };
 use crate::{
     Error, Result,
@@ -112,6 +112,7 @@ pub async fn create_table<S: PageStore>(
         indexes: Vec::new(),
         foreign_keys: Vec::new(),
         referenced_by: Vec::new(),
+        checks: Vec::new(),
     };
     txn.reset_numbers(table.id);
     txn.put(&key, &table.encode()).await?;
@@ -281,8 +282,7 @@ pub async fn add_foreign_key<S: PageStore>(
         )))
     };
     let mut table = find_table(txn, table_name).await?;
-    let same_name = |each: &ForeignKey| each.name.eq_ignore_ascii_case(new.name);
-    if new.name.is_empty() || table.foreign_keys.iter().any(same_name) {
+    if new.name.is_empty() || table.has_constraint(new.name) {
         return invalid("needs a name that the table does not have yet");
     }
 
@@ -461,6 +461,25 @@ async fn fill_index<S: PageStore>(
             rows::add_to_index(txn, table, index, row).await?;
         }
     }
+}
+
+/// Adds a check to the definition of a table. The caller must make sure that its condition is
+/// valid and that all rows meet it.
+pub async fn add_check<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    table_name: &str,
+    check: Check,
+) -> Result<Table> {
+    let mut table = find_table(txn, table_name).await?;
+    if check.name.is_empty() || table.has_constraint(&check.name) {
+        let name = check.name;
+        let reason = format!("check {name:?} needs a name that the table does not have yet");
+        return Err(Error::InvalidTable(reason));
+    }
+    let position = table.checks.partition_point(|each| each.name < check.name);
+    table.checks.insert(position, check);
+    store(txn, &table).await?;
+    Ok(table)
 }
 
 /// Reads some rows after `last_key`, and sets it to the key of the last of them. Returns none

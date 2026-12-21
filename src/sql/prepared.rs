@@ -5,8 +5,9 @@ use std::{
 
 use super::{
     bind::Output,
-    parse, plan,
-    syntax::{Parsed, Statement},
+    parse::{self, parse_condition},
+    plan,
+    syntax::{Expression, Parsed, Statement},
     view::{Expanded, expand},
 };
 use crate::{
@@ -181,6 +182,8 @@ pub struct Known {
     tables: Mutex<Vec<(String, Definition)>>,
     /// By the ID of the table or index, and the number of its first columns.
     rows_per_key: Mutex<HashMap<(u32, usize), RowsPerKey>>,
+    /// The conditions of checks, by their text.
+    conditions: Mutex<HashMap<String, Arc<Expression>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -195,6 +198,16 @@ struct RowsPerKey {
 const MAX_USES: u32 = 1_000;
 
 impl Known {
+    /// Returns the condition of a check from its text.
+    pub fn condition(&self, text: &str) -> Result<Arc<Expression>> {
+        if let Some(known) = lock(&self.conditions).get(text) {
+            return Ok(known.clone());
+        }
+        let condition = Arc::new(parse_condition(text)?);
+        lock(&self.conditions).insert(text.to_owned(), condition.clone());
+        Ok(condition)
+    }
+
     /// Returns the table as it is now. Always reads it, so that a transaction notices if
     /// someone else changes it, but decodes it only if it is not the same as before.
     pub async fn table(&self, reader: &impl Reader, name: &str) -> Result<Arc<Table>> {

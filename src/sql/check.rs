@@ -1,0 +1,143 @@
+//! CHECK: conditions that no row of a table may break. A row for which one is NULL is fine.
+
+use std::{ops::Bound, sync::Arc};
+
+use super::{
+    bind::{Inputs, Parameters, Scope, ScopeColumns, ScopeTable},
+    expression::Expression,
+    prepared::Known,
+    syntax::{self, CheckDefinition},
+};
+use crate::{
+    Error, Result,
+    btree::{Order, WriteTxn},
+    relational::{
+        self, Check, Table, Value,
+        rows::{self, Change},
+    },
+    store::PageStore,
+};
+
+/// The conditions of a table, for the rows of one statement.
+pub struct Checks<'t> {
+    table: &'t Table,
+    conditions: Vec<(&'t str, Expression)>,
+}
+
+impl<'t> Checks<'t> {
+    pub fn new<S: PageStore>(
+        txn: &WriteTxn<'_, S>,
+        table: &'t Table,
+        known: &Known,
+    ) -> Result<Self> {
+        let conditions = table.checks.iter().map(|check| {
+            let condition: Arc<_> = known.condition(&check.condition)?;
+            Ok((check.name.as_str(), bind(txn, table, &condition)?))
+        });
+        Ok(Self {
+            table,
+            conditions: conditions.collect::<Result<_>>()?,
+        })
+    }
+
+    /// Fails if a condition is false for the row, which must be as the table stores it.
+    pub fn row(&self, row: &[Value]) -> Result<()> {
+        for (name, condition) in &self.conditions {
+            if condition.is_true(row)? == Some(false) {
+                return Err(Error::CheckFailed {
+                    check: (*name).to_owned(),
+                    table: self.table.name.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks the new rows of an update of the columns `changed`.
+    pub fn changes(&self, changed: &[usize], changes: &mut [Change]) -> Result<()> {
+        if self.conditions.is_empty() {
+            return Ok(());
+        }
+        for Change { new, .. } in changes {
+            for column in changed {
+                let value = std::mem::replace(&mut new[*column], Value::Null);
+                new[*column] = self.table.columns[*column].stored(value)?;
+            }
+            self.row(new)?;
+        }
+        Ok(())
+    }
+}
+
+fn bind<S: PageStore>(
+    txn: &WriteTxn<'_, S>,
+    table: &Table,
+    condition: &syntax::Expression,
+) -> Result<Expression> {
+    let tables = [ScopeTable {
+        name: &table.name,
+        start: 0,
+        width: table.columns.len(),
+        columns: ScopeColumns::Table(table),
+    }];
+    let scope = Scope {
+        tables: &tables,
+        parameters: Parameters::Values(Inputs {
+            now: txn.started().into(),
+            ..Inputs::default()
+        }),
+        aggregates: None,
+        is_exact: false,
+        applied: None,
+    };
+    scope.condition(condition)
+}
+
+/// Adds a condition to a table, whose rows must all meet it already. If this fails, the
+/// transaction must not be committed.
+pub async fn add<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    table_name: &str,
+    new: &CheckDefinition,
+) -> Result<()> {
+    let table = relational::find_table(txn, table_name).await?;
+    // Also finds mistakes, such as a column that is not there.
+    let condition = bind(txn, &table, &new.condition)?;
+    let check = Check {
+        name: match &new.name {
+            Some(name) => name.clone(),
+            None => default_name(&table, &condition),
+        },
+        condition: new.text.clone(),
+    };
+    let table = relational::add_check(txn, table_name, check).await?;
+    let checks = Checks::new(txn, &table, &Known::default())?;
+    let mut cursor = rows::scan(
+        txn,
+        &table,
+        None,
+        Bound::Unbounded,
+        Bound::Unbounded,
+        Order::Ascending,
+    )
+    .await?;
+    while let Some(row) = cursor.next().await? {
+        checks.row(&row)?;
+    }
+    Ok(())
+}
+
+/// Returns the name that PostgreSQL would choose. It has the column if there is only one.
+fn default_name(table: &Table, condition: &Expression) -> String {
+    let mut used = vec![false; table.columns.len()];
+    condition.find_columns(&mut used);
+    let mut used = table.columns.iter().zip(used).filter(|(_, used)| *used);
+    let start = match (used.next(), used.next()) {
+        (Some((column, _)), None) => format!("{}_{}_check", table.name, column.name),
+        _ => format!("{}_check", table.name),
+    };
+    let numbered = (1..).map(|number| format!("{start}{number}"));
+    let mut names = std::iter::once(start.clone()).chain(numbered);
+    let name = names.find(|name| !table.has_constraint(name));
+    name.expect("there are more names than constraints")
+}

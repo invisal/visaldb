@@ -946,6 +946,7 @@ fn error_code(error: &Error) -> &'static str {
         Error::DuplicateKey(_) | Error::DuplicateValue(_) => "23505",
         Error::NullNotAllowed(_) => "23502",
         Error::MissingParent { .. } | Error::StillReferenced { .. } => "23503",
+        Error::CheckFailed { .. } => "23514",
         Error::StillNeeded { .. } => "2BP01",
         Error::TextTooLong { .. } => "22001",
         Error::NumberTooLarge { .. } => "22003",

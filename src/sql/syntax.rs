@@ -69,7 +69,10 @@ impl Statement {
             Statement::CreateIndex(_) | Statement::DropTable(_) | Statement::DropIndex(_) => true,
             Statement::AlterTable(alter) => {
                 let mut changes = alter.changes.iter();
-                changes.any(|change| matches!(change, TableChange::AddConstraint(_)))
+                changes.any(|change| match change {
+                    TableChange::AddConstraint(_) => true,
+                    TableChange::AddColumn { checks, .. } => !checks.is_empty(),
+                })
             }
             _ => false,
         }
@@ -126,6 +129,7 @@ pub struct CreateTable {
     pub primary_key: Vec<String>,
     pub unique: Vec<Unique>,
     pub foreign_keys: Vec<ForeignKeyDefinition>,
+    pub checks: Vec<CheckDefinition>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -141,6 +145,7 @@ pub enum TableChange {
     AddColumn {
         column: ColumnDefinition,
         if_not_exists: bool,
+        checks: Vec<CheckDefinition>,
     },
     AddConstraint(Constraint),
 }
@@ -151,6 +156,15 @@ pub enum Constraint {
     PrimaryKey(Vec<String>),
     Unique(Unique),
     ForeignKey(ForeignKeyDefinition),
+    Check(CheckDefinition),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckDefinition {
+    pub name: Option<String>,
+    pub condition: Expression,
+    /// The text of the condition, which `parse_condition` reads.
+    pub text: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]

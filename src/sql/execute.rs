@@ -8,6 +8,7 @@ use std::{cmp::Ordering, collections::HashSet};
 use super::{
     QueryResult,
     bind::{Context, Inputs, OuterColumn, SubqueryInfo, evaluate},
+    check::{self, Checks},
     expression::Expression,
     group::{Grouping, Groups},
     plan::{
@@ -656,6 +657,7 @@ async fn insert<S: PageStore>(
     let positions = insert_positions(&table, insert)?;
     let defaults = Defaults::new(&table, inputs.now);
     let outputs = returning(&table, insert, inputs)?;
+    let checks = Checks::new(txn, &table, known)?;
     let mut inserted = Vec::new();
     // All rows are read before the first one is added, as they can be from the same table.
     let new_rows: Vec<Vec<Value>> = match &insert.source {
@@ -687,6 +689,7 @@ async fn insert<S: PageStore>(
             row[*position] = value;
         }
         let row = rows::insert(txn, &table, row).await?;
+        checks.row(&row)?;
         if !table.foreign_keys.is_empty() || !outputs.is_empty() {
             inserted.push(row);
         }
@@ -727,7 +730,8 @@ async fn update<S: PageStore>(
         Change { old, new }
     });
     let assigned = assigned_columns(table, update)?;
-    let changes: Vec<_> = changes.collect();
+    let mut changes: Vec<_> = changes.collect();
+    Checks::new(txn, table, known)?.changes(&assigned, &mut changes)?;
     let new_rows = match table.foreign_keys.is_empty() {
         true => Vec::new(),
         false => changes.iter().map(|change| change.new.clone()).collect(),
@@ -823,6 +827,9 @@ async fn create_table<S: PageStore>(
     for foreign_key in &create.foreign_keys {
         add_foreign_key(txn, &create.name, foreign_key).await?;
     }
+    for each in &create.checks {
+        check::add(txn, &create.name, each).await?;
+    }
     Ok(QueryResult::default())
 }
 
@@ -893,13 +900,15 @@ async fn alter_table<S: PageStore>(
             TableChange::AddColumn {
                 column,
                 if_not_exists,
+                checks,
             } => {
                 let column = new_column(column, inputs)?;
                 match relational::add_column(txn, &alter.name, column).await {
-                    Err(Error::ColumnExists(_)) if *if_not_exists => {}
-                    result => {
-                        result?;
-                    }
+                    Err(Error::ColumnExists(_)) if *if_not_exists => continue,
+                    result => result?,
+                };
+                for each in checks {
+                    check::add(txn, &alter.name, each).await?;
                 }
             }
             TableChange::AddConstraint(Constraint::PrimaryKey(columns)) => {
@@ -907,6 +916,9 @@ async fn alter_table<S: PageStore>(
             }
             TableChange::AddConstraint(Constraint::Unique(unique)) => {
                 add_unique(txn, &alter.name, unique).await?;
+            }
+            TableChange::AddConstraint(Constraint::Check(new)) => {
+                check::add(txn, &alter.name, new).await?;
             }
             TableChange::AddConstraint(Constraint::ForeignKey(foreign_key)) => {
                 add_foreign_key(txn, &alter.name, foreign_key).await?;

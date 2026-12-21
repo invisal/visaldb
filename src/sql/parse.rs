@@ -5,11 +5,11 @@
 //! know would give wrong results, so it must be an error. To not miss anything, we
 //! take out the parts we know, and compare the rest with an empty statement.
 
-use std::sync::LazyLock;
+use std::{any::TypeId, sync::LazyLock};
 
 use sqlparser::{
     ast::{self, Expr, Ident, ObjectName, ObjectNamePart, Spanned},
-    dialect::SQLiteDialect,
+    dialect::{Dialect, SQLiteDialect},
     keywords::Keyword,
     parser::Parser,
     tokenizer::{Token, TokenWithSpan, Tokenizer},
@@ -18,11 +18,13 @@ use sqlparser::{
 use super::branch;
 use super::copy::{Copy, Format};
 use super::sequence;
+use super::split::is_array;
 use super::syntax::{
-    AlterTable, Arithmetic, ColumnDefinition, Combined, Comparison, Constraint, CreateIndex,
-    CreateTable, CreateView, Delete, Direction, Drop, Expression, ForeignKeyDefinition, FromTable,
-    Function, Insert, InsertSource, MAX_DEPTH, Operation, OrderTerm, Parsed, Select, SelectItem,
-    Statement, Subquery, TableChange, TableReference, Unique, Update, Wanted,
+    AlterTable, Arithmetic, CheckDefinition, ColumnDefinition, Combined, Comparison, Constraint,
+    CreateIndex, CreateTable, CreateView, Delete, Direction, Drop, Expression,
+    ForeignKeyDefinition, FromTable, Function, Insert, InsertSource, MAX_DEPTH, Operation,
+    OrderTerm, Parsed, Select, SelectItem, Statement, Subquery, TableChange, TableReference,
+    Unique, Update, Wanted,
 };
 use crate::{
     Error, Result,
@@ -80,15 +82,77 @@ pub fn parse(sql: &str) -> Result<Parsed> {
     Ok(parsed)
 }
 
+/// Reads the condition of a CHECK.
+pub fn parse_condition(text: &str) -> Result<Expression> {
+    let parsed = parse(&format!("SELECT {text}"))?;
+    if let Statement::Select(mut select) = parsed.statement
+        && let Some(SelectItem::Expression { expression, .. }) = select.items.pop()
+        && select == Select::default()
+    {
+        return Ok(expression);
+    }
+    Err(Error::Syntax(format!("{text} is not a condition")))
+}
+
 /// The parser counts more than one level for each expression in parentheses. It gets more
 /// stack when it needs it.
 const MAX_PARSER_DEPTH: usize = 3 * MAX_DEPTH;
 
+/// Reads words like SQLite, but `[` does not start a name. The parser never sees this.
+#[derive(Debug)]
+struct WithArrays;
+
+impl Dialect for WithArrays {
+    fn dialect(&self) -> TypeId {
+        TypeId::of::<SQLiteDialect>()
+    }
+
+    fn is_delimited_identifier_start(&self, character: char) -> bool {
+        matches!(character, '`' | '"')
+    }
+
+    fn is_identifier_start(&self, character: char) -> bool {
+        SQLiteDialect {}.is_identifier_start(character)
+    }
+
+    fn is_identifier_part(&self, character: char) -> bool {
+        SQLiteDialect {}.is_identifier_part(character)
+    }
+}
+
+/// Returns whether there can be an `ARRAY[1, 2]`.
+fn has_array(sql: &str) -> bool {
+    let mut starts = sql.match_indices('[');
+    starts.any(|(position, _)| is_array(&sql[..position]))
+}
+
 fn tokenize(sql: &str) -> Result<Vec<TokenWithSpan>> {
-    let tokens = Tokenizer::new(&SQLiteDialect {}, sql).tokenize_with_location();
+    let dialect: &dyn Dialect = match has_array(sql) {
+        true => &WithArrays,
+        false => &SQLiteDialect {},
+    };
+    let tokens = Tokenizer::new(dialect, sql).tokenize_with_location();
     let tokens = tokens.map_err(|error| Error::Syntax(error.to_string()))?;
     check_length(&tokens)?;
-    Ok(rename_auto_increment(tokens))
+    Ok(rename_auto_increment(rename_array_types(tokens)))
+}
+
+/// Writes the type `text[]` as `text ARRAY`, which means the same in standard SQL, and which
+/// the parser also knows in this dialect.
+fn rename_array_types(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut renamed: Vec<TokenWithSpan> = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        if token.token == Token::RBracket
+            && let [.., before, last] = &mut renamed[..]
+            && last.token == Token::LBracket
+            && !is_keyword(&before.token, Keyword::ARRAY)
+        {
+            last.token = Token::make_keyword("ARRAY");
+            continue;
+        }
+        renamed.push(token);
+    }
+    renamed
 }
 
 /// Writes AUTO_INCREMENT of MySQL like SQLite does, which is all that the parser knows in
@@ -395,6 +459,7 @@ struct ColumnConstraints {
     is_primary_key: bool,
     unique: Vec<Unique>,
     foreign_keys: Vec<ForeignKeyDefinition>,
+    checks: Vec<CheckDefinition>,
 }
 
 /// The syntax trees of statements in which everything optional is missing, and from
@@ -636,6 +701,7 @@ impl Converter {
             primary_key: Vec::new(),
             unique: Vec::new(),
             foreign_keys: Vec::new(),
+            checks: Vec::new(),
         };
         let mut has_primary_key = false;
         let mut set_primary_key = |table: &mut CreateTable, columns| {
@@ -653,13 +719,15 @@ impl Converter {
             }
             table.unique.extend(constraints.unique);
             table.foreign_keys.extend(constraints.foreign_keys);
+            table.checks.extend(constraints.checks);
             table.columns.push(definition);
         }
         for each in constraints {
-            match constraint(each)? {
+            match self.constraint(each)? {
                 Constraint::PrimaryKey(columns) => set_primary_key(&mut table, columns)?,
                 Constraint::Unique(unique) => table.unique.push(unique),
                 Constraint::ForeignKey(key) => table.foreign_keys.push(key),
+                Constraint::Check(check) => table.checks.push(check),
             }
         }
         Ok(table)
@@ -742,10 +810,51 @@ impl Converter {
                     key.columns = vec![name.clone()];
                     constraints.foreign_keys.push(key);
                 }
+                ast::ColumnOption::Check(mut check) => {
+                    check.name = check.name.or(option.name);
+                    constraints.checks.push(self.check(check)?);
+                }
                 _ => return unsupported(format!("an option of column {name:?}")),
             }
         }
         Ok((definition, constraints))
+    }
+
+    fn constraint(&mut self, added: ast::TableConstraint) -> Result<Constraint> {
+        match added {
+            ast::TableConstraint::Check(check) => self.check(check).map(Constraint::Check),
+            other => constraint(other),
+        }
+    }
+
+    fn check(&mut self, check: ast::CheckConstraint) -> Result<CheckDefinition> {
+        let ast::CheckConstraint {
+            name,
+            expr: mut condition,
+            no_inherit: _, // No table inherits from another one.
+            enforced: None | Some(true),
+        } = check
+        else {
+            return unsupported("a CHECK that is not enforced");
+        };
+        while let Expr::Nested(inner) = *condition {
+            condition = inner;
+        }
+        let text = condition.to_string();
+        let before = (self.subqueries.len(), self.parameters);
+        let condition = self.expression(*condition)?;
+        if before != (self.subqueries.len(), self.parameters) {
+            return unsupported("a query or a parameter in CHECK");
+        }
+        // The text is what the table keeps, so it must mean the same.
+        if parse_condition(&text).ok().as_ref() != Some(&condition) {
+            return unsupported(format!("CHECK ({text})"));
+        }
+        Ok(CheckDefinition {
+            name: name.map(|name| name.value),
+            condition,
+            text,
+        })
     }
 
     fn alter_table(&mut self, alter: ast::AlterTable) -> Result<AlterTable> {
@@ -773,7 +882,7 @@ impl Converter {
                 if if_not_exists {
                     return unsupported("IF NOT EXISTS for a constraint");
                 }
-                changes.push(TableChange::AddConstraint(constraint(added)?));
+                changes.push(TableChange::AddConstraint(self.constraint(added)?));
                 continue;
             }
             let ast::AlterTableOperation::AddColumn {
@@ -785,7 +894,8 @@ impl Converter {
             else {
                 return unsupported(format!("ALTER TABLE {operation}"));
             };
-            let (column, constraints) = self.column(column_def)?;
+            let (column, mut constraints) = self.column(column_def)?;
+            let checks = std::mem::take(&mut constraints.checks);
             if constraints != ColumnConstraints::default() {
                 return unsupported("PRIMARY KEY, UNIQUE or REFERENCES in ADD COLUMN");
             }
@@ -795,6 +905,7 @@ impl Converter {
             changes.push(TableChange::AddColumn {
                 column,
                 if_not_exists,
+                checks,
             });
         }
         Ok(AlterTable {
@@ -1330,6 +1441,24 @@ impl Converter {
                 not(Expression::In(value, list.collect::<Result<_>>()?), negated)
             }
             Expr::BinaryOp { left, op, right } => self.binary(*left, op, *right)?,
+            // This is how PostgreSQL shows `a IN (1, 2)`.
+            Expr::AnyOp {
+                left,
+                compare_op: ast::BinaryOperator::Eq,
+                right,
+                is_some: _,
+            } => {
+                let value = boxed(self, left)?;
+                Expression::In(value, self.array(*right)?)
+            }
+            Expr::AllOp {
+                left,
+                compare_op: ast::BinaryOperator::NotEq,
+                right,
+            } => {
+                let value = boxed(self, left)?;
+                not(Expression::In(value, self.array(*right)?), true)
+            }
             Expr::Like { .. } | Expr::ILike { .. } => return unsupported("LIKE"),
             Expr::Case {
                 case_token: _,
@@ -1358,7 +1487,7 @@ impl Converter {
                 data_type,
                 format: None,
             } => {
-                let (to, size) = column_type(&data_type)?;
+                let (to, size) = cast_type(&data_type)?;
                 Expression::Cast(boxed(self, expr)?, to, size)
             }
             Expr::Cast { .. } => return unsupported("this kind of CAST"),
@@ -1522,6 +1651,37 @@ impl Converter {
             result = combine(result, op, right)?;
         }
         Ok(result)
+    }
+
+    /// Returns the values of an `ARRAY[1, 2]`. It can also be cast, such as to `INT[]`.
+    fn array(&mut self, mut array: Expr) -> Result<Vec<Expression>> {
+        // The types of the values, the last one first.
+        let mut types = Vec::new();
+        loop {
+            array = match array {
+                Expr::Nested(inner) => *inner,
+                Expr::Cast {
+                    kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
+                    expr,
+                    data_type: ast::DataType::Array(ast::ArrayElemTypeDef::Qualified(to, None)),
+                    format: None,
+                } => {
+                    types.push(cast_type(&to)?);
+                    *expr
+                }
+                Expr::Array(ast::Array { elem, named: true }) => {
+                    let values = elem.into_iter().map(|value| {
+                        let value = self.expression(value)?;
+                        let types = types.iter().rev();
+                        Ok(types.fold(value, |value, (to, size)| {
+                            Expression::Cast(Box::new(value), *to, *size)
+                        }))
+                    });
+                    return values.collect();
+                }
+                _ => return unsupported("ANY or ALL with something else than ARRAY[...]"),
+            }
+        }
     }
 
     /// `sign` is put before a number.
@@ -1930,6 +2090,18 @@ fn today() -> Expression {
     Expression::Cast(Box::new(Expression::Now), Type::Date, Size::Any)
 }
 
+/// Returns the type in a CAST. PostgreSQL writes `bpchar` for CHAR of any length in dumps.
+fn cast_type(data_type: &ast::DataType) -> Result<(Type, Size)> {
+    match data_type {
+        ast::DataType::Custom(name, modifiers)
+            if modifiers.is_empty() && name.to_string().eq_ignore_ascii_case("bpchar") =>
+        {
+            Ok((Type::Character, Size::Any))
+        }
+        other => column_type(other),
+    }
+}
+
 fn column_type(data_type: &ast::DataType) -> Result<(Type, Size)> {
     use ast::{CharLengthUnits, CharacterLength, DataType, ExactNumberInfo};
 
@@ -2139,10 +2311,14 @@ mod tests {
             "CREATE TABLE t (a INT GENERATED ALWAYS AS (b + 1) STORED)",
             "CREATE TABLE t (a INT GENERATED ALWAYS AS IDENTITY (START WITH 5))",
             "CREATE TABLE t (a INT PRIMARY KEY ON CONFLICT IGNORE)",
-            "CREATE TABLE t (a INT CHECK (a > 1))",
+            "CREATE TABLE t (a INT CHECK (a > 1) NOT ENFORCED)",
+            "CREATE TABLE t (a INT CHECK (a > ?))",
+            "ALTER TABLE t ADD CHECK (a > (SELECT 1))",
+            "ALTER TABLE t ADD CHECK (a > 1) NOT VALID",
+            "SELECT a WHERE a < ANY (ARRAY[1])",
+            "SELECT ARRAY[1]",
             "CREATE TABLE t (a INT REFERENCES u (a) ON UPDATE SET NULL)",
             "CREATE TABLE t (a INT UNIQUE DEFERRABLE)",
-            "CREATE TABLE t (a INT, CHECK (a > 1))",
             "CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES u (a) ON UPDATE CASCADE)",
             "CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES u (a) ON DELETE SET DEFAULT)",
             "CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES u (a) MATCH FULL)",
@@ -2209,7 +2385,7 @@ mod tests {
             ("SELECT a LIKE 'x'", "LIKE"),
             ("SELECT a || b", "operator ||"),
             (
-                "CREATE TABLE t (a INT CHECK (a > 1))",
+                "CREATE TABLE t (a INT COLLATE x)",
                 "an option of column \"a\"",
             ),
             ("CREATE TABLE t (a TIME)", "type TIME"),

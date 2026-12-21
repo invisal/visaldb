@@ -14,9 +14,9 @@ mod uuid;
 mod value;
 
 pub use catalog::{
-    NewForeignKey, View, add_column, add_foreign_key, add_primary_key, create_index, create_table,
-    create_view, drop_index, drop_table, drop_tables, drop_view, find_table, find_view,
-    list_tables, list_views,
+    NewForeignKey, View, add_check, add_column, add_foreign_key, add_primary_key, create_index,
+    create_table, create_view, drop_index, drop_table, drop_tables, drop_view, find_table,
+    find_view, list_tables, list_views,
 };
 pub use check::check_integrity;
 pub use decimal::Decimal;
@@ -31,7 +31,8 @@ pub use sequence::{
 };
 pub(crate) use table::remove_spaces;
 pub use table::{
-    Column, DefaultValue, Defaults, ForeignKey, Index, Numbering, OnDelete, Size, Table, Type,
+    Check, Column, DefaultValue, Defaults, ForeignKey, Index, Numbering, OnDelete, Size, Table,
+    Type,
 };
 pub use timestamp::{Date, Timestamp};
 pub use uuid::Uuid;

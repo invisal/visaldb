@@ -166,6 +166,17 @@ pub struct Table {
     pub foreign_keys: Vec<ForeignKey>,
     /// Names of the tables with a foreign key to this one, each only once.
     pub referenced_by: Vec<String>,
+    /// Sorted by name, as PostgreSQL checks them in this order.
+    pub checks: Vec<Check>,
+}
+
+/// A condition that is not false for any row. Only the SQL layer can calculate it, so the
+/// functions of `rows` do not check it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Check {
+    pub name: String,
+    /// As in SQL, without parentheses around it.
+    pub condition: String,
 }
 
 /// Says that there must be a row in another table, the parent, with the same values.
@@ -341,6 +352,7 @@ impl Type {
 /// ```text
 /// Table:    ID | name | list of columns | list of primary key column numbers
 ///           | list of indexes | list of foreign keys | list of referencing tables
+///           | list with the name and then the condition of each check, if there are any
 /// Column:   name | type | not null | default | most characters, or NULL | numbering
 ///           | default is the current time
 /// Index:    ID | name | list of column numbers | unique | automatic
@@ -361,6 +373,13 @@ impl Table {
             Some((last, others)) if last.is_hidden() => others,
             _ => &self.columns,
         }
+    }
+
+    /// Returns whether a foreign key or a check has this name.
+    pub fn has_constraint(&self, name: &str) -> bool {
+        let foreign_keys = self.foreign_keys.iter().map(|each| &each.name);
+        let mut names = foreign_keys.chain(self.checks.iter().map(|each| &each.name));
+        names.any(|each| each.eq_ignore_ascii_case(name))
     }
 
     /// Returns the column that gets numbers from the database, if there is one.
@@ -399,7 +418,7 @@ impl Table {
         let foreign_keys: Vec<_> = foreign_keys.collect();
         let referenced_by = self.referenced_by.iter().cloned().map(Value::Text);
         let referenced_by: Vec<_> = referenced_by.collect();
-        encode_row(&[
+        let mut fields = vec![
             Value::Integer(self.id.into()),
             Value::Text(self.name.clone()),
             Value::Blob(encode_row(&columns)),
@@ -407,7 +426,14 @@ impl Table {
             Value::Blob(encode_row(&indexes)),
             Value::Blob(encode_row(&foreign_keys)),
             Value::Blob(encode_row(&referenced_by)),
-        ])
+        ];
+        if !self.checks.is_empty() {
+            let checks = self.checks.iter();
+            let texts = checks.flat_map(|check| [&check.name, &check.condition]);
+            let texts: Vec<_> = texts.cloned().map(Value::Text).collect();
+            fields.push(Value::Blob(encode_row(&texts)));
+        }
+        encode_row(&fields)
     }
 
     pub(super) fn decode(bytes: &[u8]) -> Result<Self> {
@@ -493,6 +519,21 @@ impl Table {
                 referenced_by.push(name);
             }
         }
+        let mut checks = Vec::new();
+        if let Some(list) = row.get(7)? {
+            let Value::Blob(list) = list else {
+                return Ok(None);
+            };
+            let list = Row::open(&list)?;
+            for index in (0..list.len()).step_by(2) {
+                let (Some(Value::Text(name)), Some(Value::Text(condition))) =
+                    (list.get(index)?, list.get(index + 1)?)
+                else {
+                    return Ok(None);
+                };
+                checks.push(Check { name, condition });
+            }
+        }
         Ok(Some(Self {
             id,
             name,
@@ -501,6 +542,7 @@ impl Table {
             indexes,
             foreign_keys,
             referenced_by,
+            checks,
         }))
     }
 }
