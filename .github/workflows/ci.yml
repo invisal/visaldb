@@ -1,4 +1,5 @@
-# Runs the tests of the database, the command line program and the S3 crate, on Linux and macOS.
+# Runs the tests of the database, the command line program and the S3 crate, on Linux and macOS,
+# and builds the binaries that are distributed, for each platform.
 #
 # The two tests that need a real S3 skip themselves without VISALDB_TEST_S3_BUCKET, and the long
 # simulations are in nightly.yml.
@@ -45,3 +46,59 @@ jobs:
       - name: Test the S3 crate
         working-directory: s3
         run: cargo test --locked
+
+  # The binaries that are distributed, built as they are for a release. On master they are kept
+  # for a few days, so that npm/scripts/release.sh can publish the ones that were tested.
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Static musl binaries, which run on glibc and on Alpine alike.
+          - { target: x86_64-unknown-linux-musl, runner: ubuntu-latest, run: true }
+          - { target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm, run: true }
+          - { target: aarch64-apple-darwin, runner: macos-latest, run: true }
+          # Cross-compiled, so it cannot run here.
+          - { target: x86_64-apple-darwin, runner: macos-latest }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install musl
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli -> target
+          key: ${{ matrix.target }}
+
+      - name: Build
+        working-directory: cli
+        run: cargo build --locked --profile dist --target ${{ matrix.target }}
+
+      - name: Check that it needs no libraries
+        if: contains(matrix.target, 'musl')
+        run: |
+          file cli/target/${{ matrix.target }}/dist/visaldb
+          file cli/target/${{ matrix.target }}/dist/visaldb | grep -Eq "static(ally|-pie) linked"
+
+      - name: Run it
+        if: matrix.run
+        run: |
+          binary=cli/target/${{ matrix.target }}/dist/visaldb
+          "$binary" query "$RUNNER_TEMP/try.db" "CREATE TABLE t (a INT); INSERT INTO t VALUES (41)"
+          "$binary" query "$RUNNER_TEMP/try.db" "SELECT a + 1 FROM t" | grep -q 42
+          "$binary" check "$RUNNER_TEMP/try.db"
+
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        with:
+          name: ${{ matrix.target }}
+          path: cli/target/${{ matrix.target }}/dist/visaldb
+          retention-days: 3
+          if-no-files-found: error

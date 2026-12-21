@@ -33,3 +33,22 @@ postgres = "0.19"
 rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tokio-postgres-rustls = { version = "0.14", features = ["aws-lc-rs"] }
+
+# For the binaries that are distributed: `cargo build --profile dist`. Smaller, and slower to
+# build, so not the release profile.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+# The dependencies are built for size: they are most of the binary, and the largest of them,
+# the AWS SDK, waits for the network anyway. What runs the queries stays fast.
+[profile.dist.package."*"]
+opt-level = "s"
+
+[profile.dist.package.visaldb]
+opt-level = 3
+
+[profile.dist.package.sqlparser]
+opt-level = 3
