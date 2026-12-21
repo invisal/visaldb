@@ -1,8 +1,11 @@
 //! The command line program.
 
+mod config;
 mod output;
+mod password;
 mod query;
 mod serve;
+mod storage;
 
 use std::{
     io,
@@ -20,10 +23,11 @@ use visaldb::{
     store::{Cache, FileStore, MAIN_BRANCH},
 };
 
-const HELP: &str = "\
-Usage: visaldb query [--csv] FILE [SQL]
+const HELP: &str = r#"Usage: visaldb query [--csv] FILE [SQL]
        visaldb serve [--port PORT] FILE
+       visaldb serve CONFIG
        visaldb check FILE
+       visaldb password
 
 query runs SQL statements on a database file. Without SQL, it reads statements from
 the input, or from you if that is a terminal.
@@ -31,14 +35,29 @@ the input, or from you if that is a terminal.
 serve lets PostgreSQL clients use the file, such as psql. Only programs on this
 computer can connect, and they need no password.
 
+With a config, serve has any number of databases, in files or in S3, with users. The
+config is JSON, and `visaldb CONFIG` does the same:
+
+  {
+    "listen": "127.0.0.1:5432",
+    "memory_cache": "256MB",
+    "s3": { "bucket": "...", "local_path": "/var/lib/visaldb", "local_disk_cache": "128MB" },
+    "databases": [
+      { "name": "dev", "file": "dev.db" },
+      { "name": "shop", "storage": "s3", "users": [{ "user": "...", "password": "..." }] }
+    ]
+  }
+
 check reads everything, and looks for mistakes such as an index that does not match
 its table. It prints them, or nothing if there are none.
+
+password asks for a password, and prints what a config can have instead of it.
 
 query and serve create the file if it does not exist.
 
   --csv         Print rows as CSV
   --port PORT   Listen on this port instead of 5432
-";
+"#;
 
 /// Memory for pages of the file.
 const CACHE_BYTES: usize = 256 << 20;
@@ -52,10 +71,12 @@ fn main() -> ExitCode {
         Some("query") => query::run(&arguments[1..]),
         Some("serve") => serve::run(&arguments[1..]),
         Some("check") => check(&arguments[1..]),
+        Some("password") => password::run(&arguments[1..]),
         Some("help" | "--help" | "-h") => {
             print!("{HELP}");
             Ok(())
         }
+        Some(path) if config::is_config(Path::new(path)) => serve::run(&arguments),
         Some(other) => Err(format!("unknown command {other:?}\n\n{HELP}").into()),
         None => Err(HELP.into()),
     };
@@ -95,17 +116,29 @@ fn check(arguments: &[String]) -> Result<(), Failure> {
 }
 
 fn open(path: &str) -> Result<Database<Cache<FileStore>>, Failure> {
-    if !Path::new(path).exists() {
-        eprintln!("creating {path}");
+    let path = Path::new(path);
+    if config::is_config(path) {
+        let show = path.display();
+        let reason = "is a config. Start it with `visaldb serve`, and use a PostgreSQL client";
+        return Err(format!("{show} {reason}").into());
+    }
+    Ok(Database::new(Cache::new(open_file(path)?, CACHE_BYTES)))
+}
+
+/// Creates the file if there is none.
+fn open_file(path: &Path) -> Result<FileStore, Failure> {
+    let show = path.display();
+    if !path.exists() {
+        eprintln!("creating {show}");
     }
     let store = FileStore::open(path).map_err(|error| match error {
         Error::Io(error) if error.kind() == io::ErrorKind::WouldBlock => {
-            format!("{path} is in use by another program")
+            format!("{show} is in use by another program")
         }
-        Error::CorruptPage(_) => format!("{path} is damaged, or not a database: {error}"),
-        error => format!("cannot open {path}: {error}"),
+        Error::CorruptPage(_) => format!("{show} is damaged, or not a database: {error}"),
+        error => format!("cannot open {show}: {error}"),
     })?;
-    Ok(Database::new(Cache::new(store, CACHE_BYTES)))
+    Ok(store)
 }
 
 /// Returns whether there are only spaces, comments and the semicolon.

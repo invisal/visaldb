@@ -10,7 +10,7 @@ pub(crate) mod s3;
 pub(crate) mod sim;
 mod space;
 
-pub use cache::Cache;
+pub use cache::{Cache, Pool};
 pub use file::FileStore;
 pub use memory::MemoryStore;
 pub use object::{MemoryObjects, ObjectStore, Put, Requests};

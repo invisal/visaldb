@@ -895,6 +895,46 @@ impl<O: ObjectStore> S3Store<O> {
         Ok(())
     }
 
+    /// Whether another writer has taken over, as far as this one knows. It then never changes
+    /// anything again, and what it reads gets older, so a server should stop using it.
+    pub fn is_taken_over(&self) -> bool {
+        self.state().taken_over
+    }
+
+    /// Fails with [`Error::TakenOver`] if another writer has taken over. Only a write finds
+    /// out by itself, so a server calls this often, or one without writes would go on to read
+    /// what is old.
+    ///
+    /// Asks nothing if a request has shown less than `after` ago that this is the newest
+    /// writer. So a busy database has no more requests, and an idle one has one each time.
+    pub async fn check_newest(&self, after: Duration) -> Result<()> {
+        if self.is_taken_over() {
+            return Err(Error::TakenOver);
+        }
+        if self.state().contact.elapsed() < after {
+            return Ok(());
+        }
+        let _turn = self.turns.take().await;
+        // An unsure segment of this writer would look like one of another.
+        self.settle().await?;
+        let (next, since_contact) = {
+            let state = self.state();
+            (segment_key(state.sequence + 1), state.contact.elapsed())
+        };
+        let sent = Moment::now();
+        let is_written = self.objects.get_range(&next, 0, 0).await?.is_some();
+        // Reclaim of the other writer may have deleted it, as in `send`.
+        let is_replaced =
+            is_written || since_contact > self.options.retention / 2 && self.is_replaced().await?;
+        let mut state = self.state_mut();
+        if is_replaced {
+            state.taken_over = true;
+            return Err(Error::TakenOver);
+        }
+        state.contact = sent;
+        Ok(())
+    }
+
     /// Whether another writer has a checkpoint newer than the newest segment of this one.
     async fn is_replaced(&self) -> Result<bool> {
         let newest = self.state().sequence;

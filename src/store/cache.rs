@@ -1,7 +1,10 @@
 use std::{
     collections::{HashMap, HashSet},
     hash::{BuildHasherDefault, Hasher},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use super::{Commit, Gc, PAGE_SIZE, Page, PageId, PageStore, PinnedRoot, Result, Root};
@@ -17,28 +20,43 @@ const SHARDS: usize = 16;
 /// nothing refers to that ID.
 pub struct Cache<S> {
     store: S,
-    /// Each ID belongs to one shard, so that threads rarely wait for each other.
+    pool: Arc<Pool>,
+    /// The number of this store in the pool.
+    number: u64,
+}
+
+/// The memory of one or more caches. A store that is used more gets more of it.
+pub struct Pool {
+    /// Each page belongs to one shard, so that threads rarely wait for each other.
     shards: Vec<Mutex<Shard>>,
+    stores: AtomicU64,
+}
+
+/// Page IDs are only unique in a store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Key {
+    store: u64,
+    id: PageId,
 }
 
 /// Evicts with the CLOCK algorithm: a hand goes around the slots, and takes the
 /// first page that was not used since the hand last passed it.
 struct Shard {
     slots: Vec<Slot>,
-    positions: HashMap<PageId, usize, BuildHasherDefault<IdHasher>>,
+    positions: HashMap<Key, usize, BuildHasherDefault<IdHasher>>,
     hand: usize,
     capacity: usize,
 }
 
 struct Slot {
-    id: PageId,
+    key: Key,
     page: Page,
     used: bool,
 }
 
-impl<S> Cache<S> {
+impl Pool {
     /// Keeps up to about `bytes` of pages in memory.
-    pub fn new(store: S, bytes: usize) -> Self {
+    pub fn new(bytes: usize) -> Self {
         let capacity = (bytes / PAGE_SIZE / SHARDS).max(1);
         let shard = || Shard {
             slots: Vec::new(),
@@ -47,38 +65,63 @@ impl<S> Cache<S> {
             capacity,
         };
         Self {
-            store,
             shards: (0..SHARDS).map(|_| Mutex::new(shard())).collect(),
+            stores: AtomicU64::new(0),
+        }
+    }
+}
+
+impl<S> Cache<S> {
+    /// Keeps up to about `bytes` of pages in memory.
+    pub fn new(store: S, bytes: usize) -> Self {
+        Self::with_pool(store, &Arc::new(Pool::new(bytes)))
+    }
+
+    /// Keeps pages in memory that other stores also use.
+    pub fn with_pool(store: S, pool: &Arc<Pool>) -> Self {
+        Self {
+            store,
+            pool: pool.clone(),
+            number: pool.stores.fetch_add(1, Ordering::Relaxed),
         }
     }
 
+    pub fn store(&self) -> &S {
+        &self.store
+    }
+
+    fn key(&self, id: PageId) -> Key {
+        let store = self.number;
+        Key { store, id }
+    }
+
     fn shard(&self, id: PageId) -> MutexGuard<'_, Shard> {
-        let shard = &self.shards[id.0 as usize % SHARDS];
+        let shard = &self.pool.shards[id.0 as usize % SHARDS];
         shard.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Shard {
-    fn get(&mut self, id: PageId) -> Option<Page> {
-        let slot = &mut self.slots[*self.positions.get(&id)?];
+    fn get(&mut self, key: Key) -> Option<Page> {
+        let slot = &mut self.slots[*self.positions.get(&key)?];
         slot.used = true;
         Some(slot.page.clone())
     }
 
-    fn insert(&mut self, id: PageId, page: Page) {
+    fn insert(&mut self, key: Key, page: Page) {
         let used = false;
-        let slot = Slot { id, page, used };
-        if let Some(position) = self.positions.get(&id) {
+        let slot = Slot { key, page, used };
+        if let Some(position) = self.positions.get(&key) {
             self.slots[*position] = slot;
         } else if self.slots.len() < self.capacity {
-            self.positions.insert(id, self.slots.len());
+            self.positions.insert(key, self.slots.len());
             self.slots.push(slot);
         } else {
             while std::mem::take(&mut self.slots[self.hand].used) {
                 self.hand = (self.hand + 1) % self.capacity;
             }
-            self.positions.remove(&self.slots[self.hand].id);
-            self.positions.insert(id, self.hand);
+            self.positions.remove(&self.slots[self.hand].key);
+            self.positions.insert(key, self.hand);
             self.slots[self.hand] = slot;
             self.hand = (self.hand + 1) % self.capacity;
         }
@@ -95,8 +138,10 @@ impl Hasher for IdHasher {
         unreachable!("page IDs are hashed as u64")
     }
 
-    fn write_u64(&mut self, id: u64) {
-        self.0 = id.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(32);
+    /// Called with the number of the store, and then with the ID.
+    fn write_u64(&mut self, value: u64) {
+        let value = self.0.rotate_left(7) ^ value;
+        self.0 = value.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(32);
     }
 
     fn finish(&self) -> u64 {
@@ -106,7 +151,10 @@ impl Hasher for IdHasher {
 
 impl<S: PageStore> PageStore for Cache<S> {
     async fn read(&self, ids: &[PageId]) -> Result<Vec<Page>> {
-        let found: Vec<_> = ids.iter().map(|id| self.shard(*id).get(*id)).collect();
+        let found: Vec<_> = ids
+            .iter()
+            .map(|id| self.shard(*id).get(self.key(*id)))
+            .collect();
         let missing = ids.iter().zip(&found);
         let missing: Vec<_> = missing
             .filter(|(_, page)| page.is_none())
@@ -116,7 +164,7 @@ impl<S: PageStore> PageStore for Cache<S> {
         if !missing.is_empty() {
             loaded = self.store.read(&missing).await?;
             for (id, page) in missing.iter().zip(&loaded) {
-                self.shard(*id).insert(*id, page.clone());
+                self.shard(*id).insert(self.key(*id), page.clone());
             }
         }
         let mut loaded = loaded.into_iter();
@@ -128,12 +176,12 @@ impl<S: PageStore> PageStore for Cache<S> {
 
     async fn read_one(&self, id: PageId) -> Result<Page> {
         // A variable, because a `match` would keep the shard locked.
-        let found = self.shard(id).get(id);
+        let found = self.shard(id).get(self.key(id));
         if let Some(page) = found {
             return Ok(page);
         }
         let page = self.store.read_one(id).await?;
-        self.shard(id).insert(id, page.clone());
+        self.shard(id).insert(self.key(id), page.clone());
         Ok(page)
     }
 
@@ -141,7 +189,7 @@ impl<S: PageStore> PageStore for Cache<S> {
         // This must be before the commit: after it, others could already look
         // for the new pages, and find old ones that had the same ID.
         for (id, page) in &commit.pages {
-            self.shard(*id).insert(*id, page.clone());
+            self.shard(*id).insert(self.key(*id), page.clone());
         }
         self.store.commit(branch, commit).await
     }
@@ -195,22 +243,38 @@ mod tests {
         let cache = Cache::new((), 4 * SHARDS * PAGE_SIZE);
         let mut shard = cache.shard(PageId(0));
         for i in 0..4 {
-            shard.insert(PageId(i), page(i as u8));
+            shard.insert(cache.key(PageId(i)), page(i as u8));
         }
-        assert_eq!(shard.get(PageId(1)), Some(page(1)));
+        assert_eq!(shard.get(cache.key(PageId(1))), Some(page(1)));
         // Evicts 0, 2 and 3, as 1 was used.
         for i in 4..7 {
-            shard.insert(PageId(i), page(i as u8));
+            shard.insert(cache.key(PageId(i)), page(i as u8));
         }
         for i in [1, 4, 5, 6] {
-            assert_eq!(shard.get(PageId(i)), Some(page(i as u8)));
+            assert_eq!(shard.get(cache.key(PageId(i))), Some(page(i as u8)));
         }
         for i in [0, 2, 3] {
-            assert_eq!(shard.get(PageId(i)), None);
+            assert_eq!(shard.get(cache.key(PageId(i))), None);
         }
-        shard.insert(PageId(1), page(9));
-        assert_eq!(shard.get(PageId(1)), Some(page(9)));
+        shard.insert(cache.key(PageId(1)), page(9));
+        assert_eq!(shard.get(cache.key(PageId(1))), Some(page(9)));
         assert_eq!((shard.slots.len(), shard.positions.len()), (4, 4));
+    }
+
+    #[test]
+    fn stores_that_share_a_pool_never_see_pages_of_each_other() {
+        let pool = Arc::new(Pool::new(1 << 20));
+        let stores = [0u8, 1].map(|_| Cache::with_pool(crate::store::MemoryStore::new(), &pool));
+        // Both give out the same page IDs.
+        for (fill, store) in (1..).zip(&stores) {
+            let mut txn = run(WriteTxn::begin(store, MAIN_BRANCH)).unwrap();
+            run(txn.put(b"key", &[fill])).unwrap();
+            run(txn.commit()).unwrap();
+        }
+        for (fill, store) in (1..).zip(&stores) {
+            let snapshot = run(Snapshot::open(store, MAIN_BRANCH)).unwrap();
+            assert_eq!(run(snapshot.get(b"key")).unwrap(), Some(vec![fill]));
+        }
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //! answer, which works on any executor. This also means that a request whose future is dropped
 //! still finishes.
 
-use std::{future::Future, io, time::Duration};
+use std::{future::Future, io, sync::Arc, time::Duration};
 
 use aws_sdk_s3::{
     Client,
@@ -57,9 +57,12 @@ pub struct S3Objects {
     bucket: String,
     prefix: String,
     handle: Handle,
-    /// Only `None` while it is dropped.
-    runtime: Option<Runtime>,
+    /// Stops once nothing uses it.
+    runtime: Arc<Stopping>,
 }
+
+/// Only `None` while it is dropped.
+struct Stopping(Option<Runtime>);
 
 impl S3Objects {
     pub async fn connect(options: Options) -> io::Result<Self> {
@@ -76,8 +79,20 @@ impl S3Objects {
             bucket: config.1.bucket,
             prefix: config.1.prefix,
             handle,
-            runtime: Some(runtime),
+            runtime: Arc::new(Stopping(Some(runtime))),
         })
+    }
+
+    /// The objects whose keys go on with `prefix`, such as `shop/`. They share the connections
+    /// and the threads of this one.
+    pub fn within(&self, prefix: &str) -> Self {
+        Self {
+            client: self.client.clone(),
+            bucket: self.bucket.clone(),
+            prefix: self.key(prefix),
+            handle: self.handle.clone(),
+            runtime: self.runtime.clone(),
+        }
     }
 
     fn key(&self, key: &str) -> String {
@@ -112,10 +127,10 @@ async fn load_config(options: &Options) -> (aws_sdk_s3::Config, Options) {
     (config.build(), options.clone())
 }
 
-impl Drop for S3Objects {
+impl Drop for Stopping {
     fn drop(&mut self) {
         // Dropping a runtime waits for its tasks, which is not allowed inside another runtime.
-        if let Some(runtime) = self.runtime.take() {
+        if let Some(runtime) = self.0.take() {
             runtime.shutdown_background();
         }
     }

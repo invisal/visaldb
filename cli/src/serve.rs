@@ -3,6 +3,7 @@
 //! Each client has a thread of its own. Reading and writing the file blocks the thread,
 //! and this way only the client that needs it has to wait.
 
+mod server;
 mod settings;
 mod value;
 
@@ -10,7 +11,9 @@ use std::{
     collections::HashSet,
     fmt::Debug,
     io::Write as _,
-    net::{Ipv4Addr, TcpListener, TcpStream},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    ops::{Deref, DerefMut},
+    path::Path,
     sync::Arc,
     thread,
 };
@@ -19,9 +22,13 @@ use async_trait::async_trait;
 use futures::{Sink, SinkExt, stream};
 use pgwire::{
     api::{
-        ClientInfo, ClientPortalStore, DEFAULT_NAME, ErrorHandler, PgWireServerHandlers,
-        Type as PgType,
-        auth::{StartupHandler, noop::NoopStartupHandler},
+        ClientInfo, ClientPortalStore, DEFAULT_NAME, ErrorHandler, METADATA_DATABASE,
+        METADATA_USER, PgWireServerHandlers, Type as PgType,
+        auth::{
+            AuthDriver, DefaultServerParameterProvider, StartupHandler, driver::AuthOutcome,
+            mechanism::AuthMechanismFactory, protocol_negotiation, sasl::scram::ScramAuth,
+            save_startup_parameters_to_metadata,
+        },
         portal::{Format, Portal},
         query::{
             ExtendedQueryHandler, SimpleQueryHandler, send_execution_response, send_query_response,
@@ -32,7 +39,7 @@ use pgwire::{
     },
     error::{ErrorInfo, PgWireError, PgWireResult},
     messages::{
-        PgWireBackendMessage,
+        PgWireBackendMessage, PgWireFrontendMessage,
         data::{NoData, ParameterDescription},
         extendedquery::{
             Close, CloseComplete, Describe, Parse, ParseComplete, TARGET_TYPE_BYTE_STATEMENT,
@@ -41,34 +48,33 @@ use pgwire::{
     },
     tokio::process_socket,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard};
 use visaldb::{
-    Database, Error,
+    Error,
     relational::{Type, Value},
     sql::{Connection, Description, Prepared, QueryResult, statement_end},
-    store::{Cache, FileStore, MAIN_BRANCH},
+    store::MAIN_BRANCH,
 };
 
+use server::{Running, Served, Server, Store};
 use settings::{Request, Settings};
 use value::{chosen_type, decode, encode, formats, pg_type};
 
-use crate::{Failure, HELP, is_empty, open};
+use crate::{Failure, HELP, config, is_empty};
 
-const DEFAULT_PORT: u16 = 5432;
+pub const DEFAULT_PORT: u16 = 5432;
 
 /// For deep expressions. Only what is used takes memory.
 const STACK_BYTES: usize = 8 << 20;
 
-type Store = Cache<FileStore>;
-
 pub fn run(arguments: &[String]) -> Result<(), Failure> {
-    let (mut port, mut path) = (DEFAULT_PORT, None);
+    let (mut port, mut path) = (None, None);
     let mut arguments = arguments.iter();
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--port" => {
                 let value = arguments.next().and_then(|value| value.parse().ok());
-                port = value.ok_or_else(|| format!("--port needs a number\n\n{HELP}"))?;
+                port = Some(value.ok_or_else(|| format!("--port needs a number\n\n{HELP}"))?);
             }
             "--help" | "-h" => {
                 print!("{HELP}");
@@ -81,20 +87,34 @@ pub fn run(arguments: &[String]) -> Result<(), Failure> {
             _ => return Err(HELP.into()),
         }
     }
-    let path = path.ok_or(HELP)?;
+    let path = Path::new(path.ok_or(HELP)?);
+    if path.extension().is_some_and(|end| end == "json") && !path.exists() {
+        // Not a new database with this name.
+        return Err(format!("{} does not exist", path.display()).into());
+    }
 
     // First the port, so that a wrong one does not create a file.
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-        .map_err(|error| format!("cannot listen on port {port}: {error}"))?;
+    let (listener, server) = if config::is_config(path) {
+        let config = config::read(path)?;
+        if port.is_some() {
+            return Err("with a config, the port is in its \"listen\", not in --port".into());
+        }
+        (listen(config.listen)?, Server::of_config(config)?)
+    } else {
+        let address = (Ipv4Addr::LOCALHOST, port.unwrap_or(DEFAULT_PORT));
+        (listen(address.into())?, Server::of_file(path)?)
+    };
     // It is used until the program ends. To end it is safe at any time, as after a crash.
-    let database: &'static _ = Box::leak(Box::new(open(path)?));
+    let server: &'static _ = Box::leak(Box::new(server));
+    end_on_signal(server)?;
+    server.look_after()?;
     println!("listening on {}", listener.local_addr()?);
     std::io::stdout().flush()?;
     for socket in listener.incoming() {
         let client = socket.and_then(|socket| {
             let thread = thread::Builder::new().stack_size(STACK_BYTES);
             thread.spawn(move || {
-                if let Err(error) = serve(database, socket) {
+                if let Err(error) = serve(server, socket) {
                     eprintln!("client: {error}");
                 }
             })
@@ -107,18 +127,54 @@ pub fn run(arguments: &[String]) -> Result<(), Failure> {
     Ok(())
 }
 
-fn serve(database: &'static Database<Store>, socket: TcpStream) -> std::io::Result<()> {
+fn listen(address: SocketAddr) -> Result<TcpListener, Failure> {
+    let listener = TcpListener::bind(address);
+    listener.map_err(|error| format!("cannot listen on {address}: {error}").into())
+}
+
+/// Ends the program in order when it is asked to, and at once when it is asked twice.
+fn end_on_signal(server: &'static Server) -> std::io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut signals = {
+        let _inside = runtime.enter();
+        use tokio::signal::unix::{SignalKind, signal};
+        (
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::interrupt())?,
+        )
+    };
+    thread::Builder::new().spawn(move || {
+        let mut next = || {
+            runtime.block_on(async {
+                tokio::select! {
+                    _ = signals.0.recv() => {}
+                    _ = signals.1.recv() => {}
+                }
+            });
+        };
+        next();
+        thread::spawn(|| {
+            server.stop();
+            std::process::exit(0);
+        });
+        next();
+        std::process::exit(1);
+    })?;
+    Ok(())
+}
+
+fn serve(server: &'static Server, socket: TcpStream) -> std::io::Result<()> {
     socket.set_nonblocking(true)?;
     socket.set_nodelay(true)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let session = Arc::new(Session(Arc::new(Mutex::new(State {
-        connection: database.connect(MAIN_BRANCH),
-        settings: Settings::default(),
-        prepared: HashSet::new(),
-        closed: Vec::new(),
-    }))));
+    let session = Arc::new(Session {
+        server,
+        state: Arc::new(Mutex::new(None)),
+    });
     let serve = async {
         let socket = tokio::net::TcpStream::from_std(socket)?;
         process_socket(socket, None, Handlers(session)).await
@@ -147,11 +203,62 @@ impl PgWireServerHandlers for Handlers {
     }
 }
 
-/// One client. Never locked by two at the same time, as a client sends one query at a time.
+/// One client.
 #[derive(Clone)]
-struct Session(Arc<Mutex<State>>);
+struct Session {
+    server: &'static Server,
+    /// `None` until the client has logged in. Never locked by two at the same time, as a
+    /// client sends one query at a time.
+    state: Arc<Mutex<Option<State>>>,
+}
+
+impl Session {
+    /// For a statement. Fails, and ends the session, if the database can no longer be used.
+    async fn state(&self) -> PgWireResult<Active<'_>> {
+        let stopped = || fatal("57P01", "the server is shutting down");
+        let running = self.server.begin().ok_or_else(stopped)?;
+        let state = MutexGuard::try_map(self.state.lock().await, Option::as_mut);
+        let state = state.map_err(|_| fatal("08P01", "not logged in"))?;
+        check_owner(state.served)?;
+        Ok(Active {
+            state,
+            _running: running,
+        })
+    }
+}
+
+/// The state of a session while a statement runs.
+struct Active<'a> {
+    state: MappedMutexGuard<'a, State>,
+    _running: Running,
+}
+
+impl Deref for Active<'_> {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+impl DerefMut for Active<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
+}
+
+/// Fails if another server has the database, as what this one reads is old.
+fn check_owner(served: &Served) -> PgWireResult<()> {
+    if served.database.store().store().is_taken_over() {
+        let name = &served.name;
+        let reason = format!("another server has opened database {name:?}, so connect to that");
+        return Err(fatal("57P01", reason));
+    }
+    Ok(())
+}
 
 struct State {
+    served: &'static Served,
     connection: Connection<'static, Store>,
     settings: Settings,
     /// Names of the prepared statements that the client has not closed.
@@ -173,13 +280,85 @@ enum Command {
     Setting(Request),
 }
 
-impl NoopStartupHandler for Session {}
+#[async_trait]
+impl StartupHandler for Session {
+    async fn on_startup<C>(
+        &self,
+        client: &mut C,
+        message: PgWireFrontendMessage,
+    ) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let driver: AuthDriver<_> = AuthDriver::new(DefaultServerParameterProvider::default());
+        let last = match message {
+            PgWireFrontendMessage::Startup(startup) => {
+                protocol_negotiation(client, &startup).await?;
+                save_startup_parameters_to_metadata(client, &startup);
+                match &self.chosen(client)?.users {
+                    None => None,
+                    Some(users) => {
+                        let mechanism = ScramAuth::new(users.clone()).create();
+                        driver.begin_authentication(client, mechanism).await?;
+                        return Ok(());
+                    }
+                }
+            }
+            PgWireFrontendMessage::PasswordMessageFamily(message) => {
+                match driver.advance_authentication(client, message).await {
+                    Ok(AuthOutcome::Authenticated { final_message, .. }) => final_message,
+                    Ok(AuthOutcome::InProgress) => return Ok(()),
+                    Err(PgWireError::InvalidPassword(_)) => {
+                        // What clients send in SCRAM often has no name.
+                        let user = client.metadata().get(METADATA_USER);
+                        let user = user.map_or("", String::as_str);
+                        let reason = format!("password authentication failed for user {user:?}");
+                        return Err(fatal("28P01", reason));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            _ => return Ok(()),
+        };
+        let served = self.chosen(client)?;
+        *self.state.lock().await = Some(State {
+            served,
+            connection: served.database.connect(MAIN_BRANCH),
+            settings: Settings::default(),
+            prepared: HashSet::new(),
+            closed: Vec::new(),
+        });
+        driver.complete_authentication(client, last).await
+    }
+}
+
+impl Session {
+    /// The database that the client asks for.
+    fn chosen(&self, client: &impl ClientInfo) -> PgWireResult<&'static Served> {
+        let metadata = client.metadata();
+        // Without one, it is the name of the user, as in PostgreSQL.
+        let name = metadata
+            .get(METADATA_DATABASE)
+            .filter(|name| !name.is_empty());
+        let name = name.or_else(|| metadata.get(METADATA_USER));
+        let name = name.map_or("", String::as_str);
+        let served = self.server.find(name);
+        let served =
+            served.ok_or_else(|| fatal("3D000", format!("database {name:?} does not exist")))?;
+        check_owner(served)?;
+        Ok(served)
+    }
+}
 
 impl ErrorHandler for Session {
     /// Some errors are found before the statement runs, or after it. The client is told
     /// that the transaction has failed, so that has to be true.
     fn on_error<C: ClientInfo>(&self, _client: &C, _error: &mut PgWireError) {
-        if let Ok(mut state) = self.0.try_lock() {
+        if let Ok(mut state) = self.state.try_lock()
+            && let Some(state) = &mut *state
+        {
             state.connection.fail();
         }
     }
@@ -194,7 +373,7 @@ impl SimpleQueryHandler for Session {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let state = &mut *self.0.lock().await;
+        let state = &mut *self.state().await?;
         let mut responses = Vec::new();
         if let Err(error) = run_all(state, query, &mut responses).await {
             // What follows is not run, but what was before it has its answer.
@@ -245,7 +424,7 @@ impl ExtendedQueryHandler for Session {
             Some(statement) => client.portal_store().put_statement(Arc::new(statement)),
             None => client.portal_store().put_empty_statement(name),
         }
-        self.0.lock().await.prepared.insert(name.to_owned());
+        self.state().await?.prepared.insert(name.to_owned());
         let done = PgWireBackendMessage::ParseComplete(ParseComplete::new());
         client.feed(done).await?;
         Ok(())
@@ -287,7 +466,7 @@ impl ExtendedQueryHandler for Session {
     {
         let name = message.name.as_deref().unwrap_or(DEFAULT_NAME);
         if message.target_type == TARGET_TYPE_BYTE_STATEMENT {
-            self.0.lock().await.prepared.remove(name);
+            self.state().await?.prepared.remove(name);
             client.portal_store().rm_statement(name);
         } else {
             client.portal_store().rm_portal(name);
@@ -311,7 +490,7 @@ impl ExtendedQueryHandler for Session {
     {
         let statement = &*portal.statement.statement;
         let parameters = read_parameters(portal)?;
-        let state = &mut *self.0.lock().await;
+        let state = &mut *self.state().await?;
         let result = run_command(
             state,
             &statement.command,
@@ -350,7 +529,7 @@ impl QueryParser for Session {
                 return Err(failure("42601", reason));
             }
         };
-        let state = &mut *self.0.lock().await;
+        let state = &mut *self.state().await?;
         let command = parse(state, sql)?;
         let is_chosen = |chosen: &&PgType| **chosen != PgType::UNKNOWN;
         let chosen = types.iter().map(|each| each.as_ref().filter(is_chosen));
@@ -595,6 +774,12 @@ fn failure(code: &str, reason: impl Into<String>) -> PgWireError {
     PgWireError::UserError(Box::new(info))
 }
 
+/// An error that ends the session.
+fn fatal(code: &str, reason: impl Into<String>) -> PgWireError {
+    let info = ErrorInfo::new("FATAL".into(), code.into(), reason.into());
+    PgWireError::UserError(Box::new(info))
+}
+
 fn sql_failure(error: &Error) -> PgWireError {
     failure(error_code(error), error.to_string())
 }
@@ -647,6 +832,8 @@ fn error_code(error: &Error) -> &'static str {
         Error::TooManyRows => "21000",
         Error::Io(_) => "58030",
         Error::CommitUnknown => "08007",
+        // As when the server shuts down, so that clients connect again.
+        Error::TakenOver => "57P01",
         Error::PageNotFound(_)
         | Error::CorruptPage(_)
         | Error::CorruptRow(_)

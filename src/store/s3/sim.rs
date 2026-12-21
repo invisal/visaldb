@@ -340,6 +340,15 @@ fn simulate(seed: u64) -> Counts {
         };
         // Now and then, so that the new store can go on, and reclaim where the old one writes.
         let old = replaced.as_ref().filter(|_| random.below(8) == 0);
+        if let Some(old) = old
+            && random.below(4) == 0
+        {
+            let result = objects.without_faults(|| run(old.check_newest(Duration::ZERO)));
+            assert!(
+                matches!(result, Err(Error::TakenOver)),
+                "step {step}: {result:?}"
+            );
+        }
         if let Some(old) = old.filter(|_| local) {
             // It does not know yet that it was replaced, so it still logs. But what it logs
             // never gets into the objects.
@@ -372,7 +381,7 @@ fn simulate(seed: u64) -> Counts {
         objects.take_happened();
         let names: Vec<_> = model.done.keys().cloned().collect();
         let name = names[random.below(names.len())].clone();
-        let (step_does, result) = match random.below(15) {
+        let (step_does, result) = match random.below(16) {
             0 => {
                 // A crash: what is not saved is lost.
                 store = None;
@@ -407,6 +416,8 @@ fn simulate(seed: u64) -> Counts {
                 counts.reclaimed += *result.as_ref().unwrap_or(&0);
                 (Step::Gc, result.map(|_| ()))
             }
+            // This one is the newest, so it must never say otherwise.
+            15 => (Step::Gc, run(open.check_newest(Duration::ZERO))),
             3 if names.len() < 4 => {
                 let new = format!("branch{step}");
                 let result = run(open.create_branch(&new, &name)).map(|_| ());

@@ -389,6 +389,47 @@ fn the_segment_of_another_writer_is_never_taken_for_ours() {
     }
 }
 
+#[test]
+fn a_replaced_writer_that_only_reads_learns_it_was_replaced() {
+    let objects = MemoryObjects::new();
+    let old = run(S3Store::open(objects.clone())).unwrap();
+    run(old.check_newest(Duration::ZERO)).unwrap();
+    assert!(!old.is_taken_over());
+    let new = run(S3Store::open(objects.clone())).unwrap();
+    // A request has just shown that it was the newest, so this asks nothing.
+    let requests = objects.requests();
+    run(old.check_newest(Duration::from_secs(60))).unwrap();
+    assert_eq!(objects.requests(), requests);
+    let result = run(old.check_newest(Duration::ZERO));
+    assert!(matches!(result, Err(Error::TakenOver)), "{result:?}");
+    assert!(old.is_taken_over());
+    run(new.check_newest(Duration::ZERO)).unwrap();
+}
+
+#[test]
+fn a_replaced_writer_that_only_reads_learns_it_after_its_place_was_deleted() {
+    let objects = MemoryObjects::new();
+    let old = run(S3Store::open_with(objects.clone(), no_retention())).unwrap();
+    let place = segment_key(old.sequence() + 1);
+    let new = run(S3Store::open_with(objects.clone(), no_retention())).unwrap();
+    put(&new, MAIN_BRANCH, b"b", b"new").unwrap();
+    run(new.reclaim()).unwrap();
+    assert!(!exists(&objects, &place));
+    let result = run(old.check_newest(Duration::ZERO));
+    assert!(matches!(result, Err(Error::TakenOver)), "{result:?}");
+}
+
+#[test]
+fn an_unsure_segment_does_not_look_like_another_writer() {
+    let objects = SimObjects::default();
+    let store = run(S3Store::open(objects.clone())).unwrap();
+    objects.fail_next_put(Hold::AfterArriving);
+    let result = put(&store, MAIN_BRANCH, b"a", b"1");
+    assert!(matches!(result, Err(Error::CommitUnknown)), "{result:?}");
+    run(store.check_newest(Duration::ZERO)).unwrap();
+    assert_eq!(get(&store, MAIN_BRANCH, b"a"), Some(b"1".to_vec()));
+}
+
 /// Reclaim deletes at once.
 fn no_retention() -> S3Options {
     S3Options {

@@ -13,15 +13,20 @@ path = "src/main.rs"
 
 [dependencies]
 async-trait = "0.1"
+base64 = "0.23.1"
 bytes = "1"
 futures = { version = "0.3", default-features = false }
-pgwire = { version = "0.44.0", default-features = false, features = ["server-api"] }
+pgwire = { version = "0.44.0", default-features = false, features = ["server-api-aws-lc-rs"] }
 # The same version as in pgwire, whose values have to be of its types.
 postgres-types = "0.2"
+rand = "0.10.5"
+rpassword = "7.5.5"
 rustyline = { version = "19.0.0", default-features = false }
-tokio = { version = "1", features = ["net", "rt", "sync", "time"] }
+serde_json = "1.0.157"
+tokio = { version = "1", features = ["net", "rt", "signal", "sync", "time"] }
 unicode-width = "0.2.3"
 visaldb = { path = ".." }
+visaldb-s3 = { path = "../s3" }
 
 [dev-dependencies]
 postgres = "0.19"
