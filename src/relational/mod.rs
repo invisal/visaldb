@@ -2,6 +2,7 @@
 
 pub(crate) mod catalog;
 mod check;
+mod condition;
 mod decimal;
 mod json;
 mod key;
@@ -15,10 +16,11 @@ mod value;
 
 pub use catalog::{
     NewForeignKey, View, add_check, add_column, add_foreign_key, add_primary_key, create_index,
-    create_table, create_view, drop_index, drop_table, drop_tables, drop_view, find_table,
-    find_view, list_tables, list_views,
+    create_partial_index, create_table, create_view, drop_index, drop_table, drop_tables,
+    drop_view, find_table, find_view, list_tables, list_views,
 };
 pub use check::check_integrity;
+pub use condition::Condition;
 pub use decimal::Decimal;
 pub(crate) use decimal::{DecimalSum, MAX_DIGITS, MAX_SMALL_DIGITS, Rounding};
 pub use json::{Json, Jsonb, json_as_text};

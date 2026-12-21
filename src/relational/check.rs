@@ -121,14 +121,13 @@ async fn check_table(
     problems: &mut Vec<String>,
 ) -> Result<()> {
     let name = &table.name;
-    let mut row_count = 0_u64;
+    let mut entry_counts = vec![0_u64; table.indexes.len()];
     let mut cursor = reader
         .scan(prefix_range(encode_key(table.id, &[])), Order::Ascending)
         .await?;
     while let Some(entry) = cursor.next().await?
         && problems.len() < MAX_PROBLEMS
     {
-        row_count += 1;
         let row = rows::decode(table, entry.key(), &entry.value().await?)?;
         let shown = || format!("table {name:?}: the row {:?}", table.key_of(&row));
         // This also checks the types and NULLs.
@@ -142,7 +141,12 @@ async fn check_table(
         if encoded.key != entry.key() {
             problems.push(format!("{} is in the wrong place", shown()));
         }
-        for (index, key) in table.indexes.iter().zip(&encoded.index_keys) {
+        let keys = table.indexes.iter().zip(&encoded.index_keys);
+        for ((index, key), count) in keys.zip(&mut entry_counts) {
+            let Some(key) = key else {
+                continue; // The index is only for other rows.
+            };
+            *count += 1;
             if reader.get(key).await?.is_none() {
                 let index = &index.name;
                 problems.push(format!("{} is missing in index {index:?}", shown()));
@@ -161,14 +165,14 @@ async fn check_table(
         }
     }
 
-    for index in &table.indexes {
-        // Every row has its entry, and each entry ends with the primary key of its row. So
+    for (index, expected) in table.indexes.iter().zip(entry_counts) {
+        // Every row that belongs into it has its entry, and each entry ends with the primary key of its row. So
         // with the same number there can be no others.
         let count = counts.get(&index.id).copied().unwrap_or(0);
-        if count != row_count && problems.len() < MAX_PROBLEMS {
+        if count != expected && problems.len() < MAX_PROBLEMS {
             let index = &index.name;
             problems.push(format!(
-                "index {index:?} has {count} entries for {row_count} rows"
+                "index {index:?} has {count} entries for {expected} rows"
             ));
         }
         if index.unique {
@@ -199,7 +203,7 @@ async fn has_parent(
     let start = if is_same(&parent.primary_key) {
         encode_key(parent.id, &select(&parent.primary_key))
     } else {
-        let mut indexes = parent.indexes.iter();
+        let mut indexes = parent.whole_indexes();
         let Some(index) = indexes.find(|index| index.unique && is_same(&index.columns)) else {
             return Ok(false);
         };

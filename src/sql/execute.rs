@@ -936,8 +936,15 @@ async fn create_index<S: PageStore>(
     let columns: Vec<_> = columns
         .map(|(name, order)| (name.as_str(), *order))
         .collect();
-    let result =
-        relational::create_index(txn, &create.name, &create.table, &columns, create.unique).await;
+    let result = relational::create_partial_index(
+        txn,
+        &create.name,
+        &create.table,
+        &columns,
+        create.unique,
+        create.condition.as_deref(),
+    )
+    .await;
     match result {
         Err(Error::IndexExists(_)) if create.if_not_exists => {}
         result => {

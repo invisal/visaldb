@@ -5,7 +5,7 @@
 //! know would give wrong results, so it must be an error. To not miss anything, we
 //! take out the parts we know, and compare the rest with an empty statement.
 
-use std::{any::TypeId, sync::LazyLock};
+use std::{any::TypeId, collections::HashMap, ops::Range, sync::LazyLock};
 
 use sqlparser::{
     ast::{self, Expr, Ident, ObjectName, ObjectNamePart, Spanned},
@@ -50,12 +50,14 @@ pub fn parse(sql: &str) -> Result<Parsed> {
         });
     }
     let view_query = view_query(sql, &tokens);
+    let conditions = conditions(sql, &tokens);
     let if_not_exists = take_if_not_exists(&mut tokens);
     let mut converter = Converter {
         item_names: returned_names(&tokens).into_iter(),
         all_item_names: all_item_names(&tokens).into_iter(),
         start: start(&tokens),
         view_query,
+        conditions,
         if_not_exists: if_not_exists.into_iter(),
         ..Converter::default()
     };
@@ -82,7 +84,7 @@ pub fn parse(sql: &str) -> Result<Parsed> {
     Ok(parsed)
 }
 
-/// Reads the condition of a CHECK.
+/// Reads the condition of a CHECK or of a partial index.
 pub fn parse_condition(text: &str) -> Result<Expression> {
     let parsed = parse(&format!("SELECT {text}"))?;
     if let Statement::Select(mut select) = parsed.statement
@@ -321,23 +323,118 @@ fn view_query(sql: &str, tokens: &[TokenWithSpan]) -> String {
     let before = tokens[..select].iter().rev().take_while(is_before).count();
     let start = &tokens[select - before];
     let end = tokens.iter().find(is_end);
-    // Tokens only know their line and their position in it, both counted from 1.
-    let offset = |token: &TokenWithSpan| {
-        let (mut line, mut column) = (1, 1);
-        let wanted = (token.span.start.line, token.span.start.column);
-        let found = sql.char_indices().find(|(_, character)| {
-            let is_found = (line, column) == wanted;
-            match character {
-                '\n' => (line, column) = (line + 1, 1),
-                _ => column += 1,
-            }
-            is_found
-        });
-        found.map_or(sql.len(), |(offset, _)| offset)
-    };
+    let offset = |token| offset(sql, token);
     sql[offset(start)..end.map_or(sql.len(), offset)]
         .trim()
         .to_owned()
+}
+
+/// Returns where a token starts. It only knows its line and its position in that, both counted
+/// from 1.
+fn offset(sql: &str, token: &TokenWithSpan) -> usize {
+    let (mut line, mut column) = (1, 1);
+    let wanted = (token.span.start.line, token.span.start.column);
+    let found = sql.char_indices().find(|(_, character)| {
+        let is_found = (line, column) == wanted;
+        match character {
+            '\n' => (line, column) = (line + 1, 1),
+            _ => column += 1,
+        }
+        is_found
+    });
+    found.map_or(sql.len(), |(offset, _)| offset)
+}
+
+/// Returns the text of each CHECK, or of what comes after WHERE in CREATE INDEX. There can be
+/// others too, as in `check (a)`, where `check` is a name.
+fn conditions(sql: &str, tokens: &[TokenWithSpan]) -> Vec<String> {
+    let is_comment = |token: &Token| {
+        use sqlparser::tokenizer::Whitespace::{MultiLineComment, SingleLineComment};
+        let comment = matches!(
+            token,
+            Token::Whitespace(SingleLineComment { .. } | MultiLineComment(_))
+        );
+        comment
+    };
+    // The text from a token up to the next one that ends the parentheses around it.
+    let text_from = |start: usize| {
+        let mut depth = 0_usize;
+        let end = tokens[start..].iter().position(|token| {
+            match token.token {
+                Token::LParen => depth += 1,
+                Token::RParen if depth == 0 => return true,
+                Token::RParen => depth -= 1,
+                Token::SemiColon => return true,
+                _ => {}
+            }
+            false
+        });
+        let end = end.map_or(tokens.len(), |length| start + length);
+        let range = trim(tokens, start..end);
+        let mut text = String::new();
+        let mut from = range.start;
+        // Without comments, as one could go on to the end of a line.
+        let comments = range
+            .clone()
+            .filter(|each| is_comment(&tokens[*each].token));
+        for to in comments.chain([range.end]) {
+            let until = tokens.get(to).map_or(sql.len(), |token| offset(sql, token));
+            if from < to {
+                text += &sql[offset(sql, &tokens[from])..until];
+            }
+            text.push(' ');
+            from = to + 1;
+        }
+        text.trim().to_owned()
+    };
+    let is_index = {
+        let start = start(tokens);
+        start.starts_with("CREATE") && start.ends_with(" INDEX") || start == "CREATE UNIQUE"
+    };
+    let has_checks = ["CREATE TABLE", "ALTER TABLE"].contains(&&*start(tokens));
+    let mut texts = Vec::new();
+    for (position, token) in tokens.iter().enumerate() {
+        if has_checks && is_keyword(&token.token, Keyword::CHECK) {
+            let mut next = tokens[position + 1..].iter();
+            let next = next.position(|token| !matches!(token.token, Token::Whitespace(_)));
+            if let Some(next) = next.map(|next| position + 1 + next)
+                && tokens[next].token == Token::LParen
+            {
+                texts.push(text_from(next + 1));
+            }
+        } else if is_index && is_keyword(&token.token, Keyword::WHERE) {
+            texts.push(text_from(position + 1));
+        }
+    }
+    texts
+}
+
+/// Leaves out space and parentheses that are around all of these tokens.
+fn trim(tokens: &[TokenWithSpan], mut range: Range<usize>) -> Range<usize> {
+    // Where the parenthesis at each position ends.
+    let (mut open, mut ends) = (Vec::new(), HashMap::new());
+    for position in range.clone() {
+        match tokens[position].token {
+            Token::LParen => open.push(position),
+            Token::RParen => {
+                open.pop().map(|start| ends.insert(start, position));
+            }
+            _ => {}
+        }
+    }
+    let is_space = |position: usize| matches!(tokens[position].token, Token::Whitespace(_));
+    loop {
+        while !range.is_empty() && is_space(range.start) {
+            range.start += 1;
+        }
+        while !range.is_empty() && is_space(range.end - 1) {
+            range.end -= 1;
+        }
+        if range.is_empty() || ends.get(&range.start) != Some(&(range.end - 1)) {
+            return range;
+        }
+        range = range.start + 1..range.end - 1;
+    }
 }
 
 /// Returns the text of everything that is selected, to name the result columns. There is a
@@ -547,10 +644,14 @@ struct Converter {
     subqueries: Vec<Subquery>,
     /// For CREATE VIEW, the text of the query.
     view_query: String,
+    /// The text of each condition that a table keeps.
+    conditions: Vec<String>,
     /// Number of parameters found so far.
     parameters: usize,
     /// How often the current time was used so far.
     times: usize,
+    /// How often there was a random value so far.
+    randoms: usize,
     /// For each ADD in ALTER TABLE, whether it had IF NOT EXISTS.
     if_not_exists: std::vec::IntoIter<bool>,
     /// Set by the first parameter: whether they have numbers.
@@ -565,7 +666,9 @@ impl Converter {
             ast::Statement::CreateTable(create) => {
                 Statement::CreateTable(self.create_table(create)?)
             }
-            ast::Statement::CreateIndex(create) => Statement::CreateIndex(create_index(create)?),
+            ast::Statement::CreateIndex(create) => {
+                Statement::CreateIndex(self.create_index(create)?)
+            }
             ast::Statement::AlterTable(alter) => Statement::AlterTable(self.alter_table(alter)?),
             ast::Statement::CreateView(create) => Statement::CreateView(self.create_view(create)?),
             ast::Statement::Drop {
@@ -830,31 +933,48 @@ impl Converter {
     fn check(&mut self, check: ast::CheckConstraint) -> Result<CheckDefinition> {
         let ast::CheckConstraint {
             name,
-            expr: mut condition,
+            expr: condition,
             no_inherit: _, // No table inherits from another one.
             enforced: None | Some(true),
         } = check
         else {
             return unsupported("a CHECK that is not enforced");
         };
-        while let Expr::Nested(inner) = *condition {
-            condition = inner;
-        }
-        let text = condition.to_string();
-        let before = (self.subqueries.len(), self.parameters);
-        let condition = self.expression(*condition)?;
-        if before != (self.subqueries.len(), self.parameters) {
-            return unsupported("a query or a parameter in CHECK");
-        }
-        // The text is what the table keeps, so it must mean the same.
-        if parse_condition(&text).ok().as_ref() != Some(&condition) {
-            return unsupported(format!("CHECK ({text})"));
-        }
+        let (condition, text) = self.condition(*condition)?;
         Ok(CheckDefinition {
             name: name.map(|name| name.value),
             condition,
             text,
         })
+    }
+
+    /// Returns a condition that a table keeps, and its text.
+    fn condition(&mut self, condition: Expr) -> Result<(Expression, String)> {
+        let before = (self.subqueries.len(), self.parameters);
+        let condition = self.expression(condition)?;
+        if before != (self.subqueries.len(), self.parameters) {
+            return unsupported("a query or a parameter in a condition of a table");
+        }
+        // The text is what the table keeps, so it must mean the same. The order can be another
+        // one, as the parser puts the constraints of columns first.
+        let mut texts = self.conditions.iter();
+        let text = texts.find(|text| parse_condition(text).ok().as_ref() == Some(&condition));
+        let text = text.ok_or_else(|| Error::Unsupported("this condition of a table".into()))?;
+        Ok((condition, text.clone()))
+    }
+
+    fn create_index(&mut self, mut create: ast::CreateIndex) -> Result<CreateIndex> {
+        let condition = create.predicate.take();
+        let mut index = create_index(create)?;
+        if let Some(condition) = condition {
+            let before = (self.times, self.randoms);
+            index.condition = Some(self.condition(condition)?.1);
+            if before != (self.times, self.randoms) {
+                let reason = "the condition of an index cannot use the time or a random value";
+                return Err(Error::InvalidTable(reason.into()));
+            }
+        }
+        Ok(index)
     }
 
     fn alter_table(&mut self, alter: ast::AlterTable) -> Result<AlterTable> {
@@ -1549,6 +1669,7 @@ impl Converter {
             text.strip_suffix("()") == Some(each)
         });
         if is_random {
+            self.randoms += 1;
             return Ok(Expression::RandomUuid);
         }
         if lower_name == "current_date" {
@@ -1930,6 +2051,7 @@ fn create_index(mut create: ast::CreateIndex) -> Result<CreateIndex> {
         name: single_name(name)?,
         table: table_name(table)?,
         columns: ordered_columns(columns)?,
+        condition: None,
         unique,
         if_not_exists,
     })
@@ -2329,7 +2451,8 @@ mod tests {
             "CREATE TABLE t (a VARCHAR(10 OCTETS))",
             "CREATE TABLE t (a CHAR(10 OCTETS))",
             "CREATE TABLE t (a TIME)",
-            "CREATE INDEX i ON t (a) WHERE a > 1",
+            "CREATE INDEX i ON t (a) WHERE a > ?",
+            "CREATE INDEX i ON t (a) WHERE a IN (SELECT 1)",
             "CREATE INDEX i ON t (a DESC NULLS FIRST)",
             "CREATE INDEX i ON t (a NULLS LAST)",
             "CREATE TABLE t (a INT PRIMARY KEY, b INT, UNIQUE (b DESC))",

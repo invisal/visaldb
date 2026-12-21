@@ -1,6 +1,6 @@
 use std::{borrow::Cow, fmt};
 
-use super::{Row, Value, encode_row};
+use super::{Condition, Row, Value, encode_row};
 use crate::{Error, Result, btree::Order};
 
 use super::{Date, Decimal, Json, Jsonb, MAX_DIGITS, MAX_SMALL_DIGITS, Rounding, Timestamp, Uuid};
@@ -219,6 +219,8 @@ pub struct Index {
     pub unique: bool,
     /// Created for a foreign key, as no other index could find its rows.
     pub is_automatic: bool,
+    /// A partial index only has the rows for which this is true.
+    pub condition: Option<Condition>,
 }
 
 impl fmt::Display for Type {
@@ -357,6 +359,8 @@ impl Type {
 ///           | default is the current time
 /// Index:    ID | name | list of column numbers | unique | automatic
 ///           | list of the positions in the first list that are descending
+///           A partial index has its condition in the place of "automatic". Older versions
+///           refuse this, and would give wrong results if they did not know about it.
 /// Foreign:  name | list of column numbers | parent | list of its column numbers
 ///           | on delete
 /// ```
@@ -398,8 +402,14 @@ impl Table {
         if is_start(&self.primary_key) {
             return Some(None);
         }
-        let mut indexes = self.indexes.iter();
+        let mut indexes = self.whole_indexes();
         indexes.find(|index| is_start(&index.columns)).map(Some)
+    }
+
+    /// Returns the indexes that have all rows.
+    pub(super) fn whole_indexes(&self) -> impl Iterator<Item = &Index> {
+        let indexes = self.indexes.iter();
+        indexes.filter(|index| index.condition.is_none())
     }
 
     /// Returns whether no two rows can have the same values in these columns.
@@ -407,7 +417,7 @@ impl Table {
         let is_same = |key: &[usize]| {
             key.len() == columns.len() && columns.iter().all(|column| key.contains(column))
         };
-        let mut indexes = self.indexes.iter();
+        let mut indexes = self.whole_indexes();
         is_same(&self.primary_key) || indexes.any(|index| index.unique && is_same(&index.columns))
     }
 
@@ -478,16 +488,17 @@ impl Table {
         let Some(primary_key) = decode_numbers(&key_list, columns.len())? else {
             return Ok(None);
         };
-        let mut indexes = Vec::new();
+        let (mut indexes, mut conditions) = (Vec::new(), Vec::new());
         let list = Row::open(&index_list)?;
         for index in 0..list.len() {
             let Some(Value::Blob(index)) = list.get(index)? else {
                 return Ok(None);
             };
-            let Some(index) = Index::try_decode(&index, columns.len())? else {
+            let Some((index, condition)) = Index::try_decode(&index, columns.len())? else {
                 return Ok(None);
             };
             indexes.push(index);
+            conditions.push(condition);
         }
 
         // Tables from before there were foreign keys do not have these fields.
@@ -534,7 +545,7 @@ impl Table {
                 checks.push(Check { name, condition });
             }
         }
-        Ok(Some(Self {
+        let mut table = Self {
             id,
             name,
             columns,
@@ -543,7 +554,13 @@ impl Table {
             foreign_keys,
             referenced_by,
             checks,
-        }))
+        };
+        for (position, text) in conditions.into_iter().enumerate() {
+            if let Some(text) = text {
+                table.indexes[position].condition = Some(Condition::new(text, &table)?);
+            }
+        }
+        Ok(Some(table))
     }
 }
 
@@ -821,6 +838,13 @@ impl Column {
 }
 
 impl Index {
+    /// Returns all columns that an entry depends on, besides the primary key.
+    pub(super) fn used_columns(&self) -> impl Iterator<Item = &usize> {
+        let condition = self.condition.iter();
+        let columns = self.columns.iter();
+        columns.chain(condition.flat_map(|condition| condition.columns()))
+    }
+
     fn encode(&self) -> Value {
         let orders = self.orders.iter().enumerate();
         let descending = orders.filter(|(_, order)| **order == Order::Descending);
@@ -830,12 +854,16 @@ impl Index {
             Value::Text(self.name.clone()),
             encode_numbers(&self.columns),
             Value::Boolean(self.unique),
-            Value::Boolean(self.is_automatic),
+            match &self.condition {
+                Some(condition) => Value::Text(condition.text().to_owned()),
+                None => Value::Boolean(self.is_automatic),
+            },
             encode_numbers(&descending.collect::<Vec<_>>()),
         ]))
     }
 
-    fn try_decode(bytes: &[u8], column_count: usize) -> Result<Option<Self>> {
+    /// Also returns the text of its condition, which is only read when the table is known.
+    fn try_decode(bytes: &[u8], column_count: usize) -> Result<Option<(Self, Option<String>)>> {
         let row = Row::open(bytes)?;
         let (
             Some(Value::Integer(id)),
@@ -850,9 +878,10 @@ impl Index {
         let (Ok(id), Some(columns)) = (u32::try_from(id), columns) else {
             return Ok(None);
         };
-        let is_automatic = match row.get(4)? {
-            None => false,
-            Some(Value::Boolean(is_automatic)) => is_automatic,
+        let (is_automatic, condition) = match row.get(4)? {
+            None => (false, None),
+            Some(Value::Boolean(is_automatic)) => (is_automatic, None),
+            Some(Value::Text(condition)) => (false, Some(condition)),
             Some(_) => return Ok(None),
         };
         let mut orders = vec![Order::Ascending; columns.len()];
@@ -869,14 +898,16 @@ impl Index {
             }
             Some(_) => return Ok(None),
         }
-        Ok(Some(Self {
+        let index = Self {
             id,
             name,
             columns,
             orders,
             unique,
             is_automatic,
-        }))
+            condition: None,
+        };
+        Ok(Some((index, condition)))
     }
 }
 

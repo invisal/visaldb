@@ -8,6 +8,7 @@
 //! for each row. A wrong choice is slow, but the result is always correct.
 
 mod from;
+mod implied;
 mod join;
 mod subquery;
 
@@ -1182,6 +1183,9 @@ fn ways(limits: &Limits<'_>, needed: &Needed, goal: &Goal) -> Vec<Access> {
     let key = &table.primary_key;
     let mut ways = vec![limits.access(None, key, &[], of_rows(output), of_rows(&nothing))];
     for (position, index) in table.indexes.iter().enumerate() {
+        if !limits.has_all_rows(index, &[]) {
+            continue;
+        }
         let columns = |output| {
             let of_index = Columns::of_index(table, index, condition, output);
             of_index.unwrap_or_else(|| of_rows(output))
@@ -1190,6 +1194,7 @@ fn ways(limits: &Limits<'_>, needed: &Needed, goal: &Goal) -> Vec<Access> {
         let way = limits.access(Some(position), &index.columns, &index.orders, read, skip);
         if way.equal > 0
             || way.has_limits
+            || index.condition.is_some() // It can have far fewer rows than the table.
             || goal.has_order() && goal.order_of(&way, limits).is_some()
         {
             ways.push(way);
@@ -1271,6 +1276,8 @@ impl Access {
 struct Limits<'t> {
     table: &'t Table,
     columns: Vec<ColumnLimit>,
+    /// All that has to be true. Only partial indexes need this, so without any, it is empty.
+    conditions: Vec<Expression>,
     /// The condition is never true.
     is_impossible: bool,
     /// The limits say the same as the condition, so it is true for all rows within them.
@@ -1296,6 +1303,7 @@ impl<'t> Limits<'t> {
         Self {
             table,
             columns: vec![limit; table.columns.len()],
+            conditions: Vec::new(),
             is_impossible: false,
             is_exact: true,
         }
@@ -1306,8 +1314,16 @@ impl<'t> Limits<'t> {
     fn add(&mut self, condition: &Expression) {
         use Expression as E;
 
+        let mut indexes = self.table.indexes.iter();
+        if indexes.any(|index| index.condition.is_some()) {
+            self.conditions.push(condition.clone());
+        }
         match condition {
             E::And(all) => all.iter().for_each(|condition| self.add(condition)),
+            E::Column(column) => self.set_values(*column, vec![Value::Boolean(true)]),
+            E::Not(value) if let E::Column(column) = **value => {
+                self.set_values(column, vec![Value::Boolean(false)]);
+            }
             E::Constant(value) => self.is_impossible |= *value != Value::Boolean(true),
             E::Compare(comparison, left, right) => match (&**left, &**right) {
                 (E::Column(column), E::Constant(value)) => {
@@ -1892,6 +1908,122 @@ mod tests {
             "{only_index} {split_count}"
         );
         assert!(used.iter().all(|count| *count > 2_000), "{used:?}");
+    }
+
+    /// If the planner thought that a partial index has all rows of a query, but it does not,
+    /// rows would be missing.
+    #[test]
+    fn partial_indexes_have_all_rows_that_are_read_from_them() {
+        let mut random = Random(5);
+        let (mut used, mut unused, mut found) = (0, 0, 0);
+        for _ in 0..60 {
+            let db = Database::new(MemoryStore::new());
+            execute_all(
+                &db,
+                &[
+                    "CREATE TABLE r (id INT PRIMARY KEY, a BIGINT, b BIGINT, x REAL, t TEXT, o BOOLEAN)",
+                ],
+            );
+            let boolean = |random: &mut Random| ["true", "false", "NULL"][random.below(3)];
+            let any = |random: &mut Random| match random.below(6) {
+                0 => ["o", "NOT o", "o = true"][random.below(3)].to_owned(),
+                1 => format!("{} IS NOT NULL", ["a", "b", "x", "t"][random.below(4)]),
+                _ => condition(random),
+            };
+            let mut conditions = Vec::new();
+            for index in 0..6 {
+                let columns = ["a", "b DESC", "t, a", "x", "id DESC", "o, b"][random.below(6)];
+                let sides = (0..1 + random.below(2)).map(|_| any(&mut random));
+                let condition = sides.collect::<Vec<_>>().join(" AND ");
+                let sql = format!("CREATE INDEX i{index} ON r ({columns}) WHERE {condition}");
+                execute_all(&db, &[&sql]);
+                conditions.push(condition);
+            }
+            for id in 0..80 {
+                let (a, b) = (number(&mut random), random.below(6));
+                let (x, t, o) = (number(&mut random), text(&mut random), boolean(&mut random));
+                let a = if a.contains('.') || a.contains('e') {
+                    "2".into()
+                } else {
+                    a
+                };
+                let old = random.below(80);
+                let (o2, t2) = (boolean(&mut random), text(&mut random));
+                execute_all(
+                    &db,
+                    &[
+                        &format!("INSERT INTO r VALUES ({id}, {a}, {b}, {x}, {t}, {o})"),
+                        &format!(
+                            "UPDATE r SET b = {}, o = {o2} WHERE id = {old}",
+                            random.below(6)
+                        ),
+                        &format!(
+                            "UPDATE r SET t = {t2}, a = NULL WHERE id = {}",
+                            random.below(300)
+                        ),
+                        &format!("DELETE FROM r WHERE id = {}", random.below(400)),
+                    ],
+                );
+            }
+            let snapshot = run(db.read(MAIN_BRANCH)).unwrap();
+            let problems = run(crate::relational::check_integrity(&snapshot)).unwrap();
+            assert_eq!(problems, [""; 0], "{conditions:?}");
+            for _ in 0..150 {
+                let mut sides = vec![any(&mut random)];
+                if random.below(3) > 0 {
+                    sides.push(conditions[random.below(conditions.len())].clone());
+                }
+                let sql = format!("SELECT id FROM r WHERE {}", sides.join(" AND "));
+                let mut plan = run(plan_select(
+                    &snapshot,
+                    &Known::default(),
+                    &parsed(&sql),
+                    Inputs::default(),
+                ))
+                .unwrap();
+                let read = |plan: &SelectPlan| {
+                    let result = run(execute::run_select(&snapshot, plan, Inputs::default()));
+                    let ids = result
+                        .unwrap()
+                        .rows
+                        .into_iter()
+                        .map(|row| format!("{row:?}"));
+                    let mut ids = ids.collect::<Vec<_>>();
+                    ids.sort();
+                    ids
+                };
+                let chosen = read(&plan);
+                let table = plan.source.as_ref().unwrap().table.clone();
+                let (needed, goal) = (plan.needed(&table), plan.goal());
+                let mut limits = Limits::none(&table);
+                limits.add(plan.filter.as_ref().unwrap());
+                let mut expected = None;
+                let all = ways(&limits, &needed, &goal);
+                used += all.len() - 1;
+                unused += table.indexes.len() + 1 - all.len();
+                for access in all {
+                    plan.source.as_mut().unwrap().parts = vec![Part {
+                        access,
+                        condition: None,
+                    }];
+                    let rows = read(&plan);
+                    // The first one reads the table.
+                    let expected = expected.get_or_insert_with(|| rows.clone());
+                    assert_eq!(
+                        rows,
+                        *expected,
+                        "{sql}\n{:?}\n{conditions:?}",
+                        plan.describe()
+                    );
+                    assert_eq!(chosen, *expected, "{sql}\n{conditions:?}");
+                }
+                found += usize::from(!chosen.is_empty());
+            }
+        }
+        assert!(
+            used > 5_000 && unused > 5_000 && found > 4_000,
+            "{used} {unused} {found}"
+        );
     }
 
     #[test]

@@ -198,6 +198,8 @@ pub struct CreateIndex {
     pub name: String,
     pub table: String,
     pub columns: Vec<(String, Order)>,
+    /// The text of the condition of a partial index.
+    pub condition: Option<String>,
     pub unique: bool,
     pub if_not_exists: bool,
 }

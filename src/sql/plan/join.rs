@@ -612,6 +612,15 @@ async fn step(
         if used.is_empty() {
             continue;
         }
+        // Nothing is equal to NULL, so rows with it in the key are not needed.
+        let not_null = &columns[..keys.len()];
+        let has_all = |index: usize| {
+            let index = &definition.indexes[index];
+            candidate.limits.has_all_rows(index, not_null)
+        };
+        if !index.is_none_or(has_all) {
+            continue;
+        }
         let is_whole = keys.len() == columns.len();
         let is_unique = is_whole && index.is_none_or(|index| definition.indexes[index].unique);
         let per_key = match is_unique {

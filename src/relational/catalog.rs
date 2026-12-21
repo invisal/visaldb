@@ -13,8 +13,9 @@ use std::sync::Arc;
 use std::{borrow::Cow, collections::HashSet, ops::Bound};
 
 use super::{
-    Check, Column, DefaultValue, ForeignKey, Index, Numbering, OnDelete, Row, Size, Table, Type,
-    Value, decode_row, encode_key, encode_row, prefix_range, rows, sequence::drop_sequences_of,
+    Check, Column, Condition, DefaultValue, ForeignKey, Index, Numbering, OnDelete, Row, Size,
+    Table, Type, Value, decode_row, encode_key, encode_row, prefix_range, rows,
+    sequence::drop_sequences_of,
 };
 use crate::{
     Error, Result,
@@ -391,6 +392,7 @@ async fn adjust_indexes<S: PageStore>(txn: &mut WriteTxn<'_, S>, table: &mut Tab
             columns,
             unique: false,
             is_automatic: true,
+            condition: None,
         };
         fill_index(txn, table, &index).await?;
         table.indexes.push(index);
@@ -413,6 +415,19 @@ pub async fn create_index<S: PageStore>(
     columns: &[(&str, Order)],
     unique: bool,
 ) -> Result<Table> {
+    create_partial_index(txn, name, table_name, columns, unique, None).await
+}
+
+/// Like `create_index`, but if there is a condition, only for the rows for which it is true.
+/// Its text is as in SQL, and the result may not depend on anything but the row.
+pub async fn create_partial_index<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    name: &str,
+    table_name: &str,
+    columns: &[(&str, Order)],
+    unique: bool,
+    condition: Option<&str>,
+) -> Result<Table> {
     let mut table = find_table(txn, table_name).await?;
     if name.is_empty() {
         return Err(Error::InvalidTable("the index name is empty".into()));
@@ -426,11 +441,14 @@ pub async fn create_index<S: PageStore>(
         // The user does not know about automatic ones. If this index replaces it, the name
         // is free.
         let old = &other.indexes[position];
-        if !(old.is_automatic && other.id == table.id && columns.starts_with(&old.columns)) {
+        let is_better = condition.is_none() && columns.starts_with(&old.columns);
+        if !(old.is_automatic && other.id == table.id && is_better) {
             return Err(Error::IndexExists(name.to_owned()));
         }
     }
+    let condition = condition.map(|text| Condition::new(text.to_owned(), &table));
     let index = Index {
+        condition: condition.transpose()?,
         id: next_id(txn).await?,
         name: name.to_owned(),
         columns,

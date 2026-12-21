@@ -4805,3 +4805,124 @@ fn checks_can_be_added_later() {
         assert!(!message.starts_with(broken), "{wrong}: {message}");
     }
 }
+
+#[test]
+fn partial_indexes_are_used_if_they_have_all_rows() {
+    let db = Db::new(MemoryStore::new());
+    for sql in [
+        "CREATE TABLE users (id INT PRIMARY KEY)",
+        "CREATE TABLE t (
+             id INT PRIMARY KEY, ok BOOLEAN NOT NULL, status VARCHAR(10), owner INT REFERENCES users,
+             price DECIMAL(8, 2), note TEXT)",
+        "INSERT INTO users VALUES (1), (2), (3)",
+        "CREATE INDEX i_ok ON t (id DESC) WHERE ok",
+        "CREATE INDEX i_status ON t (status, id) WHERE ((status)::text = ANY (ARRAY['new'::text, 'paid'::text]))",
+        "CREATE INDEX i_price ON t (price) WHERE price > 10",
+        "CREATE INDEX i_note ON t (note) WHERE note IS NOT NULL",
+    ] {
+        run(&db, sql).unwrap();
+    }
+    for id in 0..300 {
+        let status = match id % 40 {
+            0 => "new",
+            1 => "paid",
+            _ => "done",
+        };
+        let sql = format!(
+            "INSERT INTO t VALUES ({id}, {}, '{status}', {}, {id}.5, {})",
+            id % 50 == 0,
+            id % 3 + 1,
+            if id % 7 == 0 { "'n'" } else { "NULL" },
+        );
+        run(&db, &sql).unwrap();
+    }
+    let index = |filter: &str| {
+        let plan = rows(&db, &format!("EXPLAIN SELECT note FROM t WHERE {filter}"));
+        let (_, name) = plan.split_once(" index ")?;
+        Some(name.split([' ', ',']).next()?.to_owned())
+    };
+    for (filter, expected) in [
+        ("ok ORDER BY id DESC LIMIT 5", Some("i_ok")),
+        ("ok = true", Some("i_ok")),
+        ("NOT ok", None),
+        ("status = 'new'", Some("i_status")),
+        ("status::text = 'paid'::text", Some("i_status")),
+        ("status = 'new' OR status = 'paid'", Some("i_status")),
+        ("status = 'done'", None),
+        ("status IN ('new', 'done')", None),
+        ("price > 290", Some("i_price")),
+        ("price >= 290 AND price < 295", Some("i_price")),
+        ("price = 200.5", Some("i_price")),
+        ("price > 9", None),
+        ("price < 11", None),
+        ("note = 'n'", Some("i_note")),
+        ("note IS NOT NULL", Some("i_note")),
+        ("note IS NULL", None),
+    ] {
+        assert_eq!(index(filter).as_deref(), expected, "{filter}");
+    }
+    // A foreign key needs an index with all rows.
+    run(&db, "DROP INDEX t_owner_fkey").unwrap_err();
+    run(&db, "CREATE INDEX i_owner ON t (owner) WHERE id < 5").unwrap();
+    run(&db, "DELETE FROM users WHERE id = 1").unwrap_err();
+    run(&db, "DELETE FROM t WHERE owner = 1").unwrap();
+    run(&db, "DELETE FROM users WHERE id = 1").unwrap();
+    // Neither side of a join has NULL.
+    run(&db, "CREATE TABLE n (note TEXT)").unwrap();
+    run(&db, "INSERT INTO n VALUES ('n'), (NULL)").unwrap();
+    let join = "SELECT count(t.id), count(*) FROM n LEFT JOIN t ON t.note = n.note";
+    assert!(rows(&db, &format!("EXPLAIN {join}")).contains("by index i_note"));
+    assert_eq!(rows(&db, join), "28|29");
+    check_integrity(&db);
+}
+
+#[test]
+fn partial_unique_indexes_only_compare_their_rows() {
+    let db = Db::new(MemoryStore::new());
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, name TEXT, gone BOOLEAN DEFAULT false)",
+        "CREATE UNIQUE INDEX names ON t (name) WHERE NOT gone",
+        "INSERT INTO t VALUES (1, 'a', true), (2, 'a', true), (3, 'a', false), (4, 'b', false)",
+        "INSERT INTO t VALUES (5, 'a', NULL)",
+    ] {
+        run(&db, sql).unwrap();
+    }
+    let twice = "another row has the same value in unique index \"names\"";
+    for sql in [
+        "INSERT INTO t VALUES (9, 'a')",
+        "UPDATE t SET gone = false WHERE id = 1",
+        "UPDATE t SET name = 'a' WHERE id = 4",
+    ] {
+        assert_eq!(error(&db, sql), twice, "{sql}");
+    }
+    // They change places.
+    run(&db, "UPDATE t SET gone = NOT gone WHERE id IN (1, 3)").unwrap();
+    assert_eq!(
+        rows(&db, "SELECT id FROM t WHERE name = 'a' AND NOT gone"),
+        "1"
+    );
+    assert_eq!(rows(&db, "SELECT count(*) FROM t WHERE name = 'a'"), "4");
+    run(&db, "ALTER TABLE t ADD c INT").unwrap();
+    assert_eq!(error(&db, "INSERT INTO t VALUES (9, 'a')"), twice);
+    run(&db, "DELETE FROM t WHERE id = 1").unwrap();
+    run(&db, "INSERT INTO t VALUES (9, 'a')").unwrap();
+    check_integrity(&db);
+
+    let refused = error(&db, "CREATE TABLE c (n TEXT REFERENCES t (name))");
+    assert!(refused.contains("unique index"), "{refused}");
+    for (condition, expected) in [
+        ("x > 1", "not found"),
+        ("id", "a condition"),
+        ("count(*) > 1", "COUNT"),
+        ("now() > '2020-01-01'", "the time"),
+        ("gen_random_uuid() IS NOT NULL", "random"),
+    ] {
+        let refused = error(&db, &format!("CREATE INDEX i ON t (id) WHERE {condition}"));
+        assert!(refused.contains(expected), "{condition}: {refused}");
+    }
+    let refused = error(&db, "CREATE UNIQUE INDEX i ON t (name) WHERE id > 0");
+    assert_eq!(
+        refused,
+        "another row has the same value in unique index \"i\""
+    );
+}

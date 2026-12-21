@@ -56,7 +56,7 @@ pub async fn insert<S: PageStore>(
     if !txn.insert(&new.key, &new.value).await? {
         return Err(Error::DuplicateKey(table.name.clone()));
     }
-    for key in &new.index_keys {
+    for key in new.index_keys.iter().flatten() {
         txn.put(key, &[]).await?;
     }
     Ok(new.row)
@@ -158,8 +158,12 @@ pub async fn update<S: PageStore>(
     txn.put(&new.key, &new.value).await?;
     for (old, new) in old_index_keys.iter().zip(&new.index_keys) {
         if old != new {
-            txn.delete(old).await?;
-            txn.put(new, &[]).await?;
+            if let Some(old) = old {
+                txn.delete(old).await?;
+            }
+            if let Some(new) = new {
+                txn.put(new, &[]).await?;
+            }
         }
     }
     if new.key != old_key {
@@ -180,21 +184,23 @@ pub async fn delete<S: PageStore>(
         return Ok(false);
     };
     txn.delete(&key).await?;
-    for key in &index_keys {
+    for key in index_keys.iter().flatten() {
         txn.delete(key).await?;
     }
     numbers_changed(txn, table, primary_key.first().into_iter(), [].iter()).await?;
     Ok(true)
 }
 
-/// Adds an existing row to a new index.
+/// Adds an existing row to a new index, if it belongs there.
 pub(super) async fn add_to_index<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     table: &Table,
     index: &Index,
     row: &[Value],
 ) -> Result<()> {
-    let key = index_key(table, index, row)?;
+    let Some(key) = index_key(table, index, row)? else {
+        return Ok(());
+    };
     if index.unique {
         check_unique_index(txn, index, row, None).await?;
     }
@@ -207,7 +213,7 @@ async fn stored_index_keys<S: PageStore>(
     txn: &WriteTxn<'_, S>,
     table: &Table,
     key: &[u8],
-) -> Result<Option<Vec<Vec<u8>>>> {
+) -> Result<Option<IndexKeys>> {
     if table.indexes.is_empty() {
         // Without indexes there is no need to read the row.
         return Ok(txn.contains(key).await?.then(Vec::new));
@@ -222,11 +228,12 @@ async fn check_unique<S: PageStore>(
     txn: &WriteTxn<'_, S>,
     table: &Table,
     new: &Encoded,
-    old_index_keys: Option<&[Vec<u8>]>,
+    old_index_keys: Option<&IndexKeys>,
 ) -> Result<()> {
     for (position, index) in table.indexes.iter().enumerate() {
-        let old_key = old_index_keys.map(|keys| keys[position].as_slice());
-        if index.unique && old_key != Some(&new.index_keys[position]) {
+        let old_key = old_index_keys.and_then(|keys| keys[position].as_deref());
+        let new_key = new.index_keys[position].as_deref();
+        if index.unique && new_key.is_some() && old_key != new_key {
             check_unique_index(txn, index, &new.row, old_key).await?;
         }
     }
@@ -418,7 +425,7 @@ pub fn old_columns(table: &Table, changed: &[usize]) -> Option<Vec<bool>> {
         return None;
     }
     let mut needed = vec![false; table.columns.len()];
-    let columns = indexes.into_iter().flat_map(|index| &index.columns);
+    let columns = indexes.into_iter().flat_map(Index::used_columns);
     for column in columns.chain(&table.primary_key) {
         needed[*column] = true;
     }
@@ -430,7 +437,7 @@ fn changed_indexes<'t>(table: &'t Table, changed: &[usize]) -> impl Iterator<Ite
     // Every entry has the primary key too.
     let all = changes_key(table, changed);
     let indexes = table.indexes.iter();
-    indexes.filter(move |index| all || index.columns.iter().any(|c| changed.contains(c)))
+    indexes.filter(move |index| all || index.used_columns().any(|c| changed.contains(c)))
 }
 
 fn changes_key(table: &Table, changed: &[usize]) -> bool {
@@ -465,8 +472,8 @@ pub async fn update_all<S: PageStore>(
                 index_key(table, index, &new)?,
             );
             if before != after {
-                entries.old.push(before);
-                entries.new.push((after, position));
+                entries.old.extend(before);
+                entries.new.extend(after.map(|after| (after, position)));
             }
         }
         if changes_key {
@@ -530,6 +537,7 @@ pub async fn delete_all<S: PageStore>(
     remove(txn, keys.collect()).await?;
     for index in &table.indexes {
         let keys = rows.iter().map(|row| index_key(table, index, row));
+        let keys = keys.filter_map(Result::transpose);
         remove(txn, keys.collect::<Result<_>>()?).await?;
     }
     let old = rows.iter().map(|row| &row[table.primary_key[0]]);
@@ -822,9 +830,12 @@ pub(super) struct Encoded {
     row: Vec<Value>,
     pub key: Vec<u8>,
     value: Vec<u8>,
-    /// One for each index of the table.
-    pub index_keys: Vec<Vec<u8>>,
+    pub index_keys: IndexKeys,
 }
+
+/// The key of a row in each index of its table, or `None` if a partial index does not have
+/// the row.
+type IndexKeys = Vec<Option<Vec<u8>>>;
 
 pub(super) fn encode(table: &Table, row: Vec<Value>) -> Result<Encoded> {
     let (key, value, row) = encode_record(table, row)?;
@@ -867,19 +878,25 @@ fn encode_record(table: &Table, mut row: Vec<Value>) -> Result<(Vec<u8>, Vec<u8>
     Ok((key, value, row))
 }
 
-fn index_keys(table: &Table, row: &[Value]) -> Result<Vec<Vec<u8>>> {
+fn index_keys(table: &Table, row: &[Value]) -> Result<IndexKeys> {
     let indexes = table.indexes.iter();
     indexes.map(|index| index_key(table, index, row)).collect()
 }
 
-/// Ends with the primary key, so that rows with equal values have other keys.
-fn index_key(table: &Table, index: &Index, row: &[Value]) -> Result<Vec<u8>> {
+/// Ends with the primary key, so that rows with equal values have other keys. Returns `None`
+/// if the row does not belong into the index.
+fn index_key(table: &Table, index: &Index, row: &[Value]) -> Result<Option<Vec<u8>>> {
+    if let Some(condition) = &index.condition
+        && !condition.is_met(row)?
+    {
+        return Ok(None);
+    }
     let mut key = index.key_of(index.columns.iter().map(|column| &row[*column]));
     for column in &table.primary_key {
         encode_key_value(&mut key, &row[*column]);
     }
     check_key_size(&key)?;
-    Ok(key)
+    Ok(Some(key))
 }
 
 /// The tree checks this too, but only after some keys may have been written.
@@ -1048,8 +1065,8 @@ mod tests {
     use crate::{
         btree::Snapshot,
         relational::{
-            Column, Numbering, Size, Type, create_index, create_table, drop_index, drop_table,
-            find_table,
+            Column, Numbering, Size, Type, create_index, create_partial_index, create_table,
+            drop_index, drop_table, find_table,
         },
         store::{MAIN_BRANCH, MemoryStore},
         test_util::{Random, run},
@@ -1193,6 +1210,7 @@ mod tests {
         for index in &table.indexes {
             let key = |row: &Vec<Value>| index_key(table, index, row).unwrap();
             let mut expected = rows.clone();
+            expected.retain(|row| key(row).is_some());
             expected.sort_by_key(key);
             let cursor = run(scan(
                 reader,
@@ -1265,7 +1283,17 @@ mod tests {
             if step == 2_500 {
                 // An index created now must also have the rows from before.
                 let columns = [("region", Order::Descending), ("name", Order::Ascending)];
-                table = run(create_index(&mut txn, "late", "users", &columns, false)).unwrap();
+                run(create_index(&mut txn, "late", "users", &columns, false)).unwrap();
+                let (columns, condition) = ([("name", Order::Ascending)], "score < 100");
+                let partial = create_partial_index(
+                    &mut txn,
+                    "partial",
+                    "users",
+                    &columns,
+                    false,
+                    Some(condition),
+                );
+                table = run(partial).unwrap();
             }
         }
         check_indexes(&txn, &table);

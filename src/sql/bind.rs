@@ -778,6 +778,15 @@ impl Scope<'_> {
                 if let Some(found) = found.filter(|found| !can_cast(*found, *to)) {
                     return invalid(&format!("cannot convert {found} to {to}"));
                 }
+                let is_same = match found {
+                    // It would lose the number of digits that a column has.
+                    Some(Type::Decimal) => false,
+                    Some(found) => found == *to || found.is_integer() && *to == Type::Integer,
+                    None => false,
+                };
+                if is_same && *size == Size::Any {
+                    return Ok((bound, Some(*to)));
+                }
                 (Expression::Cast(Box::new(bound), *to, *size), Some(*to))
             }
             Syntax::Absolute(value) => {

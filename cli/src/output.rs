@@ -293,10 +293,14 @@ pub fn show_schema(table: &Table, parents: &[Table], is_name: &impl Fn(&str) -> 
         });
         let _ = writeln!(
             text,
-            "CREATE {unique}INDEX {} ON {} ({});",
+            "CREATE {unique}INDEX {} ON {} ({}){};",
             quote(&index.name),
             quote(&table.name),
-            columns.collect::<Vec<_>>().join(", ")
+            columns.collect::<Vec<_>>().join(", "),
+            match &index.condition {
+                Some(condition) => format!(" WHERE {}", condition.text()),
+                None => String::new(),
+            }
         );
     }
     text
@@ -371,7 +375,7 @@ mod tests {
         let child = r#"CREATE TABLE child (id INT PRIMARY KEY, up INT CONSTRAINT "my up" REFERENCES child,
             b TEXT CHECK (b <> 'it''s'), s INT, CONSTRAINT "the sum" CHECK (id + s > 0 OR s IS NULL), FOREIGN KEY (s, b) REFERENCES "odd ""name" ("select", b) ON DELETE CASCADE)"#;
         let grandchild = "CREATE TABLE a (id INT PRIMARY KEY REFERENCES child ON DELETE SET NULL, c INT REFERENCES child)";
-        let own = "CREATE INDEX own ON a (c DESC, id)";
+        let own = "CREATE INDEX own ON a (c DESC, id) WHERE ((c > 1) /* ; */ OR id = 3 -- all\n)";
         let numbers = "CREATE TABLE numbers (id SERIAL, b TEXT, c DECIMAL(8, 3) DEFAULT -1.5, d CHAR(2) DEFAULT 'a', e TIMESTAMP DEFAULT now(), f TIMESTAMP DEFAULT '2024-01-01 10:00', g DATE DEFAULT '2024-01-01', h DATE DEFAULT CURRENT_DATE, PRIMARY KEY (id, b))";
         let always = "CREATE TABLE always (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY)";
         let no_key = "CREATE TABLE no_key (a INT NOT NULL, b TEXT)";

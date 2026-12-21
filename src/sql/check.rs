@@ -5,6 +5,7 @@ use std::{ops::Bound, sync::Arc};
 use super::{
     bind::{Inputs, Parameters, Scope, ScopeColumns, ScopeTable},
     expression::Expression,
+    parse::parse_condition,
     prepared::Known,
     syntax::{self, CheckDefinition},
 };
@@ -12,7 +13,7 @@ use crate::{
     Error, Result,
     btree::{Order, WriteTxn},
     relational::{
-        self, Check, Table, Value,
+        self, Check, Table, Timestamp, Value,
         rows::{self, Change},
     },
     store::PageStore,
@@ -32,7 +33,10 @@ impl<'t> Checks<'t> {
     ) -> Result<Self> {
         let conditions = table.checks.iter().map(|check| {
             let condition: Arc<_> = known.condition(&check.condition)?;
-            Ok((check.name.as_str(), bind(txn, table, &condition)?))
+            Ok((
+                check.name.as_str(),
+                bind(txn.started().into(), table, &condition)?,
+            ))
         });
         Ok(Self {
             table,
@@ -69,11 +73,13 @@ impl<'t> Checks<'t> {
     }
 }
 
-fn bind<S: PageStore>(
-    txn: &WriteTxn<'_, S>,
-    table: &Table,
-    condition: &syntax::Expression,
-) -> Result<Expression> {
+/// Reads the condition of a partial index.
+pub(crate) fn read_condition(table: &Table, text: &str) -> Result<Expression> {
+    bind(Timestamp::default(), table, &parse_condition(text)?)
+}
+
+/// Conditions can use the columns of the table. `now` is the current time.
+fn bind(now: Timestamp, table: &Table, condition: &syntax::Expression) -> Result<Expression> {
     let tables = [ScopeTable {
         name: &table.name,
         start: 0,
@@ -83,7 +89,7 @@ fn bind<S: PageStore>(
     let scope = Scope {
         tables: &tables,
         parameters: Parameters::Values(Inputs {
-            now: txn.started().into(),
+            now,
             ..Inputs::default()
         }),
         aggregates: None,
@@ -102,7 +108,7 @@ pub async fn add<S: PageStore>(
 ) -> Result<()> {
     let table = relational::find_table(txn, table_name).await?;
     // Also finds mistakes, such as a column that is not there.
-    let condition = bind(txn, &table, &new.condition)?;
+    let condition = bind(txn.started().into(), &table, &new.condition)?;
     let check = Check {
         name: match &new.name {
             Some(name) => name.clone(),
