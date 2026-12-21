@@ -454,6 +454,13 @@ fn cast(value: Cow<'_, Value>, to: Type, size: Size) -> Result<Value> {
     if to == Type::Decimal {
         return cast_to_decimal(value, size);
     }
+    if to.is_integer() && to != Type::Integer {
+        return match cast_to(value, Type::Integer) {
+            Ok(Value::Integer(number)) if !to.fits(number) => Err(TOO_LARGE),
+            Err(Error::InvalidText { text, .. }) => Err(Error::InvalidText { text, expected: to }),
+            other => other,
+        };
+    }
     let is_character = to == Type::Character;
     let mut value = cast_to(value, if is_character { Type::Text } else { to })?;
     if let Value::Text(text) = &mut value {

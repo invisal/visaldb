@@ -116,7 +116,7 @@ impl OuterColumn {
         match self.column_type {
             None => Value::Null,
             Some(Type::Boolean) => Value::Boolean(true),
-            Some(Type::Integer) => Value::Integer(0),
+            Some(Type::Integer | Type::Int32 | Type::Int16) => Value::Integer(0),
             Some(Type::Real) => Value::Real(0.0),
             Some(Type::Decimal) => Value::Decimal(Decimal::new(0, 0)),
             Some(Type::Text | Type::Character) => Value::Text(String::new()),
@@ -250,12 +250,18 @@ impl<'a> ScopeTable<'a> {
 
 /// Returns the type for two types of which values are put together, if there is one.
 pub fn common_type(one: Type, other: Type) -> Option<Type> {
-    use Type::{Character, Date, Decimal, Instant, Integer, Real, Text, Timestamp};
+    use Type::{Character, Date, Decimal, Instant, Int32, Integer, Real, Text, Timestamp};
 
     match (one, other) {
         _ if one == other => Some(one),
-        (Real, Integer | Decimal) | (Integer | Decimal, Real) => Some(Real),
-        (Decimal, Integer) | (Integer, Decimal) => Some(Decimal),
+        _ if one.is_integer() && other.is_integer() => {
+            let has = |wanted| one == wanted || other == wanted;
+            // The larger one.
+            Some(if has(Integer) { Integer } else { Int32 })
+        }
+        (Real | Decimal, _) if other.is_integer() => Some(one),
+        (_, Real | Decimal) if one.is_integer() => Some(other),
+        (Real, Decimal) | (Decimal, Real) => Some(Real),
         (Text, Character) | (Character, Text) => Some(Text),
         (Timestamp, Date) | (Date, Timestamp) => Some(Timestamp),
         (Instant, Timestamp | Date) | (Timestamp | Date, Instant) => Some(Instant),
@@ -613,7 +619,7 @@ impl Scope<'_> {
             Syntax::Constant(Value::Decimal(value)) if !self.is_exact => {
                 constant(&Value::Real(value.to_real()))
             }
-            Syntax::Constant(value) => constant(value),
+            Syntax::Constant(value) => literal(value),
             // The caller checked how many there are.
             Syntax::Parameter(index) => match self.parameters {
                 Parameters::Values(inputs) => constant(&inputs.parameters[*index]),
@@ -690,6 +696,8 @@ impl Scope<'_> {
             Syntax::Negate(value) => {
                 let (value, found) = bind(value)?;
                 expect_number(found)?;
+                let is_small = matches!(value, Expression::Constant(_));
+                let found = if is_small { found } else { calculated(found) };
                 (Expression::Negate(Box::new(value)), found)
             }
             Syntax::IsNull(value) => {
@@ -723,7 +731,7 @@ impl Scope<'_> {
                 expect_number(right_type)?;
                 let result = match (left_type, right_type) {
                     (None, _) | (_, None) => None,
-                    (Some(left), Some(right)) => common_type(left, right),
+                    (Some(left), Some(right)) => calculated(common_type(left, right)),
                 };
                 let (left, right) = (Box::new(bound_left), Box::new(bound_right));
                 (Expression::Arithmetic(*operator, left, right), result)
@@ -767,7 +775,7 @@ impl Scope<'_> {
             Syntax::Absolute(value) => {
                 let (value, found) = bind(value)?;
                 expect_number(found)?;
-                (Expression::Absolute(Box::new(value)), found)
+                (Expression::Absolute(Box::new(value)), calculated(found))
             }
             Syntax::NullIf(value, other) => {
                 let [(bound, found), (bound_other, other_type)] =
@@ -911,6 +919,7 @@ impl Scope<'_> {
         let converted = bound
             .into_iter()
             .map(|(bound, found)| match (found, common) {
+                (Some(found), Some(common)) if found.is_integer() && common.is_integer() => bound,
                 (Some(found), Some(common)) if found != common => {
                     Expression::Cast(Box::new(bound), common, Size::Any).fold()
                 }
@@ -941,6 +950,7 @@ impl Scope<'_> {
             Function::Min | Function::Max => found,
             Function::Sum | Function::Average => {
                 expect_number(found)?;
+                let found = calculated(found);
                 match function {
                     Function::Average if found != Some(Type::Decimal) => Some(Type::Real),
                     _ => found,
@@ -1038,14 +1048,21 @@ fn find_column(
 pub fn expect_type_of(column: &Column, found: Option<Type>) -> Result<()> {
     match (column.column_type, found) {
         (_, None)
-        | (Type::Real, Some(Type::Integer | Type::Decimal))
-        | (Type::Decimal, Some(Type::Integer | Type::Real))
+        | (Type::Real, Some(Type::Decimal))
+        | (Type::Decimal, Some(Type::Real))
         | (Type::Text, Some(Type::Character))
         | (Type::Character, Some(Type::Text))
         | (Type::Timestamp | Type::Instant, Some(Type::Date))
         | (Type::Date | Type::Instant, Some(Type::Timestamp))
         | (Type::Date | Type::Timestamp, Some(Type::Instant)) => Ok(()),
         (expected, Some(found)) if expected == found => Ok(()),
+        // The column checks whether it is too large.
+        (expected, Some(found))
+            if found.is_integer()
+                && (expected.is_integer() || matches!(expected, Type::Real | Type::Decimal)) =>
+        {
+            Ok(())
+        }
         _ => Err(Error::WrongType(column.name.clone())),
     }
 }
@@ -1155,6 +1172,26 @@ fn as_literal((expression, found): &mut Typed, wanted: Type) -> Result<()> {
     Ok(())
 }
 
+/// Like `constant`, for one that is in the statement. As in PostgreSQL, an integer is an
+/// INTEGER if it fits, and otherwise a BIGINT.
+fn literal(value: &Value) -> Typed {
+    match value {
+        Value::Integer(number) if Type::Int32.fits(*number) => {
+            (Expression::Constant(value.clone()), Some(Type::Int32))
+        }
+        value => constant(value),
+    }
+}
+
+/// Returns the type of a calculation with values of this type. The result can be too large
+/// for a smaller integer.
+fn calculated(found: Option<Type>) -> Option<Type> {
+    match found {
+        Some(found) if found.is_integer() => Some(Type::Integer),
+        found => found,
+    }
+}
+
 fn constant(value: &Value) -> Typed {
     (Expression::Constant(value.clone()), value.value_type())
 }
@@ -1174,7 +1211,8 @@ fn expect(found: Option<Type>, expected: Type, what: &str) -> Result<()> {
 
 fn expect_number(found: Option<Type>) -> Result<()> {
     match found {
-        None | Some(Type::Integer | Type::Real | Type::Decimal) => Ok(()),
+        None | Some(Type::Real | Type::Decimal) => Ok(()),
+        Some(found) if found.is_integer() => Ok(()),
         Some(found) => invalid(&format!("cannot calculate with {found}")),
     }
 }

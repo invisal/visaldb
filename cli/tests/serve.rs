@@ -91,7 +91,8 @@ fn error(client: &mut Client, sql: &str) -> SqlState {
 fn runs_queries() {
     let server = Server::start("queries");
     let mut client = server.connect();
-    let create = "CREATE TABLE t (id INT PRIMARY KEY, name TEXT, size REAL, ok BOOLEAN, data BLOB)";
+    let create =
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT, size REAL, ok BOOLEAN, data BLOB)";
     assert_eq!(query(&mut client, create), "(0)");
     let insert = "INSERT INTO t VALUES (1, 'a;b', 1, true, x'00ff'), (2, 'សួស្តី', 2.5, false, NULL)";
     assert_eq!(query(&mut client, insert), "(2)");
@@ -120,7 +121,7 @@ fn errors_have_the_codes_of_postgres() {
     let mut client = server.connect();
     query(
         &mut client,
-        "CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL)",
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, a BIGINT NOT NULL)",
     );
     query(&mut client, "INSERT INTO t VALUES (1, 1)");
     for (sql, code) in [
@@ -128,7 +129,7 @@ fn errors_have_the_codes_of_postgres() {
         ("SELECT * FROM missing", SqlState::UNDEFINED_TABLE),
         ("SELECT missing FROM t", SqlState::UNDEFINED_COLUMN),
         (
-            "CREATE TABLE t (id INT PRIMARY KEY)",
+            "CREATE TABLE t (id BIGINT PRIMARY KEY)",
             SqlState::DUPLICATE_TABLE,
         ),
         ("INSERT INTO t VALUES (1, 1)", SqlState::UNIQUE_VIOLATION),
@@ -150,7 +151,7 @@ fn errors_have_the_codes_of_postgres() {
 fn clients_have_their_own_transactions() {
     let server = Server::start("transactions");
     let (mut a, mut b) = (server.connect(), server.connect());
-    query(&mut a, "CREATE TABLE t (id INT PRIMARY KEY, n INT)");
+    query(&mut a, "CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT)");
     query(&mut a, "INSERT INTO t VALUES (1, 0)");
     let count = "SELECT count(*) FROM t";
 
@@ -191,7 +192,7 @@ fn clients_have_their_own_transactions() {
 fn several_statements_are_one_transaction() {
     let server = Server::start("several");
     let mut client = server.connect();
-    query(&mut client, "CREATE TABLE t (id INT PRIMARY KEY)");
+    query(&mut client, "CREATE TABLE t (id BIGINT PRIMARY KEY)");
     let wrong = "INSERT INTO t VALUES (1); INSERT INTO t VALUES (1)";
     assert_eq!(error(&mut client, wrong), SqlState::UNIQUE_VIOLATION);
     assert_eq!(query(&mut client, "SELECT count(*) FROM t"), "0 (1)");
@@ -209,7 +210,7 @@ fn several_statements_are_one_transaction() {
 fn a_client_that_leaves_rolls_back() {
     let server = Server::start("leaves");
     let mut client = server.connect();
-    query(&mut client, "CREATE TABLE t (id INT PRIMARY KEY)");
+    query(&mut client, "CREATE TABLE t (id BIGINT PRIMARY KEY)");
     query(&mut client, "BEGIN; INSERT INTO t VALUES (1)");
     drop(client);
     let mut client = server.connect();
@@ -220,7 +221,10 @@ fn a_client_that_leaves_rolls_back() {
 fn many_clients_lose_no_updates() {
     let server = Server::start("many");
     let mut client = server.connect();
-    query(&mut client, "CREATE TABLE t (id INT PRIMARY KEY, n INT)");
+    query(
+        &mut client,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT)",
+    );
     query(&mut client, "INSERT INTO t VALUES (1, 0)");
     thread::scope(|scope| {
         for _ in 0..20 {
@@ -239,7 +243,7 @@ fn many_clients_lose_no_updates() {
 fn a_killed_server_keeps_what_was_committed() {
     let mut server = Server::start("killed");
     let mut client = server.connect();
-    query(&mut client, "CREATE TABLE t (id INT PRIMARY KEY)");
+    query(&mut client, "CREATE TABLE t (id BIGINT PRIMARY KEY)");
     query(&mut client, "INSERT INTO t VALUES (1)");
     query(&mut client, "BEGIN; INSERT INTO t VALUES (2)");
     server.kill();
@@ -256,7 +260,8 @@ fn a_killed_server_keeps_what_was_committed() {
 fn prepared_statements_have_types() {
     let server = Server::start("prepared");
     let mut client = server.connect();
-    let create = "CREATE TABLE t (id INT PRIMARY KEY, name TEXT, size REAL, ok BOOLEAN, data BLOB)";
+    let create =
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT, size REAL, ok BOOLEAN, data BLOB)";
     assert_eq!(client.execute(create, &[]).unwrap(), 0);
     let insert = client
         .prepare("INSERT INTO t VALUES ($1, $2, $3, $4, $5)")
@@ -330,7 +335,10 @@ fn prepared_statements_have_types() {
 fn a_mistake_in_a_prepared_statement_fails_the_transaction() {
     let server = Server::start("mistakes");
     let mut client = server.connect();
-    query(&mut client, "CREATE TABLE t (id INT PRIMARY KEY, n INT)");
+    query(
+        &mut client,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT)",
+    );
     query(&mut client, "INSERT INTO t VALUES (1, 0)");
     for (sql, code) in [
         ("SELEC", SqlState::SYNTAX_ERROR),
@@ -432,7 +440,7 @@ fn statements_without_a_result_say_so() {
     let server = Server::start("no-result");
     query(
         &mut server.connect(),
-        "CREATE TABLE t (id INT PRIMARY KEY, n REAL)",
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, n REAL)",
     );
     let mut socket = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
     exchange(&mut socket, &message(b"", b"\0\x03\0\0user\0me\0\0"));
@@ -457,8 +465,7 @@ fn statements_without_a_result_say_so() {
 fn many_clients_get_different_numbers() {
     let server = Server::start("numbers");
     let mut client = server.connect();
-    let create =
-        "CREATE TABLE t (id SERIAL PRIMARY KEY, client INT); CREATE TABLE logs (client INT)";
+    let create = "CREATE TABLE t (id BIGSERIAL PRIMARY KEY, client BIGINT); CREATE TABLE logs (client BIGINT)";
     client.batch_execute(create).unwrap();
     let mut numbers: Vec<i64> = std::thread::scope(|scope| {
         let threads = (0..8_i64).map(|id| {
@@ -523,7 +530,7 @@ fn times_are_sent_like_in_postgres() {
     let mut client = server.connect();
     query(
         &mut client,
-        "CREATE TABLE t (id INT PRIMARY KEY, at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
     );
     let insert = client.prepare("INSERT INTO t VALUES ($1, $2)").unwrap();
     assert_eq!(insert.params(), [Type::INT8, Type::TIMESTAMP]);
@@ -559,7 +566,7 @@ fn times_with_a_zone_have_their_own_type() {
     let mut client = server.connect();
     query(
         &mut client,
-        "CREATE TABLE t (id SERIAL PRIMARY KEY, at TIMESTAMPTZ DEFAULT now())",
+        "CREATE TABLE t (id BIGSERIAL PRIMARY KEY, at TIMESTAMPTZ DEFAULT now())",
     );
     let insert = client.prepare("INSERT INTO t (at) VALUES ($1)").unwrap();
     assert_eq!(insert.params(), [Type::TIMESTAMPTZ]);
@@ -670,7 +677,7 @@ fn pg_dump_files_can_be_read() {
     let rows = client
         .query("SELECT id, a, t FROM b ORDER BY id", &[])
         .unwrap();
-    let rows: Vec<(i64, Option<i64>, String)> = rows
+    let rows: Vec<(i32, Option<i32>, String)> = rows
         .iter()
         .map(|row| (row.get(0), row.get(1), row.get(2)))
         .collect();
@@ -684,7 +691,10 @@ fn pg_dump_files_can_be_read() {
 fn a_failed_copy_adds_nothing() {
     let server = Server::start("copy");
     let mut client = server.connect();
-    query(&mut client, "CREATE TABLE t (id INT PRIMARY KEY, a INT)");
+    query(
+        &mut client,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, a BIGINT)",
+    );
     for (rows, state) in [
         ("1\t1\n2\n", SqlState::BAD_COPY_FILE_FORMAT),
         ("1\t1\n2\tx\n", SqlState::INVALID_TEXT_REPRESENTATION),
@@ -737,7 +747,7 @@ fn a_failed_copy_adds_nothing() {
 fn a_slow_copy_blocks_nobody() {
     let server = Server::start("slow_copy");
     let (mut one, mut other) = (server.connect(), server.connect());
-    query(&mut one, "CREATE TABLE t (id INT PRIMARY KEY)");
+    query(&mut one, "CREATE TABLE t (id BIGINT PRIMARY KEY)");
     let mut writer = one.copy_in("COPY t FROM STDIN").unwrap();
     writer.write_all(b"1\n").unwrap();
     writer.flush().unwrap();
@@ -752,7 +762,7 @@ fn char_columns_have_their_own_type() {
     let mut client = server.connect();
     query(
         &mut client,
-        "CREATE TABLE t (id INT PRIMARY KEY, c CHAR(4))",
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, c CHAR(4))",
     );
     let insert = client.prepare("INSERT INTO t VALUES ($1, $2)").unwrap();
     assert_eq!(insert.params(), [Type::INT8, Type::BPCHAR]);
@@ -774,7 +784,7 @@ fn decimal_numbers_are_sent_like_in_postgres() {
     let mut client = server.connect();
     query(
         &mut client,
-        "CREATE TABLE item (id INT PRIMARY KEY, price DECIMAL(12, 2))",
+        "CREATE TABLE item (id BIGINT PRIMARY KEY, price DECIMAL(12, 2))",
     );
     let insert = client.prepare("INSERT INTO item VALUES ($1, $2)").unwrap();
     assert_eq!(insert.params(), [Type::INT8, Type::NUMERIC]);
@@ -806,7 +816,7 @@ fn prepared_statements_notice_new_columns() {
     let mut client = server.connect();
     query(
         &mut client,
-        "CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)",
+        "CREATE TABLE t (id BIGINT PRIMARY KEY); INSERT INTO t VALUES (1)",
     );
     let all = client.prepare("SELECT * FROM t").unwrap();
     let one = client.prepare("SELECT id FROM t").unwrap();
@@ -825,4 +835,28 @@ fn prepared_statements_notice_new_columns() {
     assert_eq!(rows[0].get::<_, &str>(1), "x");
     let twice = error(&mut client, "ALTER TABLE t ADD name INT");
     assert_eq!(twice, SqlState::DUPLICATE_COLUMN);
+}
+
+#[test]
+fn integers_are_sent_with_the_size_of_their_column() {
+    let server = Server::start("sizes");
+    let mut client = server.connect();
+    query(
+        &mut client,
+        "CREATE TABLE t (id SERIAL PRIMARY KEY, s SMALLINT, b BIGINT)",
+    );
+    let insert = client
+        .prepare("INSERT INTO t VALUES ($1, $2, $3) RETURNING *")
+        .unwrap();
+    assert_eq!(insert.params(), [Type::INT4, Type::INT2, Type::INT8]);
+    let row = client.query_one(&insert, &[&-7_i32, &i16::MIN, &i64::MAX]);
+    let row = row.unwrap();
+    let values: (i32, i16, i64) = (row.get(0), row.get(1), row.get(2));
+    assert_eq!(values, (-7, i16::MIN, i64::MAX));
+    let row = client.query_one("SELECT 1, count(*), coalesce(max(id), 0) FROM t", &[]);
+    let row = row.unwrap();
+    let values: (i32, i64, i32) = (row.get(0), row.get(1), row.get(2));
+    assert_eq!(values, (1, 1, -7));
+    let state = error(&mut client, "INSERT INTO t (s) VALUES (40000)");
+    assert_eq!(state, SqlState::NUMERIC_VALUE_OUT_OF_RANGE);
 }

@@ -742,7 +742,7 @@ fn group_by_makes_one_row_of_each_group() {
     }
     // Only the result has to fit.
     let sql = "SELECT sum(x) FROM big";
-    run(&db, "CREATE TABLE big (id INT PRIMARY KEY, x INT)").unwrap();
+    run(&db, "CREATE TABLE big (id INT PRIMARY KEY, x BIGINT)").unwrap();
     run(
         &db,
         "INSERT INTO big VALUES (1, 9223372036854775807), (2, 5), (3, -6)",
@@ -1039,7 +1039,7 @@ fn join_compares_integers_with_reals() {
     let db = Database::new(MemoryStore::new());
     let large = i64::MAX;
     for sql in [
-        "CREATE TABLE a (i INTEGER PRIMARY KEY, n INT)",
+        "CREATE TABLE a (i BIGINT PRIMARY KEY, n BIGINT)",
         "CREATE TABLE b (r REAL PRIMARY KEY, n REAL)",
         &format!("INSERT INTO a VALUES (0, 0), (2, 2), (3, NULL), ({large}, {large})"),
         "INSERT INTO b VALUES (0.0, -0.0), (2.0, 2.0), (2.5, 2.5), (3.0, NULL),
@@ -2058,7 +2058,7 @@ fn numbers_are_never_used_again() {
     run(&db, "DROP TABLE t").unwrap();
     run(&db, create).unwrap();
     assert_eq!(rows(&db, insert), "1");
-    run(&db, "INSERT INTO t VALUES (9223372036854775807, 'last')").unwrap();
+    run(&db, "INSERT INTO t VALUES (2147483647, 'last')").unwrap();
     assert!(error(&db, insert).contains("no numbers left"));
 }
 
@@ -2232,7 +2232,7 @@ fn insert_returns_what_was_stored() {
     let description = wait(db.connect(MAIN_BRANCH).describe(&prepared, &[])).unwrap();
     assert_eq!(description.parameters, [Some(Type::Text)]);
     assert_eq!(description.columns, ["id", "v"]);
-    assert_eq!(description.types, [Some(Type::Integer), Some(Type::Text)]);
+    assert_eq!(description.types, [Some(Type::Int32), Some(Type::Text)]);
     for sql in [
         "INSERT INTO t (r) VALUES (1) RETURNING nothing",
         "INSERT INTO t (r) VALUES (1) RETURNING COUNT(*)",
@@ -2286,7 +2286,7 @@ fn rows_can_come_from_a_query() {
             .describe(&db.prepare(sql).unwrap(), &[]),
     );
     let description = description.unwrap();
-    assert_eq!(description.parameters, [Some(Type::Integer)]);
+    assert_eq!(description.parameters, [Some(Type::Int32)]);
     assert_eq!(description.columns, ["id"]);
     assert_eq!(
         run_with(&db, sql, &[Value::Integer(1)]).unwrap().rows,
@@ -2320,7 +2320,7 @@ fn values_can_be_converted() {
         ("CAST(0.1 AS TEXT)", "0.1"),
         ("CAST(' 12 ' AS BIGINT) + 1", "13"),
         (
-            "CAST('-9223372036854775808' AS INT)",
+            "CAST('-9223372036854775808' AS BIGINT)",
             "-9223372036854775808",
         ),
         ("'1e3'::float8", "1000.0"),
@@ -2446,12 +2446,12 @@ fn case_and_coalesce_choose_a_value() {
 
 #[test]
 fn parameters_get_the_types_that_case_and_cast_need() {
-    use Type::{Boolean, Integer, Real, Text};
+    use Type::{Boolean, Int32, Real, Text};
 
     let db = users();
     let connection = &mut db.connect(MAIN_BRANCH);
     for (sql, expected) in [
-        ("SELECT CAST(? AS INT)", vec![Integer]),
+        ("SELECT CAST(? AS INT)", vec![Int32]),
         ("SELECT COALESCE(score, ?) FROM users", vec![Real]),
         ("SELECT NULLIF(?, name) FROM users", vec![Text]),
         (
@@ -2460,7 +2460,7 @@ fn parameters_get_the_types_that_case_and_cast_need() {
         ),
         (
             "SELECT CASE ? WHEN id THEN 1.5 ELSE ? END FROM users",
-            vec![Integer, Real],
+            vec![Int32, Real],
         ),
         ("SELECT ABS(?) > 1.5", vec![Real]),
     ] {
@@ -2656,7 +2656,7 @@ fn parameters_can_be_in_every_query() {
     let prepared = db.prepare(sql).unwrap();
     let types = [
         None,
-        Some(Type::Integer),
+        Some(Type::Int32),
         Some(Type::Integer),
         Some(Type::Integer),
         Some(Type::Text),
@@ -2700,7 +2700,7 @@ fn parameters_can_be_in_every_query() {
         ),
     );
     let description = description.unwrap();
-    assert_eq!(description.parameters, [Some(Type::Integer); 2]);
+    assert_eq!(description.parameters, [Some(Type::Int32); 2]);
     assert_eq!(description.types, [Some(Type::Text), Some(Type::Boolean)]);
 }
 
@@ -2948,7 +2948,8 @@ fn parameters_in_queries_that_use_the_outer_row() {
     let sql = "SELECT id FROM users u WHERE (SELECT COUNT(*) FROM visits WHERE who = u.id + ? AND day > ?) = ? ORDER BY id";
     let prepared = db.prepare(sql).unwrap();
     let description = wait(db.connect(MAIN_BRANCH).describe(&prepared, &[])).unwrap();
-    assert_eq!(description.parameters, [Some(Type::Integer); 3]);
+    let (integer, count) = (Some(Type::Int32), Some(Type::Integer));
+    assert_eq!(description.parameters, [integer, integer, count]);
     let parameters = [1, 11, 1].map(Value::Integer);
     let result = wait(db.run(MAIN_BRANCH, &prepared, &parameters)).unwrap();
     assert_eq!(result.rows, [[Value::Integer(2)]]);
@@ -3087,10 +3088,14 @@ fn queries_can_be_in_from() {
     let sql = "SELECT ?, x FROM (SELECT id + ? AS x FROM users WHERE name = ?) t WHERE x = ?";
     let prepared = db.prepare(sql).unwrap();
     let described = wait(db.connect(MAIN_BRANCH).describe(&prepared, &[])).unwrap();
-    let integer = Some(Type::Integer);
     assert_eq!(
         described.parameters,
-        [None, integer, Some(Type::Text), integer]
+        [
+            None,
+            Some(Type::Int32),
+            Some(Type::Text),
+            Some(Type::Integer)
+        ]
     );
     let parameters = [
         Value::Integer(9),
@@ -3355,7 +3360,11 @@ fn the_rows_of_queries_can_be_combined() {
     );
     let prepared = db.prepare(sql).unwrap();
     let described = wait(db.connect(MAIN_BRANCH).describe(&prepared, &[])).unwrap();
-    assert_eq!(described.parameters, [Some(Type::Integer); 5]);
+    let (integer, count) = (Some(Type::Int32), Some(Type::Integer));
+    assert_eq!(
+        described.parameters,
+        [integer, integer, integer, count, count]
+    );
     assert_eq!(described.types, [Some(Type::Integer)]);
 
     let many = vec!["SELECT 1"; 900].join(" UNION ALL ");
@@ -4272,4 +4281,58 @@ fn sequences_of_pg_dump_give_numbers() {
         }),
         Vec::<String>::new()
     );
+}
+
+#[test]
+fn integers_have_the_size_of_their_column() {
+    let db = Database::new(MemoryStore::new());
+    for sql in [
+        "CREATE TABLE t (id SMALLSERIAL PRIMARY KEY, s SMALLINT, i INTEGER, b BIGINT)",
+        "INSERT INTO t (s, i, b) VALUES (-32768, 2147483647, 9223372036854775807), (1, 2, 3)",
+        "CREATE INDEX t_i ON t (i DESC)",
+        // Integers of all sizes can refer to each other.
+        "CREATE TABLE child (t_id BIGINT PRIMARY KEY REFERENCES t)",
+        "INSERT INTO child VALUES (2)",
+    ] {
+        run(&db, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    for sql in [
+        "INSERT INTO t (s) VALUES (32768)",
+        "INSERT INTO t (i) VALUES (-2147483649)",
+        "INSERT INTO t (id) VALUES (40000)",
+        "UPDATE t SET i = i + 1",
+        "UPDATE t SET s = b",
+    ] {
+        let error = run(&db, sql).expect_err(sql);
+        assert!(
+            matches!(error, Error::NumberTooLarge { .. }),
+            "{sql}: {error}"
+        );
+    }
+    for sql in ["SELECT CAST(b AS INT) FROM t", "SELECT '40000'::smallint"] {
+        let error = run(&db, sql).expect_err(sql);
+        assert!(matches!(error, Error::Calculation(_)), "{sql}: {error}");
+    }
+    // Values that no row can have are no mistake here.
+    assert_eq!(rows(&db, "SELECT id FROM t WHERE i > 3000000000"), "");
+    assert_eq!(
+        rows(&db, "SELECT id FROM t WHERE i < 3000000000 ORDER BY id"),
+        "1, 2"
+    );
+    assert_eq!(rows(&db, "SELECT id FROM t WHERE s = 100000 OR i = b"), "");
+    assert_eq!(rows(&db, "SELECT i + 1 FROM t WHERE id = 1"), "2147483648");
+    assert_eq!(rows(&db, "SELECT t.id FROM t JOIN child ON t_id = id"), "2");
+
+    let (small, middle, large) = (Type::Int16, Type::Int32, Type::Integer);
+    let sql = "SELECT s, i, b, max(s), sum(s), count(*), coalesce(s, i), coalesce(i, 0),
+               1, 3000000000, -1, i + s, -i FROM t GROUP BY s, i, b LIMIT 1";
+    let expected = [
+        small, middle, large, small, large, large, middle, middle, middle, large, middle, large,
+        large,
+    ];
+    assert_eq!(run(&db, sql).unwrap().types, expected.map(Some));
+
+    run(&db, "SELECT setval('t_id_seq', 32767)").unwrap();
+    let error = run(&db, "INSERT INTO t (s) VALUES (1)").unwrap_err();
+    assert!(matches!(error, Error::NoNumbersLeft(_)), "{error}");
 }

@@ -309,7 +309,9 @@ pub async fn add_foreign_key<S: PageStore>(
             _ => None,
         };
         // With another scale, equal values would have other keys.
-        own.column_type != other.column_type || scale(own) != scale(other)
+        let (own_type, other_type) = (own.column_type, other.column_type);
+        let has_same = own_type == other_type || own_type.is_integer() && other_type.is_integer();
+        !has_same || scale(own) != scale(other)
     };
     if pairs.any(has_other_type) {
         return invalid("must have the types of the columns that it refers to");
@@ -610,7 +612,7 @@ fn check_definition(
             return invalid(format!("there are two columns called {:?}", column.name));
         }
         if column.numbering != Numbering::None {
-            if column.column_type != Type::Integer || column.default != DefaultValue::default() {
+            if !column.column_type.is_integer() || column.default != DefaultValue::default() {
                 return invalid(format!(
                     "column {:?} needs type INTEGER and no default to have numbers",
                     column.name

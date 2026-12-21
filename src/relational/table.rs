@@ -8,7 +8,12 @@ use super::{Date, Decimal, MAX_DIGITS, Rounding, Timestamp};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Type {
     Boolean,
+    /// BIGINT, with 64 bits. This is also the type of what is calculated with integers.
     Integer,
+    /// INTEGER. Its values are the same as for `Integer`, but fit into 32 bits.
+    Int32,
+    /// SMALLINT, which fits into 16 bits.
+    Int16,
     Real,
     Decimal,
     Text,
@@ -158,7 +163,9 @@ impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Type::Boolean => "BOOLEAN",
-            Type::Integer => "INTEGER",
+            Type::Integer => "BIGINT",
+            Type::Int32 => "INTEGER",
+            Type::Int16 => "SMALLINT",
             Type::Real => "REAL",
             Type::Decimal => "DECIMAL",
             Type::Text => "TEXT",
@@ -172,6 +179,19 @@ impl fmt::Display for Type {
 }
 
 impl Type {
+    pub fn is_integer(self) -> bool {
+        matches!(self, Type::Integer | Type::Int32 | Type::Int16)
+    }
+
+    /// Returns whether an integer is not too large for this type of integers.
+    pub fn fits(self, value: i64) -> bool {
+        match self {
+            Type::Int32 => i32::try_from(value).is_ok(),
+            Type::Int16 => i16::try_from(value).is_ok(),
+            _ => true,
+        }
+    }
+
     /// Returns the value as it is stored in a column of this type, or `None` if
     /// it has the wrong type. NULL fits every type.
     pub fn accept(self, value: Cow<'_, Value>) -> Option<Cow<'_, Value>> {
@@ -197,7 +217,7 @@ impl Type {
                 Some(Cow::Owned(Value::Date(Date::from(*time))))
             }
             (Type::Boolean, Value::Boolean(_))
-            | (Type::Integer, Value::Integer(_))
+            | (Type::Integer | Type::Int32 | Type::Int16, Value::Integer(_))
             | (Type::Real, Value::Real(_))
             | (Type::Decimal, Value::Decimal(_))
             | (Type::Text | Type::Character, Value::Text(_))
@@ -223,6 +243,8 @@ impl Type {
             Type::Timestamp => 8,
             Type::Date => 9,
             Type::Instant => 10,
+            Type::Int32 => 11,
+            Type::Int16 => 12,
         }
     }
 
@@ -238,6 +260,8 @@ impl Type {
             Type::Timestamp,
             Type::Date,
             Type::Instant,
+            Type::Int32,
+            Type::Int16,
         ];
         all.into_iter().find(|each| each.code() == code)
     }
@@ -519,6 +543,11 @@ impl Column {
     pub(super) fn fit(&self, value: &mut Value) -> Result<()> {
         if let (Type::Character, Value::Text(text)) = (self.column_type, &mut *value) {
             remove_spaces(text);
+        }
+        if let Value::Integer(number) = value
+            && !self.column_type.fits(*number)
+        {
+            return Err(self.too_large());
         }
         let (max, text) = match (self.size, value) {
             (Size::Characters(max), Value::Text(text)) => (max, text),

@@ -1537,10 +1537,10 @@ fn convert(column_type: Type, size: Size, value: &Value, rounding: Rounding) -> 
         _ => value.floor(),
     };
     match (column_type, value) {
-        (Type::Integer, Value::Real(value)) if value.is_nan() => None,
+        (to, Value::Real(value)) if to.is_integer() && value.is_nan() => None,
         // Too large ones become the largest integer.
-        (Type::Integer, Value::Real(value)) => Some(Value::Integer(round(*value) as i64)),
-        (Type::Integer, Value::Decimal(value)) => {
+        (to, Value::Real(value)) if to.is_integer() => Some(Value::Integer(round(*value) as i64)),
+        (to, Value::Decimal(value)) if to.is_integer() => {
             Some(Value::Integer(value.at_scale(0, rounding) as i64))
         }
         (Type::Real, Value::Integer(value)) => Some(Value::Real(*value as f64)),
@@ -1768,7 +1768,7 @@ mod tests {
         execute_all(
             &db,
             &[
-                "CREATE TABLE r (a INT, b INT, x REAL, t TEXT, id INT, PRIMARY KEY (a, x, id))",
+                "CREATE TABLE r (a BIGINT, b BIGINT, x REAL, t TEXT, id INT, PRIMARY KEY (a, x, id))",
                 "CREATE INDEX by_b ON r (b)",
                 "CREATE INDEX by_tb ON r (t, b)",
                 "CREATE INDEX by_xat ON r (x DESC, a, t DESC)",

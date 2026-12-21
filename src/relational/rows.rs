@@ -74,8 +74,10 @@ async fn next_number<S: PageStore>(txn: &mut WriteTxn<'_, S>, table: &Table) -> 
         }
         txn.skip_number(table.id, highest, true);
     }
-    let name = || table.columns[table.primary_key[0]].name.clone();
-    (txn.take_number(table.id)).ok_or_else(|| Error::NoNumbersLeft(name()))
+    let column = &table.columns[table.primary_key[0]];
+    let number = txn.take_number(table.id);
+    let number = number.filter(|number| column.column_type.fits(*number));
+    number.ok_or_else(|| Error::NoNumbersLeft(column.name.clone()))
 }
 
 /// Returns the highest number in the first column of the primary key.

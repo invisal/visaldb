@@ -2,7 +2,7 @@
 //! work. The numbers are those of the table, see [`Numbering`], and not in here.
 
 use super::{
-    Column, DefaultValue, Numbering, Row, Table, Type, Value,
+    Column, DefaultValue, Numbering, Row, Table, Value,
     catalog::{self, SEQUENCES_ID, find_table, find_view, numbers_key, store},
     encode_key, encode_row, prefix_range,
 };
@@ -168,7 +168,7 @@ pub async fn number_column<S: PageStore>(
         return Err(Error::InvalidTable(reason.into()));
     }
     let column = &mut table.columns[position];
-    if column.column_type != Type::Integer || column.default != DefaultValue::default() {
+    if !column.column_type.is_integer() || column.default != DefaultValue::default() {
         let name = &column.name;
         let reason = format!("column {name:?} needs type INTEGER and no default to have numbers");
         return Err(Error::InvalidTable(reason));

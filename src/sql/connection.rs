@@ -471,7 +471,7 @@ mod tests {
             &mut connection,
             "CREATE TABLE t (id INT PRIMARY KEY, r REAL, s TEXT, ok BOOLEAN, d BLOB)",
         );
-        let (none, int) = (None, Some(Integer));
+        let (none, big, int) = (None, Some(Integer), Some(Type::Int32));
         for (sql, parameters, types) in [
             (
                 "SELECT * FROM t WHERE id = ?",
@@ -485,7 +485,7 @@ mod tests {
             ),
             (
                 "SELECT id FROM t WHERE id BETWEEN ? AND ? LIMIT ? OFFSET ?",
-                vec![int; 4],
+                vec![int, int, big, big],
                 vec![int],
             ),
             (
@@ -506,7 +506,7 @@ mod tests {
             (
                 "SELECT id + ?, -? * r, r / id FROM t",
                 vec![int, Some(Real)],
-                vec![int, Some(Real), Some(Real)],
+                vec![big, Some(Real), Some(Real)],
             ),
             // Known only from what comes later.
             (
@@ -517,11 +517,11 @@ mod tests {
             (
                 "SELECT count(*), avg(id), sum(id + ?), max(s), min(r) FROM t",
                 vec![int],
-                vec![int, Some(Real), int, Some(Text), Some(Real)],
+                vec![big, Some(Real), big, Some(Text), Some(Real)],
             ),
             (
                 "SELECT s AS x FROM t GROUP BY s HAVING count(*) > ? ORDER BY max(r), x",
-                vec![int],
+                vec![big],
                 vec![Some(Text)],
             ),
             (
@@ -560,7 +560,7 @@ mod tests {
             let value = |each: &Option<Type>| match each {
                 None => Value::Null,
                 Some(Boolean) => Value::Boolean(true),
-                Some(Integer) => Value::Integer(7),
+                Some(Integer | Type::Int32 | Type::Int16) => Value::Integer(7),
                 Some(Real) => Value::Real(1.5),
                 Some(Type::Decimal) => Value::Decimal(crate::relational::Decimal::new(15, 1)),
                 Some(Text | Type::Character) => Value::Text("a".into()),
@@ -588,7 +588,7 @@ mod tests {
             .unwrap();
         let real = Some(Type::Real);
         let found = wait(connection.describe(&prepared, &[real])).unwrap();
-        assert_eq!(found.parameters, [real, Some(Type::Integer)]);
+        assert_eq!(found.parameters, [real, Some(Type::Int32)]);
         assert_eq!(found.types, [real]);
         let error = wait(connection.describe(&prepared, &[None, Some(Type::Text)]));
         assert!(matches!(error, Err(Error::InvalidQuery(_))));

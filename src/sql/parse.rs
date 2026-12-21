@@ -669,10 +669,11 @@ impl Converter {
     fn column(&mut self, column: ast::ColumnDef) -> Result<(ColumnDefinition, ColumnConstraints)> {
         let mut constraints = ColumnConstraints::default();
         let name = column.name.value;
-        let is_serial = is_serial(&column.data_type);
-        let (column_type, size) = match is_serial {
-            true => (Type::Integer, Size::Any),
-            false => column_type(&column.data_type)?,
+        let serial = serial_type(&column.data_type);
+        let is_serial = serial.is_some();
+        let (column_type, size) = match serial {
+            Some(serial) => (serial, Size::Any),
+            None => column_type(&column.data_type)?,
         };
         let mut definition = ColumnDefinition {
             name: name.clone(),
@@ -1893,14 +1894,18 @@ fn single_name(name: ObjectName) -> Result<String> {
 const MAX_LENGTH: u64 = 10_485_760;
 
 /// Returns the type, and the most characters that a text can have.
-/// Returns whether this is the type that PostgreSQL has for columns with numbers.
-fn is_serial(data_type: &ast::DataType) -> bool {
+/// Returns the type of a column with numbers, if this is how PostgreSQL writes one.
+fn serial_type(data_type: &ast::DataType) -> Option<Type> {
     let name = match data_type {
         ast::DataType::Custom(name, arguments) if arguments.is_empty() => name.to_string(),
-        _ => return false,
+        _ => return None,
     };
-    let names = ["SERIAL", "BIGSERIAL", "SMALLSERIAL"];
-    names.iter().any(|serial| name.eq_ignore_ascii_case(serial))
+    match name.to_ascii_uppercase().as_str() {
+        "SERIAL" => Some(Type::Int32),
+        "BIGSERIAL" => Some(Type::Integer),
+        "SMALLSERIAL" => Some(Type::Int16),
+        _ => None,
+    }
 }
 
 /// LOCALTIMESTAMP. The local time is UTC.
@@ -1916,16 +1921,12 @@ fn today() -> Expression {
 fn column_type(data_type: &ast::DataType) -> Result<(Type, Size)> {
     use ast::{CharLengthUnits, CharacterLength, DataType, ExactNumberInfo};
 
-    // Integers always have 64 bits, and reals too.
+    // Reals always have 64 bits.
     let column_type = match data_type {
         DataType::Bool | DataType::Boolean => Type::Boolean,
-        DataType::Int(None)
-        | DataType::Integer(None)
-        | DataType::BigInt(None)
-        | DataType::SmallInt(None)
-        | DataType::Int2(None)
-        | DataType::Int4(None)
-        | DataType::Int8(None) => Type::Integer,
+        DataType::Int(None) | DataType::Integer(None) | DataType::Int4(None) => Type::Int32,
+        DataType::BigInt(None) | DataType::Int8(None) => Type::Integer,
+        DataType::SmallInt(None) | DataType::Int2(None) => Type::Int16,
         DataType::Real
         | DataType::Float(ExactNumberInfo::None)
         | DataType::Double(ExactNumberInfo::None)

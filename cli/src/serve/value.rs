@@ -21,6 +21,8 @@ pub fn pg_type(value_type: Option<Type>) -> PgType {
     match value_type {
         Some(Type::Boolean) => PgType::BOOL,
         Some(Type::Integer) => PgType::INT8,
+        Some(Type::Int32) => PgType::INT4,
+        Some(Type::Int16) => PgType::INT2,
         Some(Type::Real) => PgType::FLOAT8,
         Some(Type::Decimal) => PgType::NUMERIC,
         Some(Type::Blob) => PgType::BYTEA,
@@ -36,7 +38,9 @@ pub fn pg_type(value_type: Option<Type>) -> PgType {
 pub fn chosen_type(chosen: &PgType) -> Option<Type> {
     Some(match *chosen {
         PgType::BOOL => Type::Boolean,
-        PgType::INT2 | PgType::INT4 | PgType::INT8 | PgType::OID => Type::Integer,
+        PgType::INT2 => Type::Int16,
+        PgType::INT4 => Type::Int32,
+        PgType::INT8 | PgType::OID => Type::Integer,
         PgType::FLOAT4 | PgType::FLOAT8 => Type::Real,
         PgType::NUMERIC => Type::Decimal,
         PgType::TEXT | PgType::VARCHAR | PgType::BPCHAR | PgType::NAME | PgType::CHAR => Type::Text,
@@ -90,7 +94,10 @@ pub fn decode(
 fn decode_text(text: &str, value_type: Type) -> Option<Value> {
     Some(match value_type {
         Type::Boolean => Value::Boolean(decode_boolean(text.trim())?),
-        Type::Integer => Value::Integer(text.trim().parse().ok()?),
+        Type::Integer | Type::Int32 | Type::Int16 => {
+            let number = text.trim().parse().ok();
+            Value::Integer(number.filter(|number| value_type.fits(*number))?)
+        }
         // This also reads Infinity and NaN.
         Type::Real => Value::Real(text.trim().parse().ok()?),
         Type::Decimal => decimal(text.trim())?,
@@ -126,11 +133,11 @@ fn decode_boolean(text: &str) -> Option<bool> {
 fn decode_binary(bytes: &[u8], pg_type: &PgType, value_type: Type) -> Option<Value> {
     Some(match (value_type, bytes.len()) {
         (Type::Boolean, 1) => Value::Boolean(bytes[0] != 0),
-        (Type::Integer, 2) => Value::Integer(i16::from_be_bytes(bytes.try_into().ok()?).into()),
+        (Type::Int16, 2) => Value::Integer(i16::from_be_bytes(bytes.try_into().ok()?).into()),
         (Type::Integer, 4) if *pg_type == PgType::OID => {
             Value::Integer(u32::from_be_bytes(bytes.try_into().ok()?).into())
         }
-        (Type::Integer, 4) => Value::Integer(i32::from_be_bytes(bytes.try_into().ok()?).into()),
+        (Type::Int32, 4) => Value::Integer(i32::from_be_bytes(bytes.try_into().ok()?).into()),
         (Type::Integer, 8) => Value::Integer(i64::from_be_bytes(bytes.try_into().ok()?)),
         (Type::Decimal, _) => decode_numeric(bytes)?,
         (Type::Real, 4) => Value::Real(f32::from_be_bytes(bytes.try_into().ok()?).into()),
@@ -326,6 +333,14 @@ pub fn encode(
         (Value::Null, _) => encoder.encode_field(&None::<i64>),
         (Value::Boolean(value), Some(Type::Boolean)) => encoder.encode_field(value),
         (Value::Integer(value), Some(Type::Integer)) => encoder.encode_field(value),
+        (Value::Integer(value), Some(small @ (Type::Int32 | Type::Int16)))
+            if small.fits(*value) =>
+        {
+            match small {
+                Type::Int16 => encoder.encode_field(&(*value as i16)),
+                _ => encoder.encode_field(&(*value as i32)),
+            }
+        }
         (Value::Real(value), Some(Type::Real)) => match format {
             FieldFormat::Text => encoder.encode_field(&show_real(*value)),
             FieldFormat::Binary => encoder.encode_field(value),
