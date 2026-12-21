@@ -1,6 +1,8 @@
 use std::{
     collections::HashSet,
+    future::poll_fn,
     pin::{Pin, pin},
+    sync::{Arc, Mutex},
     task::{Context, Poll, Waker},
     time::Duration,
 };
@@ -8,6 +10,7 @@ use std::{
 use super::{
     CHECKPOINT_EVERY, CLOCK, Durability, LocalLog, MIN_RETENTION, S3Options, S3Store,
     disk_cache::{DiskCache, PIECE, TemporaryDirectory},
+    headers::AT_ONCE,
     now, segment_key,
     sim::{Hold, SimObjects, read_branches},
     unchanged,
@@ -17,10 +20,10 @@ use crate::{
     btree::{Snapshot, WriteTxn, collect_garbage},
     relational::Value,
     store::{
-        Error, MAIN_BRANCH, MemoryObjects, ObjectStore, PAGE_SIZE, PageId, PageStore, Restore,
+        Error, MAIN_BRANCH, MemoryObjects, ObjectStore, PAGE_SIZE, PageId, PageStore, Put, Restore,
         RestoreTo, Root,
     },
-    test_util::{read_all, run},
+    test_util::{block_on, read_all, run},
 };
 
 fn put<O: ObjectStore>(
@@ -1212,4 +1215,127 @@ fn sql_restores_a_table_that_lost_its_rows() {
     );
     execute("DROP BRANCH \"Before\"").unwrap();
     assert!(execute("USE BRANCH before").unwrap_err().contains("before"));
+}
+
+/// Objects whose reads take a while, and later ones can be ready first.
+#[derive(Clone, Default)]
+struct SlowObjects {
+    objects: MemoryObjects,
+    reads: Arc<Mutex<Reads>>,
+}
+
+#[derive(Default)]
+struct Reads {
+    started: usize,
+    now: usize,
+    most: usize,
+    /// Another server creates this object before or after the next listing of the segments.
+    arrives: Option<(bool, String, Vec<u8>)>,
+}
+
+impl SlowObjects {
+    fn arrive(&self, is_before: bool) {
+        let arrives = &mut self.reads.lock().unwrap().arrives;
+        if let Some((_, key, bytes)) = arrives.take_if(|(before, ..)| *before == is_before) {
+            assert_eq!(
+                run(self.objects.put_new(&key, bytes)).unwrap(),
+                Put::Created
+            );
+        }
+    }
+}
+
+impl ObjectStore for SlowObjects {
+    async fn put_new(&self, key: &str, bytes: Vec<u8>) -> crate::Result<Put> {
+        self.objects.put_new(key, bytes).await
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        start: u64,
+        length: u64,
+    ) -> crate::Result<Option<Vec<u8>>> {
+        let mut polls = {
+            let mut reads = self.reads.lock().unwrap();
+            reads.started += 1;
+            reads.now += 1;
+            reads.most = reads.most.max(reads.now);
+            8 - reads.started % 7
+        };
+        poll_fn(|context| {
+            polls -= 1;
+            if polls == 0 {
+                return Poll::Ready(());
+            }
+            context.waker().wake_by_ref();
+            Poll::Pending
+        })
+        .await;
+        self.reads.lock().unwrap().now -= 1;
+        self.objects.get_range(key, start, length).await
+    }
+
+    async fn list(&self, prefix: &str, after: Option<&str>) -> crate::Result<Vec<String>> {
+        if prefix != "segment/" {
+            return self.objects.list(prefix, after).await;
+        }
+        self.arrive(true);
+        let keys = self.objects.list(prefix, after).await;
+        self.arrive(false);
+        keys
+    }
+
+    async fn delete(&self, keys: &[String]) -> crate::Result<()> {
+        self.objects.delete(keys).await
+    }
+}
+
+#[test]
+fn opening_and_restoring_read_several_headers_at_the_same_time() {
+    let slow = SlowObjects::default();
+    set_minute(0);
+    let store = run(S3Store::open(slow.objects.clone())).unwrap();
+    for i in 0..60u8 {
+        set_minute(i.into());
+        put(&store, MAIN_BRANCH, b"a", &[i]).unwrap();
+    }
+    drop(store);
+    let segments = slow.objects.keys().len();
+    let gets = slow.objects.requests().gets;
+    let store = block_on(S3Store::open(slow.clone())).unwrap();
+    store.check();
+    assert_eq!(slow.reads.lock().unwrap().most, AT_ONCE);
+    // One for each, and one to see that there are no more.
+    assert_eq!(slow.objects.requests().gets - gets, segments as u64 + 1);
+
+    slow.reads.lock().unwrap().most = 0;
+    block_on(store.restore(to_new("fix", 40))).unwrap();
+    assert_eq!(slow.reads.lock().unwrap().most, AT_ONCE);
+    drop(store);
+    let store = run(S3Store::open(slow.objects)).unwrap();
+    assert_eq!(get(&store, MAIN_BRANCH, b"a"), Some(vec![59]));
+    assert_eq!(get(&store, "fix", b"a"), Some(vec![40]));
+}
+
+/// This used to say that a segment is missing, although nothing was wrong.
+#[test]
+fn a_segment_that_arrives_during_opening_is_read() {
+    for is_before in [true, false] {
+        let slow = SlowObjects::default();
+        let store = run(S3Store::open(slow.objects.clone())).unwrap();
+        for i in 0..5u8 {
+            put(&store, MAIN_BRANCH, &[i], b"value").unwrap();
+        }
+        let key = segment_key(store.sequence());
+        drop(store);
+        let bytes = run(slow.objects.get(&key)).unwrap().unwrap();
+        run(slow.objects.delete(std::slice::from_ref(&key))).unwrap();
+        slow.reads.lock().unwrap().arrives = Some((is_before, key, bytes));
+        let store = block_on(S3Store::open(slow.clone())).unwrap();
+        assert!(slow.reads.lock().unwrap().arrives.is_none());
+        drop(store);
+        let store = run(S3Store::open(slow.objects)).unwrap();
+        assert_eq!(get(&store, MAIN_BRANCH, &[4]), Some(b"value".to_vec()));
+    }
 }

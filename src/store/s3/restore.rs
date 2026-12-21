@@ -167,10 +167,12 @@ impl<O: ObjectStore> S3Store<O> {
             past.branches = checkpoint.branches;
             past.pages = checkpoint.pages.into_iter().collect();
         }
-        for sequence in base + 1..=found {
-            let Some((header, _)) = read_header(&self.objects, sequence).await? else {
+        let mut headers = Headers::new(&self.objects, base + 1..=found);
+        while let Some(header) = headers.next().await {
+            let Some((header, _)) = header? else {
                 return Err(self.missing_history().await);
             };
+            let sequence = header.sequence;
             if header.branches != past.branches {
                 past.changed = header.time;
             }

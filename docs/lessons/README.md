@@ -16,6 +16,7 @@ that look unnecessary, and the damage only shows after a disk error or a power f
 | [A deleted object frees its name](deleted-name.md) | A fence made of names stops working where names are deleted |
 | [GC for the copy that survives](gc-for-the-copy-that-survives.md) | Keep what every copy that can come back needs |
 | [Dead but needed](dead-but-needed.md) | Data can be garbage while what is next to it is not |
+| [Two looks at a moving end](two-looks-at-a-moving-end.md) | What two requests say can differ because time passed |
 | [A test that only proved itself](test-that-proves-itself.md) | Check for damage, not for our own rule |
 | [A test that did almost nothing](test-that-does-nothing.md) | Count what a random test really does |
 | [The parser can drop words without an error](parser-drops-words.md) | Try each optional part: it must work or be refused |

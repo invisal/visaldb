@@ -24,6 +24,7 @@
 mod checkpoint;
 mod disk_cache;
 mod encoding;
+mod headers;
 mod log;
 mod restore;
 mod segment;
@@ -45,6 +46,7 @@ use std::{
 
 use checkpoint::{Checkpoint, Location, SegmentInfo};
 use encoding::DatabaseId;
+use headers::{Headers, read_header};
 use log::{Log, LogPage};
 use segment::SegmentHeader;
 use turn::Turns;
@@ -1302,22 +1304,34 @@ async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
             (state, FIRST_PAGE_ID, None)
         }
     };
-    while let Some((header, length)) = read_header(objects, state.sequence + 1).await? {
-        if header.sequence != state.sequence + 1 {
-            return Err(Error::CorruptObject("a segment has the wrong name"));
-        }
+    let mut apply = |state: &mut State, header: SegmentHeader, length| {
         if *database.get_or_insert(header.database) != header.database {
             return Err(Error::CorruptObject("a segment is from another database"));
         }
         next_page_id = header.next_page_id;
         state.apply(&header, length, &Kind::Change);
-    }
-    // A segment after the last one found would be lost without this.
+        Ok(())
+    };
+    // The list shows if one is missing: those after it would be lost without this.
+    let missing = Error::CorruptObject("a segment is missing, although later ones exist");
     let after = (state.sequence > 0).then(|| segment_key(state.sequence));
-    if !objects.list("segment/", after.as_deref()).await?.is_empty() {
-        return Err(Error::CorruptObject(
-            "a segment is missing, although later ones exist",
-        ));
+    let listed = objects.list("segment/", after.as_deref()).await?;
+    let first = state.sequence + 1;
+    let last = state.sequence + listed.len() as u64;
+    if !(first..=last).map(segment_key).eq(listed) {
+        return Err(missing);
+    }
+    let mut headers = Headers::new(objects, first..=last);
+    while let Some(header) = headers.next().await {
+        let Some((header, length)) = header? else {
+            return Err(missing);
+        };
+        apply(&mut state, header, length)?;
+    }
+    // Another server can have written more since. Segments are written in order, so the first
+    // that is not there is the end.
+    while let Some((header, length)) = read_header(objects, state.sequence + 1).await? {
+        apply(&mut state, header, length)?;
     }
     let Some(database) = database else {
         return Ok(None);
@@ -1327,25 +1341,6 @@ async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
         state,
         next_page_id,
     }))
-}
-
-/// Returns the header of a segment and its length, or `None` if there is no such segment.
-async fn read_header(
-    objects: &impl ObjectStore,
-    sequence: u64,
-) -> Result<Option<(SegmentHeader, usize)>> {
-    let key = segment_key(sequence);
-    let Some(start) = objects.get_range(&key, 0, PAGE_SIZE as u64).await? else {
-        return Ok(None);
-    };
-    let length = SegmentHeader::length(&start)?;
-    let bytes = if length <= start.len() {
-        start
-    } else {
-        let bytes = objects.get_range(&key, 0, length as u64).await?;
-        bytes.ok_or(Error::CorruptObject("a segment went missing"))?
-    };
-    Ok(Some((SegmentHeader::decode(&bytes)?, length)))
 }
 
 /// Creates a database with an empty main branch. Returns `None` if someone else was faster.
