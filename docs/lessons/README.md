@@ -10,6 +10,7 @@ that look unnecessary, and the damage only shows after a disk error or a power f
 |---|---|
 | [A sync after a failed sync proves nothing](failed-sync.md) | Write it again before you sync it again |
 | [A crash while a file is created](unfinished-file.md) | Every step can be the last one, also the first |
+| [A rejected commit can come back](rejected-commit-comes-back.md) | What does not count has to be removed, not only skipped |
 | [Pages of a commit that failed](pages-of-a-failed-commit.md) | "Failed" can still mean that it is on the disk |
 | [Trying again what may be saved already](saved-twice.md) | Only try again what is certainly not saved |
 | [Knowing our own segment by its bytes](same-bytes.md) | What tells it is ours must be something only we could write |

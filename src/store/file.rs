@@ -162,18 +162,25 @@ impl<D: Disk> FileStore<D> {
 
     fn load(disk: D) -> Result<Self> {
         let mut found = Vec::new();
+        // Slots that are damaged, or whose pages are.
+        let mut rejected = Vec::new();
         for slot in 0..SLOTS {
             let mut bytes = [0; PAGE_SIZE];
             match disk.read_at(&mut bytes, slot * PAGE_SIZE as u64) {
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => continue,
                 result => result?,
             }
-            found.extend(Meta::decode(&bytes).map(|meta| (meta, slot, bytes)));
+            match Meta::decode(&bytes) {
+                Some(meta) => found.push((meta, slot, bytes)),
+                None if bytes != [0; PAGE_SIZE] => rejected.push(slot),
+                None => {}
+            }
         }
         // From the newest to the oldest.
         found.sort_by_key(|(meta, ..)| std::cmp::Reverse(meta.sequence));
         for (meta, slot, bytes) in found {
             let Some(pages) = meta.written.read(&disk)? else {
+                rejected.push(slot);
                 continue;
             };
             // This slot may not be on the disk yet, if the process was killed during a
@@ -185,6 +192,15 @@ impl<D: Disk> FileStore<D> {
             }
             disk.write_at(&bytes, offset(PageId(slot)))?;
             disk.sync()?;
+            // From now on, everyone sees that the commit of a rejected slot is not there. If
+            // the slot stayed, a later commit could write just what is missing and then fail,
+            // and the old one would come back.
+            for slot in &rejected {
+                disk.write_at(&[0; PAGE_SIZE], offset(PageId(*slot)))?;
+            }
+            if !rejected.is_empty() {
+                disk.sync()?;
+            }
             return Ok(Self::new(disk, meta));
         }
         Err(Error::CorruptPage("no valid root slot"))

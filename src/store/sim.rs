@@ -487,6 +487,45 @@ fn pages_of_a_failed_slot_are_not_used_again() {
     assert_eq!(read_branches(&store)[MAIN_BRANCH], records);
 }
 
+/// A commit that was not there after opening the store must not come back later, when another
+/// one writes the page that was missing.
+#[test]
+fn a_rejected_commit_stays_away() {
+    // The next commit can complete a slot too, if they are almost the same.
+    for lost in ["page", "end of the slot"] {
+        let disk = SimDisk::default();
+        let store = FileStore::open_on(disk.clone()).unwrap();
+        let put = |store: &FileStore<SimDisk>, value: &[u8]| {
+            let mut txn = run(WriteTxn::begin(store, MAIN_BRANCH)).unwrap();
+            run(txn.put(b"key", value)).unwrap();
+            run(txn.commit()).unwrap();
+        };
+        put(&store, b"old");
+        let before = disk.lock().bytes.clone();
+        put(&store, b"new");
+        drop(store);
+        let complete = disk.lock().bytes.clone();
+        let end = match lost {
+            // The second commit is in slot 0.
+            "end of the slot" => PAGE_SIZE - SECTOR_SIZE..PAGE_SIZE,
+            _ => complete.len() - PAGE_SIZE..complete.len(),
+        };
+        let mut damaged = complete.clone();
+        for position in end.clone() {
+            damaged[position] = before.get(position).copied().unwrap_or(0);
+        }
+        disk.lock().bytes = damaged;
+
+        let expected = Records::from([(b"key".to_vec(), b"old".to_vec())]);
+        let store = FileStore::open_on(disk.clone()).unwrap();
+        assert_eq!(read_branches(&store)[MAIN_BRANCH], expected, "{lost}");
+        drop(store);
+        disk.lock().bytes[end.clone()].copy_from_slice(&complete[end]);
+        let store = FileStore::open_on(disk).unwrap();
+        assert_eq!(read_branches(&store)[MAIN_BRANCH], expected, "{lost}");
+    }
+}
+
 #[test]
 #[ignore = "runs for as long as VISALDB_SIM_MINUTES says"]
 fn simulate_store_for_long() {
