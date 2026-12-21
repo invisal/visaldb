@@ -8,6 +8,7 @@ use super::{
     plan::{Applied, Relation},
     prepared::Known,
     syntax::{self, Comparison, Function, MAX_DEPTH, SelectItem},
+    text::{Argument, TextFunction},
 };
 use crate::{
     Error, Result,
@@ -803,6 +804,7 @@ impl Scope<'_> {
                 }
                 (Expression::Cast(Box::new(bound), *to, *size), Some(*to))
             }
+            Syntax::Text(function, arguments) => self.text_function(*function, arguments, depth)?,
             Syntax::Absolute(value) => {
                 let (value, found) = bind(value)?;
                 expect_number(found)?;
@@ -907,6 +909,82 @@ impl Scope<'_> {
                 return self.aggregate(*function, argument, *distinct, depth);
             }
         })
+    }
+
+    fn text_function(
+        &self,
+        function: TextFunction,
+        arguments: &[syntax::Expression],
+        depth: usize,
+    ) -> Result<Typed> {
+        // As in PostgreSQL, 1.50 is a decimal number if it becomes a text.
+        let scope = self.exact_for(Some(Type::Decimal));
+        let Some(wanted) = function.arguments(arguments.len()) else {
+            return invalid("a function for texts has the wrong number of arguments");
+        };
+        let bound = arguments.iter().map(|each| scope.bind(each, depth + 1));
+        let bound: Vec<Typed> = bound.collect::<Result<_>>()?;
+        let is_blob = |found: &Option<Type>| *found == Some(Type::Blob);
+        let has_blob = bound.iter().any(|(_, found)| is_blob(found));
+        if function == TextFunction::Join {
+            // The others can be anything, as the result of the first two is a text.
+            let is_text =
+                |found: &Option<Type>| matches!(found, None | Some(Type::Text | Type::Character));
+            let mut first = bound.iter().take(2);
+            if !has_blob && !first.any(|(_, found)| is_text(found)) {
+                return invalid("|| needs a text on one side");
+            }
+        }
+        let mut blobs = arguments.iter().zip(bound.clone());
+        if function == TextFunction::Join
+            && has_blob
+            && blobs
+                .all(|(each, (_, found))| is_blob(&found) || found.is_none() || is_literal(each))
+        {
+            let blobs = arguments.iter().zip(bound).map(|(each, mut bound)| {
+                self.learn(each, Some(Type::Blob));
+                if !is_blob(&bound.1) && bound.1.is_some() {
+                    as_literal(&mut bound, Type::Blob)?;
+                }
+                Ok(bound.0)
+            });
+            let blobs = blobs.collect::<Result<_>>()?;
+            return Ok((Expression::Text(function, blobs), Some(Type::Blob)));
+        }
+        let keeps_booleans = function != TextFunction::Join;
+        let converted = arguments.iter().zip(bound).zip(wanted);
+        let converted = converted.map(|((argument, (bound, found)), wanted)| {
+            let expected = match wanted {
+                Argument::Integer => Type::Int32,
+                _ => Type::Text,
+            };
+            self.learn(argument, Some(expected));
+            match (wanted, found) {
+                (_, None) => Ok(bound),
+                (Argument::Integer, Some(found)) if found.is_integer() => Ok(bound),
+                (Argument::TextOrBlob, Some(Type::Blob)) => Ok(bound),
+                (Argument::Integer, Some(found)) => invalid(&format!(
+                    "a function for texts needs an integer, not {found}"
+                )),
+                (_, Some(Type::Text | Type::Character)) => Ok(bound),
+                (Argument::Any, Some(Type::Boolean)) if keeps_booleans => Ok(bound),
+                (Argument::Any, Some(found)) if found != Type::Blob => {
+                    Ok(Expression::Cast(Box::new(bound), Type::Text, Size::Any).fold())
+                }
+                (_, Some(found)) => {
+                    invalid(&format!("a function for texts needs a text, not {found}"))
+                }
+            }
+        });
+        let result = match function {
+            TextFunction::Length | TextFunction::OctetLength | TextFunction::Position => {
+                Type::Int32
+            }
+            TextFunction::StartsWith => Type::Boolean,
+            _ => Type::Text,
+        };
+        let converted = converted.collect::<Result<_>>()?;
+        Ok((Expression::Text(function, converted), Some(result)))
     }
 
     /// Returns what a subquery found, if it ran already, and the type of its values.

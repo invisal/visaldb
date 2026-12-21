@@ -1,6 +1,9 @@
 //! What a SQL statement says, before we know whether it makes sense.
 
-use super::{branch::BranchStatement, copy::Copy, like::Like, sequence::SequenceStatement};
+use super::{
+    branch::BranchStatement, copy::Copy, like::Like, sequence::SequenceStatement,
+    text::TextFunction,
+};
 use crate::{
     btree::Order,
     relational::{Numbering, OnDelete, Size, Type, Value},
@@ -355,6 +358,8 @@ pub enum Expression {
     /// The first one, or NULL if both are equal.
     NullIf(Box<Expression>, Box<Expression>),
     Absolute(Box<Expression>),
+    /// `||` or a function for texts.
+    Text(TextFunction, Vec<Expression>),
     /// A member of a JSON object or array: `->`.
     Member(Box<Expression>, Box<Expression>),
     /// The same as a text: `->>`.
@@ -420,7 +425,10 @@ impl Expression {
             | Expression::IsNull(value)
             | Expression::Absolute(value)
             | Expression::Cast(value, ..) => value.for_each_query(visit),
-            Expression::And(all) | Expression::Or(all) | Expression::Coalesce(all) => {
+            Expression::And(all)
+            | Expression::Or(all)
+            | Expression::Coalesce(all)
+            | Expression::Text(_, all) => {
                 all.iter_mut().for_each(|each| each.for_each_query(visit));
             }
             Expression::Compare(_, left, right)

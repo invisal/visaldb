@@ -19,6 +19,7 @@ mod prepared;
 mod sequence;
 mod split;
 mod syntax;
+mod text;
 mod view;
 mod words;
 

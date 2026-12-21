@@ -5,6 +5,7 @@ use std::{borrow::Cow, cmp::Ordering, sync::Arc};
 use super::{
     like::Like,
     syntax::{Arithmetic, Comparison},
+    text::TextFunction,
 };
 use crate::{
     Error, Result,
@@ -45,6 +46,8 @@ pub enum Expression {
     Coalesce(Vec<Expression>),
     NullIf(Box<Expression>, Box<Expression>),
     Absolute(Box<Expression>),
+    /// `||` or a function for texts.
+    Text(TextFunction, Vec<Expression>),
     /// A member of a JSON object or array, by its name or position.
     Member(Box<Expression>, Box<Expression>),
     /// Like `Member`, but as a text.
@@ -211,6 +214,10 @@ impl Expression {
                     _ => Value::Null,
                 }
             }
+            Expression::Text(function, arguments) => {
+                let arguments = arguments.iter().map(|each| each.evaluate(row));
+                function.call(&arguments.collect::<Result<Vec<_>>>()?)?
+            }
             Expression::Cast(value, to, size) => cast(value.evaluate(row)?, *to, *size)?,
             Expression::Arithmetic(operator, left, right) => {
                 calculate(*operator, &*left.evaluate(row)?, &*right.evaluate(row)?)?
@@ -272,6 +279,7 @@ impl Expression {
             | Expression::NullIf(..)
             | Expression::Member(..)
             | Expression::MemberText(..)
+            | Expression::Text(..)
             | Expression::Absolute(_) => match *self.evaluate(row)? {
                 Value::Boolean(value) => Some(value),
                 _ => None,
@@ -293,7 +301,10 @@ impl Expression {
             | Expression::InList(value, _)
             | Expression::Cast(value, ..)
             | Expression::Absolute(value) => visit(value),
-            Expression::And(all) | Expression::Or(all) | Expression::Coalesce(all) => {
+            Expression::And(all)
+            | Expression::Or(all)
+            | Expression::Coalesce(all)
+            | Expression::Text(_, all) => {
                 all.iter().for_each(visit);
             }
             Expression::Compare(_, left, right)
@@ -416,6 +427,10 @@ impl Expression {
             }
             Expression::Member(value, key) => Expression::Member(one(value)?, one(key)?),
             Expression::MemberText(value, key) => Expression::MemberText(one(value)?, one(key)?),
+            Expression::Text(function, all) => {
+                let all = all.into_iter().map(replace);
+                Expression::Text(function, all.collect::<Result<_>>()?)
+            }
             Expression::Coalesce(all) => {
                 Expression::Coalesce(all.into_iter().map(replace).collect::<Result<_>>()?)
             }

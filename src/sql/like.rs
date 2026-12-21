@@ -1,6 +1,7 @@
 //! LIKE: compares a text with a pattern, in which `%` stands for any text and `_` for any
 //! character. After the escape character, both only stand for themselves.
 
+use super::text::lower;
 use crate::{Error, Result};
 
 /// How to read a pattern.
@@ -147,15 +148,6 @@ pub fn after_prefix(prefix: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// Returns the character itself if it becomes more than one.
-fn lower(character: char) -> char {
-    let mut lower = character.to_lowercase();
-    match (lower.next(), lower.next()) {
-        (Some(lower), None) => lower,
-        _ => character,
-    }
 }
 
 #[cfg(test)]

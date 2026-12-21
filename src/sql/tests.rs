@@ -3115,13 +3115,13 @@ fn views_are_used_like_tables() {
     let db = users_and_visits();
     for sql in [
         "CREATE VIEW Busy (who, visits) AS SELECT who, COUNT(*) FROM visits GROUP BY who;",
-        "CREATE VIEW named AS\n  SELECT id, name || 'x' AS n FROM users",
+        "CREATE VIEW named AS\n  SELECT id, name ~ 'x' AS n FROM users",
         "CREATE VIEW small AS SELECT id, name, score FROM users WHERE id < 3 -- it's ; here",
         "CREATE VIEW smaller AS SELECT * FROM small WHERE id IN (SELECT who FROM busy) OR EXISTS (SELECT 1 FROM busy WHERE who = small.id)",
         "CREATE VIEW IF NOT EXISTS small AS SELECT 1 AS one",
     ] {
         let result = run(&db, sql);
-        if sql.contains("||") {
+        if sql.contains(" ~ ") {
             result.unwrap_err();
         } else {
             result.unwrap();
@@ -5007,4 +5007,88 @@ fn like_finds_the_start_of_a_text_in_an_index() {
         &[Value::Text("n299%".into())],
     );
     assert_eq!(found.unwrap().rows, [[Value::Integer(299)]]);
+}
+
+#[test]
+fn texts_can_be_changed() {
+    let db = Db::new(MemoryStore::new());
+    for (expression, expected) in [
+        ("'a' || 'b' || 1 + 2 || 'c'", "ab3c"),
+        ("2 * 3 || 'x' = '6x' AND true", "true"),
+        ("'a' || NULL", "NULL"),
+        (
+            "'a' || 1.50 || true || CAST('2024-01-02' AS DATE)",
+            "a1.50true2024-01-02",
+        ),
+        ("concat('a', NULL, 1, true)", "a1t"),
+        ("concat_ws(', ', 'a', NULL, 'b')", "a, b"),
+        ("concat_ws(NULL, 'a')", "NULL"),
+        ("lower('ÀB') || upper('éß')", "àbÉß"),
+        ("length('សួ') + char_length('ab') + octet_length('é')", "6"),
+        ("length(x'000102')", "3"),
+        ("substr('hello', 2)", "ello"),
+        ("substring('hello' FROM 2 FOR 3)", "ell"),
+        ("substring('hello' FOR 2)", "he"),
+        ("substring('hello', -1, 4)", "he"),
+        ("substr('hello', -9223372036854775807, 3)", ""),
+        ("trim('  a ') || '|'", "a|"),
+        ("trim(BOTH 'xy' FROM 'xyaxy')", "a"),
+        ("trim(LEADING 'x' FROM 'xax')", "ax"),
+        ("ltrim('xax', 'x') || rtrim('xax', 'x')", "axxa"),
+        ("replace('a-b-c', '-', '+')", "a+b+c"),
+        ("replace('abc', '', 'x')", "abc"),
+        ("left('hello', 2) || right('hello', 2)", "helo"),
+        ("left('hello', -2) || right('hello', -2)", "helllo"),
+        ("position('l' in 'hello') + strpos('hello', 'z')", "3"),
+        ("starts_with('hello', 'he')", "true"),
+        ("\"left\"('abc', 1)", "a"),
+    ] {
+        assert_eq!(
+            rows(&db, &format!("SELECT {expression}")),
+            expected,
+            "{expression}"
+        );
+    }
+    for (expression, expected) in [
+        ("1 || 2", "needs a text"),
+        ("lower(1)", "needs a text, not INTEGER"),
+        ("left('a', 'b')", "needs an integer"),
+        ("substr('a', 1, -1)", "negative substring length"),
+        ("replace('a', 'b')", "wrong number of arguments"),
+        ("a ~* 'b'", "operator ~*"),
+    ] {
+        let found = error(&db, &format!("SELECT {expression}"));
+        assert!(found.contains(expected), "{expression}: {found}");
+    }
+    // Each one makes it 100 times longer.
+    let long = (0..8).fold("'a'".to_owned(), |inner, _| {
+        format!("replace({inner}, 'a', '{}')", "a".repeat(100))
+    });
+    let found = error(&db, &format!("SELECT length({long})"));
+    assert!(found.contains("256 MB"), "{found}");
+
+    run(&db, "CREATE TABLE u (id INT PRIMARY KEY, mail TEXT CHECK (mail = lower(mail) AND length(mail) < 9))").unwrap();
+    run(&db, "CREATE INDEX i ON u (id) WHERE starts_with(mail, 'a')").unwrap();
+    run_with(
+        &db,
+        "INSERT INTO u VALUES (1, lower(?) || ?)",
+        &["AB", "@c"].map(|text| Value::Text(text.into())),
+    )
+    .unwrap();
+    assert!(error(&db, "INSERT INTO u VALUES (2, 'A')").contains("u_mail_check"));
+    assert_eq!(
+        rows(&db, "SELECT mail FROM u WHERE starts_with(mail, 'a')"),
+        "ab@c"
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT upper(mail), count(*) FROM u GROUP BY upper(mail)"
+        ),
+        "AB@C|1"
+    );
+    let described = db.prepare("SELECT left(?, ?) || ?").unwrap();
+    let described = wait(db.connect(MAIN_BRANCH).describe(&described, &[])).unwrap();
+    let expected = [Some(Type::Text), Some(Type::Int32), Some(Type::Text)];
+    assert_eq!(described.parameters, expected);
 }

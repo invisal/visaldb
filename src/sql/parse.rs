@@ -27,6 +27,7 @@ use super::syntax::{
     OrderTerm, Parsed, Select, SelectItem, Statement, Subquery, TableChange, TableReference,
     Unique, Update, Wanted,
 };
+use super::text::{Side, TextFunction};
 use crate::{
     Error, Result,
     btree::Order,
@@ -315,7 +316,16 @@ fn new_owner(tokens: &[TokenWithSpan]) -> Option<Statement> {
     }))
 }
 
-fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<Vec<ast::Statement>> {
+fn parse_tokens(mut tokens: Vec<TokenWithSpan>) -> Result<Vec<ast::Statement>> {
+    // In this dialect, || comes before + and *, but in PostgreSQL after them. So this uses an
+    // operator with the right precedence instead, which we do not support.
+    for token in &mut tokens {
+        match token.token {
+            Token::StringConcat => token.token = Token::TildeAsterisk,
+            Token::TildeAsterisk => return unsupported("operator ~*"),
+            _ => {}
+        }
+    }
     let parser = Parser::new(&SQLiteDialect {}).with_recursion_limit(MAX_PARSER_DEPTH);
     let mut parser = parser.with_tokens_with_locations(tokens);
     let statements = parser.parse_statements();
@@ -1590,6 +1600,47 @@ impl Converter {
                 not(Expression::In(value, list.collect::<Result<_>>()?), negated)
             }
             Expr::BinaryOp { left, op, right } => self.binary(*left, op, *right)?,
+            Expr::Substring {
+                expr,
+                substring_from,
+                substring_for,
+                special: _,
+                shorthand: _,
+            } => {
+                let mut arguments = vec![self.expression(*expr)?];
+                arguments.push(match substring_from {
+                    Some(start) => self.expression(*start)?,
+                    None => Expression::Constant(Value::Integer(1)),
+                });
+                if let Some(length) = substring_for {
+                    arguments.push(self.expression(*length)?);
+                }
+                Expression::Text(TextFunction::Substring, arguments)
+            }
+            Expr::Trim {
+                trim_where,
+                trim_what,
+                expr,
+                trim_characters,
+            } => {
+                let side = match trim_where {
+                    None | Some(ast::TrimWhereField::Both) => Side::Both,
+                    Some(ast::TrimWhereField::Leading) => Side::Start,
+                    Some(ast::TrimWhereField::Trailing) => Side::End,
+                };
+                let mut before = trim_what.map(|what| self.expression(*what)).transpose()?;
+                let mut arguments = vec![self.expression(*expr)?];
+                arguments.extend(before.take());
+                for each in trim_characters.into_iter().flatten() {
+                    arguments.push(self.expression(each)?);
+                }
+                Expression::Text(TextFunction::Trim(side), arguments)
+            }
+            Expr::Position { expr, r#in } => {
+                let wanted = self.expression(*expr)?;
+                let text = self.expression(*r#in)?;
+                Expression::Text(TextFunction::Position, vec![text, wanted])
+            }
             // This is how PostgreSQL shows `a IN (1, 2)`.
             Expr::AnyOp {
                 left,
@@ -1708,7 +1759,11 @@ impl Converter {
         use ast::{DuplicateTreatment, FunctionArg, FunctionArgExpr, FunctionArguments};
 
         let name = function.name.to_string();
-        let lower_name = name.to_ascii_lowercase();
+        // PostgreSQL shows some names in quotes, such as `"left"`.
+        let lower_name = match &function.name.0[..] {
+            [ObjectNamePart::Identifier(name)] => name.value.to_ascii_lowercase(),
+            _ => name.to_ascii_lowercase(),
+        };
         if ["current_timestamp", "localtimestamp", "now"].contains(&lower_name.as_str()) {
             // With an argument, it would have fewer digits.
             let text = function.to_string().to_ascii_lowercase();
@@ -1747,6 +1802,7 @@ impl Converter {
             "min" => Some(Function::Min),
             "max" => Some(Function::Max),
             "coalesce" | "nullif" | "abs" => None,
+            name if text_function(name).is_some() => None,
             _ => return unsupported(format!("function {name}")),
         };
         let ast::Function {
@@ -1772,6 +1828,15 @@ impl Converter {
                 _ => unsupported(format!("this argument of {name}")),
             });
             let mut arguments: Vec<_> = arguments.collect::<Result<_>>()?;
+            if let Some(function) = text_function(&lower_name) {
+                return match function.arguments(arguments.len()) {
+                    Some(_) => Ok(Expression::Text(function, arguments)),
+                    None => {
+                        let reason = format!("{name} has the wrong number of arguments");
+                        Err(Error::InvalidQuery(reason))
+                    }
+                };
+            }
             let last = arguments.pop().map(Box::new);
             return match (
                 lower_name.as_str(),
@@ -2034,9 +2099,38 @@ fn combine(left: Expression, op: ast::BinaryOperator, right: Expression) -> Resu
         Op::Multiply => arithmetic(Arithmetic::Multiply, left, right),
         Op::Divide => arithmetic(Arithmetic::Divide, left, right),
         Op::Modulo => arithmetic(Arithmetic::Remainder, left, right),
+        // This is ||, see `parse_tokens`.
+        Op::PGRegexIMatch => match left {
+            Expression::Text(TextFunction::Join, mut all) => {
+                all.push(right);
+                Expression::Text(TextFunction::Join, all)
+            }
+            left => Expression::Text(TextFunction::Join, vec![left, right]),
+        },
         Op::Arrow => Expression::Member(Box::new(left), Box::new(right)),
         Op::LongArrow => Expression::MemberText(Box::new(left), Box::new(right)),
         other => return unsupported(format!("operator {other}")),
+    })
+}
+
+fn text_function(name: &str) -> Option<TextFunction> {
+    Some(match name {
+        "concat" => TextFunction::Concat,
+        "concat_ws" => TextFunction::ConcatWithSeparator,
+        "lower" => TextFunction::Lower,
+        "upper" => TextFunction::Upper,
+        "length" | "char_length" | "character_length" => TextFunction::Length,
+        "octet_length" => TextFunction::OctetLength,
+        "substr" | "substring" => TextFunction::Substring,
+        "btrim" => TextFunction::Trim(Side::Both),
+        "ltrim" => TextFunction::Trim(Side::Start),
+        "rtrim" => TextFunction::Trim(Side::End),
+        "replace" => TextFunction::Replace,
+        "left" => TextFunction::Left,
+        "right" => TextFunction::Right,
+        "strpos" => TextFunction::Position,
+        "starts_with" => TextFunction::StartsWith,
+        _ => return None,
     })
 }
 
@@ -2570,7 +2664,7 @@ mod tests {
             "SELECT count(*) FILTER (WHERE a > 1) FROM t",
             "SELECT count(*) OVER () FROM t",
             "SELECT main.count(*) FROM t",
-            "SELECT lower(a) FROM t",
+            "SELECT soundex(a) FROM t",
             "SELECT a FROM t RIGHT JOIN u ON t.a = u.a",
             "SELECT a FROM t FULL JOIN u ON t.a = u.a",
             "SELECT a FROM t NATURAL JOIN u",
@@ -2590,7 +2684,7 @@ mod tests {
             "SELECT a WHERE a SIMILAR TO 'x'",
             "SELECT a WHERE a ~ 'x'",
             "SELECT a WHERE a LIKE 'x' ESCAPE b",
-            "SELECT a || b",
+            "SELECT a ~* b",
             "SELECT TRY_CAST(a AS INT)",
             "SELECT a WHERE a IN t",
             "SELECT a WHERE a = ANY (SELECT 1)",
@@ -2674,8 +2768,8 @@ mod tests {
             assert!(is_rejected, "{sql}: {error}");
         }
         assert_eq!(
-            error("SELECT lower(a) FROM t"),
-            "not supported: function lower"
+            error("SELECT soundex(a) FROM t"),
+            "not supported: function soundex"
         );
     }
 
@@ -2683,9 +2777,9 @@ mod tests {
     fn errors_say_what_is_not_supported() {
         for (sql, expected) in [
             ("drop schema t", "DROP SCHEMA"),
-            ("SELECT lower(a)", "function lower"),
+            ("SELECT soundex(a)", "function soundex"),
             ("SELECT a ~ 'x'", "operator ~"),
-            ("SELECT a || b", "operator ||"),
+            ("SELECT a ~* b", "operator ~*"),
             (
                 "CREATE TABLE t (a INT COLLATE x)",
                 "an option of column \"a\"",
