@@ -1,6 +1,6 @@
 //! What a SQL statement says, before we know whether it makes sense.
 
-use super::{branch::BranchStatement, copy::Copy, sequence::SequenceStatement};
+use super::{branch::BranchStatement, copy::Copy, like::Like, sequence::SequenceStatement};
 use crate::{
     btree::Order,
     relational::{Numbering, OnDelete, Size, Type, Value},
@@ -339,6 +339,8 @@ pub enum Expression {
     /// copied into two comparisons, as that would double it for each nested one.
     Between(Box<Expression>, Box<Expression>, Box<Expression>),
     In(Box<Expression>, Vec<Expression>),
+    /// A text and a pattern.
+    Like(Box<Expression>, Box<Expression>, Like),
     /// The value as another type, and the most characters if that is a limited text.
     Cast(Box<Expression>, Type, Size),
     Case {
@@ -425,6 +427,7 @@ impl Expression {
             | Expression::Arithmetic(_, left, right)
             | Expression::Member(left, right)
             | Expression::MemberText(left, right)
+            | Expression::Like(left, right, _)
             | Expression::NullIf(left, right) => {
                 left.for_each_query(visit);
                 right.for_each_query(visit);

@@ -54,6 +54,7 @@ impl Limits<'_> {
             || has_values
             || conditions.any(|condition| match condition {
                 Expression::Compare(_, left, right) => is_column(left) || is_column(right),
+                Expression::Like(value, ..) => is_column(value),
                 _ => false,
             })
     }
@@ -131,7 +132,7 @@ fn only_compares(condition: &Expression) -> bool {
         E::And(all) | E::Or(all) => all.iter().all(only_compares),
         E::Not(inner) => only_compares(inner),
         E::IsNull(value) | E::InList(value, _) => is_plain(value),
-        E::Compare(_, left, right) => is_plain(left) && is_plain(right),
+        E::Compare(_, left, right) | E::Like(left, right, _) => is_plain(left) && is_plain(right),
         E::Between(value, low, high) => is_plain(value) && is_plain(low) && is_plain(high),
         E::In(value, list) => is_plain(value) && list.iter().all(is_plain),
         _ => false,

@@ -772,6 +772,20 @@ impl Scope<'_> {
                 let list = list.collect::<Result<_>>()?;
                 (Expression::In(Box::new(bound), list), Some(Type::Boolean))
             }
+            Syntax::Like(value, pattern, like) => {
+                let [text, pattern] = [value, pattern].map(|each| {
+                    let (bound, found) = bind(each)?;
+                    self.learn(each, Some(Type::Text));
+                    match found {
+                        None | Some(Type::Text | Type::Character) => Ok(Box::new(bound)),
+                        Some(found) => invalid(&format!("LIKE needs texts, not {found}")),
+                    }
+                });
+                (
+                    Expression::Like(text?, pattern?, *like),
+                    Some(Type::Boolean),
+                )
+            }
             Syntax::Cast(value, to, size) => {
                 let (bound, found) = self.exact_for(Some(*to)).bind(value, depth + 1)?;
                 self.learn(value, Some(*to));

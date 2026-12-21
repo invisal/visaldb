@@ -21,6 +21,7 @@ use super::{
     },
     expression::Expression,
     group::Grouping,
+    like::{Rest, after_prefix},
     prepared::Known,
     syntax::{
         self, Comparison, Delete, Direction, FromTable, Function, Insert, InsertSource, Select,
@@ -1373,6 +1374,15 @@ impl<'t> Limits<'t> {
                     self.is_exact = false;
                 }
             }
+            E::Like(value, pattern, like) => match (&**value, &**pattern) {
+                (E::Column(column), E::Constant(Value::Null)) => {
+                    self.set_values(*column, Vec::new());
+                }
+                (E::Column(column), E::Constant(Value::Text(pattern))) => {
+                    self.starts_with(*column, like.prefix(pattern));
+                }
+                _ => self.is_exact = false,
+            },
             E::IsNull(value) => {
                 if let E::Column(column) = **value {
                     self.set_values(column, vec![Value::Null]);
@@ -1382,6 +1392,26 @@ impl<'t> Limits<'t> {
             }
             _ => self.is_exact = false,
         }
+    }
+
+    /// Adds what a pattern says about the start of a text.
+    fn starts_with(&mut self, column: usize, prefix: Option<(String, Rest)>) {
+        let Some((prefix, rest)) = prefix else {
+            self.is_exact = false;
+            return;
+        };
+        let after = after_prefix(&prefix);
+        let prefix = Value::Text(prefix);
+        if rest == Rest::Nothing {
+            self.one_of(column, vec![&prefix]);
+            return;
+        }
+        // An empty one also leaves out NULL.
+        self.compare(column, Comparison::GreaterOrEqual, &prefix);
+        if let Some(after) = after {
+            self.compare(column, Comparison::Less, &Value::Text(after));
+        }
+        self.is_exact &= rest == Rest::Anything;
     }
 
     fn compare(&mut self, column: usize, comparison: Comparison, value: &Value) {
@@ -1776,6 +1806,13 @@ mod tests {
         let operator = ["=", "=", "<", "<=", ">", ">=", "<>"][random.below(7)];
         let mut value = || value(random);
         let (first, second, third) = (value(), value(), value());
+        if random.below(8) == 0 {
+            let patterns = [
+                "'a%'", "'a%b'", "'%'", "'b'", "'_%'", "'a\\%'", "'%a'", "NULL", "'ab%%'",
+            ];
+            let not = ["", "NOT "][random.below(2)];
+            return format!("t {not}LIKE {}", patterns[random.below(patterns.len())]);
+        }
         match random.below(12) {
             0 => format!("{column} BETWEEN {first} AND {second}"),
             1 | 2 => format!("{column} IN ({first}, {second}, {third})"),

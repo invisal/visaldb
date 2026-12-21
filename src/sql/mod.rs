@@ -12,6 +12,7 @@ mod copy;
 mod execute;
 mod expression;
 mod group;
+mod like;
 mod parse;
 mod plan;
 mod prepared;

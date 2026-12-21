@@ -962,6 +962,7 @@ fn error_code(error: &Error) -> &'static str {
         Error::InvalidTable(_) => "42P16",
         Error::WrongType(_) => "42804",
         Error::Calculation("division by zero") => "22012",
+        Error::Calculation(reason) if reason.contains("LIKE pattern") => "22025",
         Error::Calculation(_) => "22003",
         Error::WrongParameterCount { .. } => "08P01",
         Error::KeyTooLarge(_) => "54000",

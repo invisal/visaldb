@@ -4926,3 +4926,85 @@ fn partial_unique_indexes_only_compare_their_rows() {
         "another row has the same value in unique index \"i\""
     );
 }
+
+#[test]
+fn like_compares_with_patterns() {
+    let db = Db::new(MemoryStore::new());
+    for (condition, expected) in [
+        ("'abc' LIKE 'a%'", "true"),
+        ("'abc' LIKE 'A%'", "false"),
+        ("'abc' ILIKE 'A_C'", "true"),
+        ("'ÉA' ILIKE 'éa'", "true"),
+        ("'abc' NOT LIKE '%b%'", "false"),
+        ("'a%' LIKE 'a\\%'", "true"),
+        ("'ab' LIKE 'a!b' ESCAPE '!'", "true"),
+        ("'a%' LIKE 'a!%' ESCAPE '!'", "true"),
+        ("'a\\' LIKE 'a\\' ESCAPE ''", "true"),
+        ("'a%' ~~ like_escape('a!%'::text, '!'::text)", "true"),
+        ("'abc' ~~ 'a%' AND 'abc' !~~ 'b%'", "true"),
+        ("'abc' ~~* 'A%' AND 'abc' !~~* 'B%'", "true"),
+        ("NULL LIKE 'a'", "NULL"),
+        ("'a' NOT LIKE NULL", "NULL"),
+        ("'abc' LIKE ANY (ARRAY['x', '%c'])", "true"),
+        (
+            "'abc' ~~* ANY ((ARRAY['x'::varchar, '%C'])::text[])",
+            "true",
+        ),
+        ("'abc' !~~ ALL (ARRAY['x%'::text, 'y%'::text])", "true"),
+        ("'abc' NOT LIKE 'a%' OR 1 = 1", "true"),
+        ("CAST('a ' AS CHAR(3)) LIKE 'a'", "true"),
+    ] {
+        assert_eq!(
+            rows(&db, &format!("SELECT {condition}")),
+            expected,
+            "{condition}"
+        );
+    }
+    for (condition, expected) in [
+        ("1 LIKE 'a'", "LIKE needs texts, not INTEGER"),
+        ("'a' LIKE 2", "LIKE needs texts, not INTEGER"),
+        ("'ab' LIKE 'a\\'", "must not end with the escape"),
+        ("'a' LIKE 'a' ESCAPE 'xy'", "one character"),
+    ] {
+        let found = error(&db, &format!("SELECT {condition}"));
+        assert!(found.contains(expected), "{condition}: {found}");
+    }
+}
+
+#[test]
+fn like_finds_the_start_of_a_text_in_an_index() {
+    let db = Db::new(MemoryStore::new());
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, name TEXT CHECK (name NOT LIKE '%!%'))",
+        "CREATE INDEX by_name ON t (name)",
+        "CREATE INDEX emails ON t (id) WHERE name LIKE '%@%'",
+    ] {
+        run(&db, sql).unwrap();
+    }
+    for id in 0..300 {
+        let end = if id % 100 == 7 { "@x" } else { "" };
+        run(&db, &format!("INSERT INTO t VALUES ({id}, 'n{id}{end}')")).unwrap();
+    }
+    assert!(error(&db, "INSERT INTO t VALUES (999, 'a!')").contains("t_name_check"));
+    let explain = |sql: &str| rows(&db, &format!("EXPLAIN {sql}"));
+    for (condition, how, count) in [
+        ("name LIKE 'n12%'", "index by_name (name in a range)", "11"),
+        ("name LIKE 'n12_'", "index by_name (name in a range)", "10"),
+        ("name LIKE 'n12'", "index by_name (name =)", "1"),
+        ("name LIKE '%@%'", "index emails", "3"),
+        ("name LIKE '%12'", "read all of t", "3"),
+        ("name ILIKE 'N12%'", "read all of t", "11"),
+        ("name LIKE NULL", "never true", "0"),
+    ] {
+        let plan = explain(&format!("SELECT * FROM t WHERE {condition}"));
+        assert!(plan.contains(how), "{condition}: {plan}");
+        let sql = format!("SELECT count(*) FROM t WHERE {condition}");
+        assert_eq!(rows(&db, &sql), count, "{condition}");
+    }
+    let found = run_with(
+        &db,
+        "SELECT id FROM t WHERE name LIKE ?",
+        &[Value::Text("n299%".into())],
+    );
+    assert_eq!(found.unwrap().rows, [[Value::Integer(299)]]);
+}

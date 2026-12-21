@@ -2,7 +2,10 @@
 
 use std::{borrow::Cow, cmp::Ordering, sync::Arc};
 
-use super::syntax::{Arithmetic, Comparison};
+use super::{
+    like::Like,
+    syntax::{Arithmetic, Comparison},
+};
 use crate::{
     Error, Result,
     relational::{
@@ -34,6 +37,8 @@ pub enum Expression {
     Arithmetic(Arithmetic, Box<Expression>, Box<Expression>),
     Between(Box<Expression>, Box<Expression>, Box<Expression>),
     In(Box<Expression>, Vec<Expression>),
+    /// A text and a pattern.
+    Like(Box<Expression>, Box<Expression>, Like),
     InList(Box<Expression>, Arc<List>),
     Cast(Box<Expression>, Type, Size),
     Case(Box<Case>),
@@ -247,6 +252,12 @@ impl Expression {
                 }
                 result
             }
+            Expression::Like(value, pattern, like) => {
+                match (&*value.evaluate(row)?, &*pattern.evaluate(row)?) {
+                    (Value::Text(text), Value::Text(pattern)) => Some(like.matches(text, pattern)?),
+                    _ => None,
+                }
+            }
             Expression::InList(value, list) => list.contains(&*value.evaluate(row)?),
             Expression::Constant(_)
             | Expression::Column(_)
@@ -289,6 +300,7 @@ impl Expression {
             | Expression::Arithmetic(_, left, right)
             | Expression::Member(left, right)
             | Expression::MemberText(left, right)
+            | Expression::Like(left, right, _)
             | Expression::NullIf(left, right) => {
                 visit(left);
                 visit(right);
@@ -399,6 +411,9 @@ impl Expression {
             Expression::Cast(value, to, size) => Expression::Cast(one(value)?, to, size),
             Expression::Absolute(value) => Expression::Absolute(one(value)?),
             Expression::NullIf(value, other) => Expression::NullIf(one(value)?, one(other)?),
+            Expression::Like(value, pattern, like) => {
+                Expression::Like(one(value)?, one(pattern)?, like)
+            }
             Expression::Member(value, key) => Expression::Member(one(value)?, one(key)?),
             Expression::MemberText(value, key) => Expression::MemberText(one(value)?, one(key)?),
             Expression::Coalesce(all) => {

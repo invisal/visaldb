@@ -17,6 +17,7 @@ use sqlparser::{
 
 use super::branch;
 use super::copy::{Copy, Format};
+use super::like::Like;
 use super::sequence;
 use super::split::is_array;
 use super::syntax::{
@@ -136,7 +137,8 @@ fn tokenize(sql: &str) -> Result<Vec<TokenWithSpan>> {
     let tokens = Tokenizer::new(dialect, sql).tokenize_with_location();
     let tokens = tokens.map_err(|error| Error::Syntax(error.to_string()))?;
     check_length(&tokens)?;
-    Ok(rename_auto_increment(rename_array_types(tokens)))
+    let tokens = join_like_operators(rename_array_types(tokens));
+    Ok(rename_auto_increment(tokens))
 }
 
 /// Writes the type `text[]` as `text ARRAY`, which means the same in standard SQL, and which
@@ -155,6 +157,33 @@ fn rename_array_types(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         renamed.push(token);
     }
     renamed
+}
+
+/// Puts together the operators of PostgreSQL for LIKE, such as `!~~*`, which are in every dump
+/// that uses LIKE. In this dialect, they are read as two.
+fn join_like_operators(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut joined: Vec<TokenWithSpan> = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        if let Some(last) = joined.last_mut() {
+            let both = match (&last.token, &token.token) {
+                (Token::Tilde, Token::Tilde) => Some(Token::DoubleTilde),
+                (Token::Tilde, Token::TildeAsterisk) => Some(Token::DoubleTildeAsterisk),
+                (Token::ExclamationMarkTilde, Token::Tilde) => {
+                    Some(Token::ExclamationMarkDoubleTilde)
+                }
+                (Token::ExclamationMarkTilde, Token::TildeAsterisk) => {
+                    Some(Token::ExclamationMarkDoubleTildeAsterisk)
+                }
+                _ => None,
+            };
+            if let Some(both) = both {
+                last.token = both;
+                continue;
+            }
+        }
+        joined.push(token);
+    }
+    joined
 }
 
 /// Writes AUTO_INCREMENT of MySQL like SQLite does, which is all that the parser knows in
@@ -1579,7 +1608,39 @@ impl Converter {
                 let value = boxed(self, left)?;
                 not(Expression::In(value, self.array(*right)?), true)
             }
-            Expr::Like { .. } | Expr::ILike { .. } => return unsupported("LIKE"),
+            Expr::AnyOp {
+                left,
+                compare_op,
+                right,
+                is_some: _,
+            } => {
+                let like = like_operator(&compare_op)?;
+                let value = self.expression(*left)?;
+                Expression::Or(self.like_each(value, *right, like)?)
+            }
+            Expr::AllOp {
+                left,
+                compare_op,
+                right,
+            } => {
+                let like = like_operator(&compare_op)?;
+                let value = self.expression(*left)?;
+                Expression::And(self.like_each(value, *right, like)?)
+            }
+            Expr::Like {
+                negated,
+                any,
+                expr,
+                pattern,
+                escape_char,
+            } => self.like(*expr, *pattern, escape_char, any, (false, negated))?,
+            Expr::ILike {
+                negated,
+                any,
+                expr,
+                pattern,
+                escape_char,
+            } => self.like(*expr, *pattern, escape_char, any, (true, negated))?,
             Expr::Case {
                 case_token: _,
                 end_token: _,
@@ -1768,10 +1829,114 @@ impl Converter {
         }
         let mut result = self.expression(first)?;
         for (op, right) in others.into_iter().rev() {
-            let right = self.expression(right)?;
-            result = combine(result, op, right)?;
+            result = match like_operator(&op) {
+                Ok(like) => self.like_one(result, right, None, like)?,
+                Err(_) => combine(result, op, self.expression(right)?)?,
+            };
         }
         Ok(result)
+    }
+
+    fn like(
+        &mut self,
+        value: Expr,
+        pattern: Expr,
+        escape: Option<Box<Expr>>,
+        any: bool,
+        like: (bool, bool),
+    ) -> Result<Expression> {
+        let value = self.expression(value)?;
+        match (any, escape) {
+            (false, escape) => self.like_one(value, pattern, escape.map(|each| *each), like),
+            (true, None) => Ok(Expression::Or(self.like_each(value, pattern, like)?)),
+            (true, Some(_)) => unsupported("LIKE ANY with ESCAPE"),
+        }
+    }
+
+    /// `ignores_case` and `negated` are for ILIKE and NOT.
+    fn like_one(
+        &mut self,
+        value: Expression,
+        mut pattern: Expr,
+        mut escape: Option<Expr>,
+        (ignores_case, negated): (bool, bool),
+    ) -> Result<Expression> {
+        while let Expr::Nested(inner) = pattern {
+            pattern = *inner;
+        }
+        // This is how PostgreSQL shows ESCAPE.
+        if escape.is_none()
+            && let Expr::Function(function) = &mut pattern
+            && let [ObjectNamePart::Identifier(name)] = &function.name.0[..]
+            && name.value.eq_ignore_ascii_case("like_escape")
+            && let ast::FunctionArguments::List(list) = &mut function.args
+            && let [_, _] = &list.args[..]
+            && let Some(ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(second))) =
+                list.args.pop()
+            && let Some(ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(first))) =
+                list.args.pop()
+        {
+            (pattern, escape) = (first, Some(second));
+        }
+        let pattern = self.expression(pattern)?;
+        let escape = match escape.map(|escape| self.expression(escape)).transpose()? {
+            None => Some('\\'),
+            Some(escape) => {
+                let text = match escape {
+                    Expression::Cast(text, Type::Text, Size::Any) => *text,
+                    other => other,
+                };
+                let Expression::Constant(Value::Text(text)) = text else {
+                    return unsupported("ESCAPE with something else than a text");
+                };
+                let mut characters = text.chars();
+                match (characters.next(), characters.next()) {
+                    (escape, None) => escape,
+                    _ => {
+                        let reason = "ESCAPE needs one character, or none";
+                        return Err(Error::InvalidQuery(reason.into()));
+                    }
+                }
+            }
+        };
+        let like = Like {
+            escape,
+            ignores_case,
+        };
+        let like = Expression::Like(Box::new(value), Box::new(pattern), like);
+        Ok(match negated {
+            true => Expression::Not(Box::new(like)),
+            false => like,
+        })
+    }
+
+    /// Compares a value with each pattern in an array.
+    fn like_each(
+        &mut self,
+        value: Expression,
+        patterns: Expr,
+        (ignores_case, negated): (bool, bool),
+    ) -> Result<Vec<Expression>> {
+        // Each pattern gets a copy. That must not double anything large, again and again.
+        let mut inner = &value;
+        while let Expression::Cast(value, ..) = inner {
+            inner = value;
+        }
+        if !matches!(inner, Expression::Column { .. } | Expression::Constant(_)) {
+            return unsupported("LIKE ANY for something else than a column");
+        }
+        let like = Like {
+            escape: Some('\\'),
+            ignores_case,
+        };
+        let patterns = self.array(patterns)?.into_iter().map(|pattern| {
+            let like = Expression::Like(Box::new(value.clone()), Box::new(pattern), like);
+            match negated {
+                true => Expression::Not(Box::new(like)),
+                false => like,
+            }
+        });
+        Ok(patterns.collect())
     }
 
     /// Returns the values of an `ARRAY[1, 2]`. It can also be cast, such as to `INT[]`.
@@ -1872,6 +2037,18 @@ fn combine(left: Expression, op: ast::BinaryOperator, right: Expression) -> Resu
         Op::Arrow => Expression::Member(Box::new(left), Box::new(right)),
         Op::LongArrow => Expression::MemberText(Box::new(left), Box::new(right)),
         other => return unsupported(format!("operator {other}")),
+    })
+}
+
+/// Returns whether an operator for LIKE ignores case, and whether it is negated.
+fn like_operator(op: &ast::BinaryOperator) -> Result<(bool, bool)> {
+    use ast::BinaryOperator as Op;
+    Ok(match op {
+        Op::PGLikeMatch => (false, false),
+        Op::PGNotLikeMatch => (false, true),
+        Op::PGILikeMatch => (true, false),
+        Op::PGNotILikeMatch => (true, true),
+        other => return unsupported(format!("operator {other} with ANY or ALL")),
     })
 }
 
@@ -2410,7 +2587,9 @@ mod tests {
             "SELECT a FROM t UNION VALUES (1)",
             "WITH x AS (SELECT 1) SELECT a FROM x",
             "VALUES (1)",
-            "SELECT a WHERE a LIKE 'x'",
+            "SELECT a WHERE a SIMILAR TO 'x'",
+            "SELECT a WHERE a ~ 'x'",
+            "SELECT a WHERE a LIKE 'x' ESCAPE b",
             "SELECT a || b",
             "SELECT TRY_CAST(a AS INT)",
             "SELECT a WHERE a IN t",
@@ -2505,7 +2684,7 @@ mod tests {
         for (sql, expected) in [
             ("drop schema t", "DROP SCHEMA"),
             ("SELECT lower(a)", "function lower"),
-            ("SELECT a LIKE 'x'", "LIKE"),
+            ("SELECT a ~ 'x'", "operator ~"),
             ("SELECT a || b", "operator ||"),
             (
                 "CREATE TABLE t (a INT COLLATE x)",
