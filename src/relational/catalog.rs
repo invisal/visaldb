@@ -4,7 +4,8 @@
 //! [0][name in lower case]  -> table definition
 //! [1]["next_id"]           -> ID for the next table or index
 //! [3][name in lower case]  -> name, query and columns of a view
-//! [2][table ID]            -> highest row number that was used, if that row was deleted
+//! [2][table ID]            -> highest row number that was used, if there is no row with it
+//! [4][name in lower case]  -> name, table, column and first number of a sequence
 //! ```
 
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use std::{borrow::Cow, collections::HashSet, ops::Bound};
 
 use super::{
     Column, DefaultValue, ForeignKey, Index, Numbering, OnDelete, Row, Size, Table, Type, Value,
-    decode_row, encode_key, encode_row, prefix_range, rows,
+    decode_row, encode_key, encode_row, prefix_range, rows, sequence::drop_sequences_of,
 };
 use crate::{
     Error, Result,
@@ -24,9 +25,10 @@ use crate::{
 const CATALOG_ID: u32 = 0;
 const SETTINGS_ID: u32 = 1;
 /// Has the highest row number that was ever used in a table, by table ID. Only needed if
-/// that row was deleted.
+/// there is no row with it, as it was deleted, or as the numbers should start later.
 const NUMBERS_ID: u32 = 2;
 const VIEWS_ID: u32 = 3;
+pub(super) const SEQUENCES_ID: u32 = 4;
 /// Lower IDs are reserved for the database itself.
 const FIRST_TABLE_ID: u32 = 100;
 
@@ -246,9 +248,8 @@ pub async fn drop_tables<S: PageStore>(
         for index in &table.indexes {
             delete_all(txn, index.id).await?;
         }
-        if table.numbered_column().is_some() {
-            txn.delete(&numbers_key(table.id)).await?;
-        }
+        txn.delete(&numbers_key(table.id)).await?;
+        drop_sequences_of(txn, &table.name).await?;
         txn.delete(&table_key(name)).await?;
     }
     Ok(())
@@ -345,7 +346,7 @@ pub async fn add_foreign_key<S: PageStore>(
     Ok(table)
 }
 
-async fn store<S: PageStore>(txn: &mut WriteTxn<'_, S>, table: &Table) -> Result<()> {
+pub(super) async fn store<S: PageStore>(txn: &mut WriteTxn<'_, S>, table: &Table) -> Result<()> {
     txn.put(&table_key(&table.name), &table.encode()).await
 }
 
@@ -647,7 +648,12 @@ fn check_column(column: &mut Column) -> Result<()> {
     }
     let default = match std::mem::take(&mut column.default) {
         DefaultValue::Constant(default) => column.column_type.accept(Cow::Owned(default)),
-        DefaultValue::Now if matches!(column.column_type, Type::Timestamp | Type::Date) => {
+        DefaultValue::Now
+            if matches!(
+                column.column_type,
+                Type::Timestamp | Type::Date | Type::Instant
+            ) =>
+        {
             column.default = DefaultValue::Now;
             return Ok(());
         }
@@ -747,6 +753,7 @@ pub async fn add_primary_key<S: PageStore>(
     for index in &mut new.indexes {
         index.id = next_id(txn).await?;
     }
+    txn.reset_numbers(new.id);
     let mut last_key = None;
     loop {
         let batch = next_rows(txn, &old, &mut last_key).await?;
@@ -762,7 +769,10 @@ pub async fn add_primary_key<S: PageStore>(
     for index in &old.indexes {
         delete_all(txn, index.id).await?;
     }
-    txn.delete(&numbers_key(old.id)).await?;
+    if let Some(highest) = txn.get_untracked(&numbers_key(old.id)).await? {
+        txn.delete(&numbers_key(old.id)).await?;
+        txn.put_highest(&numbers_key(new.id), &highest).await?;
+    }
     // The key can make an automatic index unnecessary.
     adjust_indexes(txn, &mut new).await?;
     store(txn, &new).await?;

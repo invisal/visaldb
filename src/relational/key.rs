@@ -12,6 +12,7 @@
 //! Blob     5 | like text
 //! Time     6 | microseconds since 1970, like an integer
 //! Date     7 | days since 1970, like an integer
+//! Instant  8 | like a time
 //! Decimal  32 + scale | its digits, like an integer
 //! ```
 //!
@@ -41,6 +42,7 @@ const TEXT: u8 = 4;
 const BLOB: u8 = 5;
 const TIMESTAMP: u8 = 6;
 const DATE: u8 = 7;
+const INSTANT: u8 = 8;
 /// With scale 0. Those with other scales come after it.
 const DECIMAL: u8 = 32;
 const LAST_DECIMAL: u8 = DECIMAL + MAX_DIGITS;
@@ -53,6 +55,7 @@ const FLIPPED_TEXT: u8 = !TEXT;
 const FLIPPED_BLOB: u8 = !BLOB;
 const FLIPPED_TIMESTAMP: u8 = !TIMESTAMP;
 const FLIPPED_DATE: u8 = !DATE;
+const FLIPPED_INSTANT: u8 = !INSTANT;
 const FLIPPED_DECIMAL: u8 = !DECIMAL;
 const FLIPPED_LAST_DECIMAL: u8 = !LAST_DECIMAL;
 
@@ -68,7 +71,7 @@ pub fn encode_key<'v>(id: u32, values: impl IntoIterator<Item = &'v Value>) -> V
 }
 
 /// Encodes a value so that it has the same bytes as those that are equal to it, if these are
-/// all decimal numbers, or all have one other type. A decimal number also has the bytes of
+/// all decimal numbers, all times, or all have one other type. A decimal number also has the bytes of
 /// the integer that it is equal to, and a date those of the time at which it starts. The bytes
 /// do not have the right order.
 pub(crate) fn encode_equal(encoded: &mut Vec<u8>, value: &Value) {
@@ -84,6 +87,7 @@ pub(crate) fn encode_equal(encoded: &mut Vec<u8>, value: &Value) {
             );
         }
         Value::Date(date) => encode_value(encoded, &Value::Timestamp(date.start())),
+        Value::Instant(time) => encode_value(encoded, &Value::Timestamp(*time)),
         value => encode_value(encoded, value),
     }
 }
@@ -107,6 +111,10 @@ pub(super) fn encode_value(key: &mut Vec<u8>, value: &Value) {
         }
         Value::Timestamp(value) => {
             key.push(TIMESTAMP);
+            key.extend_from_slice(&(value.micros() as u64 ^ SIGN).to_be_bytes());
+        }
+        Value::Instant(value) => {
+            key.push(INSTANT);
             key.extend_from_slice(&(value.micros() as u64 ^ SIGN).to_be_bytes());
         }
         Value::Date(value) => {
@@ -175,6 +183,14 @@ pub(super) fn decode_value(values: &mut &[u8]) -> Result<Value> {
             let micros = !u64::from_be_bytes(take(values)?) ^ SIGN;
             Value::Timestamp(Timestamp::stored(micros as i64))
         }
+        INSTANT => {
+            let micros = u64::from_be_bytes(take(values)?) ^ SIGN;
+            Value::Instant(Timestamp::stored(micros as i64))
+        }
+        FLIPPED_INSTANT => {
+            let micros = !u64::from_be_bytes(take(values)?) ^ SIGN;
+            Value::Instant(Timestamp::stored(micros as i64))
+        }
         DATE => {
             let days = u64::from_be_bytes(take(values)?) ^ SIGN;
             Value::Date(Date::stored(days as i64))
@@ -225,6 +241,8 @@ fn skip_rest(kind: u8, values: &mut &[u8]) -> Result<()> {
         | FLIPPED_TIMESTAMP
         | DATE
         | FLIPPED_DATE
+        | INSTANT
+        | FLIPPED_INSTANT
         | DECIMAL..=LAST_DECIMAL
         | FLIPPED_INTEGER
         | FLIPPED_REAL
@@ -364,6 +382,9 @@ mod tests {
             6 => Value::Date(Date::stored(
                 random.below(usize::MAX) as i64 >> random.below(64),
             )),
+            7 => Value::Instant(Timestamp::stored(
+                random.below(usize::MAX) as i64 >> random.below(64),
+            )),
             _ => Value::Blob(random.bytes(4)),
         }
     }
@@ -380,6 +401,7 @@ mod tests {
             (Value::Decimal(a), Value::Decimal(b)) => a.digits().cmp(&b.digits()),
             (Value::Timestamp(a), Value::Timestamp(b)) => a.cmp(b),
             (Value::Date(a), Value::Date(b)) => a.cmp(b),
+            (Value::Instant(a), Value::Instant(b)) => a.cmp(b),
             (Value::Text(a), Value::Text(b)) => a.as_bytes().cmp(b.as_bytes()),
             (Value::Blob(a), Value::Blob(b)) => a.cmp(b),
             _ => panic!("values of one column have the same type"),
@@ -399,7 +421,7 @@ mod tests {
     fn keys_round_trip_and_sort_like_their_values() {
         let mut random = Random(1);
         for _ in 0..200_000 {
-            let kinds = [random.below(8), random.below(8)];
+            let kinds = [random.below(9), random.below(9)];
             let orders = [(); 2].map(|()| match random.below(2) {
                 0 => Order::Ascending,
                 _ => Order::Descending,

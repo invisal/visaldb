@@ -74,7 +74,7 @@ const OTHERS: [&str; 19] = [
     "ALTER TABLE accounts ADD IF NOT EXISTS level INT NOT NULL DEFAULT 1, ADD IF NOT EXISTS x INT",
     "ALTER TABLE extra ADD b DECIMAL(5, 2) NOT NULL DEFAULT 1.5",
     // Like a dump of PostgreSQL, which adds the keys after the rows.
-    "CREATE TABLE late (seq INT, client INT, day DATE DEFAULT CURRENT_DATE)",
+    "CREATE TABLE late (seq INT, client INT, day DATE DEFAULT CURRENT_DATE, at TIMESTAMPTZ DEFAULT now())",
     "INSERT INTO late (client, seq) SELECT client, seq FROM transfers",
     "ALTER TABLE late ADD PRIMARY KEY (client, seq)",
     "ALTER TABLE late ADD CONSTRAINT late1 UNIQUE (seq, client)",

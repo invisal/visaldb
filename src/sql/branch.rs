@@ -11,11 +11,12 @@
 //! They change which branches there are, and not what is in one, so they cannot be part of a
 //! transaction.
 
-use std::iter::Peekable;
-
 use sqlparser::tokenizer::{Token, TokenWithSpan};
 
-use super::{Description, QueryResult};
+use super::{
+    Description, QueryResult,
+    words::{Words, expected},
+};
 use crate::{
     Database, Error, Result,
     relational::{Timestamp, Type, Value},
@@ -42,97 +43,52 @@ pub enum BranchStatement {
 
 /// Returns `None` if it is another statement.
 pub fn parse(tokens: &[TokenWithSpan]) -> Result<Option<BranchStatement>> {
-    let tokens = tokens.iter().map(|token| &token.token);
-    let is_word = |token: &&Token| !matches!(token, Token::Whitespace(_) | Token::EOF);
-    let tokens = tokens.filter(is_word);
-    let starts_with = |keywords: &[&str]| {
-        let mut start = Words(tokens.clone().peekable());
-        keywords.iter().all(|keyword| start.take(keyword))
-    };
-    let after = |count| Words(tokens.clone().skip(count).peekable());
+    let after = |keywords: &[&str]| Words::after(tokens, keywords);
     let mut words;
-    let statement = if starts_with(&["CREATE", "BRANCH"]) {
-        words = after(2);
+    let statement = if let Some(rest) = after(&["CREATE", "BRANCH"]) {
+        words = rest;
         BranchStatement::Create {
-            name: words.name()?,
-            from: words.take("FROM").then(|| words.name()).transpose()?,
-            at: words.take("AT").then(|| words.time()).transpose()?,
+            name: words.name(BRANCH)?,
+            from: words.take("FROM").then(|| words.name(BRANCH)).transpose()?,
+            at: words.take("AT").then(|| time(&mut words)).transpose()?,
         }
-    } else if starts_with(&["DROP", "BRANCH"]) {
-        words = after(2);
-        BranchStatement::Drop(words.name()?)
-    } else if starts_with(&["RESTORE"]) {
-        words = after(1);
-        let branch = words.name()?;
+    } else if let Some(rest) = after(&["DROP", "BRANCH"]) {
+        words = rest;
+        BranchStatement::Drop(words.name(BRANCH)?)
+    } else if let Some(rest) = after(&["RESTORE"]) {
+        words = rest;
+        let branch = words.name(BRANCH)?;
         words.expect("TO")?;
         BranchStatement::Restore {
             branch,
-            to: words.time()?,
-            keeping: words.take("KEEPING").then(|| words.name()).transpose()?,
+            to: time(&mut words)?,
+            keeping: words
+                .take("KEEPING")
+                .then(|| words.name(BRANCH))
+                .transpose()?,
         }
-    } else if starts_with(&["SHOW", "BRANCHES"]) {
-        words = after(2);
+    } else if let Some(rest) = after(&["SHOW", "BRANCHES"]) {
+        words = rest;
         BranchStatement::Show
-    } else if starts_with(&["USE", "BRANCH"]) {
-        words = after(2);
-        BranchStatement::Use(words.name()?)
+    } else if let Some(rest) = after(&["USE", "BRANCH"]) {
+        words = rest;
+        BranchStatement::Use(words.name(BRANCH)?)
     } else {
         return Ok(None);
     };
-    while words
-        .0
-        .next_if(|token| **token == Token::SemiColon)
-        .is_some()
-    {}
-    match words.0.next() {
-        None => Ok(Some(statement)),
-        Some(token) => Err(expected("the end of the statement", Some(token))),
-    }
+    words.end()?;
+    Ok(Some(statement))
 }
 
-struct Words<'a, I: Iterator<Item = &'a Token>>(Peekable<I>);
+const BRANCH: &str = "the name of a branch";
 
-impl<'a, I: Iterator<Item = &'a Token>> Words<'a, I> {
-    /// Returns whether the next one is this keyword, and then goes on.
-    fn take(&mut self, keyword: &str) -> bool {
-        let is_keyword = |token: &&Token| {
-            matches!(token, Token::Word(word)
-                if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(keyword))
-        };
-        self.0.next_if(is_keyword).is_some()
+fn time(words: &mut Words<'_>) -> Result<Timestamp> {
+    let example = "a time in UTC such as '2026-12-20 14:03'";
+    match words.next() {
+        Some(Token::SingleQuotedString(text)) => Timestamp::parse_with_zone(text)
+            .ok_or_else(|| Error::Syntax(format!("expected {example}, not '{text}'"))),
+        other => Err(expected(example, other)),
     }
-
-    fn expect(&mut self, keyword: &str) -> Result<()> {
-        match self.take(keyword) {
-            true => Ok(()),
-            false => Err(expected(keyword, self.0.peek().copied())),
-        }
-    }
-
-    /// Without quotes, a name is in lower case, as in PostgreSQL.
-    fn name(&mut self) -> Result<String> {
-        match self.0.next() {
-            Some(Token::Word(word)) if !word.value.is_empty() => Ok(match word.quote_style {
-                Some(_) => word.value.clone(),
-                None => word.value.to_ascii_lowercase(),
-            }),
-            other => Err(expected("the name of a branch", other)),
-        }
-    }
-
-    fn time(&mut self) -> Result<Timestamp> {
-        let example = "a time in UTC such as '2026-12-20 14:03'";
-        match self.0.next() {
-            Some(Token::SingleQuotedString(text)) => Timestamp::parse_with_zone(text)
-                .ok_or_else(|| Error::Syntax(format!("expected {example}, not '{text}'"))),
-            other => Err(expected(example, other)),
-        }
-    }
-}
-
-fn expected(what: &str, found: Option<&Token>) -> Error {
-    let found = found.map_or("the end".to_owned(), Token::to_string);
-    Error::Syntax(format!("expected {what}, not {found}"))
 }
 
 impl BranchStatement {

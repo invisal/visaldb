@@ -493,6 +493,15 @@ pub async fn describe(
             };
             (Cow::Owned(vec![only(&table)]), None)
         }
+        Statement::Sequence(statement) => {
+            let output = statement.output().map(|(name, value_type)| Output {
+                name: name.to_owned(),
+                is_alias: false,
+                expression: Expression::Constant(Value::Null),
+                value_type: Some(value_type),
+            });
+            return Ok(output.into_iter().collect());
+        }
         _ => return Ok(Vec::new()),
     };
     let tables = read_tables(reader, known, &from).await?;
@@ -1551,8 +1560,13 @@ fn convert(column_type: Type, size: Size, value: &Value, rounding: Rounding) -> 
             let digits = digits.clamp(i64::MIN.into(), i64::MAX.into());
             Some(Value::Decimal(Decimal::new(digits as i64, scale)))
         }
-        (Type::Timestamp, Value::Date(date)) => Some(Value::Timestamp(date.start())),
-        (Type::Date, Value::Timestamp(time)) => {
+        (Type::Timestamp | Type::Instant, Value::Date(_))
+        | (Type::Timestamp, Value::Instant(_))
+        | (Type::Instant, Value::Timestamp(_)) => {
+            let accepted = column_type.accept(Cow::Borrowed(value));
+            accepted.map(Cow::into_owned)
+        }
+        (Type::Date, Value::Timestamp(time) | Value::Instant(time)) => {
             let date = Date::from(*time);
             Some(Value::Date(match rounding {
                 Rounding::Up if date.start() < *time => Date::new(date.days() + 1)?,

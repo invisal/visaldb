@@ -1,6 +1,6 @@
 //! What a SQL statement says, before we know whether it makes sense.
 
-use super::{branch::BranchStatement, copy::Copy};
+use super::{branch::BranchStatement, copy::Copy, sequence::SequenceStatement};
 use crate::{
     btree::Order,
     relational::{Numbering, OnDelete, Size, Type, Value},
@@ -30,6 +30,9 @@ pub enum Statement {
     Commit,
     Rollback,
     Branch(BranchStatement),
+    Sequence(SequenceStatement),
+    /// COMMENT ON, which changes nothing.
+    Comment,
 }
 
 #[derive(Clone, Debug, PartialEq)]

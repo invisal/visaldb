@@ -17,6 +17,9 @@ pub enum Type {
     Blob,
     Timestamp,
     Date,
+    /// TIMESTAMP WITH TIME ZONE. As in PostgreSQL, the zone is only used to find out the time
+    /// in UTC, and then forgotten.
+    Instant,
 }
 
 /// Whether the database gives a column its values: 1, 2, 3 and so on. Some can be left
@@ -163,6 +166,7 @@ impl fmt::Display for Type {
             Type::Blob => "BLOB",
             Type::Timestamp => "TIMESTAMP",
             Type::Date => "DATE",
+            Type::Instant => "TIMESTAMPTZ",
         })
     }
 }
@@ -185,8 +189,11 @@ impl Type {
             (Type::Timestamp, Value::Date(date)) => {
                 Some(Cow::Owned(Value::Timestamp(date.start())))
             }
+            (Type::Timestamp, Value::Instant(time)) => Some(Cow::Owned(Value::Timestamp(*time))),
+            (Type::Instant, Value::Timestamp(time)) => Some(Cow::Owned(Value::Instant(*time))),
+            (Type::Instant, Value::Date(date)) => Some(Cow::Owned(Value::Instant(date.start()))),
             // As in PostgreSQL, the time is lost.
-            (Type::Date, Value::Timestamp(time)) => {
+            (Type::Date, Value::Timestamp(time) | Value::Instant(time)) => {
                 Some(Cow::Owned(Value::Date(Date::from(*time))))
             }
             (Type::Boolean, Value::Boolean(_))
@@ -197,6 +204,7 @@ impl Type {
             | (Type::Blob, Value::Blob(_))
             | (Type::Timestamp, Value::Timestamp(_))
             | (Type::Date, Value::Date(_))
+            | (Type::Instant, Value::Instant(_))
             | (_, Value::Null) => Some(value),
             _ => None,
         }
@@ -214,6 +222,7 @@ impl Type {
             Type::Character => 7,
             Type::Timestamp => 8,
             Type::Date => 9,
+            Type::Instant => 10,
         }
     }
 
@@ -228,6 +237,7 @@ impl Type {
             Type::Character,
             Type::Timestamp,
             Type::Date,
+            Type::Instant,
         ];
         all.into_iter().find(|each| each.code() == code)
     }
@@ -463,7 +473,8 @@ impl Column {
     /// have, as rounding it would find other rows. For the same reason, spaces at the end
     /// stay, also for CHAR.
     pub(super) fn accept_key<'v>(&self, value: Cow<'v, Value>) -> Result<Cow<'v, Value>> {
-        if let (Type::Date, Value::Timestamp(time)) = (self.column_type, &*value)
+        if let (Type::Date, Value::Timestamp(time) | Value::Instant(time)) =
+            (self.column_type, &*value)
             && Date::from(*time).start() != *time
         {
             return Err(Error::WrongType(self.name.clone()));
@@ -492,6 +503,9 @@ impl Column {
             }
             (_, Value::Integer(micros)) if self.column_type == Type::Timestamp => {
                 Value::Timestamp(Timestamp::stored(micros))
+            }
+            (_, Value::Integer(micros)) if self.column_type == Type::Instant => {
+                Value::Instant(Timestamp::stored(micros))
             }
             (_, Value::Integer(days)) if self.column_type == Type::Date => {
                 Value::Date(Date::stored(days))

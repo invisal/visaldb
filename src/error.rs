@@ -94,6 +94,8 @@ pub enum Error {
     },
     TableNotFound(String),
     ViewNotFound(String),
+    SequenceNotFound(String),
+    SequenceExists(String),
     TableExists(String),
     ColumnExists(String),
     IndexNotFound(String),
@@ -193,6 +195,8 @@ impl fmt::Display for Error {
             Error::WrongValueCount { expected, found } => {
                 write!(f, "expected {expected} values, found {found}")
             }
+            Error::SequenceNotFound(name) => write!(f, "sequence {name:?} not found"),
+            Error::SequenceExists(name) => write!(f, "sequence {name:?} already exists"),
             Error::ViewNotFound(name) => write!(f, "view {name:?} not found"),
             Error::TableNotFound(name) => write!(f, "table {name:?} not found"),
             Error::TableExists(name) => write!(f, "table {name:?} already exists"),

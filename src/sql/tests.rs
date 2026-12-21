@@ -35,6 +35,7 @@ fn show(value: &Value) -> String {
         Value::Decimal(value) => value.to_string(),
         Value::Timestamp(value) => value.to_string(),
         Value::Date(value) => value.to_string(),
+        Value::Instant(value) => format!("{value}+00"),
         Value::Text(value) => value.clone(),
         Value::Blob(value) => format!("{value:?}"),
     }
@@ -1366,7 +1367,6 @@ fn times_are_values() {
         "SELECT CAST(at AS INT) FROM t",
         "SELECT CURRENT_TIMESTAMP(3)",
         "SELECT TIME '10:00'",
-        "CREATE TABLE u (a TIMESTAMP WITH TIME ZONE)",
         "CREATE TABLE u (a TIMESTAMP(3))",
         "CREATE TABLE u (a INT DEFAULT CURRENT_TIMESTAMP)",
         "CREATE TABLE u (a TEXT DEFAULT CAST(now() AS TEXT))",
@@ -4069,4 +4069,207 @@ fn statements_of_pg_dump_work() {
             "{sql}: {error}"
         );
     }
+}
+
+#[test]
+fn times_with_a_zone_are_moments() {
+    let db = Database::new(MemoryStore::new());
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, at TIMESTAMP WITH TIME ZONE, local TIMESTAMP, day DATE)",
+        "INSERT INTO t VALUES (1, '2024-03-01 05:00:00+07', '2024-02-29 22:00', '2024-02-29')",
+        "INSERT INTO t VALUES (2, '2024-03-01', '2024-03-01 01:00', '2024-03-01')",
+        "INSERT INTO t VALUES (3, TIMESTAMP '2024-03-01 09:00+05', NULL, NULL)",
+        "INSERT INTO t (id, at) SELECT id + 3, day FROM t WHERE id = 2",
+        "CREATE TABLE k (at TIMESTAMPTZ PRIMARY KEY, down TIMESTAMPTZ DEFAULT now())",
+        "INSERT INTO k SELECT DISTINCT at, at FROM t",
+        "CREATE INDEX k_down ON k (down DESC)",
+    ] {
+        run(&db, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    assert_eq!(
+        rows(&db, "SELECT id, at FROM t ORDER BY at DESC, id"),
+        "3|2024-03-01 09:00:00+00, 2|2024-03-01 00:00:00+00, 5|2024-03-01 00:00:00+00, \
+         1|2024-02-29 22:00:00+00"
+    );
+    for (filter, ids) in [
+        ("at = '2024-02-29 17:00-05'", "1"),
+        ("at = local", "1"),
+        ("at = day", "2"),
+        ("at > TIMESTAMP '2024-02-29 22:00'", "2, 3, 5"),
+        ("at >= DATE '2024-03-01' AND at < now()", "2, 3, 5"),
+        ("at IN (SELECT local FROM t)", "1"),
+        ("local IN (SELECT at FROM t)", "1"),
+        ("CAST(at AS TEXT) = '2024-02-29 22:00:00+00'", "1"),
+        ("CAST(at AS DATE) = '2024-02-29'", "1"),
+        ("CAST(at AS TIMESTAMP) = '2024-02-29 22:00'", "1"),
+    ] {
+        let sql = format!("SELECT id FROM t WHERE {filter} ORDER BY id");
+        assert_eq!(rows(&db, &sql), ids, "{filter}");
+    }
+    // Also with the key and an index, which need the value as it is stored.
+    for (filter, count) in [
+        ("at = '2024-03-01 07:00+07'", "1"),
+        ("at = TIMESTAMP '2024-03-01'", "1"),
+        ("at > DATE '2024-02-29' AND at <= DATE '2024-03-01'", "2"),
+        ("down = DATE '2024-03-01'", "1"),
+        ("down < TIMESTAMP '2024-03-01'", "1"),
+        ("at IN (SELECT local FROM t)", "1"),
+    ] {
+        let sql = format!("SELECT count(*) FROM k WHERE {filter}");
+        assert_eq!(rows(&db, &sql), count, "{filter}");
+    }
+    assert_eq!(
+        rows(&db, "SELECT count(*) FROM t JOIN k ON k.at = t.local"),
+        "1"
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT local FROM t WHERE id = 1 UNION SELECT at FROM t WHERE id = 1"
+        ),
+        "2024-02-29 22:00:00+00"
+    );
+    let types = run(&db, "SELECT now(), LOCALTIMESTAMP, max(at) FROM t")
+        .unwrap()
+        .types;
+    assert_eq!(
+        types,
+        [
+            Some(Type::Instant),
+            Some(Type::Timestamp),
+            Some(Type::Instant)
+        ]
+    );
+    for sql in [
+        "INSERT INTO t (id, at) VALUES (9, 'soon')",
+        "SELECT at = 1 FROM t",
+    ] {
+        run(&db, sql).expect_err(sql);
+    }
+}
+
+#[test]
+fn sequences_of_pg_dump_give_numbers() {
+    let mut db = Database::new(MemoryStore::new());
+    for sql in [
+        "CREATE TABLE public.users (id integer NOT NULL, name text)",
+        "CREATE SEQUENCE public.users_id_seq AS integer START WITH 1 INCREMENT BY 1 \
+         NO MINVALUE NO MAXVALUE CACHE 1;",
+        "ALTER SEQUENCE public.users_id_seq OWNER TO postgres",
+        "ALTER SEQUENCE public.users_id_seq OWNED BY public.users.id",
+        "CREATE TABLE public.posts (id bigint NOT NULL)",
+        "ALTER TABLE public.posts ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY ( \
+         SEQUENCE NAME public.posts_id_seq START WITH 100 INCREMENT BY 1 NO MINVALUE \
+         NO MAXVALUE CACHE 1);",
+        "ALTER TABLE ONLY public.users ALTER COLUMN id \
+         SET DEFAULT nextval('public.users_id_seq'::regclass)",
+        "INSERT INTO users VALUES (3, 'a')",
+        "COMMENT ON TABLE public.users IS 'it''s all'",
+        "COMMENT ON COLUMN public.users.id IS NULL",
+    ] {
+        run(&db, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    // There are no numbers without the primary key, and never NULL instead of one.
+    let error = run(&db, "INSERT INTO users (name) VALUES ('b')").unwrap_err();
+    assert!(
+        error.to_string().contains("numbers for column \"id\""),
+        "{error}"
+    );
+    let set = run(
+        &db,
+        "SELECT pg_catalog.setval('public.users_id_seq', 40, true);",
+    )
+    .unwrap();
+    assert_eq!(
+        (set.columns, set.rows),
+        (vec!["setval".into()], vec![vec![Value::Integer(40)]])
+    );
+    for sql in [
+        "ALTER TABLE ONLY public.users ADD CONSTRAINT users_pkey PRIMARY KEY (id)",
+        "ALTER TABLE ONLY public.posts ADD CONSTRAINT posts_pkey PRIMARY KEY (id)",
+    ] {
+        run(&db, sql).unwrap();
+    }
+    // Numbers are not forgotten when the database is opened again.
+    db.forget_numbers();
+    let insert = "INSERT INTO users (name) VALUES ('b') RETURNING id";
+    assert_eq!(rows(&db, insert), "41");
+    assert_eq!(
+        rows(&db, "INSERT INTO posts (id) VALUES (DEFAULT) RETURNING id"),
+        "100"
+    );
+    run(&db, "INSERT INTO posts VALUES (7)").unwrap_err();
+
+    // The numbers never go back, but can skip some.
+    run(&db, "SELECT setval('users_id_seq', 5)").unwrap();
+    assert_eq!(rows(&db, insert), "42");
+    run(&db, "SELECT setval('users_id_seq', 60, false)").unwrap();
+    db.forget_numbers();
+    assert_eq!(rows(&db, insert), "60");
+
+    // Columns with numbers have a sequence with the name that PostgreSQL would choose.
+    run(&db, "CREATE TABLE my_list (list_id SERIAL PRIMARY KEY)").unwrap();
+    run(&db, "SELECT setval('\"my_list_list_id_seq\"'::regclass, 9)").unwrap();
+    assert_eq!(
+        rows(
+            &db,
+            "INSERT INTO my_list VALUES (DEFAULT) RETURNING list_id"
+        ),
+        "10"
+    );
+
+    for (sql, reason) in [
+        ("CREATE SEQUENCE users_id_seq", "already exists"),
+        ("CREATE SEQUENCE users", "already exists"),
+        ("CREATE SEQUENCE s INCREMENT BY 2", "count by one"),
+        ("CREATE SEQUENCE s MAXVALUE 5", "MAXVALUE"),
+        ("CREATE SEQUENCE s SOON", "end of the statement"),
+        ("DROP SEQUENCE users_id_seq", "still gives"),
+        ("DROP SEQUENCE nope", "not found"),
+        ("SELECT setval('nope', 1)", "not found"),
+        ("SELECT setval('nope_id_seq', 1)", "not found"),
+        ("SELECT setval('users_id_seq', 0)", "below 1"),
+        (
+            "ALTER SEQUENCE users_id_seq OWNED BY posts.id",
+            "more than one column",
+        ),
+        (
+            "ALTER TABLE users ALTER name SET DEFAULT nextval('users_id_seq')",
+            "only one",
+        ),
+        (
+            "ALTER TABLE posts ALTER id SET DEFAULT nextval('nope')",
+            "only one",
+        ),
+        (
+            "ALTER TABLE users ALTER name SET DEFAULT 'x'",
+            "not supported",
+        ),
+        ("COMMENT ON TABLE users", "expected IS"),
+    ] {
+        let error = run(&db, sql).expect_err(sql).to_string();
+        assert!(error.contains(reason), "{sql}: {error}");
+    }
+    run(&db, "CREATE SEQUENCE IF NOT EXISTS users_id_seq").unwrap();
+    run(&db, "DROP SEQUENCE IF EXISTS nope").unwrap();
+    // A table takes its sequences with it, so all can be made again.
+    run(&db, "DROP TABLE users").unwrap();
+    run(&db, "CREATE SEQUENCE users_id_seq START 5").unwrap();
+    run(&db, "CREATE TABLE users (id INT PRIMARY KEY, name TEXT)").unwrap();
+    run(
+        &db,
+        "ALTER TABLE users ALTER id SET DEFAULT nextval('users_id_seq')",
+    )
+    .unwrap();
+    assert_eq!(rows(&db, insert), "5");
+    run(&db, "CREATE SEQUENCE alone").unwrap();
+    run(&db, "SELECT setval('alone', 5)").unwrap_err();
+    run(&db, "DROP SEQUENCE alone").unwrap();
+    assert_eq!(
+        wait(async {
+            let snapshot = db.read(MAIN_BRANCH).await.unwrap();
+            crate::relational::check_integrity(&snapshot).await.unwrap()
+        }),
+        Vec::<String>::new()
+    );
 }

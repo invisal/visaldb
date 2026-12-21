@@ -75,7 +75,10 @@ pub fn combine(
 fn convert(row: &[Value], columns: &[ResultColumn]) -> Vec<Value> {
     let values = row.iter().zip(columns);
     let values = values.map(|(value, column)| match (value, column.value_type) {
-        (Value::Integer(_) | Value::Decimal(_) | Value::Date(_), Some(wanted)) => {
+        (
+            Value::Integer(_) | Value::Decimal(_) | Value::Date(_) | Value::Timestamp(_),
+            Some(wanted),
+        ) => {
             let accepted = wanted.accept(Cow::Borrowed(value));
             accepted.map_or(Value::Null, Cow::into_owned)
         }

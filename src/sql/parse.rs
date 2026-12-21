@@ -17,6 +17,7 @@ use sqlparser::{
 
 use super::branch;
 use super::copy::{Copy, Format};
+use super::sequence;
 use super::syntax::{
     AlterTable, Arithmetic, ColumnDefinition, Combined, Comparison, Constraint, CreateIndex,
     CreateTable, CreateView, Delete, Direction, Drop, Expression, ForeignKeyDefinition, FromTable,
@@ -39,14 +40,7 @@ const MAX_TOKENS: usize = 4_000;
 /// This needs so much stack for each level that it can overflow.
 pub fn parse(sql: &str) -> Result<Parsed> {
     let mut tokens = tokenize(sql)?;
-    if let Some(statement) = branch::parse(&tokens)? {
-        return Ok(Parsed {
-            statement: Statement::Branch(statement),
-            subqueries: Vec::new(),
-            parameters: 0,
-        });
-    }
-    if let Some(statement) = new_owner(&tokens) {
+    if let Some(statement) = other_statement(&tokens)? {
         return Ok(Parsed {
             statement,
             subqueries: Vec::new(),
@@ -162,6 +156,20 @@ fn take_if_not_exists(tokens: &mut Vec<TokenWithSpan>) -> Vec<bool> {
         !removed.contains(&(index - 1))
     });
     found.into_iter().map(|(_, has)| has).collect()
+}
+
+/// Reads the statements that the parser does not know.
+fn other_statement(tokens: &[TokenWithSpan]) -> Result<Option<Statement>> {
+    if let Some(statement) = branch::parse(tokens)? {
+        return Ok(Some(Statement::Branch(statement)));
+    }
+    if let Some(statement) = sequence::parse(tokens)? {
+        return Ok(Some(Statement::Sequence(statement)));
+    }
+    if sequence::is_comment(tokens)? {
+        return Ok(Some(Statement::Comment));
+    }
+    Ok(new_owner(tokens))
 }
 
 /// Reads ALTER TABLE or VIEW ... OWNER TO, which the parser does not know. It changes nothing,
@@ -687,6 +695,7 @@ impl Converter {
                     // A column with dates only takes the day of the time.
                     let default = match column_type {
                         Type::Date if default == today() => Expression::Now,
+                        _ if default == local_now() => Expression::Now,
                         _ => default,
                     };
                     if self.times > times && default != Expression::Now {
@@ -1397,7 +1406,10 @@ impl Converter {
                 return unsupported(format!("this use of {name}"));
             }
             self.times += 1;
-            return Ok(Expression::Now);
+            return Ok(match lower_name.as_str() {
+                "localtimestamp" => local_now(),
+                _ => Expression::Now,
+            });
         }
         if lower_name == "current_date" {
             if !function.to_string().eq_ignore_ascii_case(&name) {
@@ -1891,6 +1903,11 @@ fn is_serial(data_type: &ast::DataType) -> bool {
     names.iter().any(|serial| name.eq_ignore_ascii_case(serial))
 }
 
+/// LOCALTIMESTAMP. The local time is UTC.
+fn local_now() -> Expression {
+    Expression::Cast(Box::new(Expression::Now), Type::Timestamp, Size::Any)
+}
+
 /// CURRENT_DATE.
 fn today() -> Expression {
     Expression::Cast(Box::new(Expression::Now), Type::Date, Size::Any)
@@ -1973,6 +1990,10 @@ fn column_type(data_type: &ast::DataType) -> Result<(Type, Size)> {
             None | Some(6),
             ast::TimezoneInfo::None | ast::TimezoneInfo::WithoutTimeZone,
         ) => Type::Timestamp,
+        DataType::Timestamp(
+            None | Some(6),
+            ast::TimezoneInfo::Tz | ast::TimezoneInfo::WithTimeZone,
+        ) => Type::Instant,
         DataType::Date => Type::Date,
         other => return unsupported(format!("type {other}")),
     };

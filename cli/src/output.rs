@@ -125,6 +125,7 @@ fn show(value: &Value) -> String {
         Value::Decimal(value) => value.to_string(),
         Value::Timestamp(value) => value.to_string(),
         Value::Date(value) => value.to_string(),
+        Value::Instant(value) => format!("{value}+00"),
         Value::Text(value) => value.clone(),
         Value::Blob(bytes) => {
             let mut text = String::from("x'");
@@ -226,6 +227,9 @@ pub fn show_schema(table: &Table, parents: &[Table], is_name: &impl Fn(&str) -> 
             DefaultValue::Now => text.push_str(" DEFAULT CURRENT_TIMESTAMP"),
             DefaultValue::Constant(Value::Timestamp(value)) => {
                 let _ = write!(text, " DEFAULT '{value}'");
+            }
+            DefaultValue::Constant(Value::Instant(value)) => {
+                let _ = write!(text, " DEFAULT '{value}+00'");
             }
             DefaultValue::Constant(Value::Date(value)) => {
                 let _ = write!(text, " DEFAULT '{value}'");

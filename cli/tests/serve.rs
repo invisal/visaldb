@@ -552,6 +552,46 @@ fn times_are_sent_like_in_postgres() {
 }
 
 #[test]
+fn times_with_a_zone_have_their_own_type() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let server = Server::start("zone");
+    let mut client = server.connect();
+    query(
+        &mut client,
+        "CREATE TABLE t (id SERIAL PRIMARY KEY, at TIMESTAMPTZ DEFAULT now())",
+    );
+    let insert = client.prepare("INSERT INTO t (at) VALUES ($1)").unwrap();
+    assert_eq!(insert.params(), [Type::TIMESTAMPTZ]);
+    let time = UNIX_EPOCH + Duration::from_micros(951_782_400_500_000);
+    client.execute(&insert, &[&time]).unwrap();
+    let row = client.query_one("SELECT at FROM t WHERE at = $1", &[&time]);
+    let row = row.unwrap();
+    assert_eq!(row.columns()[0].type_(), &Type::TIMESTAMPTZ);
+    assert_eq!(row.get::<_, SystemTime>(0), time);
+    assert_eq!(
+        copy(
+            &mut client,
+            "COPY t FROM STDIN",
+            "5\t2024-01-01 03:00:00+07\n"
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        query(&mut client, "SELECT at FROM t ORDER BY id"),
+        "2000-02-29 00:00:00.5+00 2023-12-31 20:00:00+00 (2)"
+    );
+    let set = client.prepare("SELECT setval('t_id_seq', 20)").unwrap();
+    assert_eq!(set.columns()[0].type_(), &Type::INT8);
+    assert_eq!(client.query_one(&set, &[]).unwrap().get::<_, i64>(0), 20);
+    assert_eq!(
+        query(&mut client, "INSERT INTO t (at) VALUES (NULL) RETURNING id"),
+        "21 (1)"
+    );
+}
+
+#[test]
 fn old_dumps_can_be_read() {
     let server = Server::start("dump");
     let mut client = server.connect();

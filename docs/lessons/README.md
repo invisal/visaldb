@@ -20,6 +20,7 @@ that look unnecessary, and the damage only shows after a disk error or a power f
 | [A test that only proved itself](test-that-proves-itself.md) | Check for damage, not for our own rule |
 | [A test that did almost nothing](test-that-does-nothing.md) | Count what a random test really does |
 | [The parser can drop words without an error](parser-drops-words.md) | Try each optional part: it must work or be refused |
+| [A new kind of value in keys](two-ways-through-a-key.md) | The compiler does not find places that know a kind by its byte |
 
 ## Adding a note
 

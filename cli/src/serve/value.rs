@@ -26,6 +26,7 @@ pub fn pg_type(value_type: Option<Type>) -> PgType {
         Some(Type::Blob) => PgType::BYTEA,
         Some(Type::Timestamp) => PgType::TIMESTAMP,
         Some(Type::Date) => PgType::DATE,
+        Some(Type::Instant) => PgType::TIMESTAMPTZ,
         Some(Type::Character) => PgType::BPCHAR,
         Some(Type::Text) | None => PgType::TEXT,
     }
@@ -40,8 +41,8 @@ pub fn chosen_type(chosen: &PgType) -> Option<Type> {
         PgType::NUMERIC => Type::Decimal,
         PgType::TEXT | PgType::VARCHAR | PgType::BPCHAR | PgType::NAME | PgType::CHAR => Type::Text,
         PgType::BYTEA => Type::Blob,
-        // Both are a time in UTC here.
-        PgType::TIMESTAMP | PgType::TIMESTAMPTZ => Type::Timestamp,
+        PgType::TIMESTAMP => Type::Timestamp,
+        PgType::TIMESTAMPTZ => Type::Instant,
         PgType::DATE => Type::Date,
         _ => return None,
     })
@@ -73,10 +74,7 @@ pub fn decode(
     let value = match format {
         FieldFormat::Text => std::str::from_utf8(bytes)
             .ok()
-            .and_then(|text| match *pg_type {
-                PgType::TIMESTAMPTZ => Timestamp::parse_with_zone(text).map(Value::Timestamp),
-                _ => decode_text(text, value_type),
-            }),
+            .and_then(|text| decode_text(text, value_type)),
         FieldFormat::Binary => decode_binary(bytes, pg_type, value_type),
     };
     value.ok_or_else(|| {
@@ -100,6 +98,7 @@ fn decode_text(text: &str, value_type: Type) -> Option<Value> {
         Type::Blob => Value::Blob(read_blob(text)?),
         Type::Timestamp => Value::Timestamp(Timestamp::parse(text)?),
         Type::Date => Value::Date(Date::parse(text)?),
+        Type::Instant => Value::Instant(Timestamp::parse_with_zone(text)?),
     })
 }
 
@@ -140,9 +139,13 @@ fn decode_binary(bytes: &[u8], pg_type: &PgType, value_type: Type) -> Option<Val
             Value::Text(std::str::from_utf8(bytes).ok()?.to_owned())
         }
         (Type::Blob, _) => Value::Blob(bytes.to_vec()),
-        (Type::Timestamp, 8) => {
+        (Type::Timestamp | Type::Instant, 8) => {
             let micros = i64::from_be_bytes(bytes.try_into().ok()?);
-            Value::Timestamp(Timestamp::new(micros.checked_add(START_OF_2000)?)?)
+            let time = Timestamp::new(micros.checked_add(START_OF_2000)?)?;
+            match value_type {
+                Type::Instant => Value::Instant(time),
+                _ => Value::Timestamp(time),
+            }
         }
         (Type::Date, 4) => {
             let days = i32::from_be_bytes(bytes.try_into().ok()?);
@@ -197,11 +200,14 @@ struct Time(Timestamp);
 impl ToSqlText for Time {
     fn to_sql_text(
         &self,
-        _: &PgType,
+        pg_type: &PgType,
         out: &mut BytesMut,
         _: &FormatOptions,
     ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
         out.extend_from_slice(self.0.to_string().as_bytes());
+        if *pg_type == PgType::TIMESTAMPTZ {
+            out.extend_from_slice(b"+00");
+        }
         Ok(IsNull::No)
     }
 }
@@ -218,7 +224,7 @@ impl ToSql for Time {
     }
 
     fn accepts(pg_type: &PgType) -> bool {
-        *pg_type == PgType::TIMESTAMP
+        matches!(*pg_type, PgType::TIMESTAMP | PgType::TIMESTAMPTZ)
     }
 
     to_sql_checked!();
@@ -328,7 +334,8 @@ pub fn encode(
         (Value::Text(value), Some(Type::Text | Type::Character) | None) => {
             encoder.encode_field(value)
         }
-        (Value::Timestamp(value), Some(Type::Timestamp)) => encoder.encode_field(&Time(*value)),
+        (Value::Timestamp(value), Some(Type::Timestamp))
+        | (Value::Instant(value), Some(Type::Instant)) => encoder.encode_field(&Time(*value)),
         (Value::Date(value), Some(Type::Date)) => encoder.encode_field(&Day(*value)),
         (Value::Blob(value), Some(Type::Blob)) => encoder.encode_field(value),
         // The client would read it wrongly.

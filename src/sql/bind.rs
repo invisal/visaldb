@@ -123,6 +123,7 @@ impl OuterColumn {
             Some(Type::Blob) => Value::Blob(Vec::new()),
             Some(Type::Timestamp) => Value::Timestamp(Timestamp::default()),
             Some(Type::Date) => Value::Date(Date::default()),
+            Some(Type::Instant) => Value::Instant(Timestamp::default()),
         }
     }
 
@@ -249,7 +250,7 @@ impl<'a> ScopeTable<'a> {
 
 /// Returns the type for two types of which values are put together, if there is one.
 pub fn common_type(one: Type, other: Type) -> Option<Type> {
-    use Type::{Character, Date, Decimal, Integer, Real, Text, Timestamp};
+    use Type::{Character, Date, Decimal, Instant, Integer, Real, Text, Timestamp};
 
     match (one, other) {
         _ if one == other => Some(one),
@@ -257,6 +258,7 @@ pub fn common_type(one: Type, other: Type) -> Option<Type> {
         (Decimal, Integer) | (Integer, Decimal) => Some(Decimal),
         (Text, Character) | (Character, Text) => Some(Text),
         (Timestamp, Date) | (Date, Timestamp) => Some(Timestamp),
+        (Instant, Timestamp | Date) | (Timestamp | Date, Instant) => Some(Instant),
         _ => None,
     }
 }
@@ -554,7 +556,7 @@ impl Scope<'_> {
         let first = types.next();
         let common = types.fold(first, |common, each| {
             let common = common?;
-            let is_time = |one| matches!(one, Type::Timestamp | Type::Date);
+            let is_time = |one| matches!(one, Type::Timestamp | Type::Date | Type::Instant);
             let fits = each == common || is_time(each) && is_time(common);
             fits.then(|| common_type(each, common)).flatten()
         });
@@ -621,9 +623,9 @@ impl Scope<'_> {
                 ),
             },
             Syntax::Now => match self.parameters {
-                Parameters::Values(inputs) => constant(&Value::Timestamp(inputs.now)),
+                Parameters::Values(inputs) => constant(&Value::Instant(inputs.now)),
                 Parameters::Types { .. } => {
-                    (Expression::Constant(Value::Null), Some(Type::Timestamp))
+                    (Expression::Constant(Value::Null), Some(Type::Instant))
                 }
             },
             Syntax::Subquery(index) => {
@@ -1040,8 +1042,9 @@ pub fn expect_type_of(column: &Column, found: Option<Type>) -> Result<()> {
         | (Type::Decimal, Some(Type::Integer | Type::Real))
         | (Type::Text, Some(Type::Character))
         | (Type::Character, Some(Type::Text))
-        | (Type::Timestamp, Some(Type::Date))
-        | (Type::Date, Some(Type::Timestamp)) => Ok(()),
+        | (Type::Timestamp | Type::Instant, Some(Type::Date))
+        | (Type::Date | Type::Instant, Some(Type::Timestamp))
+        | (Type::Date | Type::Timestamp, Some(Type::Instant)) => Ok(()),
         (expected, Some(found)) if expected == found => Ok(()),
         _ => Err(Error::WrongType(column.name.clone())),
     }

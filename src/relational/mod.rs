@@ -6,6 +6,7 @@ mod decimal;
 mod key;
 mod row;
 pub mod rows;
+mod sequence;
 mod table;
 mod timestamp;
 mod value;
@@ -21,6 +22,10 @@ pub(crate) use decimal::{DecimalSum, MAX_DIGITS, Rounding};
 pub(crate) use key::encode_equal;
 pub use key::{decode_key, encode_key, prefix_range};
 pub use row::{Row, decode_row, encode_row};
+pub use sequence::{
+    NewNumbers, Sequence, create_sequence, drop_sequence, find_sequence, number_column,
+    own_sequence, set_sequence,
+};
 pub(crate) use table::remove_spaces;
 pub use table::{Column, DefaultValue, ForeignKey, Index, Numbering, OnDelete, Size, Table, Type};
 pub use timestamp::{Date, Timestamp};

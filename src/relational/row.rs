@@ -44,7 +44,9 @@ pub fn encode_row<'v>(values: impl IntoIterator<Item = &'v Value, IntoIter: Clon
             Value::Boolean(true) => TRUE,
             Value::Integer(value) => INTEGER + integer_size(*value) as u64 - 1,
             Value::Decimal(value) => INTEGER + integer_size(value.digits()) as u64 - 1,
-            Value::Timestamp(value) => INTEGER + integer_size(value.micros()) as u64 - 1,
+            Value::Timestamp(value) | Value::Instant(value) => {
+                INTEGER + integer_size(value.micros()) as u64 - 1
+            }
             Value::Date(value) => INTEGER + integer_size(value.days()) as u64 - 1,
             Value::Real(_) => REAL,
             Value::Blob(bytes) => BLOB + 2 * bytes.len() as u64,
@@ -62,7 +64,7 @@ pub fn encode_row<'v>(values: impl IntoIterator<Item = &'v Value, IntoIter: Clon
                 let digits = value.digits();
                 row.extend_from_slice(&digits.to_le_bytes()[..integer_size(digits)]);
             }
-            Value::Timestamp(value) => {
+            Value::Timestamp(value) | Value::Instant(value) => {
                 let micros = value.micros();
                 row.extend_from_slice(&micros.to_le_bytes()[..integer_size(micros)]);
             }

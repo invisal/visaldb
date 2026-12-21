@@ -92,6 +92,8 @@ impl Prepared {
             Statement::Commit => "COMMIT",
             Statement::Rollback => "ROLLBACK",
             Statement::Branch(statement) => statement.command(),
+            Statement::Sequence(statement) => statement.command(),
+            Statement::Comment => "COMMENT",
         }
     }
 

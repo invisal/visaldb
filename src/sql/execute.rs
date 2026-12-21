@@ -16,6 +16,7 @@ use super::{
         returning,
     },
     prepared::{Known, Prepared},
+    sequence,
     syntax::{
         self, AlterTable, ColumnDefinition, Constraint, CreateIndex, CreateTable, CreateView,
         Delete, Direction, ForeignKeyDefinition, Insert, InsertSource, Parsed, Select, Statement,
@@ -79,6 +80,8 @@ async fn run_parsed<S: PageStore>(
         Statement::Insert(statement) => insert(txn, statement, inputs, known).await,
         Statement::Update(statement) => update(txn, statement, inputs, known).await,
         Statement::Delete(statement) => delete(txn, statement, inputs, known).await,
+        Statement::Sequence(statement) => sequence::run(txn, statement).await,
+        Statement::Comment => Ok(QueryResult::default()),
         Statement::Copy(_) => Err(Error::Unsupported("COPY without its data".into())),
         Statement::CreateTable(statement) => create_table(txn, statement, inputs).await,
         Statement::AlterTable(statement) => alter_table(txn, statement, inputs).await,

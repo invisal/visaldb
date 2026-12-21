@@ -23,6 +23,7 @@ use super::{
     },
     prefix_range,
     row::decode_some,
+    sequence::check_missing,
 };
 use crate::{
     Error, Result,
@@ -49,6 +50,7 @@ pub async fn insert<S: PageStore>(
             _ => {} // This is an error below.
         }
     }
+    check_missing(table, &row)?;
     let new = encode(table, row)?;
     check_unique(txn, table, &new, None).await?;
     if !txn.insert(&new.key, &new.value).await? {
@@ -574,8 +576,10 @@ impl Columns {
             integers: (stored.iter().copied())
                 .filter(|column| {
                     let column_type = table.columns[*column].column_type;
-                    let is_integer =
-                        matches!(column_type, Type::Decimal | Type::Timestamp | Type::Date);
+                    let is_integer = matches!(
+                        column_type,
+                        Type::Decimal | Type::Timestamp | Type::Date | Type::Instant
+                    );
                     needed(*column) && is_integer
                 })
                 .collect(),

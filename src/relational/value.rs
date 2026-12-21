@@ -11,6 +11,8 @@ pub enum Value {
     Real(f64),
     Decimal(Decimal),
     Timestamp(Timestamp),
+    /// A moment, which is the same everywhere. The time is in UTC.
+    Instant(Timestamp),
     Date(Date),
     Text(String),
     Blob(Vec<u8>),
@@ -26,6 +28,7 @@ impl Value {
             Value::Real(_) => Type::Real,
             Value::Decimal(_) => Type::Decimal,
             Value::Timestamp(_) => Type::Timestamp,
+            Value::Instant(_) => Type::Instant,
             Value::Date(_) => Type::Date,
             Value::Text(_) => Type::Text,
             Value::Blob(_) => Type::Blob,
@@ -33,7 +36,8 @@ impl Value {
     }
 
     /// Compares two values like SQL does. This is the same order as in a key, but
-    /// different kinds of numbers can be compared too. A date is the time at which it starts.
+    /// different kinds of numbers can be compared too. A date is the time at which it starts,
+    /// and times without a time zone are in UTC.
     ///
     /// Returns `None` if one is NULL, or if the types cannot be compared.
     #[inline]
@@ -49,10 +53,12 @@ impl Value {
             (Value::Integer(a), Value::Decimal(b)) => Decimal::new(*a, 0).compare(*b),
             (Value::Decimal(a), Value::Real(b)) => a.compare_real(*b),
             (Value::Real(a), Value::Decimal(b)) => b.compare_real(*a).reverse(),
-            (Value::Timestamp(a), Value::Timestamp(b)) => a.cmp(b),
+            (Value::Timestamp(a) | Value::Instant(a), Value::Timestamp(b) | Value::Instant(b)) => {
+                a.cmp(b)
+            }
             (Value::Date(a), Value::Date(b)) => a.cmp(b),
-            (Value::Date(a), Value::Timestamp(b)) => a.start().cmp(b),
-            (Value::Timestamp(a), Value::Date(b)) => a.cmp(&b.start()),
+            (Value::Date(a), Value::Timestamp(b) | Value::Instant(b)) => a.start().cmp(b),
+            (Value::Timestamp(a) | Value::Instant(a), Value::Date(b)) => a.cmp(&b.start()),
             (Value::Text(a), Value::Text(b)) => a.cmp(b),
             (Value::Blob(a), Value::Blob(b)) => a.cmp(b),
             _ => return None,

@@ -566,6 +566,7 @@ mod tests {
                 Some(Text | Type::Character) => Value::Text("a".into()),
                 Some(Type::Timestamp) => Value::Timestamp(Default::default()),
                 Some(Type::Date) => Value::Date(Default::default()),
+                Some(Type::Instant) => Value::Instant(Default::default()),
                 Some(Blob) => Value::Blob(vec![1]),
             };
             let values: Vec<_> = parameters.iter().map(value).collect();
