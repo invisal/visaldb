@@ -31,6 +31,8 @@ use visaldb_s3::{Options, S3Objects};
 
 /// More than one page of a listing, which has at most 1000 keys.
 const MANY: usize = 1001;
+/// How many threads create them.
+const WRITERS: usize = 16;
 
 #[test]
 fn memory_behaves_like_s3() {
@@ -129,9 +131,17 @@ async fn check(objects: &impl ObjectStore) {
 
     // More keys than one answer of S3 has, also for deleting.
     let many: Vec<_> = (0..MANY).map(|i| format!("m/{i:05}")).collect();
-    for key in &many {
-        objects.put_new(key, vec![1]).await.unwrap();
-    }
+    // At the same time, as one after another takes minutes over the internet.
+    thread::scope(|scope| {
+        for keys in many.chunks(MANY.div_ceil(WRITERS)) {
+            scope.spawn(move || {
+                for key in keys {
+                    let put = block_on(objects.put_new(key, vec![1])).unwrap();
+                    assert_eq!(put, Put::Created);
+                }
+            });
+        }
+    });
     assert_eq!(objects.list("m/", None).await.unwrap(), many);
     let after = objects.list("m/", Some(&many[10])).await.unwrap();
     assert_eq!(after, many[11..]);
