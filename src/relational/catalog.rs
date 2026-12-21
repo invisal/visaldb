@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::{borrow::Cow, collections::HashSet, ops::Bound};
 
 use super::{
-    Check, Column, Condition, DefaultValue, ForeignKey, Index, Numbering, OnDelete, Row, Size,
-    Table, Type, Value, decode_row, encode_key, encode_row, prefix_range, rows,
+    Check, Column, Condition, DefaultValue, ForeignKey, Index, KeyPart, Numbering, OnDelete, Row,
+    Size, Table, Type, Value, decode_row, encode_key, encode_row, prefix_range, rows,
     sequence::drop_sequences_of,
 };
 use crate::{
@@ -111,6 +111,7 @@ pub async fn create_table<S: PageStore>(
         columns,
         primary_key,
         indexes: Vec::new(),
+        computed: Vec::new(),
         foreign_keys: Vec::new(),
         referenced_by: Vec::new(),
         checks: Vec::new(),
@@ -415,16 +416,20 @@ pub async fn create_index<S: PageStore>(
     columns: &[(&str, Order)],
     unique: bool,
 ) -> Result<Table> {
-    create_partial_index(txn, name, table_name, columns, unique, None).await
+    let columns = columns.iter();
+    let columns = columns.map(|(name, order)| (KeyPart::Column((*name).to_owned()), *order));
+    let columns: Vec<_> = columns.collect();
+    create_partial_index(txn, name, table_name, &columns, unique, None).await
 }
 
-/// Like `create_index`, but if there is a condition, only for the rows for which it is true.
-/// Its text is as in SQL, and the result may not depend on anything but the row.
+/// Like `create_index`, but it can also have expressions. If there is a condition, it is only
+/// for the rows for which that is true. Their texts are as in SQL, and the results may not
+/// depend on anything but the row.
 pub async fn create_partial_index<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     name: &str,
     table_name: &str,
-    columns: &[(&str, Order)],
+    columns: &[(KeyPart, Order)],
     unique: bool,
     condition: Option<&str>,
 ) -> Result<Table> {
@@ -435,8 +440,20 @@ pub async fn create_partial_index<S: PageStore>(
     if columns.is_empty() {
         return Err(Error::InvalidTable("an index needs a column".into()));
     }
-    let (names, orders): (Vec<_>, _) = columns.iter().copied().unzip();
-    let columns = find_key_columns(&table.columns, &names)?;
+    let (mut found, mut orders) = (Vec::new(), Vec::new());
+    for (part, order) in columns {
+        let (position, text) = match part {
+            KeyPart::Column(name) => (find_key_columns(&table.columns, &[name])?[0], name),
+            KeyPart::Expression(text) => (table.add_computed(text.clone())?, text),
+        };
+        if found.contains(&position) {
+            let reason = format!("column {text:?} is used twice");
+            return Err(Error::InvalidTable(reason));
+        }
+        found.push(position);
+        orders.push(*order);
+    }
+    let columns = found;
     if let Some((other, position)) = find_index(txn, name).await? {
         // The user does not know about automatic ones. If this index replaces it, the name
         // is free.
@@ -763,6 +780,16 @@ pub async fn add_column<S: PageStore>(
             *key_column += 1;
         }
     }
+    // The computed values come after all columns.
+    for column in table
+        .indexes
+        .iter_mut()
+        .flat_map(|index| &mut index.columns)
+    {
+        if *column >= position {
+            *column += 1;
+        }
+    }
     store(txn, &table).await?;
     Ok(table)
 }
@@ -789,6 +816,11 @@ pub async fn add_primary_key<S: PageStore>(
     let mut new = old.clone();
     // It is the last one, so the others keep their positions.
     new.columns.pop();
+    for column in new.indexes.iter_mut().flat_map(|index| &mut index.columns) {
+        if *column >= new.columns.len() {
+            *column -= 1; // The computed values come after all columns.
+        }
+    }
     new.primary_key = find_key_columns(&new.columns, columns)?;
     for column in &new.primary_key {
         new.columns[*column].not_null = true;

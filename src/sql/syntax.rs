@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     btree::Order,
-    relational::{Numbering, OnDelete, Size, Type, Value},
+    relational::{KeyPart, Numbering, OnDelete, Size, Type, Value},
 };
 
 /// Deepest expression. Builds without optimization need about 10 KB of stack for
@@ -198,9 +198,10 @@ pub struct Unique {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateIndex {
-    pub name: String,
+    /// Without a name, it gets one like in PostgreSQL.
+    pub name: Option<String>,
     pub table: String,
-    pub columns: Vec<(String, Order)>,
+    pub columns: Vec<(KeyPart, Order)>,
     /// The text of the condition of a partial index.
     pub condition: Option<String>,
     pub unique: bool,
@@ -248,9 +249,9 @@ pub struct OnConflict {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConflictTarget {
-    /// The columns of a unique index. The condition is for a partial one.
+    /// What a unique index has. The condition is for a partial one.
     Columns {
-        names: Vec<String>,
+        parts: Vec<KeyPart>,
         condition: Option<Expression>,
     },
     /// The name of a unique index or primary key.

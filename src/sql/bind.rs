@@ -315,6 +315,11 @@ impl Scope<'_> {
         Ok(bound)
     }
 
+    /// Also returns the type, if it is not only NULL.
+    pub fn typed(&self, expression: &syntax::Expression) -> Result<(Expression, Option<Type>)> {
+        self.bind(expression, 0)
+    }
+
     pub fn expression(&self, expression: &syntax::Expression) -> Result<Expression> {
         Ok(self.bind(expression, 0)?.0)
     }
@@ -742,7 +747,21 @@ impl Scope<'_> {
                     (None, _) | (_, None) => None,
                     (Some(left), Some(right)) => calculated(common_type(left, right)),
                 };
-                let (left, right) = (Box::new(bound_left), Box::new(bound_right));
+                // PostgreSQL shows `a * 2` as `a * (2)::numeric`, and both have to be equal to
+                // find an index.
+                let common = left_type.zip(right_type);
+                let common = common.and_then(|(left, right)| common_type(left, right));
+                let as_common = |bound| match (common, bound) {
+                    (Some(Type::Decimal), Expression::Constant(Value::Integer(number))) => {
+                        Expression::Constant(Value::Decimal(Decimal::new(number, 0)))
+                    }
+                    (Some(Type::Real), Expression::Constant(Value::Integer(number))) => {
+                        Expression::Constant(Value::Real(number as f64))
+                    }
+                    (_, bound) => bound,
+                };
+                let left = Box::new(as_common(bound_left));
+                let right = Box::new(as_common(bound_right));
                 (Expression::Arithmetic(*operator, left, right), result)
             }
             Syntax::Between(value, low, high) => {

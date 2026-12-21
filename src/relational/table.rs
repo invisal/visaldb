@@ -1,7 +1,7 @@
 use std::{borrow::Cow, fmt};
 
-use super::{Condition, Row, Value, encode_row};
-use crate::{Error, Result, btree::Order};
+use super::{Computed, Condition, Row, Value, encode_row};
+use crate::{Error, Result, btree::Order, sql::Expression};
 
 use super::{Date, Decimal, Json, Jsonb, MAX_DIGITS, MAX_SMALL_DIGITS, Rounding, Timestamp, Uuid};
 
@@ -163,11 +163,22 @@ pub struct Table {
     /// Indexes into `columns`, in the order they have in the key.
     pub primary_key: Vec<usize>,
     pub indexes: Vec<Index>,
+    /// What the indexes have besides columns.
+    pub computed: Vec<Computed>,
     pub foreign_keys: Vec<ForeignKey>,
     /// Names of the tables with a foreign key to this one, each only once.
     pub referenced_by: Vec<String>,
     /// Sorted by name, as PostgreSQL checks them in this order.
     pub checks: Vec<Check>,
+}
+
+/// What a new index has.
+#[derive(Clone, Debug, PartialEq)]
+pub enum KeyPart {
+    /// The name of a column.
+    Column(String),
+    /// An expression as in SQL, without parentheses around it.
+    Expression(String),
 }
 
 /// A condition that is not false for any row. Only the SQL layer can calculate it, so the
@@ -211,7 +222,8 @@ pub struct Index {
     /// The keys of all entries start with this.
     pub id: u32,
     pub name: String,
-    /// Indexes into the columns of the table.
+    /// Indexes into the columns of the table. From the number of its columns on, they are
+    /// for its computed values. `Table::key_column` finds both.
     pub columns: Vec<usize>,
     /// How each of those columns is sorted.
     pub orders: Vec<Order>,
@@ -386,6 +398,43 @@ impl Table {
         names.any(|each| each.eq_ignore_ascii_case(name))
     }
 
+    /// Returns the column at a position in an index, or what a computed value would be as a
+    /// column.
+    #[inline]
+    pub fn key_column(&self, position: usize) -> &Column {
+        match self.columns.get(position) {
+            Some(column) => column,
+            None => self.computed[position - self.columns.len()].column(),
+        }
+    }
+
+    /// Returns the name of a column or expression on one line, to show it.
+    pub(crate) fn key_name(&self, position: usize) -> String {
+        let words = self.key_column(position).name.split('\n').map(str::trim);
+        words.collect::<Vec<_>>().join(" ")
+    }
+
+    /// Returns the position that an expression has in indexes, if it is a column or one of
+    /// them could have it.
+    pub(crate) fn position_of(&self, expression: &Expression) -> Option<usize> {
+        if let Expression::Column(column) = expression {
+            return Some(*column);
+        }
+        let mut computed = self.computed.iter();
+        let found = computed.position(|each| each.expression() == expression);
+        found.map(|position| self.columns.len() + position)
+    }
+
+    /// Returns the position for an index of the expression with this text.
+    pub(super) fn add_computed(&mut self, text: String) -> Result<usize> {
+        let new = Computed::new(text, self)?;
+        if let Some(position) = self.position_of(new.expression()) {
+            return Ok(position);
+        }
+        self.computed.push(new);
+        Ok(self.columns.len() + self.computed.len() - 1)
+    }
+
     /// Returns the column that gets numbers from the database, if there is one.
     pub fn numbered_column(&self) -> Option<&Column> {
         let first = &self.columns[*self.primary_key.first()?];
@@ -423,7 +472,8 @@ impl Table {
 
     pub(super) fn encode(&self) -> Vec<u8> {
         let columns: Vec<_> = self.columns.iter().map(Column::encode).collect();
-        let indexes: Vec<_> = self.indexes.iter().map(Index::encode).collect();
+        let indexes = self.indexes.iter().map(|index| index.encode(self));
+        let indexes: Vec<_> = indexes.collect();
         let foreign_keys = self.foreign_keys.iter().map(ForeignKey::encode);
         let foreign_keys: Vec<_> = foreign_keys.collect();
         let referenced_by = self.referenced_by.iter().cloned().map(Value::Text);
@@ -488,17 +538,17 @@ impl Table {
         let Some(primary_key) = decode_numbers(&key_list, columns.len())? else {
             return Ok(None);
         };
-        let (mut indexes, mut conditions) = (Vec::new(), Vec::new());
+        let (mut indexes, mut texts) = (Vec::new(), Vec::new());
         let list = Row::open(&index_list)?;
         for index in 0..list.len() {
             let Some(Value::Blob(index)) = list.get(index)? else {
                 return Ok(None);
             };
-            let Some((index, condition)) = Index::try_decode(&index, columns.len())? else {
+            let Some((index, own_texts)) = Index::try_decode(&index, columns.len())? else {
                 return Ok(None);
             };
             indexes.push(index);
-            conditions.push(condition);
+            texts.push(own_texts);
         }
 
         // Tables from before there were foreign keys do not have these fields.
@@ -551,12 +601,28 @@ impl Table {
             columns,
             primary_key,
             indexes,
+            computed: Vec::new(),
             foreign_keys,
             referenced_by,
             checks,
         };
-        for (position, text) in conditions.into_iter().enumerate() {
-            if let Some(text) = text {
+        for (
+            position,
+            IndexTexts {
+                condition,
+                computed,
+            },
+        ) in texts.into_iter().enumerate()
+        {
+            let first = table.columns.len();
+            let computed = computed.into_iter().map(|text| table.add_computed(text));
+            let computed = computed.collect::<Result<Vec<_>>>()?;
+            for column in &mut table.indexes[position].columns {
+                if *column >= first {
+                    *column = computed[*column - first];
+                }
+            }
+            if let Some(text) = condition {
                 table.indexes[position].condition = Some(Condition::new(text, &table)?);
             }
         }
@@ -837,33 +903,87 @@ impl Column {
     }
 }
 
+/// The parts of an index that are SQL.
+struct IndexTexts {
+    condition: Option<String>,
+    computed: Vec<String>,
+}
+
 impl Index {
     /// Returns all columns that an entry depends on, besides the primary key.
-    pub(super) fn used_columns(&self) -> impl Iterator<Item = &usize> {
+    pub(super) fn used_columns<'t>(&'t self, table: &'t Table) -> impl Iterator<Item = &'t usize> {
         let condition = self.condition.iter();
         let columns = self.columns.iter();
+        let columns = columns.flat_map(|column| match column.checked_sub(table.columns.len()) {
+            Some(computed) => table.computed[computed].columns(),
+            None => std::slice::from_ref(column),
+        });
         columns.chain(condition.flat_map(|condition| condition.columns()))
     }
 
-    fn encode(&self) -> Value {
+    /// Returns the computed values of its entry for a row, in the order of its columns.
+    pub(super) fn computed_values(&self, table: &Table, row: &[Value]) -> Result<Vec<Value>> {
+        let computed = self.columns.iter();
+        let computed = computed.filter_map(|column| column.checked_sub(table.columns.len()));
+        computed
+            .map(|position| table.computed[position].value(row))
+            .collect()
+    }
+
+    /// Returns the values of its entry for a row, where `computed` is from `computed_values`.
+    #[inline]
+    pub(super) fn values_of<'v>(
+        &'v self,
+        row: &'v [Value],
+        computed: &'v [Value],
+    ) -> impl Iterator<Item = &'v Value> + Clone {
+        let mut computed = computed.iter();
+        self.columns
+            .iter()
+            .filter_map(move |column| match row.get(*column) {
+                Some(value) => Some(value),
+                None => computed.next(),
+            })
+    }
+
+    fn encode(&self, table: &Table) -> Value {
+        // Each index has its own list of expressions, so they are counted anew.
+        let first = table.columns.len();
+        let mut texts = Vec::new();
+        let columns = self
+            .columns
+            .iter()
+            .map(|column| match column.checked_sub(first) {
+                Some(computed) => {
+                    texts.push(Value::Text(table.computed[computed].text().to_owned()));
+                    first + texts.len() - 1
+                }
+                None => *column,
+            });
+        let columns: Vec<_> = columns.collect();
         let orders = self.orders.iter().enumerate();
         let descending = orders.filter(|(_, order)| **order == Order::Descending);
         let descending = descending.map(|(position, _)| position);
-        Value::Blob(encode_row(&[
+        let mut fields = vec![
             Value::Integer(self.id.into()),
             Value::Text(self.name.clone()),
-            encode_numbers(&self.columns),
+            encode_numbers(&columns),
             Value::Boolean(self.unique),
             match &self.condition {
                 Some(condition) => Value::Text(condition.text().to_owned()),
                 None => Value::Boolean(self.is_automatic),
             },
             encode_numbers(&descending.collect::<Vec<_>>()),
-        ]))
+        ];
+        if !texts.is_empty() {
+            fields.push(Value::Blob(encode_row(&texts)));
+        }
+        Value::Blob(encode_row(&fields))
     }
 
-    /// Also returns the text of its condition, which is only read when the table is known.
-    fn try_decode(bytes: &[u8], column_count: usize) -> Result<Option<(Self, Option<String>)>> {
+    /// Also returns its texts, which are only read when the table is known. Until then, its
+    /// columns count its own expressions.
+    fn try_decode(bytes: &[u8], column_count: usize) -> Result<Option<(Self, IndexTexts)>> {
         let row = Row::open(bytes)?;
         let (
             Some(Value::Integer(id)),
@@ -874,7 +994,20 @@ impl Index {
         else {
             return Ok(None);
         };
-        let columns = decode_numbers(&columns, column_count)?;
+        let mut computed = Vec::new();
+        if let Some(list) = row.get(6)? {
+            let Value::Blob(list) = list else {
+                return Ok(None);
+            };
+            let list = Row::open(&list)?;
+            for index in 0..list.len() {
+                let Some(Value::Text(text)) = list.get(index)? else {
+                    return Ok(None);
+                };
+                computed.push(text);
+            }
+        }
+        let columns = decode_numbers(&columns, column_count + computed.len())?;
         let (Ok(id), Some(columns)) = (u32::try_from(id), columns) else {
             return Ok(None);
         };
@@ -907,7 +1040,13 @@ impl Index {
             is_automatic,
             condition: None,
         };
-        Ok(Some((index, condition)))
+        Ok(Some((
+            index,
+            IndexTexts {
+                condition,
+                computed,
+            },
+        )))
     }
 }
 

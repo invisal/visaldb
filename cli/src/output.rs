@@ -289,7 +289,11 @@ pub fn show_schema(table: &Table, parents: &[Table], is_name: &impl Fn(&str) -> 
             } else {
                 ""
             };
-            quote(&table.columns[*column].name) + descending
+            let shown = match table.columns.get(*column) {
+                Some(column) => quote(&column.name),
+                None => format!("({})", table.key_column(*column).name),
+            };
+            shown + descending
         });
         let _ = writeln!(
             text,

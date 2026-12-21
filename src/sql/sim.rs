@@ -53,18 +53,18 @@ const SCHEMA: [&str; 7] = [
     "CREATE TABLE notes (
          client INT NOT NULL, seq INT NOT NULL, version INT NOT NULL, body TEXT NOT NULL
      )",
-    "CREATE INDEX by_version ON notes (version DESC, client) WHERE version % 3 <> 1",
+    "CREATE INDEX by_version ON notes ((version + 1) DESC, client) WHERE version % 3 <> 1",
     "INSERT INTO accounts VALUES (1, 'a', 100), (2, 'b', 100), (3, 'c', 100), (4, 'd', 100),
          (5, 'e', 100), (6, 'f', 100)",
 ];
 
 /// Changes that are not checked for themselves, but must not disturb anything else.
 const OTHERS: [&str; 22] = [
-    "CREATE INDEX extra1 ON notes (client, seq DESC)",
+    "CREATE INDEX extra1 ON notes ((version % 5), seq DESC)",
     "DROP INDEX extra1",
     "CREATE UNIQUE INDEX extra2 ON notes (seq, client)",
     "DROP INDEX extra2",
-    "CREATE INDEX extra3 ON entries (amount DESC, account)",
+    "CREATE INDEX extra3 ON entries ((amount * 2) DESC, account)",
     "DROP INDEX extra3",
     "CREATE UNIQUE INDEX extra4 ON entries (client, seq, account) WHERE amount > 0",
     "DROP INDEX extra4",

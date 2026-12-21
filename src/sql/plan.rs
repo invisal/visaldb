@@ -720,7 +720,7 @@ async fn plan_bound(
     }
     if let Some(table) = tables.pop().map(|joined| joined.relation) {
         plan.row_width = table.columns.len();
-        let (needed, goal) = (plan.needed(&table), plan.goal());
+        let (needed, goal) = (plan.needed(&table), plan.goal(Some(&table)));
         let choice = choose(reader, &table, plan.filter.as_ref(), &needed, &goal).await?;
         plan.use_order(choice.is_sorted, &goal);
         plan.source = Some(Source {
@@ -783,8 +783,9 @@ impl SelectPlan {
         used
     }
 
-    fn goal(&self) -> Goal {
-        let mut goal = self.goal_of_rows();
+    /// The table is the only one, if there is only one.
+    fn goal(&self, table: Option<&Table>) -> Goal {
+        let mut goal = self.goal_of_rows(table);
         if self.applies.iter().any(|apply| apply.filter.is_some()) {
             // Nobody knows how many rows are left after that.
             (goal.rows, goal.skipped) = (None, 0);
@@ -793,9 +794,9 @@ impl SelectPlan {
         goal
     }
 
-    fn goal_of_rows(&self) -> Goal {
+    fn goal_of_rows(&self, table: Option<&Table>) -> Goal {
         let Some(group) = &self.group else {
-            let mut goal = Goal::new(&self.sort, &self.outputs, self.limit);
+            let mut goal = Goal::new(table, &self.sort, &self.outputs, self.limit);
             if self.distinct {
                 // Nobody knows how many rows this takes.
                 (goal.rows, goal.skipped) = (None, 0);
@@ -803,16 +804,12 @@ impl SelectPlan {
             return goal;
         };
         if !group.keys.is_empty() {
-            let keys = group.keys.iter().map(|key| match key {
-                Expression::Column(column) => Some((
-                    *column,
-                    Direction {
-                        descending: false,
-                        nulls_first: true,
-                    },
-                )),
-                _ => None,
-            });
+            let direction = Direction {
+                descending: false,
+                nulls_first: true,
+            };
+            let keys = group.keys.iter();
+            let keys = keys.map(|key| Some((position_of(table, key)?, direction)));
             return Goal {
                 order: keys.collect(),
                 rows: None,
@@ -825,7 +822,7 @@ impl SelectPlan {
         // The smallest value of a column is the first one in its order.
         let extreme = match group.aggregates.as_slice() {
             [first, others @ ..] => match (first.function, &first.argument) {
-                (Function::Min | Function::Max, Some(Expression::Column(column)))
+                (Function::Min | Function::Max, Some(argument))
                     if others.iter().all(|other| {
                         (other.function, &other.argument) == (first.function, &first.argument)
                     }) =>
@@ -835,7 +832,7 @@ impl SelectPlan {
                         descending: is_max,
                         nulls_first: !is_max,
                     };
-                    Some((*column, direction))
+                    position_of(table, argument).map(|column| (column, direction))
                 }
                 _ => None,
             },
@@ -851,9 +848,17 @@ impl SelectPlan {
     }
 }
 
+/// Returns the column that an expression is, or its position in the indexes of the table.
+fn position_of(table: Option<&Table>, expression: &Expression) -> Option<usize> {
+    match (table, expression) {
+        (_, Expression::Column(column)) => Some(*column),
+        (table, expression) => table?.position_of(expression),
+    }
+}
+
 /// What the result should be like.
 struct Goal {
-    /// The columns to sort by, or `None` if it is not only columns.
+    /// The columns to sort by, or `None` if it is not only what an index can have.
     order: Option<Vec<(usize, Direction)>>,
     /// Stop after so many rows.
     rows: Option<u64>,
@@ -866,10 +871,10 @@ struct Goal {
 }
 
 impl Goal {
-    fn new(sort: &[SortKey], outputs: &[Output], limit: Limit) -> Self {
-        let columns = sort.iter().map(|key| match outputs[key.output].expression {
-            Expression::Column(column) => Some((column, key.direction)),
-            _ => None,
+    fn new(table: Option<&Table>, sort: &[SortKey], outputs: &[Output], limit: Limit) -> Self {
+        let columns = sort.iter().map(|key| {
+            let column = position_of(table, &outputs[key.output].expression)?;
+            Some((column, key.direction))
         });
         Self {
             order: columns.collect(),
@@ -920,7 +925,7 @@ impl Goal {
                 false => Order::Descending,
             };
             // NULL is the smallest value, and so it is last if the largest one is first.
-            let has_nulls = !limits.table.columns[*column].not_null && !key.contains(column);
+            let has_nulls = !limits.table.key_column(*column).not_null && !key.contains(column);
             let nulls_fit = direction.nulls_first != direction.descending || !has_nulls;
             nulls_fit && next == column && *found.get_or_insert(order) == order
         });
@@ -1002,7 +1007,10 @@ async fn choose(
     }
     let mut best_split: Option<(u64, Vec<Part>)> = None;
     let mut at_most = u64::MAX;
-    for sides in filter.map(splits).unwrap_or_default() {
+    for sides in filter
+        .map(|filter| splits(table, filter))
+        .unwrap_or_default()
+    {
         let (cost, parts) = split(reader, &limits, sides, needed, goal).await?;
         at_most = at_most.min(parts.iter().map(|part| part.access.rows).sum());
         if best_split.as_ref().is_none_or(|(lowest, _)| cost < *lowest) {
@@ -1089,11 +1097,11 @@ async fn cheapest(
 }
 
 /// Returns the sides of each OR that has to be true, and that could be split.
-fn splits(filter: &Expression) -> Vec<Vec<Expression>> {
+fn splits(table: &Table, filter: &Expression) -> Vec<Vec<Expression>> {
     match filter {
-        Expression::And(all) => all.iter().flat_map(splits).collect(),
+        Expression::And(all) => all.iter().flat_map(|each| splits(table, each)).collect(),
         Expression::Or(all) => {
-            let sides = merge_sides(all);
+            let sides = merge_sides(table, all);
             match (2..=MAX_PARTS).contains(&sides.len()) {
                 true => vec![sides],
                 false => Vec::new(),
@@ -1104,19 +1112,18 @@ fn splits(filter: &Expression) -> Vec<Vec<Expression>> {
 }
 
 /// Replaces `a = 1 OR a = 2` with `a IN (1, 2)`, wherever they are in the list.
-fn merge_sides(sides: &[Expression]) -> Vec<Expression> {
+fn merge_sides(table: &Table, sides: &[Expression]) -> Vec<Expression> {
     let mut merged: Vec<Expression> = Vec::new();
     // Where the list of values for each column is.
     let mut lists: HashMap<usize, usize> = HashMap::new();
     for side in sides {
-        let Some((column, values)) = known_values(side) else {
+        let Some((column, value, values)) = known_values(table, side) else {
             merged.push(side.clone());
             continue;
         };
         let position = *lists.entry(column).or_insert(merged.len());
         if position == merged.len() {
-            let column = Box::new(Expression::Column(column));
-            merged.push(Expression::In(column, Vec::new()));
+            merged.push(Expression::In(Box::new(value.clone()), Vec::new()));
         }
         if let Expression::In(_, list) = &mut merged[position] {
             list.extend_from_slice(values);
@@ -1125,25 +1132,26 @@ fn merge_sides(sides: &[Expression]) -> Vec<Expression> {
     merged
 }
 
-/// Returns the column and the constants of `a = 1` and `a IN (1, 2)`.
-fn known_values(condition: &Expression) -> Option<(usize, &[Expression])> {
+/// Returns the column and the constants of `a = 1` and `a IN (1, 2)`, where `a` can also be an
+/// expression that an index has.
+fn known_values<'e>(
+    table: &Table,
+    condition: &'e Expression,
+) -> Option<(usize, &'e Expression, &'e [Expression])> {
     use Expression as E;
 
-    let (column, values) = match condition {
+    let is_constant = |value: &E| matches!(value, E::Constant(_));
+    let (value, values) = match condition {
         E::Compare(Comparison::Equal, left, right) => match (&**left, &**right) {
-            (E::Column(column), value) | (value, E::Column(column)) => {
-                (*column, std::slice::from_ref(value))
+            (value, constant) | (constant, value) if is_constant(constant) => {
+                (value, std::slice::from_ref(constant))
             }
             _ => return None,
         },
-        E::In(value, list) => match **value {
-            E::Column(column) => (column, list.as_slice()),
-            _ => return None,
-        },
+        E::In(value, list) if list.iter().all(is_constant) => (&**value, list.as_slice()),
         _ => return None,
     };
-    let is_constant = |value| matches!(value, &E::Constant(_));
-    values.iter().all(is_constant).then_some((column, values))
+    Some((table.position_of(value)?, value, values))
 }
 
 /// Reads the rows for each side of an OR on its own. Also returns the cost.
@@ -1256,9 +1264,8 @@ impl Access {
         };
         let used = &columns[..self.equal + usize::from(self.has_limits)];
         let condition = needed.condition.iter().enumerate();
-        condition
-            .filter(|(_, is_needed)| **is_needed)
-            .all(|(column, _)| used.contains(&column))
+        let mut condition = condition.filter(|(_, is_needed)| **is_needed);
+        self.is_exact || condition.all(|(column, _)| used.contains(&column))
     }
 
     /// Returns the cost of reading this many of the rows, of which some are only skipped.
@@ -1279,7 +1286,8 @@ impl Access {
     }
 }
 
-/// What the condition says about each column of the table.
+/// What the condition says about each column of the table, and each computed value of its
+/// indexes.
 #[derive(Clone)]
 pub struct Limits<'t> {
     table: &'t Table,
@@ -1310,7 +1318,7 @@ impl<'t> Limits<'t> {
         };
         Self {
             table,
-            columns: vec![limit; table.columns.len()],
+            columns: vec![limit; table.columns.len() + table.computed.len()],
             conditions: Vec::new(),
             is_impossible: false,
             is_exact: true,
@@ -1322,28 +1330,36 @@ impl<'t> Limits<'t> {
     pub fn add(&mut self, condition: &Expression) {
         use Expression as E;
 
+        let table = self.table;
+        let position = |value: &E| table.position_of(value);
         let mut indexes = self.table.indexes.iter();
         if indexes.any(|index| index.condition.is_some()) {
             self.conditions.push(condition.clone());
         }
+        // An index can have the condition as a whole.
+        let is_column = matches!(condition, E::Column(_));
+        let whole = position(condition).filter(|_| !is_column);
+        if let Some(column) = whole {
+            self.set_values(column, vec![Value::Boolean(true)]);
+        }
         match condition {
             E::And(all) => all.iter().for_each(|condition| self.add(condition)),
             E::Column(column) => self.set_values(*column, vec![Value::Boolean(true)]),
-            E::Not(value) if let E::Column(column) = **value => {
+            E::Not(value) if let Some(column) = position(value) => {
                 self.set_values(column, vec![Value::Boolean(false)]);
             }
             E::Constant(value) => self.is_impossible |= *value != Value::Boolean(true),
             E::Compare(comparison, left, right) => match (&**left, &**right) {
-                (E::Column(column), E::Constant(value)) => {
-                    self.compare(*column, *comparison, value);
+                (value, E::Constant(constant)) if let Some(column) = position(value) => {
+                    self.compare(column, *comparison, constant);
                 }
-                (E::Constant(value), E::Column(column)) => {
-                    self.compare(*column, comparison.reversed(), value);
+                (E::Constant(constant), value) if let Some(column) = position(value) => {
+                    self.compare(column, comparison.reversed(), constant);
                 }
-                _ => self.is_exact = false,
+                _ => self.is_exact &= whole.is_some(),
             },
             E::Between(value, low, high) => {
-                let E::Column(column) = **value else {
+                let Some(column) = position(value) else {
                     self.is_exact = false;
                     return;
                 };
@@ -1361,43 +1377,43 @@ impl<'t> Limits<'t> {
                     E::Constant(value) => Some(value),
                     _ => None,
                 });
-                if let (E::Column(column), Some(values)) = (&**value, values.collect()) {
-                    self.one_of(*column, values);
+                if let (Some(column), Some(values)) = (position(value), values.collect()) {
+                    self.one_of(column, values);
                 } else {
                     self.is_exact = false;
                 }
             }
-            E::InList(value, list) => match **value {
+            E::InList(value, list) => match position(value) {
                 // With too many, they could not be used anyway.
-                E::Column(column) if list.values.len() <= MAX_RANGES => {
+                Some(column) if list.values.len() <= MAX_RANGES => {
                     self.one_of(column, list.values.iter().collect());
                 }
                 _ => self.is_exact = false,
             },
             E::Or(all) => {
-                if let [only] = &merge_sides(all)[..] {
+                if let [only] = &merge_sides(table, all)[..] {
                     self.add(only);
                 } else {
                     self.is_exact = false;
                 }
             }
-            E::Like(value, pattern, like) => match (&**value, &**pattern) {
-                (E::Column(column), E::Constant(Value::Null)) => {
-                    self.set_values(*column, Vec::new());
+            E::Like(value, pattern, like) => match (position(value), &**pattern) {
+                (Some(column), E::Constant(Value::Null)) => {
+                    self.set_values(column, Vec::new());
                 }
-                (E::Column(column), E::Constant(Value::Text(pattern))) => {
-                    self.starts_with(*column, like.prefix(pattern));
+                (Some(column), E::Constant(Value::Text(pattern))) => {
+                    self.starts_with(column, like.prefix(pattern));
                 }
                 _ => self.is_exact = false,
             },
             E::IsNull(value) => {
-                if let E::Column(column) = **value {
+                if let Some(column) = position(value) {
                     self.set_values(column, vec![Value::Null]);
                 } else {
-                    self.is_exact = false;
+                    self.is_exact &= whole.is_some();
                 }
             }
-            _ => self.is_exact = false,
+            _ => self.is_exact &= whole.is_some(),
         }
     }
 
@@ -1426,7 +1442,7 @@ impl<'t> Limits<'t> {
             self.is_impossible = true;
             return;
         }
-        let definition = &self.table.columns[column];
+        let definition = self.table.key_column(column);
         let is_rounded = || {
             let (column_type, size) = (definition.column_type, definition.size);
             let stored = convert(column_type, size, value, Rounding::Down);
@@ -1457,7 +1473,7 @@ impl<'t> Limits<'t> {
     }
 
     fn one_of(&mut self, column: usize, values: Vec<&Value>) {
-        let definition = &self.table.columns[column];
+        let definition = self.table.key_column(column);
         let stored = values.into_iter().filter_map(|value| {
             let stored = convert(
                 definition.column_type,
@@ -1737,7 +1753,7 @@ impl Access {
         };
         let used = self.equal + usize::from(self.has_limits);
         let columns = columns[..used].iter().enumerate().map(|(i, column)| {
-            let column = &table.columns[*column].name;
+            let column = table.key_name(*column);
             let limit = if i < self.equal { "=" } else { "in a range" };
             format!("{column} {limit}")
         });
@@ -1809,7 +1825,11 @@ mod tests {
             ("b", number as _),
             ("x", number as _),
             ("t", text as _),
-        ][random.below(4)];
+            // Indexes can have these too.
+            ("coalesce(b, 3)", number as _),
+            ("(x / 2)", number as _),
+            ("substr(t, 1, 1)", text as _),
+        ][random.below(7)];
         let operator = ["=", "=", "<", "<=", ">", ">=", "<>"][random.below(7)];
         let mut value = || value(random);
         let (first, second, third) = (value(), value(), value());
@@ -1818,9 +1838,13 @@ mod tests {
                 "'a%'", "'a%b'", "'%'", "'b'", "'_%'", "'a\\%'", "'%a'", "NULL", "'ab%%'",
             ];
             let not = ["", "NOT "][random.below(2)];
-            return format!("t {not}LIKE {}", patterns[random.below(patterns.len())]);
+            let value = ["t", "substr(t, 1, 1)", "lower(t)"][random.below(3)];
+            let pattern = patterns[random.below(patterns.len())];
+            return format!("{value} {not}LIKE {pattern}");
         }
-        match random.below(12) {
+        match random.below(14) {
+            12 => "b IS NULL".into(),
+            13 => ["b > a", "NOT b > a", "(b > a) IS NULL"][random.below(3)].into(),
             0 => format!("{column} BETWEEN {first} AND {second}"),
             1 | 2 => format!("{column} IN ({first}, {second}, {third})"),
             3 => format!("{column} IS NULL"),
@@ -1842,6 +1866,10 @@ mod tests {
                 "CREATE INDEX by_tb ON r (t, b)",
                 "CREATE INDEX by_xat ON r (x DESC, a, t DESC)",
                 "CREATE UNIQUE INDEX by_btid ON r (b, t DESC, id)",
+                "CREATE INDEX by_value ON r (coalesce(b, 3), lower(t) DESC, a)",
+                "CREATE INDEX by_half ON r ((x / 2) DESC, b)",
+                "CREATE INDEX by_first ON r (substr(t, 1, 1), (x / 2))",
+                "CREATE INDEX by_test ON r ((b > a), (b IS NULL))",
             ],
         );
         let mut random = Random(1);
@@ -1864,7 +1892,7 @@ mod tests {
         }
         let snapshot = run(db.read(MAIN_BRANCH)).unwrap();
 
-        let (mut with_rows, mut used) = (0, [0; 5]);
+        let (mut with_rows, mut used) = (0, [0; 9]);
         let (mut only_index, mut split_count, mut exact) = (0, 0, 0);
         let read = |plan: &SelectPlan| {
             let mut rows = run(execute::run_select(&snapshot, plan, Inputs::default()))
@@ -1891,7 +1919,7 @@ mod tests {
             let table = plan.source.as_ref().unwrap().table.clone();
             let needed = plan.needed(&table);
             let mut limits = Limits::none(&table);
-            let goal = Goal::new(&[], &plan.outputs, plan.limit);
+            let goal = Goal::new(Some(&table), &[], &plan.outputs, plan.limit);
             limits.is_exact = false; // It ignores the condition.
             let read_all = ways(&limits, &needed, &goal);
             limits.is_exact = true;
@@ -1906,7 +1934,7 @@ mod tests {
                     condition: None,
                 }]);
             }
-            for sides in splits(plan.filter.as_ref().unwrap()) {
+            for sides in splits(&table, plan.filter.as_ref().unwrap()) {
                 let parts = run(split(&snapshot, &limits, sides, &needed, &goal)).unwrap();
                 choices.push(parts.1);
                 split_count += 1;
@@ -2038,7 +2066,7 @@ mod tests {
                 };
                 let chosen = read(&plan);
                 let table = plan.source.as_ref().unwrap().table.clone();
-                let (needed, goal) = (plan.needed(&table), plan.goal());
+                let (needed, goal) = (plan.needed(&table), plan.goal(Some(&table)));
                 let mut limits = Limits::none(&table);
                 limits.add(plan.filter.as_ref().unwrap());
                 let mut expected = None;
@@ -2082,6 +2110,8 @@ mod tests {
                 "CREATE INDEX by_bt ON r (b, t DESC, a)",
                 "CREATE INDEX by_tb ON r (t, b)",
                 "CREATE UNIQUE INDEX by_id ON r (id)",
+                "CREATE INDEX by_sum ON r ((b + a), t)",
+                "CREATE INDEX by_minus ON r ((-id) DESC)",
             ],
         );
         let mut random = Random(5);
@@ -2135,7 +2165,7 @@ mod tests {
             let table = plan.source.as_ref().unwrap().table.clone();
             let needed = plan.needed(&table);
             let mut limits = Limits::none(&table);
-            let nothing = Goal::new(&[], &[], Limit::default());
+            let nothing = Goal::new(None, &[], &[], Limit::default());
             let one = |access| {
                 vec![Part {
                     access,
@@ -2171,7 +2201,7 @@ mod tests {
                 .rows;
             assert_eq!(chosen, expected, "{sql}\n{:?}", unsorted.describe());
 
-            let goal = Goal::new(&plan.sort, &plan.outputs, unsorted.limit);
+            let goal = Goal::new(Some(&table), &plan.sort, &plan.outputs, unsorted.limit);
             if let Some(filter) = &plan.filter {
                 limits.add(filter);
             }
@@ -2193,7 +2223,7 @@ mod tests {
                 assert_eq!(rows, expected, "{sql}\n{:?}", plan.describe());
             }
             plan.sort = sort;
-            for sides in splits(plan.filter.as_ref().unwrap()) {
+            for sides in splits(&table, plan.filter.as_ref().unwrap()) {
                 let parts = split(&snapshot, &limits, sides, &needed, &goal);
                 plan.source.as_mut().unwrap().parts = run(parts).unwrap().1;
                 let rows = run(execute::run_select(&snapshot, &plan, Inputs::default()))

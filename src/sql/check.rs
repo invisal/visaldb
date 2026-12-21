@@ -13,7 +13,7 @@ use crate::{
     Error, Result,
     btree::{Order, WriteTxn},
     relational::{
-        self, Check, Table, Timestamp, Value,
+        self, Check, Table, Timestamp, Type, Value,
         rows::{self, Change},
     },
     store::PageStore,
@@ -78,8 +78,26 @@ pub(crate) fn read_condition(table: &Table, text: &str) -> Result<Expression> {
     bind(Timestamp::default(), table, &parse_condition(text)?)
 }
 
+/// Reads an expression of an index. Also returns its type.
+pub(crate) fn read_computed(table: &Table, text: &str) -> Result<(Expression, Type)> {
+    let expression = parse_condition(text)?;
+    let bind = |scope: &Scope<'_>| scope.typed(&expression);
+    match with_scope(Timestamp::default(), table, bind)? {
+        (expression, Some(found)) => Ok((expression, found)),
+        (_, None) => Err(Error::InvalidTable(format!("{text} has no type"))),
+    }
+}
+
 /// Conditions can use the columns of the table. `now` is the current time.
 fn bind(now: Timestamp, table: &Table, condition: &syntax::Expression) -> Result<Expression> {
+    with_scope(now, table, |scope| scope.condition(condition))
+}
+
+fn with_scope<T>(
+    now: Timestamp,
+    table: &Table,
+    bind: impl FnOnce(&Scope<'_>) -> Result<T>,
+) -> Result<T> {
     let tables = [ScopeTable {
         name: &table.name,
         start: 0,
@@ -96,7 +114,7 @@ fn bind(now: Timestamp, table: &Table, condition: &syntax::Expression) -> Result
         is_exact: false,
         applied: None,
     };
-    scope.condition(condition)
+    bind(&scope)
 }
 
 /// Adds a condition to a table, whose rows must all meet it already. If this fails, the

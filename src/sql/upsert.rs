@@ -5,7 +5,7 @@ use std::{collections::HashSet, sync::Arc};
 
 use super::{
     bind::{Parameters, Scope, ScopeColumns, ScopeTable},
-    check::Checks,
+    check::{Checks, read_computed},
     execute::foreign::{self, Updated},
     expression::Expression,
     plan::{Limits, assigned_columns},
@@ -16,7 +16,7 @@ use crate::{
     Error, Result,
     btree::WriteTxn,
     relational::{
-        Table, Value,
+        KeyPart, Table, Value,
         rows::{self, Change},
     },
     store::PageStore,
@@ -192,15 +192,20 @@ fn find_indexes(
             let index = unique.next().map(|(position, _)| Some(position));
             index.or(is_primary.then_some(None)).into_iter().collect()
         }
-        Some(ConflictTarget::Columns { names, condition }) => {
-            let mut wanted = names
-                .iter()
-                .map(|name| {
+        Some(ConflictTarget::Columns { parts, condition }) => {
+            let no_index = || Error::NoUniqueIndex(table.name.clone());
+            let position = |part: &KeyPart| match part {
+                KeyPart::Column(name) => {
                     let mut columns = table.columns.iter();
                     let found = columns.position(|column| column.is_called(name));
                     found.ok_or_else(|| Error::ColumnNotFound(name.clone()))
-                })
-                .collect::<Result<Vec<_>>>()?;
+                }
+                KeyPart::Expression(text) => {
+                    let (expression, _) = read_computed(table, text)?;
+                    table.position_of(&expression).ok_or_else(no_index)
+                }
+            };
+            let mut wanted = parts.iter().map(position).collect::<Result<Vec<_>>>()?;
             wanted.sort_unstable();
             wanted.dedup();
             let has_columns = |columns: &[usize]| {

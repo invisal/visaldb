@@ -163,6 +163,7 @@ fn result_table(subquery: &Subquery, columns: &[ResultColumn]) -> Table {
         primary_key: vec![columns.len() - 1],
         columns,
         indexes: Vec::new(),
+        computed: Vec::new(),
         foreign_keys: Vec::new(),
         checks: Vec::new(),
         referenced_by: Vec::new(),

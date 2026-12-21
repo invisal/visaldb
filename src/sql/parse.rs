@@ -31,7 +31,7 @@ use super::text::{Side, TextFunction};
 use crate::{
     Error, Result,
     btree::Order,
-    relational::{Decimal, MAX_DIGITS, Numbering, OnDelete, Size, Type, Value},
+    relational::{Decimal, KeyPart, MAX_DIGITS, Numbering, OnDelete, Size, Type, Value},
 };
 
 /// Most tokens in one part of a statement, where commas separate parts. Each could
@@ -53,6 +53,7 @@ pub fn parse(sql: &str) -> Result<Parsed> {
     }
     let view_query = view_query(sql, &tokens);
     let conditions = conditions(sql, &tokens);
+    name_conflict_expressions(sql, &mut tokens);
     let if_not_exists = take_if_not_exists(&mut tokens);
     let mut converter = Converter {
         item_names: returned_names(&tokens).into_iter(),
@@ -362,6 +363,80 @@ fn enclose_query(tokens: &mut Vec<TokenWithSpan>) {
     }
 }
 
+/// Returns the position of the parenthesis that belongs to the one at `open`.
+fn end_of(tokens: &[TokenWithSpan], open: usize) -> Option<usize> {
+    let mut depth = 0;
+    let end = tokens[open..].iter().position(|token| {
+        match token.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            _ => {}
+        }
+        depth == 0
+    });
+    end.map(|length| open + length)
+}
+
+/// Returns where the parts of a list are, of which the parenthesis at `open` is the start.
+fn items(tokens: &[TokenWithSpan], open: usize) -> Vec<Range<usize>> {
+    let mut items = Vec::new();
+    let Some(end) = end_of(tokens, open) else {
+        return items;
+    };
+    let (mut start, mut depth) = (open + 1, 0);
+    for (position, token) in tokens.iter().enumerate().take(end).skip(open + 1) {
+        match token.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::Comma if depth == 0 => {
+                items.push(start..position);
+                start = position + 1;
+            }
+            _ => {}
+        }
+    }
+    items.push(start..end);
+    items
+}
+
+/// Starts names that stand for an expression, see `name_conflict_expressions`.
+const EXPRESSION_MARK: char = '\0';
+
+/// The parser only knows names in `ON CONFLICT (a, lower(b))`, so this puts the text of each
+/// expression into one.
+fn name_conflict_expressions(sql: &str, tokens: &mut Vec<TokenWithSpan>) {
+    let words = tokens.iter().enumerate();
+    let mut words = words.filter(|(_, token)| !matches!(token.token, Token::Whitespace(_)));
+    let mut before = None;
+    let open = words.find_map(|(position, token)| {
+        let is_open = before == Some(Keyword::CONFLICT) && token.token == Token::LParen;
+        before = match (&token.token, before) {
+            (Token::Word(word), Some(Keyword::ON)) if word.keyword == Keyword::CONFLICT => {
+                Some(Keyword::CONFLICT)
+            }
+            (Token::Word(word), _) if word.keyword == Keyword::ON => Some(Keyword::ON),
+            _ => None,
+        };
+        is_open.then_some(position)
+    });
+    let Some(open) = open else { return };
+    for item in items(tokens, open).into_iter().rev() {
+        let inner = trim(tokens, item.clone());
+        if inner.len() < 2 {
+            continue; // A name, or nothing.
+        }
+        let end = offset(sql, &tokens[inner.end]);
+        let text = sql[offset(sql, &tokens[inner.start])..end].trim();
+        let word = Token::Word(sqlparser::tokenizer::Word {
+            value: format!("{EXPRESSION_MARK}{text}"),
+            quote_style: Some('"'),
+            keyword: Keyword::NoKeyword,
+        });
+        let word = TokenWithSpan::new(word, tokens[item.start].span);
+        tokens.splice(item, [word]);
+    }
+}
+
 /// Returns the first two words, such as `DROP TABLE`.
 fn start(tokens: &[TokenWithSpan]) -> String {
     let words = tokens.iter().filter_map(|token| match &token.token {
@@ -425,21 +500,8 @@ fn conditions(sql: &str, tokens: &[TokenWithSpan]) -> Vec<String> {
         );
         comment
     };
-    // The text from a token up to the next one that ends the parentheses around it.
-    let text_from = |start: usize| {
-        let mut depth = 0_usize;
-        let end = tokens[start..].iter().position(|token| {
-            match token.token {
-                Token::LParen => depth += 1,
-                Token::RParen if depth == 0 => return true,
-                Token::RParen => depth -= 1,
-                Token::SemiColon => return true,
-                _ => {}
-            }
-            false
-        });
-        let end = end.map_or(tokens.len(), |length| start + length);
-        let range = trim(tokens, start..end);
+    let text_of = |range: Range<usize>| {
+        let range = trim(tokens, range);
         let mut text = String::new();
         let mut from = range.start;
         // Without comments, as one could go on to the end of a line.
@@ -456,12 +518,37 @@ fn conditions(sql: &str, tokens: &[TokenWithSpan]) -> Vec<String> {
         }
         text.trim().to_owned()
     };
+    // The text from a token up to the next one that ends the parentheses around it.
+    let text_from = |start: usize| {
+        let mut depth = 0_usize;
+        let end = tokens[start..].iter().position(|token| {
+            match token.token {
+                Token::LParen => depth += 1,
+                Token::RParen if depth == 0 => return true,
+                Token::RParen => depth -= 1,
+                Token::SemiColon => return true,
+                _ => {}
+            }
+            false
+        });
+        let end = end.map_or(tokens.len(), |length| start + length);
+        text_of(start..end)
+    };
     let is_index = {
         let start = start(tokens);
         start.starts_with("CREATE") && start.ends_with(" INDEX") || start == "CREATE UNIQUE"
     };
     let has_checks = ["CREATE TABLE", "ALTER TABLE"].contains(&&*start(tokens));
     let mut texts = Vec::new();
+    let is_open = |token: &TokenWithSpan| token.token == Token::LParen;
+    if is_index && let Some(open) = tokens.iter().position(is_open) {
+        for item in items(tokens, open) {
+            // Without what comes after it, such as DESC.
+            let end = tokens[item.clone()].iter().position(is_open);
+            let end = end.and_then(|open| end_of(tokens, item.start + open));
+            texts.extend(end.map(|end| text_of(item.start..end + 1)));
+        }
+    }
     for (position, token) in tokens.iter().enumerate() {
         if has_checks && is_keyword(&token.token, Keyword::CHECK) {
             let mut next = tokens[position + 1..].iter();
@@ -1034,14 +1121,26 @@ impl Converter {
 
     fn create_index(&mut self, mut create: ast::CreateIndex) -> Result<CreateIndex> {
         let condition = create.predicate.take();
+        let columns = std::mem::take(&mut create.columns);
         let mut index = create_index(create)?;
-        if let Some(condition) = condition {
-            let before = (self.times, self.randoms);
-            index.condition = Some(self.condition(condition)?.1);
-            if before != (self.times, self.randoms) {
-                let reason = "the condition of an index cannot use the time or a random value";
-                return Err(Error::InvalidTable(reason.into()));
+        let before = (self.times, self.randoms);
+        for column in columns {
+            let (mut value, order) = ordered_column(column)?;
+            while let Expr::Nested(inner) = value {
+                value = *inner;
             }
+            let part = match value {
+                Expr::Identifier(name) => KeyPart::Column(name.value),
+                value => KeyPart::Expression(self.condition(value)?.1),
+            };
+            index.columns.push((part, order));
+        }
+        if let Some(condition) = condition {
+            index.condition = Some(self.condition(condition)?.1);
+        }
+        if before != (self.times, self.randoms) {
+            let reason = "an index cannot depend on the time or a random value";
+            return Err(Error::InvalidTable(reason.into()));
         }
         Ok(index)
     }
@@ -1168,7 +1267,12 @@ impl Converter {
             Some(ast::ConflictTarget::Columns { columns, predicate }) => {
                 let condition = predicate.map(|condition| self.expression(condition));
                 Some(ConflictTarget::Columns {
-                    names: columns.into_iter().map(|name| name.value).collect(),
+                    parts: (columns.into_iter())
+                        .map(|name| match name.value.strip_prefix(EXPRESSION_MARK) {
+                            Some(text) => KeyPart::Expression(text.to_owned()),
+                            None => KeyPart::Column(name.value),
+                        })
+                        .collect(),
                     condition: condition.transpose()?,
                 })
             }
@@ -2380,7 +2484,6 @@ fn copy_format(
 fn create_index(mut create: ast::CreateIndex) -> Result<CreateIndex> {
     let name = create.name.take();
     let table = std::mem::replace(&mut create.table_name, no_name());
-    let columns = std::mem::take(&mut create.columns);
     let unique = std::mem::take(&mut create.unique);
     let if_not_exists = std::mem::take(&mut create.if_not_exists);
     // This is how all our indexes work, and `pg_dump` always writes it.
@@ -2388,13 +2491,10 @@ fn create_index(mut create: ast::CreateIndex) -> Result<CreateIndex> {
         .using
         .take_if(|using| *using == ast::IndexType::BTree);
     check_rest(&create, &EMPTY.create_index, "CREATE INDEX")?;
-    let Some(name) = name else {
-        return unsupported("CREATE INDEX without a name");
-    };
     Ok(CreateIndex {
-        name: single_name(name)?,
+        name: name.map(single_name).transpose()?,
         table: table_name(table)?,
-        columns: ordered_columns(columns)?,
+        columns: Vec::new(),
         condition: None,
         unique,
         if_not_exists,
@@ -2471,20 +2571,21 @@ fn foreign_key(key: ast::ForeignKeyConstraint) -> Result<ForeignKeyDefinition> {
 
 /// Returns the columns of a constraint.
 fn index_columns(columns: Vec<ast::IndexColumn>) -> Result<Vec<String>> {
-    let columns = ordered_columns(columns)?.into_iter();
-    let names = columns.map(|(name, order)| match order {
-        Order::Ascending => Ok(name),
-        Order::Descending => unsupported("DESC in a constraint"),
+    let columns = columns.into_iter().map(ordered_column);
+    let names = columns.map(|column| match column? {
+        (Expr::Identifier(name), Order::Ascending) => Ok(name.value),
+        (_, Order::Ascending) => unsupported("a key with something else than plain columns"),
+        (_, Order::Descending) => unsupported("DESC in a constraint"),
     });
     names.collect()
 }
 
-fn ordered_columns(columns: Vec<ast::IndexColumn>) -> Result<Vec<(String, Order)>> {
-    let columns = columns.into_iter().map(|column| match column {
+fn ordered_column(column: ast::IndexColumn) -> Result<(Expr, Order)> {
+    match column {
         ast::IndexColumn {
             column:
                 ast::OrderByExpr {
-                    expr: Expr::Identifier(name),
+                    expr,
                     options: ast::OrderByOptions { sort, nulls_first },
                     with_fill: None,
                 },
@@ -2499,11 +2600,10 @@ fn ordered_columns(columns: Vec<ast::IndexColumn>) -> Result<Vec<(String, Order)
             if nulls_first.is_some_and(|first| first != (order == Order::Ascending)) {
                 return unsupported("an index with NULL as the largest value");
             }
-            Ok((name.value, order))
+            Ok((expr, order))
         }
-        _ => unsupported("a key with something else than plain columns"),
-    });
-    columns.collect()
+        _ => unsupported("an index with other options for a column"),
+    }
 }
 
 /// Like `single_name`, but it can be in the schema `public`, where PostgreSQL has everything

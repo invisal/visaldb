@@ -49,7 +49,7 @@ impl Limits<'_> {
         // A comparison with NULL is not true.
         let is_column = |value: &Expression| *value == Expression::Column(column);
         let mut conditions = self.conditions.iter();
-        self.table.columns[column].not_null
+        self.table.key_column(column).not_null
             || has_bound
             || has_values
             || conditions.any(|condition| match condition {

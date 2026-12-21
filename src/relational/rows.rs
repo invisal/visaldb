@@ -77,11 +77,14 @@ pub(crate) async fn find_conflict<S: PageStore>(
         let key = key(table, row);
         return txn.read(&key, |value| decode(table, &key, value)).await;
     };
-    let mut values = index.columns.iter().map(|column| &row[*column]);
-    if values.any(|value| *value == Value::Null) || index_key(table, index, row)?.is_none() {
+    if index_key(table, index, row)?.is_none() {
         return Ok(None);
     }
-    let values = index.columns.iter().map(|column| &row[*column]);
+    let computed = index.computed_values(table, row)?;
+    let values = index.values_of(row, &computed);
+    if values.clone().any(|value| *value == Value::Null) {
+        return Ok(None);
+    }
     let mut cursor = txn.scan(prefix_range(index.key_of(values))).await?;
     let key = match cursor.next().await? {
         Some(entry) => row_key(table, index, entry.key())?,
@@ -258,7 +261,7 @@ pub(super) async fn add_to_index<S: PageStore>(
         return Ok(());
     };
     if index.unique {
-        check_unique_index(txn, index, row, None).await?;
+        check_unique_index(txn, table, index, row, None).await?;
     }
     txn.put(&key, &[]).await
 }
@@ -290,7 +293,7 @@ async fn check_unique<S: PageStore>(
         let old_key = old_index_keys.and_then(|keys| keys[position].as_deref());
         let new_key = new.index_keys[position].as_deref();
         if index.unique && new_key.is_some() && old_key != new_key {
-            check_unique_index(txn, index, &new.row, old_key).await?;
+            check_unique_index(txn, table, index, &new.row, old_key).await?;
         }
     }
     Ok(())
@@ -298,11 +301,13 @@ async fn check_unique<S: PageStore>(
 
 async fn check_unique_index<S: PageStore>(
     txn: &WriteTxn<'_, S>,
+    table: &Table,
     index: &Index,
     row: &[Value],
     old_key: Option<&[u8]>,
 ) -> Result<()> {
-    let values = index.columns.iter().map(|column| &row[*column]);
+    let computed = index.computed_values(table, row)?;
+    let values = index.values_of(row, &computed);
     if values.clone().any(|value| *value == Value::Null) {
         return Ok(());
     }
@@ -481,7 +486,8 @@ pub fn old_columns(table: &Table, changed: &[usize]) -> Option<Vec<bool>> {
         return None;
     }
     let mut needed = vec![false; table.columns.len()];
-    let columns = indexes.into_iter().flat_map(Index::used_columns);
+    let indexes = indexes.into_iter();
+    let columns = indexes.flat_map(|index| index.used_columns(table));
     for column in columns.chain(&table.primary_key) {
         needed[*column] = true;
     }
@@ -493,7 +499,7 @@ fn changed_indexes<'t>(table: &'t Table, changed: &[usize]) -> impl Iterator<Ite
     // Every entry has the primary key too.
     let all = changes_key(table, changed);
     let indexes = table.indexes.iter();
-    indexes.filter(move |index| all || index.used_columns().any(|c| changed.contains(c)))
+    indexes.filter(move |index| all || index.used_columns(table).any(|c| changed.contains(c)))
 }
 
 fn changes_key(table: &Table, changed: &[usize]) -> bool {
@@ -562,7 +568,7 @@ pub async fn update_all<S: PageStore>(
         entries.new.sort_unstable();
         for (key, position) in &entries.new {
             if index.unique {
-                check_unique_index(txn, index, &new_rows[*position], None).await?;
+                check_unique_index(txn, table, index, &new_rows[*position], None).await?;
             }
             txn.put(key, &[]).await?;
         }
@@ -681,14 +687,16 @@ impl Columns {
             table.primary_key.contains(&column) || is_exact && columns.contains(&column)
         };
         let mut needed = (0..table.columns.len()).filter(|i| condition[*i] || output[*i]);
+        // Nothing needs the computed values themselves.
+        let is_in = |list: &[bool], column: usize| list.get(column) == Some(&true);
         let project = |needed: &dyn Fn(usize) -> bool| Projection {
             key: targets(&columns, needed),
             value: Vec::new(),
             converted: Vec::new(),
         };
         needed.all(has).then(|| Self {
-            condition: project(&|column| condition[column]),
-            rest: project(&|column| output[column] && !condition[column]),
+            condition: project(&|column| is_in(condition, column)),
+            rest: project(&|column| is_in(output, column) && !is_in(condition, column)),
             only_index: true,
         })
     }
@@ -947,7 +955,8 @@ fn index_key(table: &Table, index: &Index, row: &[Value]) -> Result<Option<Vec<u
     {
         return Ok(None);
     }
-    let mut key = index.key_of(index.columns.iter().map(|column| &row[*column]));
+    let computed = index.computed_values(table, row)?;
+    let mut key = index.key_of(index.values_of(row, &computed));
     for column in &table.primary_key {
         encode_key_value(&mut key, &row[*column]);
     }
@@ -1015,7 +1024,7 @@ fn partial_key(table: &Table, index: Option<&Index>, values: &[Value]) -> Result
     }
     let values = columns.iter().zip(values);
     let values =
-        values.map(|(column, value)| table.columns[*column].accept_key(Cow::Borrowed(value)));
+        values.map(|(column, value)| table.key_column(*column).accept_key(Cow::Borrowed(value)));
     let values = values.collect::<Result<Vec<_>>>()?;
     let values = values.iter().map(|value| &**value);
     Ok(match index {
@@ -1121,8 +1130,8 @@ mod tests {
     use crate::{
         btree::Snapshot,
         relational::{
-            Column, Numbering, Size, Type, create_index, create_partial_index, create_table,
-            drop_index, drop_table, find_table,
+            Column, KeyPart, Numbering, Size, Type, create_index, create_partial_index,
+            create_table, drop_index, drop_table, find_table,
         },
         store::{MAIN_BRANCH, MemoryStore},
         test_util::{Random, run},
@@ -1340,7 +1349,8 @@ mod tests {
                 // An index created now must also have the rows from before.
                 let columns = [("region", Order::Descending), ("name", Order::Ascending)];
                 run(create_index(&mut txn, "late", "users", &columns, false)).unwrap();
-                let (columns, condition) = ([("name", Order::Ascending)], "score < 100");
+                let part = KeyPart::Expression("lower(name) || region".to_owned());
+                let (columns, condition) = ([(part, Order::Ascending)], "score < 100");
                 let partial = create_partial_index(
                     &mut txn,
                     "partial",

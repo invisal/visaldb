@@ -165,7 +165,7 @@ pub async fn plan_joins(
     let row_width = inputs
         .last()
         .map_or(0, |last| last.start + last.table.columns.len());
-    let goal = plan.goal();
+    let goal = plan.goal(None);
 
     // Inner joins only combine rows, so their conditions can be checked at any time.
     let mut conditions = Vec::new();
@@ -589,7 +589,7 @@ async fn step(
         };
         let (mut keys, mut used) = (Vec::new(), Vec::new());
         for column in columns {
-            let is_column = |each: &&&Equality| each.own == Expression::Column(*column);
+            let is_column = |each: &&&Equality| definition.position_of(&each.own) == Some(*column);
             let key = match (
                 usable.iter().find(is_column),
                 &candidate.limits.columns[*column].values,
@@ -606,7 +606,7 @@ async fn step(
                 }
                 _ => break,
             };
-            let column = &definition.columns[*column];
+            let column = definition.key_column(*column);
             keys.push((key, column.column_type, column.size));
         }
         if used.is_empty() {
@@ -695,7 +695,7 @@ impl Join {
                 };
                 let names = columns[..lookup.keys.len()].iter();
                 let names: Vec<_> = names
-                    .map(|column| format!("{} =", table.columns[*column].name))
+                    .map(|column| format!("{} =", table.key_name(*column)))
                     .collect();
                 let only = match lookup.columns.only_index() {
                     true => ", without reading the table",

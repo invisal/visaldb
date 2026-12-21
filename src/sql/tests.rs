@@ -5251,3 +5251,155 @@ fn upsert_checks_foreign_keys() {
     let sql = "INSERT INTO c (code) VALUES (10), (11) ON CONFLICT (code) DO UPDATE SET code = 21 RETURNING code";
     assert_eq!(rows(&db, sql), "21, 11");
 }
+
+#[test]
+fn indexes_can_have_expressions() {
+    let db = Db::new(MemoryStore::new());
+    let explain = |sql: &str| rows(&db, &format!("EXPLAIN {sql}"));
+    run(
+        &db,
+        "CREATE TABLE u (id INT PRIMARY KEY, mail VARCHAR(20), n INT, data JSONB)",
+    )
+    .unwrap();
+    run(
+        &db,
+        "INSERT INTO u VALUES (1, 'Ann@x', 1, '{\"k\": \"a\"}'), (2, NULL, 2, NULL)",
+    )
+    .unwrap();
+    run(&db, "CREATE UNIQUE INDEX ON u (lower(mail))").unwrap();
+    run(&db, "CREATE INDEX ON public.u USING btree (lower((mail)::text), n DESC, ((data ->> 'k'::text)) /* c */, (n + 1)) WHERE (n > 0)").unwrap();
+    run(&db, "CREATE INDEX ON u ((data ->> 'k'))").unwrap();
+    run(&db, "CREATE INDEX ON u ((data ->> 'k'), ((n)))").unwrap();
+    let snapshot = wait(db.read(MAIN_BRANCH)).unwrap();
+    let table = wait(find_table(&snapshot, "u")).unwrap();
+    let names: Vec<_> = table.indexes.iter().map(|index| &index.name[..]).collect();
+    assert_eq!(
+        names,
+        [
+            "u_lower_idx",
+            "u_lower_n_expr_expr1_idx",
+            "u_expr_idx",
+            "u_expr_n_idx"
+        ]
+    );
+    assert_eq!(table.computed.len(), 3); // Equal ones are shared.
+
+    let found = error(&db, "INSERT INTO u VALUES (3, 'ANN@X')");
+    assert!(found.contains("u_lower_idx"), "{found}");
+    run(&db, "INSERT INTO u VALUES (4, NULL)").unwrap();
+    let sql = "SELECT id FROM u WHERE lower(mail) = 'ann@x'";
+    assert_eq!(rows(&db, sql), "1");
+    assert_eq!(
+        explain(sql),
+        "search u by index u_lower_idx (lower(mail) =), about 1 rows"
+    );
+    let sql = "SELECT id FROM u WHERE data ->> 'k' = 'a' AND n = 1";
+    assert_eq!(rows(&db, sql), "1");
+
+    // As `pg_dump` writes them.
+    run(&db, "CREATE TABLE d (id INT PRIMARY KEY, m NUMERIC(6,2), f DOUBLE PRECISION, t TIMESTAMP, n INT)").unwrap();
+    for id in 0..200 {
+        run(
+            &db,
+            &format!("INSERT INTO d VALUES ({id}, {id}, {id}, '2024-01-01 10:00', {id})"),
+        )
+        .unwrap();
+    }
+    run(&db, "CREATE INDEX dm ON d (((m * (2)::numeric)))").unwrap();
+    run(&db, "CREATE INDEX df ON d (((f / (2)::double precision)))").unwrap();
+    run(&db, "CREATE INDEX dt ON d (((t)::date))").unwrap();
+    run(
+        &db,
+        "CREATE INDEX dn ON d (((n > 190)), (((n)::text || 'x'::text)))",
+    )
+    .unwrap();
+    for (condition, index, count) in [
+        ("m * 2 = 10", "dm", "1"),
+        ("m * 2 IN (10, 20.00) OR m * 2 = 7", "dm", "2"),
+        ("f / 2 > 98", "df", "3"),
+        ("t::date = '2024-01-02'", "dt", "0"),
+        ("n > 190 AND n::text || 'x' = '195x'", "dn", "1"),
+    ] {
+        let sql = format!("SELECT count(*) FROM d WHERE {condition}");
+        assert!(
+            explain(&sql).contains(&format!("index {index} ")),
+            "{}",
+            explain(&sql)
+        );
+        assert_eq!(rows(&db, &sql), count, "{condition}");
+    }
+    let sorted = explain("SELECT id FROM d ORDER BY m * 2 LIMIT 3");
+    assert!(sorted.contains("in the order of index dm"), "{sorted}");
+    let largest = explain("SELECT max(f / 2) FROM d");
+    assert!(largest.contains("in the order of index df"), "{largest}");
+
+    // The positions of the columns change.
+    run(&db, "ALTER TABLE u ADD COLUMN more INT DEFAULT 5").unwrap();
+    run(&db, "CREATE INDEX more ON u ((more + n))").unwrap();
+    run(&db, "UPDATE u SET mail = 'Bob@x' WHERE id = 1").unwrap();
+    assert_eq!(rows(&db, sql), "1");
+    assert_eq!(
+        rows(&db, "SELECT id FROM u WHERE lower(mail) = 'ann@x'"),
+        ""
+    );
+    assert_eq!(
+        rows(&db, "SELECT id FROM u WHERE lower(mail) = 'bob@x'"),
+        "1"
+    );
+    assert_eq!(rows(&db, "SELECT id FROM u WHERE more + n = 7"), "2");
+
+    let insert = "INSERT INTO u (id, mail, n) VALUES (9, 'BOB@X', 7)";
+    let sql =
+        format!("{insert} ON CONFLICT (lower(mail)) DO UPDATE SET n = excluded.n RETURNING id, n");
+    assert_eq!(rows(&db, &sql), "1|7");
+    assert!(
+        error(
+            &db,
+            &format!("{insert} ON CONFLICT (upper(mail)) DO NOTHING")
+        )
+        .contains("no unique index")
+    );
+    assert_eq!(
+        run(
+            &db,
+            &format!("{insert} ON CONFLICT ( (lower( mail )) ) DO NOTHING")
+        )
+        .unwrap()
+        .changes,
+        0
+    );
+
+    // A table without a key has a hidden column at the end.
+    run(&db, "CREATE TABLE h (a INT, b TEXT)").unwrap();
+    run(&db, "CREATE UNIQUE INDEX hl ON h (lower(b), a)").unwrap();
+    run(&db, "CREATE UNIQUE INDEX one ON h ((true)) WHERE a > 100").unwrap();
+    run(&db, "INSERT INTO h VALUES (1, 'X'), (2, 'Y'), (101, 'Z')").unwrap();
+    assert!(error(&db, "INSERT INTO h VALUES (102, 'Z')").contains("\"one\""));
+    run(&db, "ALTER TABLE h ADD COLUMN c INT").unwrap();
+    assert_eq!(rows(&db, "SELECT a FROM h WHERE lower(b) = 'y'"), "2");
+    run(&db, "ALTER TABLE h ADD PRIMARY KEY (a)").unwrap();
+    assert_eq!(rows(&db, "SELECT a FROM h WHERE lower(b) = 'y'"), "2");
+    assert!(error(&db, "INSERT INTO h VALUES (103, 'Z')").contains("\"one\""));
+    run(&db, "DELETE FROM h WHERE lower(b) = 'x'").unwrap();
+    run(&db, "DROP INDEX hl").unwrap();
+    check_integrity(&db);
+
+    // A value that cannot be calculated is an error, also for the rows that are there.
+    run(&db, "CREATE INDEX part ON h ((100 / (a - 5)))").unwrap();
+    assert!(error(&db, "INSERT INTO h VALUES (5, 'five')").contains("division by zero"));
+    for (parts, expected) in [
+        ("(now())", "cannot depend on the time"),
+        ("(gen_random_uuid())", "random"),
+        ("((SELECT 1))", "a query or a parameter"),
+        ("(lower(nope))", "nope"),
+        ("(lower(a))", "needs a text"),
+        ("((NULL))", "no type"),
+        ("(lower(mail), lower(mail))", "used twice"),
+        ("((data -> 'k'))", "JSONB"),
+        ("(count(id))", "cannot be used here"),
+    ] {
+        let table = if expected == "needs a text" { "h" } else { "u" };
+        let found = error(&db, &format!("CREATE INDEX bad ON {table} {parts}"));
+        assert!(found.contains(expected), "{parts}: {found}");
+    }
+}

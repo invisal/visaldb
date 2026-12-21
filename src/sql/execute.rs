@@ -32,7 +32,7 @@ use crate::{
     Error, Result,
     btree::{Order, Reader, WriteTxn},
     relational::{
-        self, Column, DefaultValue, Defaults, NewForeignKey, Type, Value, encode_equal,
+        self, Column, DefaultValue, Defaults, KeyPart, NewForeignKey, Type, Value, encode_equal,
         rows::{self, Change},
     },
     store::PageStore,
@@ -950,26 +950,56 @@ async fn create_index<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     create: &CreateIndex,
 ) -> Result<QueryResult> {
-    let columns = create.columns.iter();
-    let columns: Vec<_> = columns
-        .map(|(name, order)| (name.as_str(), *order))
-        .collect();
-    let result = relational::create_partial_index(
-        txn,
-        &create.name,
-        &create.table,
-        &columns,
-        create.unique,
-        create.condition.as_deref(),
-    )
-    .await;
-    match result {
-        Err(Error::IndexExists(_)) if create.if_not_exists => {}
-        result => {
-            result?;
+    let default_name = default_index_name(create);
+    let name = create.name.as_ref().unwrap_or(&default_name);
+    let mut number = 0;
+    loop {
+        let name = match number {
+            0 => name.clone(),
+            number => format!("{name}{number}"),
+        };
+        let result = relational::create_partial_index(
+            txn,
+            &name,
+            &create.table,
+            &create.columns,
+            create.unique,
+            create.condition.as_deref(),
+        );
+        match result.await {
+            // This fails before it changes anything.
+            Err(Error::IndexExists(_)) if create.name.is_none() => number += 1,
+            Err(Error::IndexExists(_)) if create.if_not_exists => break,
+            result => {
+                result?;
+                break;
+            }
         }
     }
     Ok(QueryResult::default())
+}
+
+/// Returns the name that PostgreSQL would choose if it is free, such as `users_lower_idx`.
+fn default_index_name(create: &CreateIndex) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for (part, _) in &create.columns {
+        let name = match part {
+            KeyPart::Column(name) => name.clone(),
+            KeyPart::Expression(text) => {
+                let is_part = |character: char| character.is_alphanumeric() || character == '_';
+                let end = text.find(|character| !is_part(character));
+                let (word, rest) = text.split_at(end.unwrap_or(0));
+                match !word.is_empty() && rest.trim_start().starts_with('(') {
+                    true => word.to_lowercase(),
+                    false => "expr".to_owned(),
+                }
+            }
+        };
+        let numbers = std::iter::once(String::new()).chain((1..).map(|number| number.to_string()));
+        let mut free = numbers.map(|number| format!("{name}{number}"));
+        names.extend(free.find(|name| !names.contains(name)));
+    }
+    format!("{}_{}_idx", create.table, names.join("_"))
 }
 
 fn names(names: &[String]) -> Vec<&str> {

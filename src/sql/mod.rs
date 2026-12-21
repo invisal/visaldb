@@ -29,7 +29,7 @@ use crate::{
     relational::{Type, Value},
     store::PageStore,
 };
-pub(crate) use check::read_condition;
+pub(crate) use check::{read_computed, read_condition};
 pub use connection::Connection;
 pub(crate) use expression::Expression;
 pub use prepared::{Description, Prepared};

@@ -20,7 +20,7 @@ pub use catalog::{
     drop_view, find_table, find_view, list_tables, list_views,
 };
 pub use check::check_integrity;
-pub use condition::Condition;
+pub use condition::{Computed, Condition};
 pub use decimal::Decimal;
 pub(crate) use decimal::{DecimalSum, MAX_DIGITS, MAX_SMALL_DIGITS, Rounding};
 pub use json::{Json, Jsonb, json_as_text};
@@ -33,8 +33,8 @@ pub use sequence::{
 };
 pub(crate) use table::remove_spaces;
 pub use table::{
-    Check, Column, DefaultValue, Defaults, ForeignKey, Index, Numbering, OnDelete, Size, Table,
-    Type,
+    Check, Column, DefaultValue, Defaults, ForeignKey, Index, KeyPart, Numbering, OnDelete, Size,
+    Table, Type,
 };
 pub use timestamp::{Date, Timestamp};
 pub use uuid::Uuid;
