@@ -24,6 +24,7 @@ that look unnecessary, and the damage only shows after a disk error or a power f
 | [A new kind of value in keys](two-ways-through-a-key.md) | The compiler does not find places that know a kind by its byte |
 | [A function in an index can never change](functions-in-indexes.md) | What is in a key must be the same when we calculate it again |
 | [A benchmark that ran in memory](benchmark-in-memory.md) | Both sides of a comparison must write to the same disk |
+| [A step chosen before the change that settled](settled-before-the-step.md) | When a simulation fails, find out first whether the store or the model is wrong |
 
 ## Adding a note
 

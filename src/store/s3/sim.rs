@@ -549,8 +549,12 @@ fn simulate(seed: u64) -> Counts {
             Step::Restore(time, target, keeping) => {
                 let possible = model.history.at(time).iter();
                 let mut possible = possible.map(|(_, state)| state.get(&name));
+                // Into the same branch, which the settled change deleted. The store refuses
+                // that before it sends anything, so it fails, and nothing is restored.
+                let is_gone = target == name && !model.done.contains_key(&name);
                 let found = match &result {
                     Ok(()) => {
+                        assert!(!is_gone, "a deleted branch was restored in step {step}");
                         let found = objects.without_faults(|| read_branches(open));
                         let found = found[&target].clone();
                         assert!(
@@ -571,6 +575,7 @@ fn simulate(seed: u64) -> Counts {
                         );
                         continue;
                     }
+                    Err(_) if is_gone => None,
                     Err(_) => possible.next_back().unwrap().cloned(),
                 };
                 restores = Some(target.clone());
@@ -758,6 +763,15 @@ fn simulate_s3_with_random_faults() {
     assert!(total.lost > 20, "{total:?}");
     assert!(total.restored > 300, "{total:?}");
     assert!(total.went_back > 100, "{total:?}");
+}
+
+/// Seeds with which `simulate_s3_for_long` failed, so that what they found stays fixed.
+#[test]
+fn simulate_s3_with_seeds_that_failed() {
+    // A restore into a branch that the delete just before deleted, after all.
+    for seed in [1797895366999416510] {
+        with_seed(seed, || simulate(seed));
+    }
 }
 
 #[test]
