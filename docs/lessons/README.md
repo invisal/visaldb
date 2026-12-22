@@ -25,6 +25,7 @@ that look unnecessary, and the damage only shows after a disk error or a power f
 | [A function in an index can never change](functions-in-indexes.md) | What is in a key must be the same when we calculate it again |
 | [A benchmark that ran in memory](benchmark-in-memory.md) | Both sides of a comparison must write to the same disk |
 | [A step chosen before the change that settled](settled-before-the-step.md) | When a simulation fails, find out first whether the store or the model is wrong |
+| [A wake that was left over](a-wake-left-over.md) | Parking is shared by everything on the thread, `block_on` too |
 
 ## Adding a note
 

@@ -3,6 +3,7 @@
 //! Each client has a thread of its own. Reading and writing the file blocks the thread,
 //! and this way only the client that needs it has to wait.
 
+mod admin;
 mod server;
 mod settings;
 mod tls;
@@ -61,7 +62,8 @@ use visaldb::{
     store::MAIN_BRANCH,
 };
 
-use server::{Running, Served, Server, Store};
+use admin::Admin;
+use server::{Attached, Refusal, Running, Served, Server, Store};
 use settings::{Request, Settings};
 use tls::Tls;
 pub use tls::TlsFiles;
@@ -117,7 +119,6 @@ pub fn run(arguments: &[String]) -> Result<(), Failure> {
     // It is used until the program ends. To end it is safe at any time, as after a crash.
     let server: &'static _ = Box::leak(Box::new(server));
     end_on_signal(server)?;
-    server.look_after()?;
     println!("listening on {}", listener.local_addr()?);
     std::io::stdout().flush()?;
     for socket in listener.incoming() {
@@ -277,7 +278,10 @@ fn check_owner(served: &Served) -> PgWireResult<()> {
 }
 
 struct State {
+    server: &'static Server,
     served: &'static Served,
+    /// Keeps the database from being dropped while the session uses it.
+    _attached: Attached,
     connection: Connection<'static, Store>,
     settings: Settings,
     /// Names of the prepared statements that the client has not closed.
@@ -308,6 +312,7 @@ struct Statement {
 enum Command {
     Sql(Arc<Prepared>),
     Setting(Request),
+    Database(Admin),
 }
 
 #[async_trait]
@@ -335,7 +340,9 @@ impl StartupHandler for Session {
                     return Err(fatal("28000", reason));
                 }
                 save_startup_parameters_to_metadata(client, &startup);
-                match &self.chosen(client)?.users {
+                // Whether it exists, before the password.
+                drop(self.chosen(client)?);
+                match &self.server.users {
                     None => None,
                     Some(users) => {
                         let mut scram = ScramAuth::new(users.clone());
@@ -363,9 +370,12 @@ impl StartupHandler for Session {
             }
             _ => return Ok(()),
         };
-        let served = self.chosen(client)?;
+        let attached = self.chosen(client)?;
+        let served = attached.0;
         *self.state.lock().await = Some(State {
+            server: self.server,
             served,
+            _attached: attached,
             connection: served.database.connect(MAIN_BRANCH),
             settings: Settings::default(),
             prepared: HashSet::new(),
@@ -378,7 +388,7 @@ impl StartupHandler for Session {
 
 impl Session {
     /// The database that the client asks for.
-    fn chosen(&self, client: &impl ClientInfo) -> PgWireResult<&'static Served> {
+    fn chosen(&self, client: &impl ClientInfo) -> PgWireResult<Attached> {
         let metadata = client.metadata();
         // Without one, it is the name of the user, as in PostgreSQL.
         let name = metadata
@@ -386,11 +396,11 @@ impl Session {
             .filter(|name| !name.is_empty());
         let name = name.or_else(|| metadata.get(METADATA_USER));
         let name = name.map_or("", String::as_str);
-        let served = self.server.find(name);
-        let served =
-            served.ok_or_else(|| fatal("3D000", format!("database {name:?} does not exist")))?;
-        check_owner(served)?;
-        Ok(served)
+        let attached = self.server.attach(name);
+        let attached =
+            attached.ok_or_else(|| fatal("3D000", format!("database {name:?} does not exist")))?;
+        check_owner(attached.0)?;
+        Ok(attached)
     }
 }
 
@@ -585,6 +595,7 @@ impl QueryParser for Session {
                 description.map_err(|error| sql_failure(&error))?
             }
             Command::Setting(request) => request.describe(),
+            Command::Database(_) => Description::default(),
         };
         let parameters = description.parameters.iter().enumerate();
         let parameters = parameters.map(|(index, found)| {
@@ -704,6 +715,11 @@ async fn run_all(
 ) -> PgWireResult<()> {
     let statements = split(query);
     let is_one = statements.len() <= 1;
+    if !is_one && let Some(admin) = statements.iter().find_map(|each| Admin::parse(each)) {
+        // As in PostgreSQL, several statements in one query are one transaction.
+        let command = admin.map_or("CREATE DATABASE", |admin| admin.command());
+        return Err(in_transaction(command));
+    }
     // Mistakes are reported once it is the turn of the statement.
     let several = if is_one { &[] } else { &statements[..] };
     let commands = several.iter().map(|statement| {
@@ -761,6 +777,9 @@ fn parse(state: &State, sql: &str) -> PgWireResult<Command> {
     if let Some(request) = Request::parse(sql) {
         return request.map(Command::Setting);
     }
+    if let Some(admin) = Admin::parse(sql) {
+        return admin.map(Command::Database);
+    }
     let prepared = state.connection.prepare(sql);
     prepared
         .map(|prepared| Command::Sql(Arc::new(prepared)))
@@ -777,6 +796,24 @@ async fn run_command(
 ) -> PgWireResult<Response> {
     let prepared = match command {
         Command::Sql(prepared) => prepared,
+        Command::Database(admin) => {
+            if state.connection.in_transaction() {
+                return Err(in_transaction(admin.command()));
+            }
+            let refused = |Refusal(code, reason)| failure(code, reason);
+            match admin {
+                Admin::Create(name) => state.server.create(name).map_err(refused)?,
+                Admin::Drop { name, if_exists } => {
+                    match state.server.drop(name, &state.served.name) {
+                        Ok(()) => {}
+                        // PostgreSQL only notices it.
+                        Err(Refusal("3D000", _)) if *if_exists => {}
+                        Err(refusal) => return Err(refused(refusal)),
+                    }
+                }
+            }
+            return Ok(Response::Execution(Tag::new(admin.command())));
+        }
         Command::Setting(Request::Set(name, value)) => {
             state.settings.set(name, value);
             return Ok(Response::Execution(Tag::new("SET")));
@@ -897,6 +934,11 @@ fn fields(
         FieldInfo::new(name.clone(), None, None, pg_type(*value_type), format)
     });
     Ok(fields.collect())
+}
+
+fn in_transaction(command: &str) -> PgWireError {
+    let reason = format!("{command} cannot run inside a transaction block");
+    failure("25001", reason)
 }
 
 fn failure(code: &str, reason: impl Into<String>) -> PgWireError {

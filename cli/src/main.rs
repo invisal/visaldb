@@ -35,32 +35,36 @@ the input, or from you if that is a terminal.
 serve lets PostgreSQL clients use the file, such as psql. Only programs on this
 computer can connect, and they need no password.
 
-With a config, serve has any number of databases, in files or in S3, with users. The
-config is JSON, and `visaldb CONFIG` does the same:
+With a config, serve has any number of databases: a file each in a directory, or all
+in S3. The config is JSON, and `visaldb CONFIG` does the same:
 
   {
     "listen": "127.0.0.1:5432",
     "memory_cache": "256MB",
-    "s3": { "bucket": "...", "local_path": "/var/lib/visaldb", "local_disk_cache": "128MB" },
-    "databases": [
-      { "name": "dev", "file": "dev.db" },
-      { "name": "shop", "storage": "s3", "users": [{ "user": "...", "password": "..." }] }
-    ]
+    "files": "/var/lib/visaldb",
+    "users": [{ "user": "...", "password": "..." }]
   }
+
+or, instead of "files":
+
+    "s3": { "bucket": "...", "local_path": "/var/lib/visaldb", "retention": "7d" }
+
+The server finds the databases there. Without any, it makes one named postgres.
+Clients add and remove them with CREATE DATABASE and DROP DATABASE.
 
 Other computers can connect if "listen" is an address that they can reach, such as
 "0.0.0.0:5432". Then it needs a certificate, and they must use TLS:
 
     "tls": { "cert": "server.crt", "key": "server.key" }
 
-Without one, "dangerous_allow_no_tls": true sends everything unencrypted. A database
-without "users" needs "dangerous_allow_no_password": true, which lets everyone in.
+Without one, "dangerous_allow_no_tls": true sends everything unencrypted. Without
+"users", it needs "dangerous_allow_no_password": true, which lets everyone in.
 
 check reads everything, and looks for mistakes such as an index that does not match
 its table. It prints them, or nothing if there are none.
 
-A database in S3 can go back to an earlier time, in UTC, as long ago as its
-"pitr": { "retention": "7d" } says:
+A database in S3 can go back to an earlier time, in UTC, as long ago as "retention"
+says:
 
   CREATE BRANCH look FROM main AT '2026-12-20 14:03';
   RESTORE main TO '2026-12-20 14:03' KEEPING main_before;

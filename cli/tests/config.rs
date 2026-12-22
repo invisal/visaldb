@@ -120,39 +120,105 @@ fn code(result: Result<Client, postgres::Error>) -> SqlState {
     error.code().unwrap_or_else(|| panic!("{error:?}")).clone()
 }
 
+fn error(client: &mut Client, sql: &str) -> SqlState {
+    let error = client.batch_execute(sql).expect_err(sql);
+    error.code().unwrap_or_else(|| panic!("{error:?}")).clone()
+}
+
 #[test]
-fn each_database_has_its_own_tables_and_users() {
+fn databases_are_created_and_dropped_with_sql() {
+    let directory = Directory::new("databases");
+    let config = directory.write(r#"{ "listen": "127.0.0.1:0", "files": "data" }"#);
+    let server = Server::start(&config);
+    let data = directory.0.join("data");
+    // Clients and tools expect one with this name to connect to.
+    let mut first = server.connect("postgres");
+    assert!(data.join("postgres.db").exists());
+    first.batch_execute("CREATE DATABASE shop").unwrap();
+    // Also as a prepared statement, and with a name in quotes.
+    first.execute("CREATE DATABASE \"Bank-2\"", &[]).unwrap();
+    let mut shop = server.connect("shop");
+    shop.batch_execute(CREATE).unwrap();
+    assert!(value(&mut server.connect("Bank-2"), COUNT).is_err());
+
+    for (sql, expected) in [
+        ("CREATE DATABASE shop", SqlState::DUPLICATE_DATABASE),
+        ("CREATE DATABASE \"a.b\"", SqlState::INVALID_NAME),
+        (
+            "CREATE DATABASE x WITH OWNER app",
+            SqlState::FEATURE_NOT_SUPPORTED,
+        ),
+        ("DROP DATABASE missing", SqlState::UNDEFINED_DATABASE),
+        ("DROP DATABASE postgres", SqlState::OBJECT_IN_USE),
+        // Another session uses it.
+        ("DROP DATABASE shop", SqlState::OBJECT_IN_USE),
+        (
+            "SELECT 1; CREATE DATABASE x",
+            SqlState::ACTIVE_SQL_TRANSACTION,
+        ),
+        (
+            "BEGIN; DROP DATABASE shop",
+            SqlState::ACTIVE_SQL_TRANSACTION,
+        ),
+    ] {
+        assert_eq!(error(&mut first, sql), expected, "{sql}");
+        let _ = first.batch_execute("ROLLBACK");
+    }
+    assert!(!data.join("x.db").exists());
+    first
+        .batch_execute("DROP DATABASE IF EXISTS missing")
+        .unwrap();
+
+    // The server finds them where they are.
+    server.terminate();
+    let server = Server::start(&config);
+    let mut shop = server.connect("shop");
+    assert_eq!(value(&mut shop, COUNT).unwrap(), "2");
+    drop(shop);
+    let mut first = server.connect("postgres");
+    // A session that has just ended may not be counted out yet.
+    let start = Instant::now();
+    while let Err(found) = first.batch_execute("DROP DATABASE shop") {
+        assert_eq!(found.code(), Some(&SqlState::OBJECT_IN_USE), "{found:?}");
+        assert!(start.elapsed() < Duration::from_secs(10), "still in use");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!data.join("shop.db").exists());
+    let gone = server.try_connect("shop", "user=anyone");
+    assert_eq!(code(gone), SqlState::UNDEFINED_DATABASE);
+    // A new one with the same name has nothing of the old one.
+    first.batch_execute("CREATE DATABASE shop").unwrap();
+    assert!(value(&mut server.connect("shop"), COUNT).is_err());
+}
+
+#[test]
+fn users_are_the_same_for_every_database() {
     let directory = Directory::new("users");
     let printed = visaldb(&["password"], "from the tool\n");
     assert!(printed.status.success());
     let printed = text(&printed.stdout);
     assert!(printed.starts_with("SCRAM-SHA-256$4096:"), "{printed}");
     let config = directory.write(&format!(
-        r#"{{ "listen": "127.0.0.1:0", "databases": [
-            {{ "name": "open", "file": "open.db" }},
-            {{ "name": "shop", "file": "shop.db", "users": [
-                {{ "user": "app", "password": "plain" }},
-                {{ "user": "admin", "password": "{}" }}
-            ] }}
+        r#"{{ "listen": "127.0.0.1:0", "files": ".", "users": [
+            {{ "user": "app", "password": "plain" }},
+            {{ "user": "admin", "password": "{}" }}
         ] }}"#,
         printed.trim()
     ));
     let server = Server::start(&config);
-    let mut open = server.connect("open");
-    open.batch_execute("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)")
+    let mut first = server
+        .try_connect("postgres", "user=app password=plain")
         .unwrap();
-    let mut shop = server
-        .try_connect("shop", "user=app password=plain")
-        .unwrap();
-    shop.batch_execute("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (2)")
-        .unwrap();
+    first.batch_execute("CREATE DATABASE shop").unwrap();
     let mut admin = server
         .try_connect("shop", "user=admin password='from the tool'")
         .unwrap();
-    // The files are next to the config, and the memory they share does not mix them up.
+    admin.batch_execute(CREATE).unwrap();
+    // The files are where the config says, and the memory they share does not mix them up.
+    first.batch_execute("CREATE TABLE t (id INT)").unwrap();
     for _ in 0..3 {
-        assert_eq!(value(&mut open, "SELECT id FROM t").unwrap(), "1");
-        assert_eq!(value(&mut admin, "SELECT id FROM t").unwrap(), "2");
+        assert_eq!(value(&mut first, COUNT).unwrap(), "0");
+        assert_eq!(value(&mut admin, COUNT).unwrap(), "2");
     }
     assert!(directory.0.join("shop.db").exists());
 
@@ -169,13 +235,36 @@ fn each_database_has_its_own_tables_and_users() {
 }
 
 #[test]
+fn a_server_of_one_file_has_no_others() {
+    let directory = Directory::new("one");
+    let path = directory.0.join("one.db");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_visaldb"));
+    command.args(["serve", "--port", "0", path.to_str().unwrap()]);
+    let mut process = command.stdout(Stdio::piped()).spawn().unwrap();
+    let output = BufReader::new(process.stdout.take().unwrap());
+    let line = output
+        .lines()
+        .map(Result::unwrap)
+        .find(|line| line.starts_with("listening on"));
+    let port = line.unwrap().rsplit(':').next().unwrap().parse().unwrap();
+    let server = Server { process, port };
+    let mut client = server.connect("whatever");
+    assert_eq!(
+        error(&mut client, "CREATE DATABASE shop"),
+        SqlState::FEATURE_NOT_SUPPORTED
+    );
+    assert_eq!(
+        error(&mut client, "DROP DATABASE shop"),
+        SqlState::FEATURE_NOT_SUPPORTED
+    );
+}
+
+#[test]
 fn a_wrong_config_starts_nothing() {
     let directory = Directory::new("wrong");
     let config = directory.write(
-        r#"{ "listen": "0.0.0.0:0", "databases": [
-            { "name": "a", "file": "a.db" },
-            { "name": "b", "file": "b.db", "dangerous_allow_no_password": true, "pitr": { "retention": "7d" } }
-        ] }"#,
+        r#"{ "listen": "0.0.0.0:0", "files": "data",
+             "databases": [{ "name": "a", "file": "a.db" }] }"#,
     );
     let path = config.to_str().unwrap();
     let output = visaldb(&[path], "");
@@ -184,9 +273,9 @@ fn a_wrong_config_starts_nothing() {
     let lines: Vec<_> = errors.lines().collect();
     assert_eq!(lines.len(), 3, "{errors}");
     assert!(lines[0].contains("\"dangerous_allow_no_tls\""));
-    assert!(lines[1].contains("database \"a\"") && lines[1].contains("\"users\""));
-    assert!(lines[2].contains("\"pitr\" is only for databases in S3"));
-    assert!(!directory.0.join("a.db").exists());
+    assert!(lines[1].contains("CREATE DATABASE"));
+    assert!(lines[2].contains("\"users\""));
+    assert!(!directory.0.join("data").exists());
 
     // These would take a config for a database, or create one.
     let output = visaldb(&["query", path, "SELECT 1"], "");
@@ -231,15 +320,19 @@ impl Bucket {
         let (region, endpoint) = (optional("region", region), optional("endpoint", endpoint));
         let config = directory.write(&format!(
             r#"{{ "listen": "127.0.0.1:0",
-                "s3": {{ "bucket": "{bucket}", "prefix": "{prefix}", "local_path": "data"
-                    {region}{endpoint} }},
-                "databases": [
-                    {{ "name": "shop", "storage": "s3", "durability": "{durability}" }},
-                    {{ "name": "bank", "storage": "s3", "durability": "{durability}" }},
-                    {{ "name": "dev", "file": "dev.db" }}
-                ] }}"#
+                "s3": {{ "bucket": "{bucket}", "prefix": "{prefix}", "local_path": "data",
+                    "durability": "{durability}" {region}{endpoint} }} }}"#
         ));
         Server::start(&config)
+    }
+
+    /// A server that has the databases `shop` and `bank`.
+    fn start_with_databases(&self, directory: &Directory, durability: &str) -> Server {
+        let server = self.start(directory, durability);
+        let mut first = server.connect("postgres");
+        first.batch_execute("CREATE DATABASE shop").unwrap();
+        first.batch_execute("CREATE DATABASE bank").unwrap();
+        server
     }
 }
 
@@ -274,7 +367,7 @@ fn move_to_another_machine(durability: &str) {
         return;
     };
     let first = Directory::new(&format!("moves-first-{durability}"));
-    let server = bucket.start(&first, durability);
+    let server = bucket.start_with_databases(&first, durability);
     server.connect("shop").batch_execute(CREATE).unwrap();
     server.terminate();
     // Another machine has nothing of the disk.
@@ -291,7 +384,7 @@ fn a_mistake_can_be_undone_with_restore() {
         return;
     };
     let directory = Directory::new("restore");
-    let server = bucket.start(&directory, "s3");
+    let server = bucket.start_with_databases(&directory, "s3");
     let mut client = server.connect("shop");
     client.batch_execute(CREATE).unwrap();
     // As someone would read it from a clock, in another time zone.
@@ -327,7 +420,7 @@ fn a_killed_server_finds_its_commits_in_the_local_log() {
         return;
     };
     let directory = Directory::new("killed");
-    let server = bucket.start(&directory, "local");
+    let server = bucket.start_with_databases(&directory, "local");
     server.connect("shop").batch_execute(CREATE).unwrap();
     drop(server);
     let server = bucket.start(&directory, "local");
@@ -335,12 +428,43 @@ fn a_killed_server_finds_its_commits_in_the_local_log() {
 }
 
 #[test]
-fn a_server_whose_database_was_taken_stops_serving_only_that_one() {
+fn a_dropped_database_in_s3_stays_dropped() {
+    let Some(bucket) = Bucket::new("dropped") else {
+        return;
+    };
+    let directory = Directory::new("dropped");
+    let server = bucket.start_with_databases(&directory, "local");
+    server.connect("bank").batch_execute(CREATE).unwrap();
+    server.connect("shop").batch_execute(CREATE).unwrap();
+    let mut first = server.connect("postgres");
+    let start = Instant::now();
+    while let Err(found) = first.batch_execute("DROP DATABASE bank") {
+        assert_eq!(found.code(), Some(&SqlState::OBJECT_IN_USE), "{found:?}");
+        assert!(start.elapsed() < Duration::from_secs(10), "still in use");
+        thread::sleep(Duration::from_millis(20));
+    }
+    server.terminate();
+    // Another machine does not find it either.
+    let other = Directory::new("dropped-other");
+    let server = bucket.start(&other, "local");
+    let gone = server.try_connect("bank", "user=anyone");
+    assert_eq!(code(gone), SqlState::UNDEFINED_DATABASE);
+    assert_eq!(value(&mut server.connect("shop"), COUNT).unwrap(), "2");
+    // A new one with the same name has nothing of the old one.
+    server
+        .connect("postgres")
+        .batch_execute("CREATE DATABASE bank")
+        .unwrap();
+    assert!(value(&mut server.connect("bank"), COUNT).is_err());
+}
+
+#[test]
+fn a_server_whose_databases_were_taken_stops_serving_them() {
     take_a_database("local");
 }
 
 #[test]
-fn a_server_whose_database_was_taken_stops_serving_only_that_one_with_durability_s3() {
+fn a_server_whose_databases_were_taken_stops_serving_them_with_durability_s3() {
     take_a_database("s3");
 }
 
@@ -349,12 +473,11 @@ fn take_a_database(durability: &str) {
         return;
     };
     let first = Directory::new(&format!("taken-first-{durability}"));
-    let old = bucket.start(&first, durability);
+    let old = bucket.start_with_databases(&first, durability);
     let mut client = old.connect("shop");
     client.batch_execute(CREATE).unwrap();
-    let mut dev = old.connect("dev");
-    dev.batch_execute(CREATE).unwrap();
     let second = Directory::new(&format!("taken-second-{durability}"));
+    // It opens every database in the bucket.
     let new = bucket.start(&second, durability);
 
     // It only reads, and still finds out.
@@ -366,12 +489,20 @@ fn take_a_database(durability: &str) {
         }
         thread::sleep(Duration::from_millis(200));
     };
-    assert_eq!(error.code(), Some(&SqlState::ADMIN_SHUTDOWN));
+    // The error and the end of the session arrive together, and the client of `postgres` may
+    // report only the end. A new session, below, gets the error for certain.
+    let is_shut_down = error.code() == Some(&SqlState::ADMIN_SHUTDOWN);
+    assert!(is_shut_down || error.is_closed(), "{error:?}");
     // The session has ended.
     assert!(value(&mut client, "SELECT 1").is_err());
     let again = old.try_connect("shop", "user=anyone");
     assert_eq!(code(again), SqlState::ADMIN_SHUTDOWN);
-    assert_eq!(value(&mut dev, COUNT).unwrap(), "2");
+    // The other one too, once it notices.
+    let start = Instant::now();
+    while old.try_connect("bank", "user=anyone").is_ok() {
+        assert!(start.elapsed() < Duration::from_secs(30), "still served");
+        thread::sleep(Duration::from_millis(200));
+    }
     // The one that has it now goes on.
     let mut client = new.connect("shop");
     let create = "CREATE TABLE u (id INT PRIMARY KEY); INSERT INTO u VALUES (1)";
@@ -418,10 +549,8 @@ fn own_address() -> Option<IpAddr> {
 
 fn tls_config(directory: &Directory, listen: &str, settings: &str) -> PathBuf {
     directory.write(&format!(
-        r#"{{ "listen": "{listen}:0", {settings} "databases": [
-            {{ "name": "shop", "file": "shop.db",
-               "users": [{{ "user": "app", "password": "secret" }}] }}
-        ] }}"#
+        r#"{{ "listen": "{listen}:0", {settings} "files": "data",
+             "users": [{{ "user": "app", "password": "secret" }}] }}"#
     ))
 }
 
@@ -430,7 +559,7 @@ const NO_TLS: &str = r#""dangerous_allow_no_tls": true,"#;
 
 fn login(server: &Server, host: &str, options: &str) -> String {
     let port = server.port;
-    format!("host={host} port={port} dbname=shop user=app password=secret {options}")
+    format!("host={host} port={port} dbname=postgres user=app password=secret {options}")
 }
 
 #[test]
@@ -543,7 +672,7 @@ fn a_certificate_that_cannot_be_used_starts_nothing() {
             !output.status.success() && errors.contains(reason),
             "{errors}"
         );
-        assert!(!directory.0.join("shop.db").exists());
+        assert!(!directory.0.join("data").exists());
     };
     refused("tls: cannot read");
     new_certificate(&directory);

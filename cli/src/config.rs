@@ -36,35 +36,31 @@ pub struct Config {
     /// Other computers may connect without TLS.
     pub allow_no_tls: bool,
     pub memory_cache: usize,
-    pub s3: Option<S3>,
-    pub databases: Vec<DatabaseConfig>,
+    pub place: Place,
+    /// Without any, everyone who can connect may use every database.
+    pub users: Option<HashMap<String, Verifier>>,
 }
 
-/// What all databases in S3 share.
+/// Where all databases of the server are. Which ones there are is not in the config: the
+/// server finds them there, and CREATE DATABASE adds one.
+#[derive(Debug)]
+pub enum Place {
+    /// A directory with a file for each database, named after it.
+    Files(PathBuf),
+    S3(S3),
+}
+
+/// A bucket, and how the databases in it are kept.
 #[derive(Debug)]
 pub struct S3 {
     pub options: visaldb_s3::Options,
     /// Has the log of commits that are not in S3 yet, and the disk cache.
     pub local_path: PathBuf,
     pub disk_cache: u64,
-}
-
-#[derive(Debug)]
-pub struct DatabaseConfig {
-    pub name: String,
-    pub place: Place,
-    /// Without any, everyone who can connect may use the database.
-    pub users: Option<HashMap<String, Verifier>>,
-}
-
-#[derive(Debug, PartialEq)]
-pub enum Place {
-    File(PathBuf),
-    S3 {
-        /// When to flush, or `None` if every commit waits for S3.
-        local: Option<Flush>,
-        retention: Duration,
-    },
+    /// When to flush, or `None` if every commit waits for S3.
+    pub local: Option<Flush>,
+    /// How far back a database can go.
+    pub retention: Duration,
 }
 
 #[derive(Debug, PartialEq)]
@@ -72,6 +68,16 @@ pub struct Flush {
     pub interval: Duration,
     pub size: u64,
 }
+
+/// Whether a database can have this name. It is part of a file name, or of the keys in S3.
+pub fn is_name(name: &str) -> bool {
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    !name.is_empty() && name.len() <= MAX_NAME && name.chars().all(is_plain)
+}
+
+/// Why a name cannot be one of a database.
+pub const NAME_RULE: &str =
+    "a database name can only have letters, digits, _ and -, and at most 63 of them";
 
 /// Whether the file is a config, and not a database.
 pub fn is_config(path: &Path) -> bool {
@@ -236,45 +242,35 @@ fn read_config(json: &Value, directory: &Path, errors: &Errors) -> Option<Config
         ));
     }
     let memory_cache = object.parsed("memory_cache", "\"256MB\"", size);
-    let s3 = object.object("s3").map(|s3| read_s3(&s3, directory));
-    let mut databases = Vec::new();
-    let (mut names, mut files) = (HashSet::new(), HashSet::new());
-    let list = object.list("databases");
-    if list.is_none() && !object.has("databases") {
-        object.fail("\"databases\" is missing");
-    }
-    for (index, value) in list.into_iter().flatten().enumerate() {
-        let name = value.get("name").and_then(Value::as_str);
-        let at = match name {
-            Some(name) => format!("database {name:?}"),
-            None => format!("database {}", index + 1),
-        };
-        let Some(object) = Object::new(value, at, errors) else {
-            continue;
-        };
-        let database = read_database(&object, directory, listen, s3.is_some());
-        object.finish();
-        let Some(database) = database else {
-            continue;
-        };
-        if !names.insert(database.name.clone()) {
-            object.fail("there are two with this name");
+    let place = match (object.text("files"), object.object("s3")) {
+        (Some(files), None) => Some(Place::Files(directory.join(files))),
+        (None, Some(s3)) => read_s3(&s3, directory).map(Place::S3),
+        (Some(_), Some(_)) => {
+            object.fail("it can have \"files\" or \"s3\", not both");
+            None
         }
-        if let Place::File(path) = &database.place
-            && !files.insert(path.clone())
-        {
-            object.fail(format!("another one also uses {}", path.display()));
+        (None, None) => {
+            if !object.has("files") && !object.has("s3") {
+                object.fail("it needs \"files\": a directory for the databases, or \"s3\"");
+            }
+            None
         }
-        databases.push(database);
+    };
+    if object.has("databases") {
+        object.fail(
+            "\"databases\" are no longer in the config: the server finds them in \"files\" or \
+             \"s3\", and CREATE DATABASE adds one",
+        );
     }
+    let users = read_users(&object, listen);
     object.finish();
     Some(Config {
         listen,
         tls: tls.flatten(),
         allow_no_tls,
         memory_cache: memory_cache.unwrap_or(MEMORY_CACHE) as usize,
-        s3: s3.flatten(),
-        databases,
+        place: place?,
+        users,
     })
 }
 
@@ -297,75 +293,6 @@ fn read_s3(object: &Object, directory: &Path) -> Option<S3> {
     }
     let (region, endpoint) = (text("region"), text("endpoint"));
     let disk_cache = object.parsed("local_disk_cache", "\"128MB\"", size);
-    object.finish();
-    Some(S3 {
-        options: visaldb_s3::Options {
-            bucket: bucket?.to_owned(),
-            prefix,
-            region,
-            endpoint,
-        },
-        local_path: directory.join(local_path?),
-        disk_cache: disk_cache.unwrap_or(DISK_CACHE),
-    })
-}
-
-fn read_database(
-    object: &Object,
-    directory: &Path,
-    listen: SocketAddr,
-    has_s3: bool,
-) -> Option<DatabaseConfig> {
-    let name = object.text("name");
-    if !object.has("name") {
-        object.fail("\"name\" is missing");
-    }
-    // It is part of the keys in S3.
-    let is_plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
-    if name.is_some_and(|name| name.len() > MAX_NAME || !name.chars().all(is_plain)) {
-        object.fail(format!(
-            "a name can only have letters, digits, _ and -, and at most {MAX_NAME} of them"
-        ));
-    }
-    let users = read_users(object, listen);
-    let place = match (object.text("file"), object.text("storage")) {
-        (Some(file), None) => {
-            for key in ["durability", "flush_interval", "flush_size", "pitr"] {
-                if object.has(key) {
-                    object.fail(format!("{key:?} is only for databases in S3"));
-                }
-            }
-            Some(Place::File(directory.join(file)))
-        }
-        (None, Some("s3")) => {
-            if !has_s3 {
-                object.fail("it is in S3, but the config has no \"s3\" with the bucket");
-            }
-            Some(read_s3_place(object))
-        }
-        (None, Some(other)) => {
-            object.fail(format!("\"storage\" can only be \"s3\", not {other:?}"));
-            None
-        }
-        (Some(_), Some(_)) => {
-            object.fail("it can have \"file\" or \"storage\", not both");
-            None
-        }
-        (None, None) => {
-            if !object.has("file") && !object.has("storage") {
-                object.fail("it needs \"file\": a path, or \"storage\": \"s3\"");
-            }
-            None
-        }
-    };
-    Some(DatabaseConfig {
-        name: name?.to_owned(),
-        place: place?,
-        users,
-    })
-}
-
-fn read_s3_place(object: &Object) -> Place {
     let is_local = match object.text("durability") {
         None | Some("local") => true,
         Some("s3") => false,
@@ -376,30 +303,33 @@ fn read_s3_place(object: &Object) -> Place {
         }
     };
     let interval = object.parsed("flush_interval", "\"10s\"", duration);
-    let size = object.parsed("flush_size", "\"16MB\"", size);
+    let flush_size = object.parsed("flush_size", "\"16MB\"", size);
     if !is_local && (object.has("flush_interval") || object.has("flush_size")) {
         object.fail("with durability \"s3\", every commit is flushed, so it has no flush settings");
     }
     let mut retention = S3Options::default().retention;
-    if let Some(pitr) = object.object("pitr") {
-        match pitr.parsed("retention", "\"7d\"", duration) {
-            Some(chosen) if chosen < MIN_RETENTION => {
-                pitr.fail("\"retention\" must be at least 5m");
-            }
-            Some(chosen) => retention = chosen,
-            None if !pitr.has("retention") => pitr.fail("\"retention\" is missing"),
-            None => {}
-        }
-        pitr.finish();
+    match object.parsed("retention", "\"7d\"", duration) {
+        Some(chosen) if chosen < MIN_RETENTION => object.fail("\"retention\" must be at least 5m"),
+        Some(chosen) => retention = chosen,
+        None => {}
     }
+    object.finish();
     let defaults = LocalLog::new("");
-    Place::S3 {
+    Some(S3 {
+        options: visaldb_s3::Options {
+            bucket: bucket?.to_owned(),
+            prefix,
+            region,
+            endpoint,
+        },
+        local_path: directory.join(local_path?),
+        disk_cache: disk_cache.unwrap_or(DISK_CACHE),
         local: is_local.then(|| Flush {
             interval: interval.unwrap_or(defaults.flush_interval),
-            size: size.unwrap_or(defaults.flush_size),
+            size: flush_size.unwrap_or(defaults.flush_size),
         }),
         retention,
-    }
+    })
 }
 
 fn read_users(object: &Object, listen: SocketAddr) -> Option<HashMap<String, Verifier>> {
@@ -418,7 +348,10 @@ fn read_users(object: &Object, listen: SocketAddr) -> Option<HashMap<String, Ver
     }
     let mut users = HashMap::new();
     for (index, value) in object.list("users")?.iter().enumerate() {
-        let at = format!("{}: user {}", object.at, index + 1);
+        let at = match object.at.as_str() {
+            "" => format!("user {}", index + 1),
+            at => format!("{at}: user {}", index + 1),
+        };
         let Some(user) = Object::new(value, at, object.errors) else {
             continue;
         };
@@ -477,20 +410,14 @@ mod tests {
     }
 
     #[test]
-    fn a_config_can_mix_files_and_s3() {
+    fn a_config_has_the_databases_in_s3() {
         let text = r#"{
             "listen": "0.0.0.0:6000",
             "tls": { "cert": "tls/server.crt", "key": "/keys/server.key" },
             "memory_cache": "1GB",
             "s3": { "bucket": "b", "prefix": "p", "region": "r", "local_path": "data",
-                    "local_disk_cache": "512MB" },
-            "databases": [
-                { "name": "dev", "file": "dev.db", "dangerous_allow_no_password": true },
-                { "name": "shop", "storage": "s3", "pitr": { "retention": "7d" },
-                  "flush_interval": "1m",
-                  "users": [{ "user": "app", "password": "secret" }] },
-                { "name": "bank", "storage": "s3", "durability": "s3", "dangerous_allow_no_password": true }
-            ]
+                    "local_disk_cache": "512MB", "retention": "7d", "flush_interval": "1m" },
+            "users": [{ "user": "app", "password": "secret" }]
         }"#;
         let config = parse(text, Path::new("/etc")).unwrap();
         assert_eq!(config.listen, "0.0.0.0:6000".parse().unwrap());
@@ -500,48 +427,41 @@ mod tests {
         };
         assert_eq!((config.tls, config.allow_no_tls), (Some(tls), false));
         assert_eq!(config.memory_cache, 1 << 30);
-        let s3 = config.s3.unwrap();
+        let Place::S3(s3) = config.place else {
+            panic!("{:?}", config.place);
+        };
         assert_eq!(s3.options.prefix, "p/");
         assert_eq!(s3.local_path, Path::new("/etc/data"));
         assert_eq!(s3.disk_cache, 512 << 20);
-        let places: Vec<_> = config.databases.iter().map(|each| &each.place).collect();
-        assert_eq!(*places[0], Place::File("/etc/dev.db".into()));
-        let shop = Place::S3 {
-            local: Some(Flush {
-                interval: Duration::from_secs(60),
-                size: 16 << 20,
-            }),
-            retention: Duration::from_secs(7 * 24 * 3600),
+        let flush = Flush {
+            interval: Duration::from_secs(60),
+            size: 16 << 20,
         };
-        assert_eq!(*places[1], shop);
-        let bank = Place::S3 {
-            local: None,
-            retention: Duration::from_secs(3600),
+        assert_eq!(s3.local, Some(flush));
+        assert_eq!(s3.retention, Duration::from_secs(7 * 24 * 3600));
+        assert!(config.users.unwrap().contains_key("app"));
+
+        let text = r#"{"s3": {"bucket": "b", "local_path": "d", "durability": "s3"}}"#;
+        let Place::S3(s3) = parse(text, Path::new("")).unwrap().place else {
+            panic!("not in S3");
         };
-        assert_eq!(*places[2], bank);
-        assert!(
-            config.databases[1]
-                .users
-                .as_ref()
-                .unwrap()
-                .contains_key("app")
-        );
+        assert_eq!((s3.local, s3.retention), (None, Duration::from_secs(3600)));
     }
 
     #[test]
-    fn without_settings_only_this_computer_can_connect() {
-        let config = parse(
-            r#"{"databases": [{"name": "a", "file": "a.db"}]}"#,
-            Path::new(""),
-        );
-        assert_eq!(config.unwrap().listen, "127.0.0.1:5432".parse().unwrap());
+    fn a_config_has_the_databases_in_a_directory() {
+        let config = parse(r#"{"files": "data"}"#, Path::new("/etc")).unwrap();
+        assert!(matches!(&config.place, Place::Files(path) if path == Path::new("/etc/data")));
+        // Only this computer can connect, so it needs no passwords.
+        assert_eq!(config.listen, "127.0.0.1:5432".parse().unwrap());
+        assert!(config.users.is_none());
     }
 
     #[test]
     fn without_tls_other_computers_need_a_dangerous_setting() {
         let start = |settings: &str| {
-            let database = r#"{"name": "a", "file": "a.db", "dangerous_allow_no_password": true}"#;
-            let text = format!(r#"{{{settings}, "databases": [{database}]}}"#);
+            let text =
+                format!(r#"{{{settings}, "files": "data", "dangerous_allow_no_password": true}}"#);
             parse(&text, Path::new("")).map(|config| config.allow_no_tls)
         };
         let tls = r#""tls": {"cert": "c", "key": "k"}"#;
@@ -583,12 +503,9 @@ mod tests {
         let found = errors(
             r#"{
             "listen": "0.0.0.0:5432", "port": 1, "memory_cache": "lots",
-            "databases": [
-                { "name": "dev", "file": "dev.db", "dangerous_allow_no_password": true, "pitr": { "retention": "7d" } },
-                { "name": "shop", "storage": "s3", "pitr": { "retension": "7d" } },
-                { "name": "a/b", "file": "dev.db", "dangerous_allow_no_password": true },
-                { "file": "x.db", "users": [{ "user": "u" }] }
-            ]
+            "s3": { "local_path": "d", "retension": "7d" },
+            "databases": [{ "name": "dev", "file": "dev.db" }],
+            "users": [{ "user": "u" }]
         }"#,
         );
         assert_eq!(
@@ -598,17 +515,11 @@ mod tests {
                  certificate, or \"dangerous_allow_no_tls\": true to let everyone on the way \
                  read the data",
                 "\"memory_cache\" must look like \"256MB\", not \"lots\"",
-                "database \"dev\": \"pitr\" is only for databases in S3",
-                "database \"shop\": other computers can connect to 0.0.0.0:5432, so it needs \
-                 \"users\", or \"dangerous_allow_no_password\": true to let everyone in",
-                "database \"shop\": it is in S3, but the config has no \"s3\" with the bucket",
-                "database \"shop\": pitr: \"retention\" is missing",
-                "database \"shop\": pitr: unknown key \"retension\"",
-                "database \"a/b\": a name can only have letters, digits, _ and -, and at most \
-                 63 of them",
-                "database \"a/b\": another one also uses /etc/dev.db",
-                "database 4: \"name\" is missing",
-                "database 4: user 1: \"password\" is missing",
+                "s3: \"bucket\" is missing",
+                "s3: unknown key \"retension\"",
+                "\"databases\" are no longer in the config: the server finds them in \"files\" \
+                 or \"s3\", and CREATE DATABASE adds one",
+                "user 1: \"password\" is missing",
                 "unknown key \"port\"",
             ]
         );
@@ -616,48 +527,64 @@ mod tests {
 
     #[test]
     fn settings_that_cannot_work_are_mistakes() {
-        let with = |database: &str| {
+        let with = |s3: &str| {
             errors(&format!(
-                r#"{{"s3": {{"bucket": "b", "local_path": "d"}},
-                    "databases": [{{"name": "a", {database}}}]}}"#
+                r#"{{"s3": {{"bucket": "b", "local_path": "d", {s3}}}}}"#
             ))
         };
-        for (database, reason) in [
+        for (s3, reason) in [
+            (r#""retention": "299s""#, "at least 5m"),
             (
-                r#""storage": "s3", "pitr": {"retention": "299s"}"#,
-                "at least 5m",
-            ),
-            (
-                r#""storage": "s3", "durability": "s3", "flush_size": "1MB""#,
+                r#""durability": "s3", "flush_size": "1MB""#,
                 "no flush settings",
             ),
+            (r#""flush_interval": "0s""#, "must look like \"10s\""),
+            (r#""durability": "none""#, "can be \"local\" or \"s3\""),
+            (r#""pitr": {"retention": "7d"}"#, "unknown key \"pitr\""),
+        ] {
+            let found = with(s3);
+            assert!(found[0].contains(reason), "{s3}: {found:?}");
+        }
+        for (config, reason) in [
+            ("{}", "it needs \"files\""),
+            (r#"{"files": 3}"#, "must be a text"),
             (
-                r#""storage": "s3", "flush_interval": "0s""#,
-                "must look like \"10s\"",
+                r#"{"files": "a", "s3": {"bucket": "b", "local_path": "d"}}"#,
+                "not both",
             ),
             (
-                r#""storage": "s3", "durability": "none""#,
-                "can be \"local\" or \"s3\"",
-            ),
-            (r#""storage": "gcs""#, "can only be \"s3\""),
-            (r#""storage": "s3", "file": "a.db""#, "not both"),
-            (r#""storage": 3"#, "must be a text"),
-            (r#""port": 3"#, "it needs \"file\""),
-            (
-                r#""file": "a.db", "users": []"#,
+                r#"{"files": "a", "users": []}"#,
                 "must be a list that is not empty",
             ),
             (
-                r#""file": "a.db", "users": [{"user": "u", "password": "SCRAM-SHA-256$x"}]"#,
+                r#"{"files": "a", "users": [{"user": "u", "password": "SCRAM-SHA-256$x"}]}"#,
                 "visaldb password",
             ),
+            (
+                r#"{"files": "a", "users": [{"user": "u", "password": "p"}],
+                    "dangerous_allow_no_password": true}"#,
+                "not both",
+            ),
+            (
+                r#"{"files": "a", "listen": "0.0.0.0:1", "dangerous_allow_no_tls": true}"#,
+                "it needs \"users\"",
+            ),
+            ("[]", "must be an object"),
+            ("{", "line 1"),
         ] {
-            let found = with(database);
-            assert!(found[0].contains(reason), "{database}: {found:?}");
+            let found = errors(config);
+            assert!(found[0].contains(reason), "{config}: {found:?}");
         }
-        assert!(errors("{}")[0].contains("\"databases\" is missing"));
-        assert!(errors("[]")[0].contains("must be an object"));
-        assert!(errors("{")[0].contains("line 1"));
+    }
+
+    #[test]
+    fn database_names_can_be_part_of_a_file_name_or_a_key() {
+        for name in ["shop", "Shop_2", "a-b", &"x".repeat(63)] {
+            assert!(is_name(name), "{name}");
+        }
+        for name in ["", "a/b", "a.b", ".databases", "a b", "ä", &"x".repeat(64)] {
+            assert!(!is_name(name), "{name}");
+        }
     }
 
     #[test]
