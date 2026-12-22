@@ -5525,7 +5525,7 @@ fn the_catalog_describes_the_tables() {
                    FROM pg_catalog.pg_attribute a
                    LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
                    WHERE a.attrelid = 'children'::regclass ORDER BY a.attnum"),
-        "id|integer|true|d|NULL, parent_id|integer|false||NULL, note|text|false||'x', \
+        "id|integer|true||nextval('children_id_seq'::regclass), parent_id|integer|false||NULL, note|text|false||'x', \
          price|numeric(10,2)|false||NULL"
     );
     // The columns of a view are those of its query.

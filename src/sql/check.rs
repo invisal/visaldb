@@ -133,6 +133,7 @@ fn with_scope<T>(
         start: 0,
         width: table.columns.len(),
         columns: ScopeColumns::Table(table),
+        merged: &[],
     }];
     let scope = Scope {
         tables: &tables,

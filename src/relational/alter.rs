@@ -284,8 +284,10 @@ pub async fn set_default<S: PageStore>(
     match column.numbering {
         Numbering::None => {}
         // As in PostgreSQL, where the numbers come from the default.
-        Numbering::IfMissing if default.is_none() => column.numbering = Numbering::None,
-        Numbering::IfMissing | Numbering::Always => {
+        Numbering::IfMissing | Numbering::Serial if default.is_none() => {
+            column.numbering = Numbering::None;
+        }
+        Numbering::IfMissing | Numbering::Always | Numbering::Serial => {
             let reason = format!(
                 "another default for column {:?}, which has numbers",
                 column.name

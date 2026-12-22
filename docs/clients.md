@@ -11,6 +11,13 @@ PostgreSQL about itself. visaldb answers those questions from its own definition
 - psql: `\d`, `\d+` of a table, a view, an index or a sequence, `\dt`, `\di`, `\dv`, `\ds`,
   `\dn`, `\du`, `\l`, `\df`, `\dp`, and the other lists, which are empty.
 
+- Drizzle (drizzle-orm 0.45, drizzle-kit 0.31), with `pg` and with `postgres`:
+  `drizzle-kit push` applies a schema, and then finds no changes. `drizzle-kit generate` and
+  `migrate()` work with `migrationsSchema: "public"`, as there are no other schemas. Queries,
+  joins, `RETURNING`, `onConflictDoUpdate`, transactions with savepoints and prepared
+  statements work, but not the relational queries of `db.query`, which need `json_agg` and a
+  `LATERAL` query for each row.
+
 `cli/tests/clients.rs` sends the queries that these tools sent to a real PostgreSQL, in
 `cli/tests/clients/*.json`, and fails for any that visaldb refuses.
 

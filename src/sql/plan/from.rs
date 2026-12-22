@@ -13,12 +13,12 @@ use crate::{
     btree::Reader,
     relational::{Table, Value},
     sql::{
-        bind::{FoundResult, Inputs, Output, Scope, ScopeColumns, ScopeTable},
+        bind::{FoundResult, Inputs, Output, Scope, ScopeColumns, ScopeTable, find_column},
         bind::{ResultColumn, SubqueryInfo},
         expression::Expression,
         pg::catalog,
         prepared::Known,
-        syntax::{FromTable, Select},
+        syntax::{self, Comparison, FromTable, Select},
     },
 };
 
@@ -61,6 +61,8 @@ struct Named<'a> {
     joined: (usize, usize),
     is_left: bool,
     content: Content<'a>,
+    /// The columns of JOIN ... USING.
+    using: &'a [String],
 }
 
 enum Content<'a> {
@@ -226,6 +228,7 @@ impl<'a> Tables<'a> {
             joined: (first, self.joined.len().max(first + 1) - 1),
             is_left: from.is_left,
             content,
+            using: &from.using,
         });
         self.width += width;
     }
@@ -250,6 +253,7 @@ impl Named<'_> {
                 Content::Rows(columns) => ScopeColumns::Rows(columns),
                 Content::Inline { .. } => ScopeColumns::Inline(outputs),
             },
+            merged: self.using,
         }
     }
 }
@@ -313,11 +317,13 @@ fn bind_after<T>(
                 columns,
                 is_lateral,
             } => {
-                // A function in FROM can use the tables before it.
-                let before = tables.named.iter().zip(&outputs);
+                // A function in FROM can use the tables before it, and those before the
+                // LATERAL query that it is in.
+                let here = tables.named.iter().zip(&outputs);
                 let before: Vec<_> = match is_lateral {
-                    true => before
+                    true => here
                         .map(|(named, outputs)| named.scope(place.start, outputs))
+                        .chain(before.iter().cloned())
                         .collect(),
                     false => Vec::new(),
                 };
@@ -342,6 +348,11 @@ fn bind_after<T>(
         .collect();
     let with = |tables| Scope { tables, ..*scope };
     for (position, (from, named)) in from.iter().zip(&tables.named).enumerate() {
+        if !from.using.is_empty() {
+            let on = using(&all[..=position], &from.using)?;
+            let on = with(&all[..=position]).condition(&on)?;
+            conditions.add_on(on, place.joined + named.joined.1, named);
+        }
         let Some(on) = &from.on else {
             continue;
         };
@@ -358,6 +369,38 @@ fn bind_after<T>(
     bind(&Scope {
         tables: &together,
         ..*scope
+    })
+}
+
+/// The condition of `JOIN ... USING`, for the last of `tables`: each column is equal to the one
+/// of the same name before it.
+fn using(tables: &[ScopeTable<'_>], names: &[String]) -> Result<syntax::Expression> {
+    let (last, before) = tables.split_last().expect("has the joined table");
+    let mut all = Vec::with_capacity(names.len());
+    for name in names {
+        let missing = |side: &str| {
+            let reason = format!("column {name} in USING is not in the {side} table");
+            Err(Error::InvalidQuery(reason))
+        };
+        if last.find(name)?.is_none() {
+            return missing("joined");
+        }
+        let Some((table, _)) = find_column(before, None, name)? else {
+            return missing("first");
+        };
+        let column = |table: &ScopeTable<'_>| syntax::Expression::Column {
+            table: Some(table.name.to_owned()),
+            name: name.clone(),
+        };
+        all.push(syntax::Expression::Compare(
+            Comparison::Equal,
+            Box::new(column(&before[table])),
+            Box::new(column(last)),
+        ));
+    }
+    Ok(match all.len() {
+        1 => all.remove(0),
+        _ => syntax::Expression::And(all),
     })
 }
 

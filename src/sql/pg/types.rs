@@ -116,6 +116,45 @@ fn array_name(name: &str) -> &'static str {
     Box::leak(format!("_{name}").into_boxed_str())
 }
 
+/// The OID of a type by its name, as `'int'::regtype` finds it: the name in `pg_type`, the one
+/// that `format_type` writes, or another that SQL has for it.
+pub fn oid_by_name(name: &str) -> Option<i32> {
+    let name = name.trim();
+    let name = name.strip_prefix("pg_catalog.").unwrap_or(name);
+    if let Some(element) = name.strip_suffix("[]") {
+        return find(oid_by_name(element)?)
+            .map(|found| found.array)
+            .filter(|oid| *oid != 0);
+    }
+    let name = match name
+        .strip_prefix('"')
+        .and_then(|name| name.strip_suffix('"'))
+    {
+        // `"char"` is a type of its own.
+        Some(quoted) => {
+            return BASE_TYPES
+                .iter()
+                .find(|each| each.name == quoted)
+                .map(|each| each.oid);
+        }
+        None => name.to_ascii_lowercase(),
+    };
+    let name = match name.as_str() {
+        "int" => "int4",
+        "boolean" => "bool",
+        "char" | "character" => "bpchar",
+        "timestamp" | "timestamp without time zone" => "timestamp",
+        "time" => "time",
+        "decimal" => "numeric",
+        "float" => "float8",
+        other => other,
+    };
+    let found = BASE_TYPES.iter().find(|each| {
+        each.name == name || (each.oid != 18 && each.oid != 1042 && each.shown == name)
+    });
+    found.map(|each| each.oid)
+}
+
 pub fn find(oid: i32) -> Option<&'static PgType> {
     BASE_TYPES.iter().find(|each| each.oid == oid)
 }

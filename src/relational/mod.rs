@@ -21,8 +21,8 @@ pub use alter::{
 };
 pub use catalog::{
     NewForeignKey, View, add_check, add_column, add_foreign_key, add_primary_key, create_index,
-    create_partial_index, create_table, create_view, drop_index, drop_table, drop_tables,
-    drop_view, find_table, find_view, list_tables, list_views,
+    create_partial_index, create_table, create_unique_constraint, create_view, drop_index,
+    drop_table, drop_tables, drop_view, find_table, find_view, list_tables, list_views,
 };
 pub use check::check_integrity;
 pub use condition::{Computed, Condition};

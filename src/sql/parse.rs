@@ -60,6 +60,7 @@ pub fn parse(sql: &str) -> Result<Parsed> {
     name_conflict_expressions(sql, &mut tokens);
     let if_not_exists = take_if_not_exists(&mut tokens);
     let usings = take_using(&mut tokens)?;
+    let identities = take_identity_options(&mut tokens)?;
     let mut converter = Converter {
         item_names: returned_names(&tokens).into_iter(),
         all_item_names: all_item_names(&tokens),
@@ -68,6 +69,7 @@ pub fn parse(sql: &str) -> Result<Parsed> {
         conditions,
         if_not_exists: if_not_exists.into_iter(),
         usings,
+        identities: identities.into_iter(),
         ..Converter::default()
     };
     let mut statements = parse_tokens(tokens)?.into_iter();
@@ -187,6 +189,7 @@ fn tokenize(sql: &str) -> Result<Vec<TokenWithSpan>> {
 /// - `a OPERATOR(pg_catalog.=) b` is `a = b`.
 /// - `COLLATE pg_catalog.default` is what a text has anyway.
 /// - `E'a\nb'` is a text with escapes.
+/// - `EXISTS (SELECT FROM t)` is `EXISTS (SELECT 1 FROM t)`.
 fn postgresql_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let mut rewritten: Vec<TokenWithSpan> = Vec::with_capacity(tokens.len());
     let mut position = 0;
@@ -217,6 +220,30 @@ fn postgresql_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
             && matches!(&tokens[name].token, Token::Word(found) if found.value.eq_ignore_ascii_case("default"))
         {
             position = name + 1;
+            continue;
+        }
+        // `EXISTS (SELECT FROM t)`: rows without columns, which are there or not, as with
+        // `SELECT 1`.
+        let before = rewritten.iter().rev().map(|each| &each.token);
+        let mut before = before.filter(|each| !matches!(each, Token::Whitespace(_)));
+        if is_keyword(&token.token, Keyword::SELECT)
+            && let [from] = next(1)[..]
+            && is_keyword(&tokens[from].token, Keyword::FROM)
+            && before.next() == Some(&Token::LParen)
+            && before
+                .next()
+                .is_some_and(|each| is_keyword(each, Keyword::EXISTS))
+        {
+            rewritten.push(token.clone());
+            rewritten.push(TokenWithSpan {
+                token: Token::Number("1".into(), false),
+                span: token.span,
+            });
+            rewritten.push(TokenWithSpan {
+                token: Token::Whitespace(sqlparser::tokenizer::Whitespace::Space),
+                span: token.span,
+            });
+            position += 1;
             continue;
         }
         if let Token::Word(word) = &token.token
@@ -357,6 +384,71 @@ fn take_using(tokens: &mut Vec<TokenWithSpan>) -> Result<Vec<Option<Expression>>
     }
     if let Some(text) = using {
         *found.last_mut().expect("there is one") = Some(parse_condition(&text)?);
+    }
+    *tokens = kept;
+    Ok(found)
+}
+
+/// Fails for options of an identity column of CREATE TABLE that it cannot have: only those
+/// that PostgreSQL would choose anyway are possible.
+fn identity(table: &str, column: &ColumnDefinition, options: &sequence::Options) -> Result<()> {
+    let default_name = format!("{table}_{}_seq", column.name);
+    if options
+        .name
+        .as_ref()
+        .is_some_and(|name| *name != default_name)
+    {
+        return unsupported(format!(
+            "another name for the sequence than {default_name:?}"
+        ));
+    }
+    if options.start != 1 {
+        return unsupported("START WITH in CREATE TABLE");
+    }
+    options.check_max(column.column_type)
+}
+
+/// Removes the parentheses after `AS IDENTITY` in CREATE TABLE, and returns what each says,
+/// in the order of the columns. The parser does not know `SEQUENCE NAME`, which tools such as
+/// Drizzle write there.
+fn take_identity_options(tokens: &mut Vec<TokenWithSpan>) -> Result<Vec<sequence::Options>> {
+    if start(tokens) != "CREATE TABLE" {
+        return Ok(Vec::new());
+    }
+    let is_word = |token: &Token, word: &str| matches!(token, Token::Word(found) if found.quote_style.is_none() && found.value.eq_ignore_ascii_case(word));
+    let mut found = Vec::new();
+    let mut kept: Vec<TokenWithSpan> = Vec::with_capacity(tokens.len());
+    let mut rest = std::mem::take(tokens).into_iter().peekable();
+    while let Some(token) = rest.next() {
+        let mut words = kept.iter().rev().map(|each| &each.token);
+        let before = words.find(|each| !matches!(each, Token::Whitespace(_)));
+        let follows_as = before.is_some_and(|before| is_word(before, "AS"));
+        let is_identity = follows_as && is_word(&token.token, "IDENTITY");
+        kept.push(token);
+        if !is_identity {
+            continue;
+        }
+        while rest
+            .next_if(|next| matches!(next.token, Token::Whitespace(_)))
+            .is_some()
+        {}
+        if rest.next_if(|next| next.token == Token::LParen).is_none() {
+            continue;
+        }
+        let mut inside = Vec::new();
+        let mut depth = 1_usize;
+        for token in rest.by_ref() {
+            match token.token {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+            inside.push(token);
+        }
+        found.push(sequence::identity_options(&inside)?);
     }
     *tokens = kept;
     Ok(found)
@@ -525,13 +617,11 @@ fn new_owner(tokens: &[TokenWithSpan]) -> Option<Statement> {
 }
 
 fn parse_tokens(mut tokens: Vec<TokenWithSpan>) -> Result<Vec<ast::Statement>> {
-    // In this dialect, || comes before + and *, but in PostgreSQL after them. So this uses an
-    // operator with the right precedence instead, ~*. That one becomes <=>, which has the same
-    // precedence, and which we do not support.
+    // In this dialect, || comes before + and *. In PostgreSQL, it is one of the "other"
+    // operators: after + and -, but before = and LIKE. Custom operators have that place here.
     for token in &mut tokens {
         match token.token {
-            Token::StringConcat => token.token = Token::TildeAsterisk,
-            Token::TildeAsterisk => token.token = Token::Spaceship,
+            Token::StringConcat => token.token = Token::CustomBinaryOperator("||".into()),
             Token::Spaceship => return unsupported("operator <=>"),
             _ => {}
         }
@@ -929,6 +1019,8 @@ fn check_rest<T: PartialEq>(rest: &T, empty: &T, statement: &str) -> Result<()> 
 #[derive(Debug, Default, PartialEq)]
 struct ColumnConstraints {
     is_primary_key: bool,
+    /// What `AS IDENTITY (...)` says, which is checked once the name of the table is known.
+    identity: Option<sequence::Options>,
     unique: Vec<Unique>,
     foreign_keys: Vec<ForeignKeyDefinition>,
     checks: Vec<CheckDefinition>,
@@ -1038,6 +1130,8 @@ struct Converter {
     if_not_exists: std::vec::IntoIter<bool>,
     /// USING of each change of ALTER TABLE, if it has one.
     usings: Vec<Option<Expression>>,
+    /// For each column of CREATE TABLE with `AS IDENTITY (...)`, what is in the parentheses.
+    identities: std::vec::IntoIter<sequence::Options>,
     /// Set by the first parameter: whether they have numbers.
     numbered: Option<bool>,
     /// Number of expressions around the current one.
@@ -1207,6 +1301,9 @@ impl Converter {
         };
         for column in columns {
             let (definition, constraints) = self.column(column)?;
+            if let Some(options) = &constraints.identity {
+                identity(&table.name, &definition, options)?;
+            }
             if constraints.is_primary_key {
                 set_primary_key(&mut table, vec![definition.name.clone()])?;
             }
@@ -1243,7 +1340,7 @@ impl Converter {
             not_null: is_serial,
             default: None,
             numbering: match is_serial {
-                true => Numbering::IfMissing,
+                true => Numbering::Serial,
                 false => Numbering::None,
             },
         };
@@ -1283,6 +1380,7 @@ impl Converter {
                             return unsupported("this generated column");
                         }
                     };
+                    constraints.identity = self.identities.next();
                 }
                 // Anything more than this would be in the text.
                 ref key @ ast::ColumnOption::PrimaryKey(_) if key.to_string() == "PRIMARY KEY" => {
@@ -1897,10 +1995,14 @@ impl Converter {
             from.push(functions);
         }
         let filter = select.selection.take();
+        let mut distinct_on = Vec::new();
         let distinct = match select.distinct.take() {
             None | Some(ast::Distinct::All) => false,
             Some(ast::Distinct::Distinct) => true,
-            Some(ast::Distinct::On(_)) => return unsupported("DISTINCT ON"),
+            Some(ast::Distinct::On(keys)) => {
+                distinct_on = keys;
+                false
+            }
         };
         let no_group = EMPTY.select.group_by.clone();
         let group = match std::mem::replace(&mut select.group_by, no_group) {
@@ -1921,12 +2023,16 @@ impl Converter {
             .unwrap_or_default(),
         };
         let names = names.into_iter();
+        // Before the items, as it comes before them, for the numbers of parameters.
+        let distinct_on = distinct_on.into_iter().map(|key| self.expression(key));
+        let distinct_on = distinct_on.collect::<Result<Vec<_>>>()?;
         let outer_names = std::mem::replace(&mut self.item_names, names);
         let items = items.into_iter().map(|item| self.select_item(item));
         let items = items.collect::<Result<_>>()?;
         self.item_names = outer_names;
         Ok(Select {
             distinct,
+            distinct_on,
             items,
             from: self.from(from)?,
             filter: filter.map(|filter| self.expression(filter)).transpose()?,
@@ -1982,13 +2088,13 @@ impl Converter {
                 return Ok(());
             }
             ast::TableFactor::Derived {
-                lateral: false,
+                lateral,
                 subquery,
                 alias,
                 sample: None,
             } => {
                 let query = self.subquery(*subquery, Wanted::Rows)?;
-                self.subqueries[query].is_lateral = is_function;
+                self.subqueries[query].is_lateral = is_function || lateral;
                 let mut name = None;
                 if let Some(alias) = alias {
                     let mut columns = alias.columns.into_iter();
@@ -2019,6 +2125,7 @@ impl Converter {
             query,
             is_left: false,
             on: None,
+            using: Vec::new(),
         });
         Ok(())
     }
@@ -2042,19 +2149,33 @@ impl Converter {
         }
         let first = tables.len();
         self.table_or_query(join.relation, tables)?;
+        let mut using = Vec::new();
         let on = match constraint {
             JoinConstraint::On(on) => Some(self.expression(on)?),
+            JoinConstraint::Using(names) => {
+                for name in names {
+                    match &name.0[..] {
+                        [ObjectNamePart::Identifier(only)] => using.push(only.value.clone()),
+                        _ => return Err(Error::Syntax(format!("{name} in USING"))),
+                    }
+                }
+                None
+            }
             JoinConstraint::None if is_left => {
                 return Err(Error::Syntax("LEFT JOIN needs ON".into()));
             }
             JoinConstraint::None => None,
             JoinConstraint::Natural => return unsupported("NATURAL JOIN"),
-            _ => return unsupported("JOIN with USING"),
+            JoinConstraint::UsingAlias(..) => return unsupported("USING (...) AS"),
         };
+        if !using.is_empty() && tables.len() - first != 1 {
+            return unsupported("USING with several tables in parentheses");
+        }
         match &mut tables[first..] {
             [table] => {
                 table.is_left = is_left;
                 table.on = on;
+                table.using = using;
             }
             _ if is_left => return unsupported("LEFT JOIN with several tables in parentheses"),
             [.., last] => match (last.on.take(), on) {
@@ -2342,6 +2463,12 @@ impl Converter {
                 }
                 Expression::Cast(Box::new(parameter), Type::Text, Size::Any)
             }
+            Expr::Cast {
+                kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
+                expr,
+                data_type,
+                format: None,
+            } if let Some(found) = type_oids(&expr, &data_type) => Expression::Constant(found?),
             Expr::Cast {
                 kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
                 expr,
@@ -2854,6 +2981,22 @@ impl Converter {
         loop {
             array = match array {
                 Expr::Nested(inner) => *inner,
+                // '{int,int8}'::regtype[]: the OIDs of types.
+                Expr::Cast {
+                    kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
+                    ref expr,
+                    ref data_type,
+                    format: None,
+                } if types.is_empty()
+                    && let Some(found) = type_oids(expr, data_type) =>
+                {
+                    let elements = pg::functions::elements_or_null(&found?);
+                    let oids = elements.into_iter().flatten().map(|oid| {
+                        let oid = oid.parse().expect("written by type_oids");
+                        Expression::Constant(Value::Integer(oid))
+                    });
+                    return Ok(oids.collect());
+                }
                 Expr::Cast {
                     kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
                     expr,
@@ -2950,9 +3093,9 @@ fn combine(left: Expression, op: ast::BinaryOperator, right: Expression) -> Resu
             left => Expression::Or(vec![left, right]),
         },
         Op::Eq => compare(Comparison::Equal, left, right),
-        Op::PGRegexMatch | Op::PGRegexNotMatch | Op::Spaceship | Op::PGRegexNotIMatch => {
+        Op::PGRegexMatch | Op::PGRegexNotMatch | Op::PGRegexIMatch | Op::PGRegexNotIMatch => {
             let negated = matches!(op, Op::PGRegexNotMatch | Op::PGRegexNotIMatch);
-            let ignores_case = matches!(op, Op::Spaceship | Op::PGRegexNotIMatch);
+            let ignores_case = matches!(op, Op::PGRegexIMatch | Op::PGRegexNotIMatch);
             Expression::Pg(
                 PgFunction::Match {
                     negated,
@@ -2974,7 +3117,7 @@ fn combine(left: Expression, op: ast::BinaryOperator, right: Expression) -> Resu
         Op::BitwiseAnd => arithmetic(Arithmetic::BitAnd, left, right),
         Op::BitwiseOr => arithmetic(Arithmetic::BitOr, left, right),
         // This is ||, see `parse_tokens`.
-        Op::PGRegexIMatch => match left {
+        Op::Custom(ref name) if name == "||" => match left {
             Expression::Text(TextFunction::Join, mut all) => {
                 all.push(right);
                 Expression::Text(TextFunction::Join, all)
@@ -3044,6 +3187,7 @@ fn all_of_query(query: usize) -> Select {
             query: Some(query),
             is_left: false,
             on: None,
+            using: Vec::new(),
         }],
         ..Select::default()
     }
@@ -3199,17 +3343,43 @@ fn table_reference(mut relation: ast::TableFactor) -> Result<TableReference> {
 /// Moves `unnest(array)` and `generate_subscripts(array, 1)` in the items of a SELECT to
 /// FROM, as one `unnest` of all of their arrays next to each other, which is what PostgreSQL
 /// does with them. Each one is a whole item.
+/// Finds the calls of set-returning functions in an item, also in a calculation such as
+/// `generate_subscripts(a, 1) + 1`, but not in subqueries or other functions.
+fn set_function_calls<'e>(value: &'e mut Expr, found: &mut Vec<&'e mut Expr>) {
+    match value {
+        Expr::Function(function) => {
+            let name = function.name.to_string().to_ascii_lowercase();
+            let name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
+            if matches!(name, "unnest" | "generate_subscripts") {
+                found.push(value);
+            }
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            set_function_calls(left, found);
+            set_function_calls(right, found);
+        }
+        Expr::UnaryOp { expr, .. } | Expr::Nested(expr) | Expr::Cast { expr, .. } => {
+            set_function_calls(expr, found);
+        }
+        _ => {}
+    }
+}
+
 fn set_functions_in_items(items: &mut [ast::SelectItem]) -> Result<Option<ast::TableWithJoins>> {
     use ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
 
     const NAME: &str = "visaldb_set";
     let mut arrays: Vec<Expr> = Vec::new();
+    let mut found = Vec::new();
     for item in items.iter_mut() {
         let (ast::SelectItem::UnnamedExpr(value)
         | ast::SelectItem::ExprWithAlias { expr: value, .. }) = item
         else {
             continue;
         };
+        set_function_calls(value, &mut found);
+    }
+    for value in found {
         let Expr::Function(function) = value else {
             continue;
         };
@@ -3911,6 +4081,55 @@ fn today() -> Expression {
     Expression::Cast(Box::new(Expression::Now), Type::Date, Size::Any)
 }
 
+/// `'int'::regtype` is the OID of a type, and `'{int,int8}'::regtype[]` those of several, as
+/// Drizzle writes them to find the columns of these types. Types do not change, so the OIDs
+/// are known here.
+fn type_oids(expr: &Expr, data_type: &ast::DataType) -> Option<Result<Value>> {
+    let Expr::Value(ast::ValueWithSpan {
+        value: ast::Value::SingleQuotedString(text),
+        ..
+    }) = expr
+    else {
+        return None;
+    };
+    let is_regtype = |data_type: &ast::DataType| {
+        matches!(data_type, ast::DataType::Custom(name, modifiers) if modifiers.is_empty()
+            && matches!(&name.0[..], [.., ObjectNamePart::Identifier(only)] if only.value.eq_ignore_ascii_case("regtype"))
+            && name.0.len() <= 2)
+    };
+    let oid = |name: &str| match pg::types::oid_by_name(name) {
+        Some(found) => Ok(found),
+        None => Err(Error::InvalidQuery(format!(
+            "type \"{name}\" does not exist"
+        ))),
+    };
+    if is_regtype(data_type) {
+        return Some(oid(text).map(|found| Value::Integer(found.into())));
+    }
+    match data_type {
+        ast::DataType::Array(ast::ArrayElemTypeDef::Qualified(element, None))
+            if is_regtype(element) => {}
+        _ => return None,
+    }
+    let Some(inside) = text
+        .trim()
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
+        return Some(Err(Error::InvalidQuery(format!(
+            "malformed array literal: \"{text}\""
+        ))));
+    };
+    let names = inside
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let oids: Result<Vec<_>> = names
+        .map(|name| oid(name.trim_matches('"')).map(|found| found.to_string()))
+        .collect();
+    Some(oids.map(|oids| Value::Text(format!("{{{}}}", oids.join(",")))))
+}
+
 /// Returns the type in a CAST. PostgreSQL writes `bpchar` for CHAR of any length in dumps.
 /// What a cast to a type of the catalog of PostgreSQL is.
 enum CatalogType {
@@ -4133,7 +4352,6 @@ mod tests {
             "SELECT a FROM t LIMIT ALL BY a",
             "SELECT a FROM t FETCH FIRST 1 ROW ONLY",
             "INSERT INTO t VALUES (1) ORDER BY 1",
-            "SELECT DISTINCT ON (a) a FROM t",
             "SELECT a FROM t GROUP BY a WITH ROLLUP",
             "SELECT a FROM t GROUP BY ROLLUP (a)",
             "SELECT a FROM t GROUP BY GROUPING SETS (a)",
@@ -4151,7 +4369,8 @@ mod tests {
             "SELECT a FROM t RIGHT JOIN u ON t.a = u.a",
             "SELECT a FROM t FULL JOIN u ON t.a = u.a",
             "SELECT a FROM t NATURAL JOIN u",
-            "SELECT a FROM t JOIN u USING (a)",
+            "SELECT a FROM t JOIN u USING (a) AS j",
+            "SELECT a FROM t JOIN (u JOIN v ON true) USING (a)",
             "SELECT a FROM t LEFT JOIN u",
             "SELECT a FROM main.t",
             "SELECT a FROM t AS x (b)",
@@ -4214,7 +4433,6 @@ mod tests {
             "DROP VIEW t CASCADE",
             "CREATE VIEW v AS SELECT ?",
             "CREATE TEMP VIEW v AS SELECT 1",
-            "SELECT 1 FROM LATERAL (SELECT 1) t",
             "SELECT 1 FROM t LEFT JOIN (u JOIN v) ON 1 = 1",
             "DROP TABLE s.t",
             "DROP TEMPORARY TABLE t",

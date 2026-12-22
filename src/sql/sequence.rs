@@ -52,6 +52,8 @@ pub enum SequenceStatement {
         sequence: Option<String>,
         is_new: bool,
         start: i64,
+        /// What GENERATED AS IDENTITY says, checked against the type of the column.
+        options: Option<Options>,
     },
     /// The next number is the one after `last`.
     Set {
@@ -80,6 +82,7 @@ pub fn parse(tokens: &[TokenWithSpan]) -> Result<Option<SequenceStatement>> {
         if options.name.is_some() {
             return Err(Error::Syntax("a sequence can have only one name".into()));
         }
+        options.check_max(Type::Integer)?;
         SequenceStatement::Create {
             name,
             if_not_exists,
@@ -183,10 +186,11 @@ fn number(words: &mut Words<'_>) -> Result<Option<SequenceStatement>> {
             table,
             if_exists,
             column,
-            numbering: Numbering::IfMissing,
+            numbering: Numbering::Serial,
             sequence: Some(sequence),
             is_new: false,
             start: 1,
+            options: None,
         }));
     }
     if !words.take_all(&["ADD", "GENERATED"]) {
@@ -215,16 +219,24 @@ fn number(words: &mut Words<'_>) -> Result<Option<SequenceStatement>> {
         if_exists,
         column,
         numbering,
-        sequence: found.name,
+        sequence: found.name.clone(),
         is_new: true,
         start: found.start,
+        options: Some(found),
     }))
 }
 
-struct Options {
-    name: Option<String>,
-    start: i64,
-    owner: Option<(String, String)>,
+/// What a sequence, or the numbers of an identity column, are said to be.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Options {
+    pub name: Option<String>,
+    pub start: i64,
+    pub owner: Option<(String, String)>,
+    /// MAXVALUE. Only the largest value of the column's type is possible, which is what a
+    /// sequence has without it.
+    pub max: Option<i64>,
+    /// AS: the type of the numbers.
+    pub of_type: Option<Type>,
 }
 
 impl Default for Options {
@@ -233,8 +245,40 @@ impl Default for Options {
             name: None,
             start: 1,
             owner: None,
+            max: None,
+            of_type: None,
         }
     }
+}
+
+impl Options {
+    /// Fails if MAXVALUE is not the largest value of this type, which is the column's or, for
+    /// a sequence without a column, BIGINT.
+    pub fn check_max(&self, column_type: Type) -> Result<()> {
+        let column_type = self.of_type.unwrap_or(column_type);
+        let largest = match column_type {
+            Type::Int16 => i16::MAX.into(),
+            Type::Int32 => i32::MAX.into(),
+            _ => i64::MAX,
+        };
+        match self.max {
+            Some(max) if max != largest => Err(Error::Unsupported(
+                "a sequence with MAXVALUE below that of its type".into(),
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Reads the options in the parentheses after `AS IDENTITY`, without the parentheses.
+pub fn identity_options(tokens: &[TokenWithSpan]) -> Result<Options> {
+    let mut words = Words::new(tokens);
+    let found = options(&mut words)?;
+    words.end()?;
+    if found.owner.is_some() {
+        return Err(Error::Syntax("OWNED BY for an identity column".into()));
+    }
+    Ok(found)
 }
 
 fn options(words: &mut Words<'_>) -> Result<Options> {
@@ -246,10 +290,12 @@ fn options(words: &mut Words<'_>) -> Result<Options> {
             options.name = Some(words.table_name(SEQUENCE)?);
         } else if words.take("AS") {
             let name = words.name("a type")?;
-            let types = ["smallint", "integer", "int", "bigint"];
-            if !types.contains(&name.as_str()) {
-                return unsupported("a sequence of another type than integers");
-            }
+            options.of_type = Some(match name.as_str() {
+                "smallint" | "int2" => Type::Int16,
+                "integer" | "int" | "int4" => Type::Int32,
+                "bigint" | "int8" => Type::Integer,
+                _ => return unsupported("a sequence of another type than integers"),
+            });
         } else if words.take("START") {
             words.take("WITH");
             options.start = words.integer()?;
@@ -275,7 +321,7 @@ fn options(words: &mut Words<'_>) -> Result<Options> {
                 return Err(expected("MINVALUE, MAXVALUE or CYCLE", words.next()));
             }
         } else if words.take("MAXVALUE") {
-            return unsupported("a sequence with MAXVALUE");
+            options.max = Some(words.integer()?);
         } else if words.take("CYCLE") {
             return unsupported("a sequence with CYCLE");
         } else if words.take("OWNED") {
@@ -383,11 +429,18 @@ pub async fn run<S: PageStore>(
             sequence,
             is_new,
             start,
+            options,
         } => {
-            match relational::find_table(txn, table).await {
+            let found = match relational::find_table(txn, table).await {
                 Err(Error::TableNotFound(_)) if *if_exists => return Ok(result),
                 found => found?,
             };
+            let mut columns = found.visible_columns().iter();
+            if let (Some(options), Some(numbered)) =
+                (options, columns.find(|each| each.is_called(column)))
+            {
+                options.check_max(numbered.column_type)?;
+            }
             if let (Some(name), true) = (sequence, is_new) {
                 relational::create_sequence(txn, name, *start).await?;
             }

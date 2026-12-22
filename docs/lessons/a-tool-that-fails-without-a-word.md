@@ -23,6 +23,13 @@ names a file and a line: read the source of the engine at the version that the c
 Arrays of the catalog such as `int2vector` count from 0, other arrays from 1. `array_lower`
 says which.
 
+`drizzle-kit push` does the same: a query that fails while it reads the database ends it with 1
+and nothing more, and it has no setting to show why. Its spinner (`renderWithTask` in
+`node_modules/drizzle-kit/bin.cjs`) catches the error and calls `process.exit(1)`. In a copy of
+the project, print `err2` there, and print the query in its `query` function, which uses
+`client.query` of a `pg.Pool`. A hook on `pg.Client.prototype.query` does not see these.
+
 ## Tests
 
-`the_catalog_has_what_prisma_reads` in `src/sql/tests/frameworks.rs`.
+`the_catalog_has_what_prisma_reads` and `the_catalog_has_what_drizzle_reads` in
+`src/sql/tests/frameworks.rs`.

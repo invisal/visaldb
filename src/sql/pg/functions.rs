@@ -22,6 +22,8 @@ pub enum PgFunction {
     RelationOid,
     /// `oid::regtype`.
     TypeName,
+    /// `pg_get_serial_sequence(table, column)`: the sequence whose numbers the column gets.
+    SerialSequence,
     /// `oid::regnamespace`.
     NamespaceName,
     /// `pg_get_constraintdef`, `pg_get_indexdef` and `pg_get_viewdef`.
@@ -133,8 +135,8 @@ pub fn find(name: &str) -> Option<Found> {
         | "pg_get_functiondef"
         | "pg_get_function_arguments"
         | "pg_get_function_identity_arguments"
-        | "pg_get_statisticsobjdef_columns"
-        | "pg_get_serial_sequence" => null(),
+        | "pg_get_statisticsobjdef_columns" => null(),
+        "pg_get_serial_sequence" => Function(PgFunction::SerialSequence),
         _ => return None,
     })
 }
@@ -152,7 +154,8 @@ impl PgFunction {
             | PgFunction::Element
             | PgFunction::NumberElement
             | PgFunction::ArrayContains
-            | PgFunction::Match { .. } => (2, 2),
+            | PgFunction::Match { .. }
+            | PgFunction::SerialSequence => (2, 2),
             // pg_get_indexdef(oid, column, pretty), and the others with `pretty`.
             PgFunction::Definition => (1, 3),
             PgFunction::Database | PgFunction::User => (0, 1),
@@ -179,7 +182,10 @@ impl PgFunction {
     pub fn uses_catalog(self) -> bool {
         matches!(
             self,
-            PgFunction::RelationName | PgFunction::RelationOid | PgFunction::Definition
+            PgFunction::RelationName
+                | PgFunction::RelationOid
+                | PgFunction::Definition
+                | PgFunction::SerialSequence
         )
     }
 
@@ -203,9 +209,20 @@ impl PgFunction {
                 };
                 Value::Text(types::format(found, modifier))
             }
-            PgFunction::RelationName => match oid(first) {
-                Some(found) => text(catalog()?.relation_name(found).or(Some(found.to_string()))),
-                None => Value::Null,
+            PgFunction::RelationName => match (oid(first), first) {
+                (Some(found), _) => {
+                    text(catalog()?.relation_name(found).or(Some(found.to_string())))
+                }
+                // A name that is only known while the query runs, such as what
+                // `pg_get_serial_sequence` returns: as PostgreSQL writes it.
+                (None, Value::Text(name)) => match catalog()?.relation_oid(name) {
+                    Some(found) => text(catalog()?.relation_name(found)),
+                    None => {
+                        let reason = format!("relation \"{name}\" does not exist");
+                        return Err(Error::InvalidQuery(reason));
+                    }
+                },
+                (None, _) => Value::Null,
             },
             PgFunction::RelationOid => {
                 let Value::Text(name) = first else {
@@ -222,6 +239,12 @@ impl PgFunction {
                     }
                 }
             }
+            PgFunction::SerialSequence => match (first, arguments.get(1)) {
+                (Value::Text(table), Some(Value::Text(column))) => {
+                    text(catalog()?.serial_sequence(table, column)?)
+                }
+                _ => Value::Null,
+            },
             PgFunction::TypeName => match oid(first) {
                 Some(found) => Value::Text(types::format(found, None)),
                 None => Value::Null,

@@ -57,6 +57,7 @@ impl Upsert {
             start,
             width,
             columns: ScopeColumns::Table(table),
+            merged: &[],
         };
         let tables = [scope_table(&table.name, 0), scope_table(NEW_ROW, width)];
         let scope = Scope {

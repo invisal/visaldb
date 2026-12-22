@@ -42,6 +42,9 @@ pub enum Numbering {
     IfMissing,
     /// For all rows. They cannot have another value.
     Always,
+    /// The same as `IfMissing`, from a sequence as SERIAL or `DEFAULT nextval(...)` has it.
+    /// The catalog shows a default then, and not an identity column.
+    Serial,
 }
 
 /// What a new row gets if it has no value for a column.
@@ -237,6 +240,9 @@ pub struct Index {
     pub unique: bool,
     /// Created for a foreign key, as no other index could find its rows.
     pub is_automatic: bool,
+    /// Created by UNIQUE in a table, as a constraint. Only the catalog shows the difference
+    /// to CREATE UNIQUE INDEX.
+    pub is_constraint: bool,
     /// A partial index only has the rows for which this is true.
     pub condition: Option<Condition>,
 }
@@ -878,6 +884,7 @@ impl Column {
                 Numbering::None => 0,
                 Numbering::IfMissing => 1,
                 Numbering::Always => 2,
+                Numbering::Serial => 3,
             }),
             match self.default {
                 DefaultValue::Constant(_) => Value::Boolean(false),
@@ -926,6 +933,7 @@ impl Column {
             None | Some(Value::Integer(0)) => Numbering::None,
             Some(Value::Integer(1)) => Numbering::IfMissing,
             Some(Value::Integer(2)) => Numbering::Always,
+            Some(Value::Integer(3)) => Numbering::Serial,
             Some(_) => return Ok(None),
         };
         let mut column = Self {
@@ -1019,8 +1027,14 @@ impl Index {
             },
             encode_numbers(&descending.collect::<Vec<_>>()),
         ];
-        if !texts.is_empty() {
-            fields.push(Value::Blob(encode_row(&texts)));
+        match texts.is_empty() {
+            false => fields.push(Value::Blob(encode_row(&texts))),
+            true if self.is_constraint => fields.push(Value::Null),
+            true => {}
+        }
+        // Indexes from before there were constraints do not have this.
+        if self.is_constraint {
+            fields.push(Value::Boolean(true));
         }
         Value::Blob(encode_row(&fields))
     }
@@ -1039,7 +1053,7 @@ impl Index {
             return Ok(None);
         };
         let mut computed = Vec::new();
-        if let Some(list) = row.get(6)? {
+        if let Some(list) = row.get(6)?.filter(|list| *list != Value::Null) {
             let Value::Blob(list) = list else {
                 return Ok(None);
             };
@@ -1075,6 +1089,11 @@ impl Index {
             }
             Some(_) => return Ok(None),
         }
+        let is_constraint = match row.get(7)? {
+            None => false,
+            Some(Value::Boolean(is_constraint)) => is_constraint,
+            Some(_) => return Ok(None),
+        };
         let index = Self {
             id,
             name,
@@ -1082,6 +1101,7 @@ impl Index {
             orders,
             unique,
             is_automatic,
+            is_constraint,
             condition: None,
         };
         Ok(Some((

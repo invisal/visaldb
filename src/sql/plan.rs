@@ -77,7 +77,8 @@ const UNKNOWN_SELECTIVITY: u64 = 10;
 /// ```text
 /// limit               skips the first rows, and stops after enough of them
 ///   sort              if the rows do not come in the right order already
-///     distinct        removes rows that are equal to an earlier one
+///     distinct        removes rows that are equal to an earlier one; or for DISTINCT ON,
+///                     after sorting, those with the keys of the one before
 ///       outputs       calculates the columns of the result
 ///         group       makes one row of each group of rows
 ///           applies   add the results of subqueries that depend on the row
@@ -99,6 +100,9 @@ pub struct SelectPlan {
     /// With this, the outputs use the rows of the groups.
     pub group: Option<Grouping>,
     pub distinct: bool,
+    /// DISTINCT ON: the positions in the outputs of the keys. Of sorted rows with equal keys,
+    /// only the first is kept.
+    pub distinct_on: Vec<usize>,
     /// The columns of the result, followed by others that are only for sorting.
     pub outputs: Vec<Output>,
     /// Number of columns in the result.
@@ -134,6 +138,7 @@ impl Limit {
 struct Shape {
     group: Option<Grouping>,
     distinct: bool,
+    distinct_on: Vec<usize>,
     outputs: Vec<Output>,
     width: usize,
     sort: Vec<SortKey>,
@@ -145,6 +150,7 @@ impl Shape {
         Self {
             group: None,
             distinct: false,
+            distinct_on: Vec::new(),
             width: outputs.len(),
             outputs,
             sort: Vec::new(),
@@ -239,9 +245,9 @@ fn shape(select: &Select, scope: &Scope<'_>) -> Result<Shape> {
     let having = select.having.as_ref();
     let having = having.map(|having| scope.condition(having)).transpose()?;
 
-    let mut sort = Vec::new();
-    for term in &select.order {
-        let expression = scope.order_term(&term.expression, &outputs[..width])?;
+    // The position of an expression in the outputs, which gets one that nobody sees if it
+    // is not there yet.
+    let position_of = |expression: Expression, outputs: &mut Vec<Output>| {
         let same = outputs
             .iter()
             .position(|each| each.expression == expression);
@@ -251,14 +257,52 @@ fn shape(select: &Select, scope: &Scope<'_>) -> Result<Shape> {
                 name: String::new(),
                 is_alias: false,
                 expression,
-                // Nobody sees it.
                 value_type: None,
             });
         }
+        output
+    };
+    let mut distinct_on = Vec::new();
+    for key in &select.distinct_on {
+        let expression = scope.order_term(key, &outputs[..width])?;
+        let output = position_of(expression, &mut outputs);
+        expect_sortable(outputs[output].value_type, "DISTINCT ON")?;
+        distinct_on.push(output);
+    }
+    let mut sort = Vec::new();
+    for term in &select.order {
+        let expression = scope.order_term(&term.expression, &outputs[..width])?;
         sort.push(SortKey {
-            output,
+            output: position_of(expression, &mut outputs),
             direction: term.direction,
         });
+    }
+    if !distinct_on.is_empty() && sort.is_empty() {
+        let ascending = Direction {
+            descending: false,
+            nulls_first: true,
+        };
+        let keys = distinct_on.iter().map(|output| SortKey {
+            output: *output,
+            direction: ascending,
+        });
+        sort = keys.collect();
+    } else if !distinct_on.is_empty() {
+        // Rows with equal keys must be next to each other: ORDER BY starts with all of them.
+        let mut covered = Vec::new();
+        for key in &sort {
+            if distinct_on.iter().all(|each| covered.contains(each)) {
+                break;
+            }
+            if !distinct_on.contains(&key.output) {
+                break;
+            }
+            covered.push(key.output);
+        }
+        if !distinct_on.iter().all(|each| covered.contains(each)) {
+            let reason = "SELECT DISTINCT ON expressions must match initial ORDER BY expressions";
+            return Err(Error::InvalidQuery(reason.to_owned()));
+        }
     }
     if select.distinct && outputs.len() > width {
         let reason = "with DISTINCT, ORDER BY can only use columns of the result";
@@ -293,6 +337,7 @@ fn shape(select: &Select, scope: &Scope<'_>) -> Result<Shape> {
     Ok(Shape {
         group,
         distinct: select.distinct,
+        distinct_on,
         outputs,
         width,
         sort,
@@ -402,6 +447,7 @@ pub fn returning(
         start: 0,
         width: table.columns.len(),
         columns: ScopeColumns::Table(table),
+        merged: &[],
     }];
     let scope = Scope {
         tables: &tables,
@@ -442,6 +488,7 @@ fn only(table: &TableReference) -> FromTable {
         query: None,
         is_left: false,
         on: None,
+        using: Vec::new(),
     }
 }
 
@@ -710,6 +757,7 @@ async fn plan_bound(
         row_width: 0,
         group: shape.group,
         distinct: shape.distinct,
+        distinct_on: shape.distinct_on,
         outputs: shape.outputs,
         width: shape.width,
         sort: shape.sort,
@@ -753,6 +801,7 @@ impl SelectPlan {
             && self.applies.is_empty()
             && self.group.is_none()
             && !self.distinct
+            && self.distinct_on.is_empty()
             && self.sort.is_empty()
     }
 
@@ -810,7 +859,7 @@ impl SelectPlan {
     fn goal_of_rows(&self, table: Option<&Table>) -> Goal {
         let Some(group) = &self.group else {
             let mut goal = Goal::new(table, &self.sort, &self.outputs, self.limit);
-            if self.distinct {
+            if self.distinct || !self.distinct_on.is_empty() {
                 // Nobody knows how many rows this takes.
                 (goal.rows, goal.skipped) = (None, 0);
             }
@@ -1725,6 +1774,9 @@ impl SelectPlan {
         if self.distinct {
             lines.push("remove duplicates".to_owned());
         }
+        if !self.distinct_on.is_empty() {
+            lines.push("keep the first row of each key of DISTINCT ON".to_owned());
+        }
         let keep = match self.limit.needed() {
             Some(rows) => format!("the first {rows} rows"),
             None => String::new(),
@@ -2260,6 +2312,7 @@ mod tests {
                 start: 0,
                 width: table.columns.len(),
                 columns: ScopeColumns::Table(table),
+                merged: &[],
             }],
             parameters: Parameters::Values(Inputs::default()),
             aggregates: None,

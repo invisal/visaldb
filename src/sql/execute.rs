@@ -606,6 +606,8 @@ impl<'p> Output<'p> {
             rows: Vec::new(),
             needed: match plan.is_direct() {
                 true => plan.limit.count,
+                // Which rows are left is only known after sorting all of them.
+                false if !plan.distinct_on.is_empty() => None,
                 false => plan.limit.needed(),
             },
             last: None,
@@ -667,8 +669,18 @@ impl<'p> Output<'p> {
         if !plan.sort.is_empty() {
             self.sort();
         }
+        let mut needed = self.needed;
+        if !plan.distinct_on.is_empty() {
+            let key = |row: &[Value]| {
+                let mut encoded = Vec::new();
+                (plan.distinct_on.iter()).for_each(|key| encode_equal(&mut encoded, &row[*key]));
+                encoded
+            };
+            self.rows.dedup_by(|row, before| key(row) == key(before));
+            needed = plan.limit.needed();
+        }
         if !plan.is_direct() {
-            self.rows.truncate(self.needed.unwrap_or(usize::MAX));
+            self.rows.truncate(needed.unwrap_or(usize::MAX));
             self.rows.drain(..plan.limit.offset.min(self.rows.len()));
         }
         if plan.width < plan.outputs.len() {
@@ -949,7 +961,7 @@ async fn add_unique<S: PageStore>(
     let name = unique.name.clone().unwrap_or_else(default_name);
     let columns = names(&unique.columns).into_iter();
     let columns: Vec<_> = columns.map(|name| (name, Order::Ascending)).collect();
-    relational::create_index(txn, &name, table, &columns, true).await?;
+    relational::create_unique_constraint(txn, &name, table, &columns).await?;
     Ok(())
 }
 

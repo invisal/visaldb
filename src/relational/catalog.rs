@@ -398,6 +398,7 @@ pub(super) async fn adjust_indexes<S: PageStore>(
             columns,
             unique: false,
             is_automatic: true,
+            is_constraint: false,
             condition: None,
         };
         fill_index(txn, table, &index).await?;
@@ -427,6 +428,20 @@ pub async fn create_index<S: PageStore>(
     create_partial_index(txn, name, table_name, &columns, unique, None).await
 }
 
+/// Like `create_index` with `unique`, for UNIQUE in a table, which PostgreSQL has as a
+/// constraint.
+pub async fn create_unique_constraint<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    name: &str,
+    table_name: &str,
+    columns: &[(&str, Order)],
+) -> Result<Table> {
+    let columns = columns.iter();
+    let columns = columns.map(|(name, order)| (KeyPart::Column((*name).to_owned()), *order));
+    let columns: Vec<_> = columns.collect();
+    new_index(txn, name, table_name, &columns, (true, true), None).await
+}
+
 /// Like `create_index`, but it can also have expressions. If there is a condition, it is only
 /// for the rows for which that is true. Their texts are as in SQL, and the results may not
 /// depend on anything but the row.
@@ -436,6 +451,18 @@ pub async fn create_partial_index<S: PageStore>(
     table_name: &str,
     columns: &[(KeyPart, Order)],
     unique: bool,
+    condition: Option<&str>,
+) -> Result<Table> {
+    new_index(txn, name, table_name, columns, (unique, false), condition).await
+}
+
+/// `kind` says whether it is unique, and whether it is a constraint.
+async fn new_index<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    name: &str,
+    table_name: &str,
+    columns: &[(KeyPart, Order)],
+    (unique, is_constraint): (bool, bool),
     condition: Option<&str>,
 ) -> Result<Table> {
     let mut table = find_table(txn, table_name).await?;
@@ -477,6 +504,7 @@ pub async fn create_partial_index<S: PageStore>(
         orders,
         unique,
         is_automatic: false,
+        is_constraint,
     };
     fill_index(txn, &table, &index).await?;
     table.indexes.push(index);

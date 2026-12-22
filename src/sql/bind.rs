@@ -191,6 +191,9 @@ pub struct ScopeTable<'a> {
     pub start: usize,
     pub width: usize,
     pub columns: ScopeColumns<'a>,
+    /// Columns of JOIN ... USING, which are equal to those of the tables before: a name
+    /// without its table finds those.
+    pub merged: &'a [String],
 }
 
 #[derive(Clone, Copy)]
@@ -246,7 +249,7 @@ impl<'a> ScopeTable<'a> {
     }
 
     /// Returns the position of a column by its name.
-    fn find(&self, name: &str) -> Result<Option<usize>> {
+    pub(crate) fn find(&self, name: &str) -> Result<Option<usize>> {
         if let ScopeColumns::Table(table) = self.columns {
             return Ok(table
                 .columns
@@ -354,6 +357,10 @@ impl Scope<'_> {
             match item {
                 SelectItem::All if self.tables.is_empty() => {
                     return invalid("SELECT * needs a table");
+                }
+                // PostgreSQL has the columns of USING first, once.
+                SelectItem::All if self.tables.iter().any(|table| !table.merged.is_empty()) => {
+                    return Err(Error::Unsupported("SELECT * with JOIN ... USING".into()));
                 }
                 SelectItem::All => {
                     outputs.extend(self.tables.iter().flat_map(all_columns));
@@ -1395,7 +1402,7 @@ impl Outside<'_> {
 }
 
 /// Returns the positions of a table, and of a column in it.
-fn find_column(
+pub(crate) fn find_column(
     tables: &[ScopeTable<'_>],
     table: Option<&str>,
     name: &str,
@@ -1403,6 +1410,14 @@ fn find_column(
     let mut found = None;
     for (position, each) in tables.iter().enumerate() {
         if table.is_some_and(|table| !table.eq_ignore_ascii_case(each.name)) {
+            continue;
+        }
+        let is_merged = || {
+            each.merged
+                .iter()
+                .any(|merged| merged.eq_ignore_ascii_case(name))
+        };
+        if table.is_none() && is_merged() {
             continue;
         }
         if let Some(column) = each.find(name)?

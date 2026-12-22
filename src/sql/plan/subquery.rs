@@ -151,8 +151,9 @@ pub async fn analyze(
             && select.limit.is_none()
             && select.offset.is_none()
             && !select.from.is_empty()
-            // A function in FROM can use the tables before it, which are next to it then.
-            && outer.iter().all(|column| subquery.is_lateral && column.level == 0)
+            // A function in FROM can use the tables before it, which are next to it then. In
+            // a LATERAL query, also those before that query.
+            && outer.iter().all(|column| is_lateral_up_to(subqueries, position, column.level))
             // Then its rows are combined with those of others.
             && subquery.parent.is_none_or(|parent| subqueries[parent].combined.is_empty())
             && inside.all(|(info, each)| each.parent != Some(position) || info.outer.is_empty() || info.is_inline)
@@ -260,6 +261,19 @@ fn result_type(wanted: Wanted, columns: &[Option<Type>]) -> Result<Option<Type>>
     }
 }
 
+/// Returns whether a subquery and those around it are functions or LATERAL queries in FROM,
+/// up to the one whose tables before it a column of this `level` is in.
+fn is_lateral_up_to(subqueries: &[Subquery], position: usize, level: usize) -> bool {
+    let mut each = &subqueries[position];
+    for _ in 0..level {
+        match each.parent {
+            Some(parent) if each.is_lateral => each = &subqueries[parent],
+            _ => return false,
+        }
+    }
+    each.is_lateral
+}
+
 /// Plans a subquery for certain values of its outer columns.
 pub async fn plan_subquery(
     reader: &impl Reader,
@@ -301,7 +315,11 @@ pub async fn plan_all_at_once(
     inputs: Inputs<'_>,
 ) -> Result<Option<AllAtOnce>> {
     let select = &subquery.select;
-    if select.limit.is_some() || select.offset.is_some() || select.having.is_some() {
+    if select.limit.is_some()
+        || select.offset.is_some()
+        || select.having.is_some()
+        || !select.distinct_on.is_empty()
+    {
         return Ok(None);
     }
     let inputs = Inputs {

@@ -353,6 +353,9 @@ pub struct Delete {
 pub struct Select {
     /// Return equal rows only once.
     pub distinct: bool,
+    /// `DISTINCT ON (...)`: of the rows with equal values of these, only the first in the
+    /// order of ORDER BY.
+    pub distinct_on: Vec<Expression>,
     pub items: Vec<SelectItem>,
     pub from: Vec<FromTable>,
     pub filter: Option<Expression>,
@@ -374,6 +377,9 @@ pub struct FromTable {
     /// LEFT JOIN: rows without a match are returned too, with NULL for this table.
     pub is_left: bool,
     pub on: Option<Expression>,
+    /// `JOIN ... USING (a, b)`: columns that are equal to those of the same names in the
+    /// tables before. A name without its table finds the one before.
+    pub using: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -620,6 +626,7 @@ impl Select {
         }
         let order = self.order.iter_mut().map(|term| &mut term.expression);
         let parts = self.filter.iter_mut().chain(&mut self.group);
+        let parts = parts.chain(&mut self.distinct_on);
         let parts = parts.chain(&mut self.having).chain(order);
         for part in parts.chain(&mut self.limit).chain(&mut self.offset) {
             part.for_each_query(visit);

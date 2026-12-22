@@ -15,7 +15,7 @@ use std::{
 
 use super::{Session, types};
 use crate::{
-    Result,
+    Error, Result,
     btree::{Order, Reader},
     relational::{
         Column, DefaultValue, Numbering, OnDelete, Sequence, Size, Table, Type, Value, View,
@@ -252,6 +252,8 @@ struct IndexInfo<'a> {
     descending: Vec<bool>,
     unique: bool,
     primary: bool,
+    /// The index of a UNIQUE constraint.
+    is_constraint: bool,
     condition: Option<String>,
 }
 
@@ -391,6 +393,19 @@ const RESERVED: &[&str] = &[
     "with",
 ];
 
+/// A name as `regclass` reads it: without `public.`, and in lower case unless it has quotes.
+fn unquote(name: &str) -> String {
+    let name = name.strip_prefix("public.").unwrap_or(name);
+    let name = name.strip_prefix("\"public\".").unwrap_or(name);
+    match name
+        .strip_prefix('"')
+        .and_then(|name| name.strip_suffix('"'))
+    {
+        Some(quoted) => quoted.replace("\"\"", "\""),
+        None => name.to_ascii_lowercase(),
+    }
+}
+
 /// Puts a name in quotes if it needs them, as `quote_ident` does.
 pub fn quote(name: &str) -> String {
     let is_plain = name
@@ -468,6 +483,7 @@ impl Snapshot {
                     descending: vec![false; table.primary_key.len()],
                     unique: true,
                     primary: true,
+                    is_constraint: false,
                     condition: None,
                 });
             }
@@ -483,6 +499,7 @@ impl Snapshot {
                         .collect(),
                     unique: index.unique,
                     primary: false,
+                    is_constraint: index.is_constraint,
                     condition: index.condition.as_ref().map(|each| each.text().to_owned()),
                 });
             }
@@ -507,6 +524,19 @@ impl Snapshot {
                     kind: "p",
                     columns: key.columns.clone(),
                     definition: format!("PRIMARY KEY ({})", names(table, &key.columns)),
+                    parent: None,
+                    condition: None,
+                });
+            }
+            let uniques = indexes.iter().filter(|each| each.is_constraint);
+            for index in uniques.filter(|each| std::ptr::eq(each.table, table)) {
+                all.push(Constraint {
+                    oid: constraint(&index.name),
+                    name: index.name.clone(),
+                    table,
+                    kind: "u",
+                    columns: index.columns.clone(),
+                    definition: format!("UNIQUE ({})", names(table, &index.columns)),
                     parent: None,
                     condition: None,
                 });
@@ -585,25 +615,81 @@ impl Snapshot {
                 sequence.name.clone(),
             )
         });
+        let column_sequences = (self.column_sequences())
+            .map(|sequence| (oid_of_name("sequence", &sequence), sequence));
         let indexes = self
             .indexes()
             .into_iter()
             .map(|index| (index.oid, index.name));
-        let mut all = tables.chain(views).chain(sequences).chain(indexes);
+        let all = tables.chain(views).chain(sequences).chain(column_sequences);
+        let mut all = all.chain(indexes);
         all.find(|(each, _)| *each == oid)
             .map(|(_, name)| quote(&name))
     }
 
+    /// Like `column_sequences`, with the first number and the type of the column.
+    fn column_sequences_with_types(&self) -> Vec<(String, i64, Type)> {
+        let names = self.column_sequences().collect::<Vec<_>>();
+        let tables = self.tables.iter();
+        let columns = tables.flat_map(|table| {
+            let columns = table.visible_columns().iter();
+            let numbered = columns.filter(|column| column.numbering != Numbering::None);
+            numbered.map(move |column| (format!("{}_{}_seq", table.name, column.name), column))
+        });
+        let found = columns.filter(|(name, _)| names.contains(name));
+        found
+            .map(|(name, column)| (name, 1, column.column_type))
+            .collect()
+    }
+
+    /// The sequences of columns that get numbers without one of their own, by the names that
+    /// PostgreSQL would have given them, such as `users_id_seq` for `users.id`.
+    fn column_sequences(&self) -> impl Iterator<Item = String> + '_ {
+        self.tables.iter().flat_map(move |table| {
+            let numbered = table.visible_columns().iter();
+            let numbered = numbered.filter(|column| column.numbering != Numbering::None);
+            numbered.filter_map(move |column| {
+                let is_owner = |sequence: &&Sequence| {
+                    sequence.owner.as_ref() == Some(&(table.name.clone(), column.name.clone()))
+                };
+                match self.sequences.iter().find(is_owner) {
+                    Some(_) => None,
+                    None => Some(format!("{}_{}_seq", table.name, column.name)),
+                }
+            })
+        })
+    }
+
+    /// What `pg_get_serial_sequence` returns: the sequence of a column that gets numbers,
+    /// with its schema, or None for other columns. The column is a name as it is, without
+    /// quotes; the table can have quotes and `public.`.
+    pub fn serial_sequence(&self, table: &str, column: &str) -> Result<Option<String>> {
+        let name = unquote(table);
+        let found = self.tables.iter().find(|each| each.name == name);
+        let Some(table) = found else {
+            let reason = format!("relation \"{table}\" does not exist");
+            return Err(Error::InvalidQuery(reason));
+        };
+        let columns = table.visible_columns().iter();
+        let Some(column) = columns.into_iter().find(|each| each.name == column) else {
+            let reason = format!("column \"{column}\" of relation \"{name}\" does not exist");
+            return Err(Error::InvalidQuery(reason));
+        };
+        if column.numbering == Numbering::None {
+            return Ok(None);
+        }
+        let owner = Some((table.name.clone(), column.name.clone()));
+        let owned = self.sequences.iter().find(|each| each.owner == owner);
+        let name = match owned {
+            Some(sequence) => sequence.name.clone(),
+            None => format!("{}_{}_seq", table.name, column.name),
+        };
+        Ok(Some(format!("public.{}", quote(&name))))
+    }
+
     /// The OID of a table, view, sequence or index by its name, as `'name'::regclass`.
     pub fn relation_oid(&self, name: &str) -> Option<i32> {
-        let name = name.strip_prefix("public.").unwrap_or(name);
-        let name = match name
-            .strip_prefix('"')
-            .and_then(|name| name.strip_suffix('"'))
-        {
-            Some(quoted) => quoted.replace("\"\"", "\""),
-            None => name.to_ascii_lowercase(),
-        };
+        let name = unquote(name);
         let is = |other: &str| other.eq_ignore_ascii_case(&name);
         if let Some(table) = self.tables.iter().find(|table| is(&table.name)) {
             return Some(table_oid(table));
@@ -613,6 +699,9 @@ impl Snapshot {
         }
         if let Some(sequence) = self.sequences.iter().find(|sequence| is(&sequence.name)) {
             return Some(oid_of_name("sequence", &sequence.name));
+        }
+        if let Some(sequence) = self.column_sequences().find(|sequence| is(sequence)) {
+            return Some(oid_of_name("sequence", &sequence));
         }
         let indexes = self.indexes();
         let index = indexes.iter().find(|index| is(&index.name));
@@ -780,6 +869,11 @@ impl Snapshot {
                 }
             }
             "information_schema.columns" => self.information_columns(&mut rows, session),
+            "information_schema.table_constraints"
+            | "information_schema.constraint_column_usage"
+            | "information_schema.key_column_usage" => {
+                self.information_constraints(name, &mut rows, session);
+            }
             "information_schema.sequences" => {
                 for sequence in &self.sequences {
                     rows.add(&[
@@ -843,18 +937,43 @@ impl Snapshot {
                     ]);
                 }
             }
+            // Also those of columns that get numbers, as PostgreSQL has a sequence for each.
             "pg_sequences" => {
-                for sequence in &self.sequences {
+                let explicit = (self.sequences.iter())
+                    .map(|sequence| (sequence.name.clone(), sequence.start, Type::Integer));
+                let of_columns = self.column_sequences_with_types();
+                for (name, start, number_type) in explicit.chain(of_columns) {
+                    let (oid, _) = types::of_column(number_type, Size::Any);
+                    let largest = match number_type {
+                        Type::Int16 => i64::from(i16::MAX),
+                        Type::Int32 => i64::from(i32::MAX),
+                        _ => i64::MAX,
+                    };
                     rows.add(&[
                         ("schemaname", text("public")),
-                        ("sequencename", text(&sequence.name)),
+                        ("sequencename", text(&name)),
                         ("sequenceowner", text(&session.user)),
-                        ("data_type", text("bigint")),
-                        ("start_value", Value::Integer(sequence.start)),
+                        ("data_type", text(types::format(oid, None))),
+                        ("start_value", Value::Integer(start)),
                         ("min_value", Value::Integer(1)),
-                        ("max_value", Value::Integer(i64::MAX)),
+                        ("max_value", Value::Integer(largest)),
                         ("increment_by", Value::Integer(1)),
+                        ("cycle", yes(false)),
                         ("cache_size", Value::Integer(1)),
+                    ]);
+                }
+            }
+            "pg_stat_user_indexes" | "pg_stat_all_indexes" => {
+                for index in self.indexes() {
+                    rows.add(&[
+                        ("relid", int(table_oid(index.table))),
+                        ("indexrelid", int(index.oid)),
+                        ("schemaname", text("public")),
+                        ("relname", text(&index.table.name)),
+                        ("indexrelname", text(&index.name)),
+                        ("idx_scan", Value::Integer(0)),
+                        ("idx_tup_read", Value::Integer(0)),
+                        ("idx_tup_fetch", Value::Integer(0)),
                     ]);
                 }
             }
@@ -979,7 +1098,7 @@ impl Snapshot {
             for (position, column) in table.visible_columns().iter().enumerate() {
                 let (type_oid, modifier) = types::of_column(column.column_type, column.size);
                 let identity = match column.numbering {
-                    Numbering::None => "",
+                    Numbering::None | Numbering::Serial => "",
                     Numbering::IfMissing => "d",
                     Numbering::Always => "a",
                 };
@@ -996,7 +1115,7 @@ impl Snapshot {
                     ("attcacheoff", int(-1)),
                     ("atttypmod", int(modifier)),
                     ("attnotnull", yes(column.not_null)),
-                    ("atthasdef", yes(default_text(column).is_some())),
+                    ("atthasdef", yes(self.default_text(table, column).is_some())),
                     ("attidentity", text(identity)),
                     ("attislocal", yes(true)),
                     ("attstorage", text(storage(type_oid))),
@@ -1105,7 +1224,11 @@ impl Snapshot {
                     _ => None,
                 };
                 let not_null = column.is_some_and(|column| column.not_null);
-                let identity = column.map_or(Numbering::None, |column| column.numbering);
+                let identity = match column.map_or(Numbering::None, |column| column.numbering) {
+                    // A default, and not an identity column.
+                    Numbering::Serial => Numbering::None,
+                    numbering => numbering,
+                };
                 let yes_no = |value: bool| text(if value { "YES" } else { "NO" });
                 let mut values = vec![
                     ("table_catalog", text(&session.database)),
@@ -1130,17 +1253,122 @@ impl Snapshot {
                     ("is_generated", text("NEVER")),
                     ("is_updatable", yes_no(is_table)),
                 ];
-                if let Some(default) = column.and_then(default_text) {
+                let of_table = self.tables.iter().find(|each| each.name == *table);
+                let default = column.zip(of_table);
+                if let Some(default) =
+                    default.and_then(|(column, of)| self.default_text(of, column))
+                {
                     values.push(("column_default", text(default)));
                 }
                 match identity {
-                    Numbering::None => {}
+                    Numbering::None | Numbering::Serial => {}
                     Numbering::IfMissing => {
                         values.push(("identity_generation", text("BY DEFAULT")))
                     }
                     Numbering::Always => values.push(("identity_generation", text("ALWAYS"))),
                 }
+                // Numbers count by one from the start, up to the largest of the type.
+                if identity != Numbering::None {
+                    let owner = Some((table.to_owned(), name.to_owned()));
+                    let owned = self.sequences.iter().find(|each| each.owner == owner);
+                    let start = owned.map_or(1, |sequence| sequence.start);
+                    let largest = match column_type {
+                        Type::Int16 => i64::from(i16::MAX),
+                        Type::Int32 => i64::from(i32::MAX),
+                        _ => i64::MAX,
+                    };
+                    values.push(("identity_start", text(start.to_string())));
+                    values.push(("identity_increment", text("1")));
+                    values.push(("identity_maximum", text(largest.to_string())));
+                    values.push(("identity_minimum", text("1")));
+                }
                 rows.add(&values);
+            }
+        }
+    }
+
+    /// The constraints of `information_schema`, one table of it at a time. Unlike PostgreSQL,
+    /// there is no row for NOT NULL, and checks use no columns.
+    fn information_constraints(&self, name: &str, rows: &mut Rows<'_>, session: &Session) {
+        let text = |value: &str| Value::Text(value.to_owned());
+        let indexes = self.indexes();
+        for constraint in self.constraints() {
+            let table = constraint.table;
+            let named = [
+                ("constraint_catalog", text(&session.database)),
+                ("constraint_schema", text("public")),
+                ("constraint_name", text(&constraint.name)),
+            ];
+            let of_table = |table: &Table| {
+                [
+                    ("table_catalog", text(&session.database)),
+                    ("table_schema", text("public")),
+                    ("table_name", text(&table.name)),
+                ]
+            };
+            match name {
+                "information_schema.table_constraints" => {
+                    let kind = match constraint.kind {
+                        "p" => "PRIMARY KEY",
+                        "u" => "UNIQUE",
+                        "f" => "FOREIGN KEY",
+                        _ => "CHECK",
+                    };
+                    let nulls_distinct = match constraint.kind {
+                        "p" | "u" => text("YES"),
+                        _ => Value::Null,
+                    };
+                    let mut values = named.to_vec();
+                    values.extend(of_table(table));
+                    values.extend([
+                        ("constraint_type", text(kind)),
+                        ("is_deferrable", text("NO")),
+                        ("initially_deferred", text("NO")),
+                        ("enforced", text("YES")),
+                        ("nulls_distinct", nulls_distinct),
+                    ]);
+                    rows.add(&values);
+                }
+                // The columns that it uses: for a foreign key, those of the other table.
+                "information_schema.constraint_column_usage" => {
+                    let (used, columns) = match &constraint.parent {
+                        Some((parent, columns, ..)) => (*parent, columns),
+                        None => (table, &constraint.columns),
+                    };
+                    let mut columns: Vec<_> = columns.iter().collect();
+                    columns.sort_unstable();
+                    for column in columns {
+                        let mut values = of_table(used).to_vec();
+                        values.push(("column_name", text(&used.columns[*column].name)));
+                        values.extend(named.clone());
+                        rows.add(&values);
+                    }
+                }
+                // The columns of keys, in their order, in the table of the constraint.
+                _ if constraint.kind == "c" => {}
+                _ => {
+                    for (position, column) in constraint.columns.iter().enumerate() {
+                        // For a foreign key, where the column is in the key of the other table.
+                        let in_unique =
+                            constraint.parent.as_ref().map(|(_, parents, index, ..)| {
+                                let key = indexes.iter().find(|each| each.oid == *index);
+                                let key = key.map_or(&parents[..], |key| &key.columns[..]);
+                                let found = key.iter().position(|each| *each == parents[position]);
+                                Value::Integer(found.unwrap_or(position) as i64 + 1)
+                            });
+                        let mut values = named.to_vec();
+                        values.extend(of_table(table));
+                        values.extend([
+                            ("column_name", text(&table.columns[*column].name)),
+                            ("ordinal_position", Value::Integer(position as i64 + 1)),
+                            (
+                                "position_in_unique_constraint",
+                                in_unique.unwrap_or(Value::Null),
+                            ),
+                        ]);
+                        rows.add(&values);
+                    }
+                }
             }
         }
     }
@@ -1148,7 +1376,7 @@ impl Snapshot {
     fn defaults(&self, rows: &mut Rows<'_>) {
         for table in &self.tables {
             for (position, column) in table.visible_columns().iter().enumerate() {
-                if let Some(default) = default_text(column) {
+                if let Some(default) = self.default_text(table, column) {
                     rows.add(&[
                         (
                             "oid",
@@ -1226,10 +1454,14 @@ impl Snapshot {
             if !each.columns.is_empty() {
                 values.push(("conkey", numbers(&each.columns)));
             }
-            if each.kind == "p" {
-                let index = indexes
-                    .iter()
-                    .find(|index| index.primary && std::ptr::eq(index.table, each.table));
+            if each.kind == "p" || each.kind == "u" {
+                let index = indexes.iter().find(|index| {
+                    std::ptr::eq(index.table, each.table)
+                        && match each.kind {
+                            "p" => index.primary,
+                            _ => index.is_constraint && index.name == each.name,
+                        }
+                });
                 values.push(("conindid", int(index.map_or(0, |index| index.oid))));
             }
             if let Some((parent, columns, index, action, update_action)) = &each.parent {
@@ -1300,6 +1532,23 @@ const BTREE_CLASSES: &[(&str, i32)] = &[
 ];
 
 /// The default of a column, as SQL.
+impl Snapshot {
+    /// The default of a column as `pg_get_expr` writes it.
+    fn default_text(&self, table: &Table, column: &Column) -> Option<String> {
+        if column.numbering != Numbering::Serial {
+            return default_text(column);
+        }
+        let sequence = self
+            .serial_sequence(&quote(&table.name), &column.name)
+            .ok()??;
+        let sequence = sequence.strip_prefix("public.").unwrap_or(&sequence);
+        Some(format!(
+            "nextval('{}'::regclass)",
+            sequence.replace('\'', "''")
+        ))
+    }
+}
+
 fn default_text(column: &Column) -> Option<String> {
     match &column.default {
         DefaultValue::Constant(Value::Null) => None,
