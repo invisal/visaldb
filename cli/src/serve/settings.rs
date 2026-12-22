@@ -74,6 +74,13 @@ pub enum Request {
     SetConfig(&'static str, String),
     /// Forget the prepared statement with this name, or all of them.
     Deallocate(Option<String>),
+    /// `pg_advisory_lock(key)`, or with `wait` false `pg_try_advisory_lock(key)`.
+    Lock {
+        key: i64,
+        wait: bool,
+    },
+    /// `pg_advisory_unlock(key)`, or `pg_advisory_unlock_all()`.
+    Unlock(Option<i64>),
 }
 
 impl Settings {
@@ -106,7 +113,7 @@ impl Request {
         let read = match first.to_ascii_uppercase().as_str() {
             "SET" => set,
             "SHOW" => show,
-            "SELECT" => return set_config(sql),
+            "SELECT" => return advisory_lock(sql).or_else(|| set_config(sql)),
             "DEALLOCATE" => deallocate,
             _ => return None,
         };
@@ -120,20 +127,56 @@ impl Request {
     fn column(&self) -> &'static str {
         match self {
             Request::Show(name) => name,
+            Request::Lock { wait: true, .. } => "pg_advisory_lock",
+            Request::Lock { wait: false, .. } => "pg_try_advisory_lock",
+            Request::Unlock(Some(_)) => "pg_advisory_unlock",
+            Request::Unlock(None) => "pg_advisory_unlock_all",
             _ => "set_config",
         }
     }
 
     pub fn describe(&self) -> Description {
-        match self {
-            Request::Set(..) | Request::Deallocate(_) => Description::default(),
-            Request::Show(_) | Request::SetConfig(..) => Description {
-                columns: vec![self.column().to_owned()],
-                types: vec![Some(Type::Text)],
-                ..Description::default()
-            },
+        let value_type = match self {
+            Request::Set(..) | Request::Deallocate(_) => return Description::default(),
+            Request::Lock { wait: false, .. } | Request::Unlock(Some(_)) => Type::Boolean,
+            // Those that return nothing, which is shown as an empty text.
+            Request::Show(_)
+            | Request::SetConfig(..)
+            | Request::Lock { .. }
+            | Request::Unlock(_) => Type::Text,
+        };
+        Description {
+            columns: vec![self.column().to_owned()],
+            types: vec![Some(value_type)],
+            ..Description::default()
         }
     }
+}
+
+/// Reads `SELECT pg_advisory_lock(1)` and the others for advisory locks, with a number as
+/// the key. Returns `None` for any other.
+fn advisory_lock(sql: &str) -> Option<PgWireResult<Request>> {
+    let call = sql["SELECT".len()..].trim();
+    let call = match call.split_at_checked("pg_catalog.".len()) {
+        Some((schema, rest)) if schema.eq_ignore_ascii_case("pg_catalog.") => rest,
+        _ => call,
+    };
+    let (name, arguments) = call.split_once('(')?;
+    let argument = arguments.strip_suffix(')')?.trim();
+    let key = || argument.parse::<i64>().ok();
+    Some(Ok(match name.trim().to_ascii_lowercase().as_str() {
+        "pg_advisory_lock" => Request::Lock {
+            key: key()?,
+            wait: true,
+        },
+        "pg_try_advisory_lock" => Request::Lock {
+            key: key()?,
+            wait: false,
+        },
+        "pg_advisory_unlock" => Request::Unlock(Some(key()?)),
+        "pg_advisory_unlock_all" if argument.is_empty() => Request::Unlock(None),
+        _ => return None,
+    }))
 }
 
 /// Reads the SELECT with which every file of `pg_dump` begins. Returns `None` for any other.

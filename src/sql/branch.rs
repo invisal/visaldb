@@ -112,6 +112,7 @@ impl BranchStatement {
         };
         Description {
             parameters: Vec::new(),
+            arrays: Vec::new(),
             columns: columns.iter().map(|(name, _)| (*name).into()).collect(),
             types: columns.iter().map(|(_, each)| Some(*each)).collect(),
         }

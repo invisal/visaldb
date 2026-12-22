@@ -69,7 +69,7 @@ impl KeyChange {
 ///
 /// Changed nodes and large values have no page ID yet. Where a stored one would
 /// have its ID, there is an index into these lists, marked with `CHANGED`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Changes {
     /// Also has nodes that are no longer part of the tree after a merge.
     nodes: Vec<NodeBuf>,
@@ -903,6 +903,39 @@ impl<S> WriteTxn<'_, S> {
     pub(crate) fn tracker(&self) -> &Tracker {
         self.tracker.as_ref().expect("transaction is tracked")
     }
+}
+
+impl<S> WriteTxn<'_, S> {
+    /// Returns a copy of the changes so far, for `go_back`. This copies every changed
+    /// node, so it costs as much as the changes are large.
+    pub fn savepoint(&self) -> Saved {
+        Saved {
+            root: self.root,
+            changes: self.changes.clone(),
+            deleted: self.deleted,
+            highest: self.highest.clone(),
+        }
+    }
+
+    /// Undoes all changes since `saved`. What was read since still counts for conflicts,
+    /// and the row numbers taken since are not given back.
+    pub fn go_back(&mut self, saved: Saved) {
+        self.root = saved.root;
+        self.changes = saved.changes;
+        self.deleted = saved.deleted;
+        self.highest = saved.highest;
+        self.path.clear();
+        self.last_leaf = None;
+    }
+}
+
+/// The changes of a transaction at one point, for SAVEPOINT.
+#[derive(Clone)]
+pub struct Saved {
+    root: Option<PageId>,
+    changes: Changes,
+    deleted: bool,
+    highest: Vec<Vec<u8>>,
 }
 
 #[cfg(test)]

@@ -70,6 +70,8 @@ enum Content<'a> {
         select: &'a Select,
         tables: Tables<'a>,
         columns: &'a [ResultColumn],
+        /// A function in FROM, which can use the tables before it.
+        is_lateral: bool,
     },
 }
 
@@ -185,6 +187,7 @@ pub fn find_tables<'a, R: Reader>(
                         select,
                         tables,
                         columns,
+                        is_lateral: context.subqueries[query].is_lateral,
                     };
                     all.add(from, width, content, joined);
                 }
@@ -287,19 +290,48 @@ fn bind_at<T>(
     place: Place,
     bind: impl FnOnce(&Scope<'_>) -> Result<T>,
 ) -> Result<T> {
-    let mut outputs = Vec::new();
+    bind_after(from, tables, &[], scope, conditions, place, bind)
+}
+
+/// Like `bind_at`, where the expressions can also use `before`, the tables before a function
+/// in FROM.
+fn bind_after<T>(
+    from: &[FromTable],
+    tables: &Tables<'_>,
+    before: &[ScopeTable<'_>],
+    scope: &Scope<'_>,
+    conditions: &mut Conditions,
+    place: Place,
+    bind: impl FnOnce(&Scope<'_>) -> Result<T>,
+) -> Result<T> {
+    let mut outputs: Vec<Vec<Output>> = Vec::new();
     for named in &tables.named {
         outputs.push(match &named.content {
             Content::Inline {
                 select,
-                tables,
+                tables: own,
                 columns,
+                is_lateral,
             } => {
+                // A function in FROM can use the tables before it.
+                let before = tables.named.iter().zip(&outputs);
+                let before: Vec<_> = match is_lateral {
+                    true => before
+                        .map(|(named, outputs)| named.scope(place.start, outputs))
+                        .collect(),
+                    false => Vec::new(),
+                };
                 let place = Place {
                     start: place.start + named.start,
                     joined: place.joined + named.joined.0,
                 };
-                bind_inline(select, tables, columns, scope, conditions, place, named)?
+                let inline = Inline {
+                    select,
+                    tables: own,
+                    columns,
+                    before: &before,
+                };
+                bind_inline(inline, scope, conditions, place, named)?
             }
             _ => Vec::new(),
         });
@@ -317,19 +349,41 @@ fn bind_at<T>(
         let on = with(&all[..=position]).condition(on)?;
         conditions.add_on(on, place.joined + named.joined.1, named);
     }
-    bind(&with(&all))
+    if before.is_empty() {
+        return bind(&with(&all));
+    }
+    // Its own tables first, so that a name finds those.
+    let mut together = all.clone();
+    together.extend(before.iter().cloned());
+    bind(&Scope {
+        tables: &together,
+        ..*scope
+    })
+}
+
+/// A query in FROM that is a part of the one around it.
+struct Inline<'a, 'b> {
+    select: &'a Select,
+    tables: &'a Tables<'a>,
+    columns: &'a [ResultColumn],
+    /// The tables before it, if it is a function in FROM.
+    before: &'b [ScopeTable<'b>],
 }
 
 /// Binds a query that is a part of the one around it, and returns its columns.
 fn bind_inline(
-    select: &Select,
-    tables: &Tables<'_>,
-    columns: &[ResultColumn],
+    inline: Inline<'_, '_>,
     scope: &Scope<'_>,
     conditions: &mut Conditions,
     place: Place,
     named: &Named<'_>,
 ) -> Result<Vec<Output>> {
+    let Inline {
+        select,
+        tables,
+        columns,
+        before,
+    } = inline;
     let inner = Scope {
         aggregates: None,
         applied: None,
@@ -341,7 +395,15 @@ fn bind_inline(
         let filter = filter.map(|filter| scope.condition(filter)).transpose()?;
         Ok((filter, scope.outputs(&select.items)?))
     };
-    let (filter, mut outputs) = bind_at(&select.from, tables, &inner, conditions, place, bind)?;
+    let (filter, mut outputs) = bind_after(
+        &select.from,
+        tables,
+        before,
+        &inner,
+        conditions,
+        place,
+        bind,
+    )?;
     conditions.filters.extend(filter);
     if named.is_left {
         // These only decide which rows match, so they belong to ON.

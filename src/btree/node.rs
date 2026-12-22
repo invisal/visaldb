@@ -307,6 +307,7 @@ impl<'p> InternalRef<'p> {
 /// A node in memory that can be changed. It always has the layout of a page, so
 /// loading and storing it are simple copies, and its keys are close together,
 /// which makes searching fast.
+#[derive(Clone)]
 pub struct NodeBuf(Box<Bytes>);
 
 impl NodeBuf {

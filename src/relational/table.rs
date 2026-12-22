@@ -139,6 +139,9 @@ pub enum Size {
     /// How many digits a decimal number can have, and how many of them are after the point.
     /// Without this, each number of a column can have another scale.
     Digits { precision: u8, scale: u8 },
+    /// How many digits after the second a time keeps, fewer than the 6 that it has without
+    /// this, such as 3 for `TIMESTAMP(3)`.
+    Fraction(u8),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -203,6 +206,9 @@ pub struct ForeignKey {
     /// unique index, maybe in another order.
     pub parent_columns: Vec<usize>,
     pub on_delete: OnDelete,
+    /// What to do with the rows that need a row whose key changes: the same as for one that
+    /// is deleted, where cascading changes their columns to its new key.
+    pub on_update: OnDelete,
 }
 
 /// What to do with the rows that need a deleted row.
@@ -690,6 +696,10 @@ impl Column {
             }
             Size::Characters(max) => format!("VARCHAR({max})"),
             Size::Digits { precision, scale } => format!("DECIMAL({precision}, {scale})"),
+            Size::Fraction(digits) if self.column_type == Type::Instant => {
+                format!("TIMESTAMPTZ({digits})")
+            }
+            Size::Fraction(digits) => format!("TIMESTAMP({digits})"),
         }
     }
 
@@ -826,6 +836,12 @@ impl Column {
                 *number = number.as_free();
                 return Ok(());
             }
+            // Rounded as in PostgreSQL, a half away from zero.
+            (Size::Fraction(digits), Value::Timestamp(time) | Value::Instant(time)) => {
+                let rounded = time.rounded(digits);
+                *time = rounded.ok_or_else(|| Error::WrongType(self.name.clone()))?;
+                return Ok(());
+            }
             _ => return Ok(()),
         };
         // Each character has at least one byte, so most texts need no counting.
@@ -856,6 +872,7 @@ impl Column {
                 Size::Digits { precision, scale } => {
                     Value::Integer(i64::from(precision) << 8 | i64::from(scale))
                 }
+                Size::Fraction(digits) => Value::Integer(digits.into()),
             },
             Value::Integer(match self.numbering {
                 Numbering::None => 0,
@@ -894,6 +911,9 @@ impl Column {
                 Ok(max) => Size::Characters(max),
                 Err(_) => return Ok(None),
             },
+            (Type::Timestamp | Type::Instant, Some(Value::Integer(digits @ 0..=5))) => {
+                Size::Fraction(digits as u8)
+            }
             (_, None | Some(Value::Null)) => Size::Any,
             _ => return Ok(None),
         };
@@ -1074,6 +1094,25 @@ impl Index {
     }
 }
 
+impl OnDelete {
+    fn code(self) -> i64 {
+        match self {
+            OnDelete::NoAction => 0,
+            OnDelete::Cascade => 1,
+            OnDelete::SetNull => 2,
+        }
+    }
+
+    fn from_code(code: i64) -> Option<Self> {
+        Some(match code {
+            0 => OnDelete::NoAction,
+            1 => OnDelete::Cascade,
+            2 => OnDelete::SetNull,
+            _ => return None,
+        })
+    }
+}
+
 impl ForeignKey {
     /// Returns whether this is a foreign key to the table.
     pub fn is_to(&self, table: &Table) -> bool {
@@ -1086,11 +1125,8 @@ impl ForeignKey {
             encode_numbers(&self.columns),
             Value::Text(self.parent.clone()),
             encode_numbers(&self.parent_columns),
-            Value::Integer(match self.on_delete {
-                OnDelete::NoAction => 0,
-                OnDelete::Cascade => 1,
-                OnDelete::SetNull => 2,
-            }),
+            Value::Integer(self.on_delete.code()),
+            Value::Integer(self.on_update.code()),
         ]))
     }
 
@@ -1119,11 +1155,17 @@ impl ForeignKey {
         else {
             return Ok(None);
         };
-        let on_delete = match on_delete {
-            0 => OnDelete::NoAction,
-            1 => OnDelete::Cascade,
-            2 => OnDelete::SetNull,
-            _ => return Ok(None),
+        let Some(on_delete) = OnDelete::from_code(on_delete) else {
+            return Ok(None);
+        };
+        // Tables from before ON UPDATE do not have this field.
+        let on_update = match row.get(5)? {
+            None => Some(OnDelete::NoAction),
+            Some(Value::Integer(code)) => OnDelete::from_code(code),
+            Some(_) => None,
+        };
+        let Some(on_update) = on_update else {
+            return Ok(None);
         };
         Ok(Some(Self {
             name,
@@ -1131,6 +1173,7 @@ impl ForeignKey {
             parent,
             parent_columns,
             on_delete,
+            on_update,
         }))
     }
 }

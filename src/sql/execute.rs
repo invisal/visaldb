@@ -133,9 +133,15 @@ async fn run_parsed<S: PageStore>(
             }
             Ok(QueryResult::default())
         }
-        Statement::Begin | Statement::Commit | Statement::Rollback | Statement::Branch(_) => Err(
-            Error::Unsupported("BEGIN and COMMIT without a connection".into()),
-        ),
+        Statement::Begin
+        | Statement::Commit
+        | Statement::Rollback
+        | Statement::Savepoint(_)
+        | Statement::Release(_)
+        | Statement::RollbackTo(_)
+        | Statement::Branch(_) => Err(Error::Unsupported(
+            "BEGIN, COMMIT and SAVEPOINT without a connection".into(),
+        )),
     }
 }
 
@@ -712,7 +718,7 @@ async fn insert<S: PageStore>(
     let table = known.table(txn, &insert.table).await?;
     let positions = insert_positions(&table, insert)?;
     let defaults = Defaults::new(&table, inputs.now);
-    let outputs = returning(&table, insert, inputs)?;
+    let outputs = returning(&table, &insert.returning, inputs)?;
     let checks = Checks::new(txn, &table, known)?;
     let on_conflict = insert.on_conflict.as_ref();
     let upsert =
@@ -768,7 +774,7 @@ async fn insert<S: PageStore>(
     }
     // After all rows, as they can refer to each other.
     foreign::check_parents(txn, known, &table, None, &inserted).await?;
-    progress.finish(txn).await?;
+    progress.finish(txn, known).await?;
     if outputs.is_empty() {
         inserted.clear();
     }
@@ -805,6 +811,23 @@ async fn update<S: PageStore>(
     let assigned = assigned_columns(table, &update.assignments)?;
     let mut changes: Vec<_> = changes.collect();
     Checks::new(txn, table, known)?.changes(&assigned, &mut changes)?;
+    let outputs = returning(table, &update.returning, inputs)?;
+    let mut returned = Vec::new();
+    if !outputs.is_empty() {
+        for change in &changes {
+            let new = change.new.iter().zip(&table.columns);
+            let new = new.map(|(value, column)| column.stored(value.clone()));
+            let new = new.collect::<Result<Vec<_>>>()?;
+            let values = outputs
+                .iter()
+                .map(|output| output.expression.evaluate(&new));
+            returned.push(
+                values
+                    .map(|value| Ok(value?.into_owned()))
+                    .collect::<Result<_>>()?,
+            );
+        }
+    }
     let new_rows = match table.foreign_keys.is_empty() {
         true => Vec::new(),
         false => changes.iter().map(|change| change.new.clone()).collect(),
@@ -812,10 +835,12 @@ async fn update<S: PageStore>(
     let updated = foreign::before_update(txn, known, &table.table, &assigned, &changes).await?;
     rows::update_all(txn, table, &assigned, changes).await?;
     foreign::check_parents(txn, known, table, Some(&assigned), &new_rows).await?;
-    foreign::after_update(txn, updated).await?;
+    foreign::after_update(txn, known, updated).await?;
     Ok(QueryResult {
+        columns: outputs.iter().map(|output| output.name.clone()).collect(),
+        types: outputs.iter().map(|output| output.value_type).collect(),
+        rows: returned,
         changes: count,
-        ..QueryResult::default()
     })
 }
 
@@ -828,15 +853,24 @@ async fn delete<S: PageStore>(
     let plan = plan_delete(txn, known, delete, inputs).await?;
     let found = run_select(txn, &plan, inputs).await?.rows;
     let count = found.len() as u64;
-    if let Some(Source { table, .. }) = &plan.source {
-        rows::delete_all(txn, table, &found).await?;
-        foreign::after_delete(txn, known, &table.table, found).await?;
-    }
-    Ok(QueryResult {
+    let mut result = QueryResult {
         // Without those that were deleted since they needed one of these.
         changes: count,
         ..QueryResult::default()
-    })
+    };
+    if let Some(Source { table, .. }) = &plan.source {
+        let outputs = returning(table, &delete.returning, inputs)?;
+        for row in found.iter().filter(|_| !outputs.is_empty()) {
+            let values = outputs.iter().map(|output| output.expression.evaluate(row));
+            let values = values.map(|value| Ok(value?.into_owned()));
+            result.rows.push(values.collect::<Result<_>>()?);
+        }
+        result.columns = outputs.iter().map(|output| output.name.clone()).collect();
+        result.types = outputs.iter().map(|output| output.value_type).collect();
+        rows::delete_all(txn, table, &found).await?;
+        foreign::after_delete(txn, known, &table.table, found).await?;
+    }
+    Ok(result)
 }
 
 async fn create_view<S: PageStore>(
@@ -931,6 +965,7 @@ async fn add_foreign_key<S: PageStore>(
         parent: &foreign_key.parent,
         parent_columns: &names(&foreign_key.parent_columns),
         on_delete: foreign_key.on_delete,
+        on_update: foreign_key.on_update,
     };
     relational::add_foreign_key(txn, table, new).await?;
     Ok(())

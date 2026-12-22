@@ -68,10 +68,21 @@ pub async fn analyze(
     let mut infos: Vec<SubqueryInfo> = Vec::new();
     for (position, subquery) in subqueries.iter().enumerate() {
         let mut outer_tables = Vec::new();
-        let mut inner = subquery;
+        let (mut inner, mut inner_position) = (subquery, position);
         // A view only knows its own tables, wherever it is used.
         while !inner.is_view {
+            let parent_from = match inner.parent {
+                Some(parent) => (&subqueries[parent].select.from[..], &tables[parent][..]),
+                None => (from, &root[..]),
+            };
             outer_tables.push(match (inner.wanted, inner.parent) {
+                // A function in FROM knows the tables before it.
+                (Wanted::Rows, _) if inner.is_lateral => {
+                    let me = Some(inner_position);
+                    let before = parent_from.0.iter().position(|each| each.query == me);
+                    let before = before.unwrap_or(0);
+                    described(&parent_from.0[..before], &parent_from.1[..before], &infos)
+                }
                 // A query in FROM does not know the tables next to it.
                 (Wanted::Rows, _) => described(&[], &[], &infos),
                 (_, Some(parent)) => {
@@ -80,7 +91,7 @@ pub async fn analyze(
                 (_, None) => described(from, &root, &infos),
             });
             match inner.parent {
-                Some(parent) => inner = &subqueries[parent],
+                Some(parent) => (inner, inner_position) = (&subqueries[parent], parent),
                 None => break,
             }
         }
@@ -140,10 +151,11 @@ pub async fn analyze(
             && select.limit.is_none()
             && select.offset.is_none()
             && !select.from.is_empty()
-            && outer.is_empty()
+            // A function in FROM can use the tables before it, which are next to it then.
+            && outer.iter().all(|column| subquery.is_lateral && column.level == 0)
             // Then its rows are combined with those of others.
             && subquery.parent.is_none_or(|parent| subqueries[parent].combined.is_empty())
-            && inside.all(|(info, each)| each.parent != Some(position) || info.outer.is_empty())
+            && inside.all(|(info, each)| each.parent != Some(position) || info.outer.is_empty() || info.is_inline)
             // Without a match, all columns must be NULL, also those that are calculated.
             && (!is_left(from, subqueries, position) || has_only_columns(select));
         infos.push(SubqueryInfo {
@@ -353,7 +365,7 @@ pub async fn plan_all_at_once(
     let is_aggregate = match &mut shape.group {
         None => false,
         Some(group) => {
-            let mut arguments = group.aggregates.iter().flat_map(|each| &each.argument);
+            let mut arguments = group.aggregates.iter().flat_map(|each| each.parts());
             let is_simple = group.keys.is_empty() && subquery.wanted == Wanted::Value;
             if !is_simple || arguments.any(Expression::has_outer) {
                 return Ok(None);
@@ -491,7 +503,7 @@ impl SelectPlan {
         match &mut self.group {
             Some(group) => {
                 let arguments = group.aggregates.iter_mut();
-                let arguments = arguments.flat_map(|each| &mut each.argument);
+                let arguments = arguments.flat_map(|each| each.parts_mut());
                 group.keys.iter_mut().chain(arguments).for_each(place);
             }
             None => {

@@ -562,6 +562,12 @@ fn cast(value: Cow<'_, Value>, to: Type, size: Size) -> Result<Value> {
     }
     let is_character = to == Type::Character;
     let mut value = cast_to(value, if is_character { Type::Text } else { to })?;
+    if let (Size::Fraction(digits), Value::Timestamp(time) | Value::Instant(time)) =
+        (size, &mut value)
+    {
+        let too_far = Error::Calculation("the time is not from year 1 to 9999");
+        *time = time.rounded(digits).ok_or(too_far)?;
+    }
     if let Value::Text(text) = &mut value {
         if let Size::Characters(max) = size {
             cut_text(text, max);
@@ -779,6 +785,8 @@ fn calculate(operator: Arithmetic, left: &Value, right: &Value) -> Result<Value>
         Arithmetic::Divide | Arithmetic::Remainder if right == 0.0 => return Err(BY_ZERO),
         Arithmetic::Divide => left / right,
         Arithmetic::Remainder => left % right,
+        // The binder only lets integers have these.
+        Arithmetic::BitAnd | Arithmetic::BitOr => return Ok(Value::Null),
     }))
 }
 
@@ -792,6 +800,7 @@ fn calculate_decimal(operator: Arithmetic, left: Decimal, right: Decimal) -> Res
         Arithmetic::Divide | Arithmetic::Remainder if right.digits() == 0 => return Err(BY_ZERO),
         Arithmetic::Divide => left.checked_divide(right),
         Arithmetic::Remainder => left.checked_remainder(right),
+        Arithmetic::BitAnd | Arithmetic::BitOr => return Ok(Value::Null),
     };
     result.map(Value::Decimal).ok_or(TOO_MANY_DIGITS)
 }
@@ -808,6 +817,8 @@ fn calculate_integer(operator: Arithmetic, left: i64, right: i64) -> Result<i64>
         Arithmetic::Divide => left.checked_div(right),
         // This overflows only for the smallest integer and -1, where it is 0.
         Arithmetic::Remainder => Some(left.wrapping_rem(right)),
+        Arithmetic::BitAnd => Some(left & right),
+        Arithmetic::BitOr => Some(left | right),
     };
     result.ok_or(TOO_LARGE)
 }

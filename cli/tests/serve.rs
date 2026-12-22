@@ -974,3 +974,50 @@ fn json_has_its_own_types() {
     let state = error(&mut client, "INSERT INTO t VALUES (2, '{')");
     assert_eq!(state, SqlState::INVALID_TEXT_REPRESENTATION);
 }
+
+#[test]
+fn a_savepoint_undoes_a_mistake_and_the_transaction_goes_on() {
+    let server = Server::start("savepoints");
+    let mut client = server.connect();
+    query(&mut client, "CREATE TABLE t (id BIGINT PRIMARY KEY)");
+    // The postgres crate makes a nested transaction with SAVEPOINT.
+    let mut outer = client.transaction().unwrap();
+    outer
+        .execute("INSERT INTO t VALUES ($1)", &[&1_i64])
+        .unwrap();
+    let mut inner = outer.transaction().unwrap();
+    inner
+        .execute("INSERT INTO t VALUES ($1)", &[&2_i64])
+        .unwrap();
+    let found = inner
+        .execute("INSERT INTO t VALUES ($1)", &[&1_i64])
+        .unwrap_err();
+    assert_eq!(found.code(), Some(&SqlState::UNIQUE_VIOLATION));
+    // Without the savepoint, this would end the transaction.
+    inner.rollback().unwrap();
+    outer
+        .execute("INSERT INTO t VALUES ($1)", &[&3_i64])
+        .unwrap();
+    outer.commit().unwrap();
+    assert_eq!(
+        query(&mut client, "SELECT id FROM t ORDER BY id"),
+        "1 3 (2)"
+    );
+
+    // The same with plain statements.
+    client.batch_execute("BEGIN; SAVEPOINT a").unwrap();
+    client.batch_execute("INSERT INTO t VALUES (4)").unwrap();
+    client.batch_execute("SELECT 1 / 0").unwrap_err();
+    let failed = client.batch_execute("SELECT 1").unwrap_err();
+    assert_eq!(failed.code(), Some(&SqlState::IN_FAILED_SQL_TRANSACTION));
+    client.batch_execute("ROLLBACK TO SAVEPOINT a").unwrap();
+    client
+        .batch_execute("INSERT INTO t VALUES (5); RELEASE a; COMMIT")
+        .unwrap();
+    assert_eq!(
+        query(&mut client, "SELECT id FROM t ORDER BY id"),
+        "1 3 5 (3)"
+    );
+    let outside = client.batch_execute("SAVEPOINT a").unwrap_err();
+    assert_eq!(outside.code(), Some(&SqlState::NO_ACTIVE_SQL_TRANSACTION));
+}

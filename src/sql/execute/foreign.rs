@@ -42,6 +42,8 @@ struct Gone {
     foreign_key: usize,
     parent: Arc<Table>,
     values: Vec<Vec<Value>>,
+    /// After an update, what each of `values` became.
+    new_values: Vec<Vec<Value>>,
 }
 
 /// Deletes or changes the rows that need one of these rows, which are deleted already. The
@@ -70,6 +72,7 @@ pub async fn after_delete<S: PageStore>(
                     foreign_key: position,
                     parent: table.clone(),
                     values,
+                    new_values: Vec::new(),
                     child,
                 });
                 continue;
@@ -119,9 +122,49 @@ pub async fn before_update<S: PageStore>(
     Ok(Updated(gone))
 }
 
-/// Checks that no row needs what the update has changed.
-pub async fn after_update<S: PageStore>(txn: &WriteTxn<'_, S>, updated: Updated) -> Result<()> {
-    check_gone(txn, updated.0).await
+/// Changes the rows that need what the update has changed, for ON UPDATE CASCADE and SET
+/// NULL, and then checks that no row needs it any more.
+pub async fn after_update<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    known: &Known,
+    updated: Updated,
+) -> Result<()> {
+    let mut pending = updated.0;
+    let mut gone = Vec::new();
+    // Ends, as each round only has values that changed.
+    while let Some(each) = pending.pop() {
+        let child = each.child.clone();
+        let foreign_key = &child.foreign_keys[each.foreign_key];
+        let action = foreign_key.on_update;
+        if action == OnDelete::NoAction {
+            gone.push(each);
+            continue;
+        }
+        let mut changes = Vec::new();
+        for (old_values, new_values) in each.values.iter().zip(&each.new_values) {
+            let mut found = Vec::new();
+            find_rows(txn, &child, foreign_key, old_values, &mut found).await?;
+            changes.extend(found.into_iter().map(|old| {
+                let mut new = old.clone();
+                for (column, value) in foreign_key.columns.iter().zip(new_values) {
+                    new[*column] = match action {
+                        OnDelete::SetNull => Value::Null,
+                        _ => value.clone(),
+                    };
+                }
+                Change { old, new }
+            }));
+        }
+        if changes.is_empty() {
+            continue;
+        }
+        let columns = &foreign_key.columns;
+        Checks::new(txn, &child, known)?.changes(columns, &mut changes)?;
+        // Others can refer to the columns that changed.
+        pending.extend(changed_values(txn, known, &child, columns, &changes).await?);
+        rows::update_all(txn, &child, columns, changes).await?;
+    }
+    check_gone(txn, gone).await
 }
 
 async fn changed_values<S: PageStore>(
@@ -137,21 +180,24 @@ async fn changed_values<S: PageStore>(
         if !overlaps(columns, changed) {
             continue;
         }
-        let mut values = Vec::new();
+        let (mut values, mut new_values) = (Vec::new(), Vec::new());
         for Change { old, new } in changes {
             let old: Vec<_> = columns.iter().map(|column| old[*column].clone()).collect();
             let new = columns.iter().map(|column| {
                 let value = new[*column].clone();
                 table.columns[*column].stored(value)
             });
-            if !old.contains(&Value::Null) && old != new.collect::<Result<Vec<_>>>()? {
+            let new = new.collect::<Result<Vec<_>>>()?;
+            if !old.contains(&Value::Null) && old != new {
                 values.push(old);
+                new_values.push(new);
             }
         }
         gone.push(Gone {
             foreign_key: position,
             parent: table.clone(),
             values,
+            new_values,
             child,
         });
     }
@@ -166,6 +212,7 @@ async fn check_gone<S: PageStore>(txn: &WriteTxn<'_, S>, gone: Vec<Gone>) -> Res
         foreign_key,
         parent,
         values,
+        ..
     } in gone
     {
         let foreign_key = &child.foreign_keys[foreign_key];

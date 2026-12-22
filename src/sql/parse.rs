@@ -52,6 +52,7 @@ pub fn parse(sql: &str) -> Result<Parsed> {
             parameters: 0,
             uses_sizes: false,
             uses_catalog: false,
+            arrays: Vec::new(),
         });
     }
     let view_query = view_query(sql, &tokens);
@@ -61,7 +62,7 @@ pub fn parse(sql: &str) -> Result<Parsed> {
     let usings = take_using(&mut tokens)?;
     let mut converter = Converter {
         item_names: returned_names(&tokens).into_iter(),
-        all_item_names: all_item_names(&tokens).into_iter(),
+        all_item_names: all_item_names(&tokens),
         start: start(&tokens),
         view_query,
         conditions,
@@ -83,6 +84,7 @@ pub fn parse(sql: &str) -> Result<Parsed> {
         parameters: converter.parameters,
         uses_sizes: converter.uses_sizes,
         uses_catalog: converter.uses_catalog,
+        arrays: converter.arrays,
     };
     if parsed
         .subqueries
@@ -130,6 +132,30 @@ impl Dialect for WithArrays {
     fn is_identifier_part(&self, character: char) -> bool {
         SQLiteDialect {}.is_identifier_part(character)
     }
+}
+
+/// Returns whether an argument of `unnest` is a column of the catalog with an array of
+/// numbers, such as `conkey`, whose elements are numbers then.
+fn is_number_array(argument: &Expr) -> bool {
+    const NUMBERS: [&str; 8] = [
+        "conkey",
+        "confkey",
+        "conpfeqop",
+        "indkey",
+        "indoption",
+        "indclass",
+        "indcollation",
+        "partattrs",
+    ];
+    let name = match argument {
+        Expr::Identifier(name) => name,
+        Expr::CompoundIdentifier(names) => match names.last() {
+            Some(name) => name,
+            None => return false,
+        },
+        _ => return false,
+    };
+    NUMBERS.contains(&name.value.to_ascii_lowercase().as_str())
 }
 
 /// Returns whether there can be an `ARRAY[1, 2]`, a type like `text[]`, or a subscript like
@@ -778,11 +804,17 @@ fn trim(tokens: &[TokenWithSpan], mut range: Range<usize>) -> Range<usize> {
 
 /// Returns the text of everything that is selected, to name the result columns. There is a
 /// list for each SELECT, in the order of the text.
-fn all_item_names(tokens: &[TokenWithSpan]) -> Vec<Vec<String>> {
+fn all_item_names(tokens: &[TokenWithSpan]) -> HashMap<(u64, u64), Vec<String>> {
     let is_select = |token: &TokenWithSpan| is_keyword(&token.token, Keyword::SELECT);
     let positions = (0..tokens.len()).filter(|position| is_select(&tokens[*position]));
     positions
-        .map(|position| item_names_after(tokens, position))
+        .map(|position| {
+            let start = tokens[position].span.start;
+            (
+                (start.line, start.column),
+                item_names_after(tokens, position),
+            )
+        })
         .collect()
 }
 
@@ -790,7 +822,11 @@ fn all_item_names(tokens: &[TokenWithSpan]) -> Vec<Vec<String>> {
 fn returned_names(tokens: &[TokenWithSpan]) -> Vec<String> {
     let is_returning = |token: &TokenWithSpan| is_keyword(&token.token, Keyword::RETURNING);
     match tokens.iter().rposition(is_returning) {
-        Some(returning) if start(tokens).starts_with("INSERT") => {
+        Some(returning)
+            if ["INSERT", "UPDATE", "DELETE"]
+                .iter()
+                .any(|each| start(tokens).starts_with(each)) =>
+        {
             item_names_after(tokens, returning)
         }
         _ => Vec::new(),
@@ -978,8 +1014,9 @@ struct Converter {
     item_names: std::vec::IntoIter<String>,
     /// The first words of the statement.
     start: String,
-    /// What is left of `all_item_names`.
-    all_item_names: std::vec::IntoIter<Vec<String>>,
+    /// The texts of the items of each SELECT, by where it is in the statement. A query of
+    /// WITH can be used more than once, or nowhere.
+    all_item_names: HashMap<(u64, u64), Vec<String>>,
     subqueries: Vec<Subquery>,
     /// For CREATE VIEW, the text of the query.
     view_query: String,
@@ -995,6 +1032,8 @@ struct Converter {
     uses_sizes: bool,
     /// Whether the statement reads the catalog.
     uses_catalog: bool,
+    /// The parameters that are arrays, with the type of their elements if it is known.
+    arrays: Vec<(usize, Option<Type>)>,
     /// For each ADD in ALTER TABLE, whether it had IF NOT EXISTS.
     if_not_exists: std::vec::IntoIter<bool>,
     /// USING of each change of ALTER TABLE, if it has one.
@@ -1096,6 +1135,12 @@ impl Converter {
                 chain: false,
                 savepoint: None,
             } => Statement::Rollback,
+            ast::Statement::Rollback {
+                chain: false,
+                savepoint: Some(name),
+            } => Statement::RollbackTo(name.value),
+            ast::Statement::Savepoint { name } => Statement::Savepoint(name.value),
+            ast::Statement::ReleaseSavepoint { name } => Statement::Release(name.value),
             _ => return unsupported(&self.start),
         })
     }
@@ -1611,12 +1656,16 @@ impl Converter {
         let table = std::mem::replace(&mut update.table, EMPTY.update.table.clone());
         let assignments = std::mem::take(&mut update.assignments);
         let filter = update.selection.take();
+        let returning = update.returning.take().unwrap_or_default();
         check_rest(&update, &EMPTY.update, "UPDATE")?;
 
         Ok(Update {
             assignments: self.assignments(assignments)?,
             table: without_joins(table)?,
             filter: filter.map(|filter| self.expression(filter)).transpose()?,
+            returning: (returning.into_iter())
+                .map(|item| self.select_item(item))
+                .collect::<Result<_>>()?,
         })
     }
 
@@ -1626,10 +1675,14 @@ impl Converter {
         };
         let from = std::mem::take(from);
         let filter = delete.selection.take();
+        let returning = delete.returning.take().unwrap_or_default();
         check_rest(&delete, &EMPTY.delete, "DELETE")?;
         Ok(Delete {
             table: single_table(from)?.ok_or_else(|| Error::Syntax("no table".into()))?,
             filter: filter.map(|filter| self.expression(filter)).transpose()?,
+            returning: (returning.into_iter())
+                .map(|item| self.select_item(item))
+                .collect::<Result<_>>()?,
         })
     }
 
@@ -1838,8 +1891,11 @@ impl Converter {
     }
 
     fn select(&mut self, mut select: ast::Select) -> Result<Select> {
-        let items = std::mem::take(&mut select.projection);
-        let from = std::mem::take(&mut select.from);
+        let mut items = std::mem::take(&mut select.projection);
+        let mut from = std::mem::take(&mut select.from);
+        if let Some(functions) = set_functions_in_items(&mut items)? {
+            from.push(functions);
+        }
         let filter = select.selection.take();
         let distinct = match select.distinct.take() {
             None | Some(ast::Distinct::All) => false,
@@ -1854,8 +1910,17 @@ impl Converter {
         let having = select.having.take();
         check_rest(&select, &EMPTY.select, "SELECT")?;
 
-        // In the order of the text, as this also numbers the parameters.
-        let names = self.all_item_names.next().unwrap_or_default().into_iter();
+        // Those that this writes have no place in the statement.
+        let start = select.select_token.0.span.start;
+        let names = match start.line {
+            0 => Vec::new(),
+            _ => (self
+                .all_item_names
+                .get(&(start.line, start.column))
+                .cloned())
+            .unwrap_or_default(),
+        };
+        let names = names.into_iter();
         let outer_names = std::mem::replace(&mut self.item_names, names);
         let items = items.into_iter().map(|item| self.select_item(item));
         let items = items.collect::<Result<_>>()?;
@@ -1901,6 +1966,7 @@ impl Converter {
         relation: ast::TableFactor,
         tables: &mut Vec<FromTable>,
     ) -> Result<()> {
+        let is_function = matches!(&relation, ast::TableFactor::Table { args: Some(_), .. });
         let relation = set_function(relation)?;
         let (table, query) = match relation {
             ast::TableFactor::NestedJoin {
@@ -1922,6 +1988,7 @@ impl Converter {
                 sample: None,
             } => {
                 let query = self.subquery(*subquery, Wanted::Rows)?;
+                self.subqueries[query].is_lateral = is_function;
                 let mut name = None;
                 if let Some(alias) = alias {
                     let mut columns = alias.columns.into_iter();
@@ -2173,10 +2240,11 @@ impl Converter {
             ) =>
             {
                 let value = self.expression(*left)?;
-                Expression::Pg(
-                    PgFunction::ArrayContains,
-                    vec![value, self.expression(*right)?],
-                )
+                let array = self.expression(*right)?;
+                if let Expression::Parameter(position) = array {
+                    self.arrays.push((position, None));
+                }
+                Expression::Pg(PgFunction::ArrayContains, vec![value, array])
             }
             // This is how PostgreSQL shows `a IN (1, 2)`.
             Expr::AnyOp {
@@ -2250,6 +2318,30 @@ impl Converter {
                     otherwise,
                 }
             }
+            // `$1::int[]`: an array of integers.
+            Expr::Cast {
+                kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
+                expr,
+                data_type: ast::DataType::Array(ast::ArrayElemTypeDef::Qualified(element, None)),
+                format: None,
+            } if matches!(
+                &*expr,
+                Expr::Value(ast::ValueWithSpan {
+                    value: ast::Value::Placeholder(_),
+                    ..
+                })
+            ) && (catalog_type(&element).is_some() || cast_type(&element).is_ok()) =>
+            {
+                let parameter = self.expression(*expr)?;
+                if let Expression::Parameter(position) = parameter {
+                    let element = match catalog_type(&element) {
+                        Some(CatalogType::Same(found)) => Some(found),
+                        _ => cast_type(&element).ok().map(|(found, _)| found),
+                    };
+                    self.arrays.push((position, element));
+                }
+                Expression::Cast(Box::new(parameter), Type::Text, Size::Any)
+            }
             Expr::Cast {
                 kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
                 expr,
@@ -2302,20 +2394,44 @@ impl Converter {
             Expr::Collate { .. } => return unsupported("COLLATE"),
             Expr::Function(function) => self.function(function)?,
             // `indkey[0]`, for the arrays of numbers in the catalog.
+            // `c.conkey[1]` is `c`, then `.conkey`, then `[1]`.
             Expr::CompoundFieldAccess {
                 root,
                 mut access_chain,
             } if matches!(
-                access_chain.as_slice(),
-                [ast::AccessExpr::Subscript(ast::Subscript::Index { .. })]
-            ) =>
+                access_chain.last(),
+                Some(ast::AccessExpr::Subscript(ast::Subscript::Index { .. }))
+            ) && (access_chain.len() == 1
+                || matches!(&*root, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+                    && access_chain[..access_chain.len() - 1]
+                        .iter()
+                        .all(|each| matches!(each, ast::AccessExpr::Dot(Expr::Identifier(_))))) =>
             {
                 let Some(ast::AccessExpr::Subscript(ast::Subscript::Index { index })) =
                     access_chain.pop()
                 else {
                     unreachable!("was matched above");
                 };
-                let arguments = vec![self.expression(*root)?, self.expression(index)?];
+                let root = match (*root, access_chain.is_empty()) {
+                    (root, true) => root,
+                    (Expr::Identifier(name), false) => {
+                        let mut names = vec![name];
+                        names.extend(access_chain.into_iter().filter_map(|each| match each {
+                            ast::AccessExpr::Dot(Expr::Identifier(name)) => Some(name),
+                            _ => None,
+                        }));
+                        Expr::CompoundIdentifier(names)
+                    }
+                    (Expr::CompoundIdentifier(mut names), false) => {
+                        names.extend(access_chain.into_iter().filter_map(|each| match each {
+                            ast::AccessExpr::Dot(Expr::Identifier(name)) => Some(name),
+                            _ => None,
+                        }));
+                        Expr::CompoundIdentifier(names)
+                    }
+                    _ => unreachable!("was matched above"),
+                };
+                let arguments = vec![self.expression(root)?, self.expression(index)?];
                 Expression::Pg(PgFunction::ArrayElement, arguments)
             }
             Expr::In {
@@ -2397,6 +2513,7 @@ impl Converter {
             "min" => Some(Function::Min),
             "max" => Some(Function::Max),
             "string_agg" => Some(Function::StringAgg),
+            "array_agg" => Some(Function::ArrayAgg),
             "coalesce" | "nullif" | "abs" => None,
             name if text_function(name).is_some() || size_function(name).is_some() => None,
             _ => return unsupported(format!("function {name}")),
@@ -2488,7 +2605,17 @@ impl Converter {
             (Some(FunctionArg::Unnamed(argument)), true) => argument,
             _ => return unsupported(format!("{name} without exactly one argument")),
         };
-        if !within_group.is_empty() || !list.clauses.is_empty() {
+        let mut order = Vec::new();
+        for clause in std::mem::take(&mut list.clauses) {
+            let ast::FunctionArgumentClause::OrderBy(terms) = clause else {
+                return unsupported(format!("this use of {name}"));
+            };
+            order.extend(self.order(ast::OrderBy {
+                kind: ast::OrderByKind::Expressions(terms),
+                interpolate: None,
+            })?);
+        }
+        if !within_group.is_empty() {
             return unsupported(format!("this use of {name}"));
         }
         let distinct = list.duplicate_treatment == Some(DuplicateTreatment::Distinct);
@@ -2506,6 +2633,7 @@ impl Converter {
             argument,
             distinct,
             separator,
+            order,
         })
     }
 
@@ -2743,9 +2871,9 @@ impl Converter {
                     value: ast::Value::SingleQuotedString(text),
                     ..
                 }) if !types.is_empty() => {
-                    let elements = pg::functions::elements(&Value::Text(text));
+                    let elements = pg::functions::elements_or_null(&Value::Text(text));
                     let values = elements.into_iter().map(|element| {
-                        let value = Expression::Constant(Value::Text(element));
+                        let value = Expression::Constant(element.map_or(Value::Null, Value::Text));
                         let types = types.iter().rev();
                         types.fold(value, |value, (to, size)| {
                             Expression::Cast(Box::new(value), *to, *size)
@@ -2843,6 +2971,8 @@ fn combine(left: Expression, op: ast::BinaryOperator, right: Expression) -> Resu
         Op::Multiply => arithmetic(Arithmetic::Multiply, left, right),
         Op::Divide => arithmetic(Arithmetic::Divide, left, right),
         Op::Modulo => arithmetic(Arithmetic::Remainder, left, right),
+        Op::BitwiseAnd => arithmetic(Arithmetic::BitAnd, left, right),
+        Op::BitwiseOr => arithmetic(Arithmetic::BitOr, left, right),
         // This is ||, see `parse_tokens`.
         Op::PGRegexIMatch => match left {
             Expression::Text(TextFunction::Join, mut all) => {
@@ -2929,18 +3059,93 @@ impl Subquery {
             name: String::new(),
             columns: Vec::new(),
             is_view: false,
+            is_lateral: false,
         }
     }
 }
 
-/// Returns the main part of a query that has nothing else, such as WITH.
+/// Returns the main part of a query that has nothing else. The queries of WITH are put
+/// where their names are used.
 fn query_body(mut query: ast::Query) -> Result<ast::SetExpr> {
-    if query.with.is_some() {
-        return unsupported("WITH");
+    if let Some(with) = query.with.take() {
+        inline_with(with, &mut query.body)?;
     }
     let body = std::mem::replace(&mut *query.body, no_body());
     check_rest(&query, &EMPTY.query, "query")?;
     Ok(body)
+}
+
+/// Puts the queries of `WITH a AS (...)` where `a` is in FROM, also in the later ones, as
+/// if they were written there.
+fn inline_with(with: ast::With, body: &mut ast::SetExpr) -> Result<()> {
+    use ast::{VisitMut, VisitorMut};
+    use std::ops::ControlFlow;
+
+    struct Inline<'a>(&'a ast::Cte);
+
+    impl VisitorMut for Inline<'_> {
+        type Break = ();
+
+        fn post_visit_table_factor(
+            &mut self,
+            factor: &mut ast::TableFactor,
+        ) -> ControlFlow<Self::Break> {
+            let ast::TableFactor::Table {
+                name,
+                alias,
+                args: None,
+                ..
+            } = factor
+            else {
+                return ControlFlow::Continue(());
+            };
+            let wanted = &self.0.alias.name;
+            let is_it = match name.0.as_slice() {
+                [ObjectNamePart::Identifier(name)] => {
+                    match (name.quote_style, wanted.quote_style) {
+                        (None, None) => name.value.eq_ignore_ascii_case(&wanted.value),
+                        _ => name.value == wanted.value,
+                    }
+                }
+                _ => false,
+            };
+            if !is_it {
+                return ControlFlow::Continue(());
+            }
+            let alias = match alias.take() {
+                Some(alias) if alias.columns.is_empty() => ast::TableAlias {
+                    columns: self.0.alias.columns.clone(),
+                    ..alias
+                },
+                Some(alias) => alias,
+                None => self.0.alias.clone(),
+            };
+            *factor = ast::TableFactor::Derived {
+                lateral: false,
+                subquery: self.0.query.clone(),
+                alias: Some(alias),
+                sample: None,
+            };
+            ControlFlow::Continue(())
+        }
+    }
+
+    if with.recursive {
+        return unsupported("WITH RECURSIVE");
+    }
+    let mut tables = with.cte_tables;
+    for position in 0..tables.len() {
+        if tables[position].materialized.is_some() || tables[position].from.is_some() {
+            return unsupported("this kind of WITH");
+        }
+        let (before, after) = tables.split_at_mut(position + 1);
+        let cte = &before[position];
+        for later in after {
+            let _ = later.query.visit(&mut Inline(cte));
+        }
+        let _ = body.visit(&mut Inline(cte));
+    }
+    Ok(())
 }
 
 /// Returns the only table of a statement that cannot have several.
@@ -2989,6 +3194,134 @@ fn table_reference(mut relation: ast::TableFactor) -> Result<TableReference> {
         name,
         alias: alias.map(|alias| alias.name.value).or(shown),
     })
+}
+
+/// Moves `unnest(array)` and `generate_subscripts(array, 1)` in the items of a SELECT to
+/// FROM, as one `unnest` of all of their arrays next to each other, which is what PostgreSQL
+/// does with them. Each one is a whole item.
+fn set_functions_in_items(items: &mut [ast::SelectItem]) -> Result<Option<ast::TableWithJoins>> {
+    use ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+
+    const NAME: &str = "visaldb_set";
+    let mut arrays: Vec<Expr> = Vec::new();
+    for item in items.iter_mut() {
+        let (ast::SelectItem::UnnamedExpr(value)
+        | ast::SelectItem::ExprWithAlias { expr: value, .. }) = item
+        else {
+            continue;
+        };
+        let Expr::Function(function) = value else {
+            continue;
+        };
+        let name = function.name.to_string().to_ascii_lowercase();
+        let name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
+        let is_subscripts = match name {
+            "unnest" => false,
+            "generate_subscripts" => true,
+            _ => continue,
+        };
+        let FunctionArguments::List(list) = &function.args else {
+            continue;
+        };
+        let arguments: Vec<_> = list
+            .args
+            .iter()
+            .map(|argument| match argument {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) => Some(value.clone()),
+                _ => None,
+            })
+            .collect();
+        let array = match (is_subscripts, arguments.as_slice()) {
+            (false, [Some(array)]) => array.clone(),
+            (true, [Some(array), Some(dimension)]) if integer_literal(dimension) == Some(1) => {
+                array.clone()
+            }
+            _ => return unsupported(format!("this use of {name}")),
+        };
+        let column = format!("e{}", arrays.len());
+        let sql = match is_subscripts {
+            // Counted from where its own array starts, which is 0 for a vector such as
+            // `indkey`, up to its length.
+            true => format!(
+                "CASE WHEN {NAME}.n <= COALESCE(array_length({NAME}.{column}_array, 1), 0) \
+                 THEN {NAME}.n - 1 + array_lower({NAME}.{column}_array, 1) END"
+            ),
+            false => format!("{NAME}.{column}"),
+        };
+        let mut template = template_query(&format!("SELECT {sql}"))?;
+        let ast::SetExpr::Select(select) = &mut *template.body else {
+            unreachable!("it is a SELECT");
+        };
+        let ast::SelectItem::UnnamedExpr(mut replacement) = select.projection.remove(0) else {
+            unreachable!("it has no alias");
+        };
+        if is_subscripts {
+            // The array itself, which the CASE reads.
+            fill_array_name(&mut replacement, &column, &array);
+        }
+        *value = replacement;
+        arrays.push(array);
+    }
+    if arrays.is_empty() {
+        return Ok(None);
+    }
+    let slots = (0..arrays.len()).map(|position| format!("visaldb_slot_{position}"));
+    let columns = (0..arrays.len()).map(|position| format!("e{position}"));
+    let sql = format!(
+        "SELECT 1 FROM unnest({}) WITH ORDINALITY AS {NAME}({}, n)",
+        slots.collect::<Vec<_>>().join(", "),
+        columns.collect::<Vec<_>>().join(", ")
+    );
+    let mut template = template_query(&sql)?;
+    let ast::SetExpr::Select(select) = &mut *template.body else {
+        unreachable!("it is a SELECT");
+    };
+    let mut table = select.from.remove(0);
+    if let ast::TableFactor::Table {
+        args: Some(arguments),
+        ..
+    } = &mut table.relation
+    {
+        for argument in &mut arguments.args {
+            if let FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) = argument {
+                fill(value, &arrays);
+            }
+        }
+    }
+    Ok(Some(table))
+}
+
+/// Puts `array` where `generate_subscripts` reads `visaldb_set.e0_array` and the like.
+fn fill_array_name(expression: &mut Expr, column: &str, array: &Expr) {
+    let wanted = format!("{column}_array");
+    match expression {
+        Expr::CompoundIdentifier(names)
+            if names.last().is_some_and(|name| name.value == wanted) =>
+        {
+            *expression = Expr::Nested(Box::new(array.clone()));
+        }
+        Expr::Case { conditions, .. } => {
+            for when in conditions {
+                fill_array_name(&mut when.condition, column, array);
+                fill_array_name(&mut when.result, column, array);
+            }
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            fill_array_name(left, column, array);
+            fill_array_name(right, column, array);
+        }
+        Expr::Nested(inner) => fill_array_name(inner, column, array),
+        Expr::Function(function) => {
+            if let ast::FunctionArguments::List(list) = &mut function.args {
+                for argument in &mut list.args {
+                    if let ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(value)) = argument {
+                        fill_array_name(value, column, array);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Makes a function in FROM that returns rows a query in FROM, such as
@@ -3047,7 +3380,13 @@ fn set_function(relation: ast::TableFactor) -> Result<ast::TableFactor> {
             .or_else(|| only_name.clone())
             .unwrap_or_else(|| default.to_owned())
     };
-    let column = quoted(&name_or(&function));
+    let mut columns = vec![quoted(&name_or(&function))];
+    if function == "unnest" {
+        for _ in 1..values.len() {
+            columns.push(quoted(&name_or(&function)));
+        }
+    }
+    let column = columns[0].clone();
     let ordinality = quoted(&name_or("ordinality"));
     let query = match (function.as_str(), values.as_slice()) {
         ("pg_partition_ancestors", [_]) => {
@@ -3057,8 +3396,9 @@ fn set_function(relation: ast::TableFactor) -> Result<ast::TableFactor> {
             };
             format!("SELECT visaldb_slot_0 AS {column}{ordinality}")
         }
-        // The elements of an array of the catalog, which is a text such as `{a,b}`.
-        ("unnest", [_]) => {
+        // The elements of arrays of the catalog, which are texts such as `{a,b}`, next to each
+        // other. A shorter one has NULL after its end.
+        ("unnest", arrays) => {
             let end = pg::functions::SERIES_END as i32;
             let table = pg::catalog::series_name(0, end, 1);
             let table = table.strip_prefix("pg_catalog.").unwrap_or(&table);
@@ -3066,11 +3406,38 @@ fn set_function(relation: ast::TableFactor) -> Result<ast::TableFactor> {
                 true => format!(", generate_series AS {ordinality}"),
                 false => String::new(),
             };
+            let elements = arrays.iter().zip(&columns).enumerate();
+            let elements = elements.map(|(position, (array, column))| {
+                let mut array = *array;
+                while let Expr::Nested(inner) = array {
+                    array = inner;
+                }
+                let element = match is_number_array(array) {
+                    true => "visaldb_number_element",
+                    false => "visaldb_element",
+                };
+                let element =
+                    format!("pg_catalog.{element}(visaldb_slot_{position}, generate_series)");
+                // The elements of `$1::integer[]` are numbers.
+                match array {
+                    Expr::Cast {
+                        data_type: ast::DataType::Array(ast::ArrayElemTypeDef::Qualified(to, None)),
+                        ..
+                    } if cast_type(to).is_ok() => format!("CAST({element} AS {to}) AS {column}"),
+                    _ => format!("{element} AS {column}"),
+                }
+            });
+            let bounds = (0..arrays.len()).map(|position| {
+                format!(
+                    "generate_series <= pg_catalog.visaldb_series_bound(\
+                     COALESCE(pg_catalog.array_length(visaldb_slot_{position}, 1), 0))"
+                )
+            });
             format!(
-                "SELECT pg_catalog.visaldb_element(visaldb_slot_0, generate_series) AS {column}{ordinality} \
-                 FROM pg_catalog.{} WHERE generate_series >= 1 AND generate_series <= \
-                 pg_catalog.visaldb_series_bound(pg_catalog.array_length(visaldb_slot_0, 1))",
-                quoted(table)
+                "SELECT {}{ordinality} FROM pg_catalog.{} WHERE generate_series >= 1 AND ({})",
+                elements.collect::<Vec<_>>().join(", "),
+                quoted(table),
+                bounds.collect::<Vec<_>>().join(" OR ")
             )
         }
         ("generate_series", [first, last, step @ ..]) if step.len() <= 1 => {
@@ -3170,7 +3537,9 @@ fn fill(expression: &mut Expr, slots: &[Expr]) {
             fill(left, slots);
             fill(right, slots);
         }
-        Expr::UnaryOp { expr, .. } | Expr::Nested(expr) => fill(expr, slots),
+        Expr::UnaryOp { expr, .. } | Expr::Nested(expr) | Expr::Cast { expr, .. } => {
+            fill(expr, slots);
+        }
         Expr::Function(function) => {
             if let FunctionArguments::List(list) = &mut function.args {
                 for argument in &mut list.args {
@@ -3206,9 +3575,29 @@ fn quoted(name: &str) -> String {
 
 /// Parses a query that this writes for one in the statement.
 fn template_query(sql: &str) -> Result<Box<ast::Query>> {
+    use ast::{VisitMut, VisitorMut};
+    use std::ops::ControlFlow;
+
+    /// Takes away where each SELECT is, which is in this text and not in the statement.
+    struct Placeless;
+
+    impl VisitorMut for Placeless {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &mut ast::Query) -> ControlFlow<Self::Break> {
+            if let ast::SetExpr::Select(select) = &mut *query.body {
+                select.select_token = ast::helpers::attached_token::AttachedToken::empty();
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
     let statements = parse_tokens(tokenize(sql)?)?;
     match statements.into_iter().next() {
-        Some(ast::Statement::Query(query)) => Ok(query),
+        Some(ast::Statement::Query(mut query)) => {
+            let _ = query.visit(&mut Placeless);
+            Ok(query)
+        }
         _ => Err(Error::Syntax(format!("{sql} is not a query"))),
     }
 }
@@ -3226,6 +3615,17 @@ fn catalog_table_name(name: ObjectName) -> Result<(String, Option<String>)> {
             format!("pg_catalog.{}", table.value),
             Some(table.value.clone()),
         ));
+    }
+    if let [
+        ObjectNamePart::Identifier(schema),
+        ObjectNamePart::Identifier(table),
+    ] = name.0.as_slice()
+        && schema.value.eq_ignore_ascii_case("information_schema")
+    {
+        let full = format!("information_schema.{}", table.value.to_ascii_lowercase());
+        if pg::catalog::table_name(&full).is_some() {
+            return Ok((full, Some(table.value.clone())));
+        }
     }
     Ok((table_name(name)?, None))
 }
@@ -3375,7 +3775,7 @@ fn foreign_key(key: ast::ForeignKeyConstraint) -> Result<ForeignKeyDefinition> {
         foreign_table,
         referred_columns,
         on_delete,
-        on_update: None | Some(ReferentialAction::NoAction | ReferentialAction::Restrict),
+        on_update,
         match_kind: None | Some(Simple),
         // A deferred one is checked at the end of each statement, like the others. That is
         // stricter than PostgreSQL, which waits until COMMIT, but data never breaks it.
@@ -3391,21 +3791,23 @@ fn foreign_key(key: ast::ForeignKeyConstraint) -> Result<ForeignKeyDefinition> {
         return unsupported("this kind of foreign key");
     };
     let names = |names: Vec<ast::Ident>| names.into_iter().map(|name| name.value).collect();
+    let action = |action, when| match action {
+        // RESTRICT should check before the end of the statement. This can only matter
+        // if the same statement also changes the rows that need the changed one.
+        None | Some(ReferentialAction::NoAction | ReferentialAction::Restrict) => {
+            Ok(OnDelete::NoAction)
+        }
+        Some(ReferentialAction::Cascade) => Ok(OnDelete::Cascade),
+        Some(ReferentialAction::SetNull) => Ok(OnDelete::SetNull),
+        Some(ReferentialAction::SetDefault) => unsupported(format!("{when} SET DEFAULT")),
+    };
     Ok(ForeignKeyDefinition {
         name: name.map(|name| name.value),
         columns: names(columns),
         parent: table_name(foreign_table)?,
         parent_columns: names(referred_columns),
-        on_delete: match on_delete {
-            // RESTRICT should check before the end of the statement. This can only matter
-            // if the same statement also deletes the rows that need the deleted one.
-            None | Some(ReferentialAction::NoAction | ReferentialAction::Restrict) => {
-                OnDelete::NoAction
-            }
-            Some(ReferentialAction::Cascade) => OnDelete::Cascade,
-            Some(ReferentialAction::SetNull) => OnDelete::SetNull,
-            Some(ReferentialAction::SetDefault) => return unsupported("ON DELETE SET DEFAULT"),
-        },
+        on_delete: action(on_delete, "ON DELETE")?,
+        on_update: action(on_update, "ON UPDATE")?,
     })
 }
 
@@ -3640,15 +4042,17 @@ fn column_type(data_type: &ast::DataType) -> Result<(Type, Size)> {
             return Ok((Type::Decimal, Size::Digits { precision, scale }));
         }
         DataType::Blob(None) | DataType::Bytea => Type::Blob,
-        // Times always have 6 digits after the second.
-        DataType::Timestamp(
-            None | Some(6),
-            ast::TimezoneInfo::None | ast::TimezoneInfo::WithoutTimeZone,
-        ) => Type::Timestamp,
-        DataType::Timestamp(
-            None | Some(6),
-            ast::TimezoneInfo::Tz | ast::TimezoneInfo::WithTimeZone,
-        ) => Type::Instant,
+        // Times have 6 digits after the second, unless the type says fewer.
+        DataType::Timestamp(digits @ (None | Some(0..=6)), zone) => {
+            let column_type = match zone {
+                ast::TimezoneInfo::None | ast::TimezoneInfo::WithoutTimeZone => Type::Timestamp,
+                ast::TimezoneInfo::Tz | ast::TimezoneInfo::WithTimeZone => Type::Instant,
+            };
+            return Ok(match digits {
+                Some(digits @ 0..6) => (column_type, Size::Fraction(*digits as u8)),
+                _ => (column_type, Size::Any),
+            });
+        }
         DataType::Date => Type::Date,
         DataType::Uuid => Type::Uuid,
         DataType::JSON => Type::Json,
@@ -3739,7 +4143,7 @@ mod tests {
             "SELECT count(a, b) FROM t",
             "SELECT sum(*) FROM t",
             "SELECT max(a, b) FROM t",
-            "SELECT max(a ORDER BY b) FROM t",
+            "SELECT max(a ORDER BY b LIMIT 1) FROM t",
             "SELECT count(*) FILTER (WHERE a > 1) FROM t",
             "SELECT count(*) OVER () FROM t",
             "SELECT main.count(*) FROM t",
@@ -3757,7 +4161,7 @@ mod tests {
             "SELECT a FROM t FOR UPDATE OF t",
             "SELECT main.t.* FROM t",
             "SELECT a FROM t UNION BY NAME SELECT 1",
-            "WITH x AS (SELECT 1) SELECT a FROM x",
+            "WITH RECURSIVE x AS (SELECT 1) SELECT a FROM x",
             "VALUES (1)",
             "SELECT a WHERE a SIMILAR TO 'x'",
             "SELECT a WHERE a <=> 'x'",
@@ -3790,9 +4194,9 @@ mod tests {
             "ALTER TABLE t ADD CHECK (a > 1) NOT VALID",
             "SELECT a WHERE a < ANY (ARRAY[1])",
             "SELECT ARRAY[1]",
-            "CREATE TABLE t (a INT REFERENCES u (a) ON UPDATE SET NULL)",
+            "CREATE TABLE t (a INT REFERENCES u (a) ON UPDATE SET DEFAULT)",
             "CREATE TABLE t (a INT UNIQUE DEFERRABLE)",
-            "CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES u (a) ON UPDATE CASCADE)",
+            "CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES u (a) MATCH FULL)",
             "CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES u (a) ON DELETE SET DEFAULT)",
             "CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES u (a) MATCH FULL)",
             "DROP INDEX i CASCADE",
@@ -3821,10 +4225,8 @@ mod tests {
             "UPDATE t SET a = 1 FROM u",
             "UPDATE t JOIN u ON t.a = u.a SET a = 1",
             "UPDATE OR IGNORE t SET a = 1",
-            "UPDATE t SET a = 1 RETURNING a",
             "UPDATE t SET a = 1 ORDER BY a",
             "UPDATE t SET a = 1 LIMIT 1",
-            "DELETE FROM t RETURNING a",
             "DELETE FROM t ORDER BY a",
             "DELETE FROM t LIMIT 1",
             "DELETE FROM t USING u",
@@ -3835,8 +4237,7 @@ mod tests {
             "BEGIN READ ONLY",
             "START TRANSACTION READ ONLY",
             "COMMIT AND CHAIN",
-            "ROLLBACK TO a",
-            "SAVEPOINT a",
+            "ROLLBACK AND CHAIN",
         ] {
             let error = error(sql);
             let is_rejected = ["not supported", "invalid SQL"]

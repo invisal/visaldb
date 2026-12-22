@@ -7,6 +7,7 @@ use crate::{
 };
 
 mod alter;
+mod frameworks;
 
 type Db = Database<MemoryStore>;
 
@@ -1372,7 +1373,7 @@ fn times_are_values() {
         "SELECT CAST(at AS INT) FROM t",
         "SELECT CURRENT_TIMESTAMP(3)",
         "SELECT TIME '10:00'",
-        "CREATE TABLE u (a TIMESTAMP(3))",
+        "CREATE TABLE u (a TIMESTAMP(7))",
         "CREATE TABLE u (a INT DEFAULT CURRENT_TIMESTAMP)",
         "CREATE TABLE u (a TEXT DEFAULT CAST(now() AS TEXT))",
         "CREATE TABLE u (a TIMESTAMP DEFAULT 'soon')",
@@ -2443,7 +2444,7 @@ fn case_and_coalesce_choose_a_value() {
         "SELECT COALESCE()",
         "SELECT NULLIF(1)",
         "SELECT NULLIF(1, 'a')",
-        "SELECT CASE WHEN id = 1 THEN age END, COUNT(*) FROM users GROUP BY id",
+        "SELECT CASE WHEN name = 'ann' THEN age END, COUNT(*) FROM users GROUP BY name",
     ] {
         error(&db, sql);
     }

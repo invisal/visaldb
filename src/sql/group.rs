@@ -7,7 +7,7 @@ use std::{
 
 use super::{
     expression::{Expression, TOO_MANY_DIGITS},
-    syntax::Function,
+    syntax::{Direction, Function},
 };
 use crate::{
     Error, Result,
@@ -38,6 +38,21 @@ pub struct Aggregate {
     pub distinct: bool,
     /// For `string_agg`: what is put between the texts.
     pub separator: Option<String>,
+    /// The order in which the values are taken, if not that of the rows.
+    pub order: Vec<(Expression, Direction)>,
+}
+
+impl Aggregate {
+    /// The expressions that it reads from a row.
+    pub fn parts(&self) -> impl Iterator<Item = &Expression> {
+        let order = self.order.iter().map(|(expression, _)| expression);
+        self.argument.iter().chain(order)
+    }
+
+    pub fn parts_mut(&mut self) -> impl Iterator<Item = &mut Expression> {
+        let order = self.order.iter_mut().map(|(expression, _)| expression);
+        self.argument.iter_mut().chain(order)
+    }
 }
 
 impl Grouping {
@@ -72,6 +87,8 @@ struct State {
     result: Partial,
     /// The encoded values so far, if equal ones count only once.
     seen: Option<HashSet<Vec<u8>>>,
+    /// With ORDER BY, the values with what they are sorted by, which are added at the end.
+    sorted: Option<Vec<(Vec<Value>, Value)>>,
 }
 
 impl<'p> Groups<'p> {
@@ -101,7 +118,7 @@ impl<'p> Groups<'p> {
                 continue;
             };
             let value = argument.evaluate(row)?;
-            if *value == Value::Null {
+            if *value == Value::Null && aggregate.function != Function::ArrayAgg {
                 continue;
             }
             if let Some(seen) = &mut state.seen {
@@ -111,7 +128,14 @@ impl<'p> Groups<'p> {
                     continue;
                 }
             }
-            state.result.add(&value);
+            match &mut state.sorted {
+                Some(sorted) => {
+                    let keys = aggregate.order.iter().map(|(key, _)| key.evaluate(row));
+                    let keys = keys.map(|key| key.map(std::borrow::Cow::into_owned));
+                    sorted.push((keys.collect::<Result<_>>()?, value.into_owned()));
+                }
+                None => state.result.add(&value),
+            }
         }
         Ok(())
     }
@@ -173,6 +197,7 @@ impl<'p> Groups<'p> {
         let states = self.grouping.aggregates.iter().map(|aggregate| State {
             result: Partial::new(aggregate),
             seen: aggregate.distinct.then(HashSet::new),
+            sorted: (!aggregate.order.is_empty()).then(Vec::new),
         });
         self.states.extend(states);
         self.count += 1;
@@ -181,18 +206,53 @@ impl<'p> Groups<'p> {
 
     /// Returns a row for each group, in the order of their first rows.
     pub fn finish(self) -> impl Iterator<Item = Result<Vec<Value>>> {
-        let (keys, aggregates) = (self.grouping.keys.len(), self.grouping.aggregates.len());
+        let grouping = self.grouping;
+        let (keys, aggregates) = (grouping.keys.len(), grouping.aggregates.len());
         let mut all_keys = self.keys.into_iter();
         let mut states = self.states.into_iter();
         (0..self.count).map(move |_| {
             let mut row = Vec::with_capacity(keys + aggregates);
             row.extend(all_keys.by_ref().take(keys));
-            for state in states.by_ref().take(aggregates) {
+            for (aggregate, mut state) in grouping.aggregates.iter().zip(states.by_ref()) {
+                if let Some(mut sorted) = state.sorted.take() {
+                    let directions: Vec<_> =
+                        aggregate.order.iter().map(|(_, each)| *each).collect();
+                    sorted.sort_by(|(left, _), (right, _)| compare_keys(&directions, left, right));
+                    for (_, value) in &sorted {
+                        state.result.add(value);
+                    }
+                }
                 row.push(state.result.finish()?);
             }
             Ok(row)
         })
     }
+}
+
+/// Compares the values of ORDER BY in an aggregate. The sort is stable, so equal ones keep the
+/// order of their rows.
+fn compare_keys(directions: &[Direction], left: &[Value], right: &[Value]) -> Ordering {
+    for ((direction, left), right) in directions.iter().zip(left).zip(right) {
+        let order = match (*left == Value::Null, *right == Value::Null) {
+            (true, true) => Ordering::Equal,
+            (true, false) if direction.nulls_first => Ordering::Less,
+            (true, false) => Ordering::Greater,
+            (false, true) if direction.nulls_first => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => {
+                let order = left.compare(right).unwrap_or(Ordering::Equal);
+                if direction.descending {
+                    order.reverse()
+                } else {
+                    order
+                }
+            }
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    Ordering::Equal
 }
 
 /// The result of an aggregate for the values so far.
@@ -204,6 +264,9 @@ enum Partial {
     Extreme(Ordering, Option<Value>),
     /// The texts so far, and what goes between them.
     Texts(Option<String>, String),
+    /// The elements of an array so far, as PostgreSQL writes them, or none if there were no
+    /// rows.
+    Array(Option<Vec<String>>),
 }
 
 impl Partial {
@@ -212,6 +275,7 @@ impl Partial {
             Function::StringAgg => {
                 Partial::Texts(None, aggregate.separator.clone().unwrap_or_default())
             }
+            Function::ArrayAgg => Partial::Array(None),
             Function::Count => Partial::Count(0),
             Function::Sum => Partial::Sum(Sum::Nothing),
             Function::Average => Partial::Average(Sum::Nothing, 0),
@@ -235,6 +299,15 @@ impl Partial {
                 if best.as_ref().is_none_or(is_better) {
                     *best = Some(value.clone());
                 }
+            }
+            Partial::Array(elements) => {
+                let element = match value {
+                    Value::Null => "NULL".to_owned(),
+                    value => super::pg::functions::array_element(
+                        &super::expression::as_text(value).unwrap_or_default(),
+                    ),
+                };
+                elements.get_or_insert_default().push(element);
             }
             Partial::Texts(texts, separator) => {
                 let text = crate::sql::expression::as_text(value).unwrap_or_default();
@@ -272,6 +345,10 @@ impl Partial {
             Partial::Average(sum, count) => Value::Real(sum.total() / count as f64),
             Partial::Extreme(_, best) => best.unwrap_or(Value::Null),
             Partial::Texts(texts, _) => texts.map_or(Value::Null, Value::Text),
+            Partial::Array(elements) => match elements {
+                Some(elements) => Value::Text(format!("{{{}}}", elements.join(","))),
+                None => Value::Null,
+            },
         })
     }
 }

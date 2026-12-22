@@ -315,7 +315,13 @@ pub async fn plan_delete(
     let outputs = |scope: &Scope<'_>| {
         let table = scope.tables.first().and_then(ScopeTable::table);
         let every = |table: &Table| (0..table.columns.len()).collect::<Vec<_>>();
-        let outputs = table.map_or(Vec::new(), |table| old_row(table, &every(table)));
+        let outputs = table.map_or(Vec::new(), |table| match delete.returning.is_empty() {
+            true => old_row(table, &every(table)),
+            // RETURNING can use any column.
+            false => (0..table.columns.len())
+                .map(|column| column_output(table, column))
+                .collect(),
+        });
         Ok(Shape::unsorted(outputs))
     };
     let filter = delete.filter.as_ref();
@@ -385,8 +391,12 @@ fn check_numbers(table: &Table, positions: &[usize]) -> Result<()> {
     }
 }
 
-/// Returns what an INSERT returns for each new row.
-pub fn returning(table: &Table, insert: &Insert, inputs: Inputs<'_>) -> Result<Vec<Output>> {
+/// Returns what an INSERT, UPDATE or DELETE returns for each row.
+pub fn returning(
+    table: &Table,
+    items: &[syntax::SelectItem],
+    inputs: Inputs<'_>,
+) -> Result<Vec<Output>> {
     let tables = [ScopeTable {
         name: &table.name,
         start: 0,
@@ -400,7 +410,7 @@ pub fn returning(table: &Table, insert: &Insert, inputs: Inputs<'_>) -> Result<V
         is_exact: false,
         applied: None,
     };
-    scope.outputs(&insert.returning)
+    scope.outputs(items)
 }
 
 /// Returns all columns, with NULL for those that are not needed. Returns nothing if
@@ -534,7 +544,10 @@ pub async fn describe(
             for (column, (_, value)) in assigned.into_iter().zip(&update.assignments) {
                 scope.assigned(value, &table.columns[column])?;
             }
-            Ok(Shape::unsorted(Vec::new()))
+            Ok(Shape::unsorted(scope.outputs(&update.returning)?))
+        }
+        (Statement::Delete(delete), [Some(_)]) => {
+            Ok(Shape::unsorted(scope.outputs(&delete.returning)?))
         }
         (Statement::Insert(insert), [Some(table)]) => {
             let positions = insert_positions(table, insert)?;
@@ -766,7 +779,7 @@ impl SelectPlan {
         let mut used = vec![false; width];
         match &self.group {
             Some(group) => {
-                let arguments = group.aggregates.iter().flat_map(|each| &each.argument);
+                let arguments = group.aggregates.iter().flat_map(|each| each.parts());
                 let parts = group.keys.iter().chain(arguments);
                 parts.for_each(|part| part.find_columns(&mut used));
             }

@@ -44,7 +44,8 @@ pub async fn run_subqueries(
     let mut found: Vec<Found> = Vec::new();
     for (position, info) in context.infos.iter().enumerate() {
         let result = match info.outer.is_empty() {
-            true if info.is_inline => FoundResult::Inline,
+            // A function in FROM that uses the tables before it is inline too.
+            _ if info.is_inline => FoundResult::Inline,
             true => {
                 let inputs = Inputs {
                     parameters,

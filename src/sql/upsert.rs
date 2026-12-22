@@ -157,9 +157,13 @@ impl Upsert {
 
 impl Progress {
     /// Must be called after all rows, as other rows can have what an updated one had.
-    pub async fn finish<S: PageStore>(self, txn: &WriteTxn<'_, S>) -> Result<()> {
+    pub async fn finish<S: PageStore>(
+        self,
+        txn: &mut WriteTxn<'_, S>,
+        known: &Known,
+    ) -> Result<()> {
         for updated in self.updated {
-            foreign::after_update(txn, updated).await?;
+            foreign::after_update(txn, known, updated).await?;
         }
         Ok(())
     }

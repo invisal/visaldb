@@ -29,6 +29,20 @@ impl Timestamp {
         Self(micros)
     }
 
+    /// Rounds to this many digits after the second, as PostgreSQL does: a half away from
+    /// the start of 2000, which is its zero. `None` if the year is not from 1 to 9999 then.
+    pub fn rounded(self, digits: u8) -> Option<Self> {
+        const START_OF_2000: i64 = 946_684_800_000_000;
+        let unit = 10_i64.pow(6 - u32::from(digits.min(6)));
+        let half = unit / 2;
+        let since = self.0 - START_OF_2000;
+        let since = match since >= 0 {
+            true => (since + half) / unit * unit,
+            false => -((-since + half) / unit * unit),
+        };
+        Self::new(since + START_OF_2000)
+    }
+
     /// Returns the microseconds since the start of 1970.
     pub fn micros(self) -> i64 {
         self.0

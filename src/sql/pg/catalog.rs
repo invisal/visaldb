@@ -237,7 +237,7 @@ struct Constraint<'a> {
     definition: String,
     /// For a foreign key: the table, its columns, the index that finds the rows, and what
     /// happens on delete.
-    parent: Option<(&'a Table, Vec<usize>, i32, &'static str)>,
+    parent: Option<(&'a Table, Vec<usize>, i32, &'static str, &'static str)>,
     /// For a check: its condition.
     condition: Option<String>,
 }
@@ -471,7 +471,8 @@ impl Snapshot {
                     condition: None,
                 });
             }
-            for index in &table.indexes {
+            // Those for foreign keys are not there in PostgreSQL, so tools would drop them.
+            for index in table.indexes.iter().filter(|index| !index.is_automatic) {
                 all.push(IndexInfo {
                     oid: FIRST_OID + index.id as i32,
                     name: index.name.clone(),
@@ -514,11 +515,15 @@ impl Snapshot {
                 let Some(parent) = self.table(&foreign.parent) else {
                     continue;
                 };
-                let (action, on_delete) = match foreign.on_delete {
-                    OnDelete::NoAction => ("a", ""),
-                    OnDelete::Cascade => ("c", " ON DELETE CASCADE"),
-                    OnDelete::SetNull => ("n", " ON DELETE SET NULL"),
+                let action = |action: OnDelete, when: &str| match action {
+                    OnDelete::NoAction => ("a", String::new()),
+                    OnDelete::Cascade => ("c", format!(" ON {when} CASCADE")),
+                    OnDelete::SetNull => ("n", format!(" ON {when} SET NULL")),
                 };
+                // PostgreSQL writes ON UPDATE first.
+                let (update_action, on_update) = action(foreign.on_update, "UPDATE");
+                let (action, on_delete) = action(foreign.on_delete, "DELETE");
+                let on_delete = format!("{on_update}{on_delete}");
                 let mut sorted = foreign.parent_columns.clone();
                 sorted.sort_unstable();
                 let index = indexes.iter().find(|each| {
@@ -543,6 +548,7 @@ impl Snapshot {
                         foreign.parent_columns.clone(),
                         index.map_or(0, |index| index.oid),
                         action,
+                        update_action,
                     )),
                     condition: None,
                 });
@@ -758,6 +764,40 @@ impl Snapshot {
             "pg_class" => self.classes(&mut rows),
             "pg_attribute" => self.attributes(&mut rows),
             "pg_attrdef" => self.defaults(&mut rows),
+            "pg_opclass" => {
+                // The second text_ops is for VARCHAR, which uses that of TEXT.
+                for (name, type_oid) in BTREE_CLASSES.iter().filter(|(_, of)| *of != 1043) {
+                    rows.add(&[
+                        ("oid", int(oid_of_name("operator class", name))),
+                        ("opcmethod", int(BTREE)),
+                        ("opcname", text(*name)),
+                        ("opcnamespace", int(PG_CATALOG)),
+                        ("opcowner", int(ROLE)),
+                        ("opcfamily", int(oid_of_name("operator family", name))),
+                        ("opcintype", int(*type_oid)),
+                        ("opcdefault", yes(true)),
+                    ]);
+                }
+            }
+            "information_schema.columns" => self.information_columns(&mut rows, session),
+            "information_schema.sequences" => {
+                for sequence in &self.sequences {
+                    rows.add(&[
+                        ("sequence_catalog", text(&session.database)),
+                        ("sequence_schema", text("public")),
+                        ("sequence_name", text(&sequence.name)),
+                        ("data_type", text("bigint")),
+                        ("numeric_precision", int(64)),
+                        ("numeric_precision_radix", int(2)),
+                        ("numeric_scale", int(0)),
+                        ("start_value", text(sequence.start.to_string())),
+                        ("minimum_value", text("1")),
+                        ("maximum_value", text(i64::MAX.to_string())),
+                        ("increment", text("1")),
+                        ("cycle_option", text("NO")),
+                    ]);
+                }
+            }
             "pg_index" => self.index_rows(&mut rows),
             "pg_constraint" => self.constraint_rows(&mut rows),
             "pg_sequence" => {
@@ -1008,6 +1048,103 @@ impl Snapshot {
         }
     }
 
+    /// `information_schema.columns`, as PostgreSQL has it, of tables and views.
+    fn information_columns(&self, rows: &mut Rows<'_>, session: &Session) {
+        let tables = self.tables.iter().map(|table| {
+            let columns = table.visible_columns().iter();
+            let columns = columns.map(|column| (column.name.as_str(), Some(column)));
+            (&table.name, columns.collect::<Vec<_>>(), true)
+        });
+        let views = self
+            .views
+            .iter()
+            .zip(&self.view_columns)
+            .map(|(view, columns)| {
+                let columns = columns.iter().map(|(name, _)| (name.as_str(), None));
+                (&view.name, columns.collect::<Vec<_>>(), false)
+            });
+        let view_types = self.view_columns.iter().flatten().map(|(_, found)| *found);
+        let mut view_types = view_types.collect::<Vec<_>>().into_iter();
+        for (table, columns, is_table) in tables.chain(views) {
+            for (position, (name, column)) in columns.into_iter().enumerate() {
+                let (column_type, size) = match column {
+                    Some(column) => (column.column_type, column.size),
+                    None => (view_types.next().flatten().unwrap_or(Type::Text), Size::Any),
+                };
+                let (type_oid, _) = types::of_column(column_type, size);
+                let found = types::find(type_oid);
+                let data_type = types::format(type_oid, None);
+                let data_type = match data_type.as_str() {
+                    "bpchar" => "character".to_owned(),
+                    _ => data_type,
+                };
+                let integer = |value: Option<u32>| {
+                    value.map_or(Value::Null, |value| Value::Integer(value.into()))
+                };
+                let length = match size {
+                    Size::Characters(most) => Some(most),
+                    _ => None,
+                };
+                let (precision, radix, scale) = match (column_type, size) {
+                    (Type::Integer, _) => (Some(64), Some(2), Some(0)),
+                    (Type::Int32, _) => (Some(32), Some(2), Some(0)),
+                    (Type::Int16, _) => (Some(16), Some(2), Some(0)),
+                    (Type::Real, _) => (Some(53), Some(2), None),
+                    (Type::Decimal, Size::Digits { precision, scale }) => {
+                        (Some(u32::from(precision)), Some(10), Some(u32::from(scale)))
+                    }
+                    (Type::Decimal, _) => (None, Some(10), None),
+                    _ => (None, None, None),
+                };
+                let datetime = match (column_type, size) {
+                    (Type::Date, _) => Some(0),
+                    (Type::Timestamp | Type::Instant, Size::Fraction(digits)) => {
+                        Some(u32::from(digits))
+                    }
+                    (Type::Timestamp | Type::Instant, _) => Some(6),
+                    _ => None,
+                };
+                let not_null = column.is_some_and(|column| column.not_null);
+                let identity = column.map_or(Numbering::None, |column| column.numbering);
+                let yes_no = |value: bool| text(if value { "YES" } else { "NO" });
+                let mut values = vec![
+                    ("table_catalog", text(&session.database)),
+                    ("table_schema", text("public")),
+                    ("table_name", text(table)),
+                    ("column_name", text(name)),
+                    ("ordinal_position", int(position as i32 + 1)),
+                    ("is_nullable", yes_no(!not_null)),
+                    ("data_type", text(data_type)),
+                    ("character_maximum_length", integer(length)),
+                    ("numeric_precision", integer(precision)),
+                    ("numeric_precision_radix", integer(radix)),
+                    ("numeric_scale", integer(scale)),
+                    ("datetime_precision", integer(datetime)),
+                    ("udt_catalog", text(&session.database)),
+                    ("udt_schema", text("pg_catalog")),
+                    ("udt_name", text(found.map_or("text", |found| found.name))),
+                    ("dtd_identifier", text((position + 1).to_string())),
+                    ("is_self_referencing", text("NO")),
+                    ("is_identity", yes_no(identity != Numbering::None)),
+                    ("identity_cycle", text("NO")),
+                    ("is_generated", text("NEVER")),
+                    ("is_updatable", yes_no(is_table)),
+                ];
+                if let Some(default) = column.and_then(default_text) {
+                    values.push(("column_default", text(default)));
+                }
+                match identity {
+                    Numbering::None => {}
+                    Numbering::IfMissing => {
+                        values.push(("identity_generation", text("BY DEFAULT")))
+                    }
+                    Numbering::Always => values.push(("identity_generation", text("ALWAYS"))),
+                }
+                rows.add(&values);
+            }
+        }
+    }
+
     fn defaults(&self, rows: &mut Rows<'_>) {
         for table in &self.tables {
             for (position, column) in table.visible_columns().iter().enumerate() {
@@ -1037,6 +1174,15 @@ impl Snapshot {
                 false => "0",
             });
             let zeros = || vec!["0"; index.columns.len()].join(" ");
+            let classes = index.columns.iter().map(|column| {
+                let column = index.table.key_column(*column);
+                let (type_oid, _) = types::of_column(column.column_type, column.size);
+                let class = BTREE_CLASSES.iter().find(|(_, of)| *of == type_oid);
+                class
+                    .map_or(0, |(name, _)| oid_of_name("operator class", name))
+                    .to_string()
+            });
+            let classes = classes.collect::<Vec<_>>().join(" ");
             rows.add(&[
                 ("indexrelid", int(index.oid)),
                 ("indrelid", int(table_oid(index.table))),
@@ -1050,7 +1196,7 @@ impl Snapshot {
                 ("indislive", yes(true)),
                 ("indkey", text(index.keys())),
                 ("indcollation", text(zeros())),
-                ("indclass", text(zeros())),
+                ("indclass", text(classes)),
                 ("indoption", text(options.collect::<Vec<_>>().join(" "))),
                 ("indexprs", index.expressions().map_or(Value::Null, text)),
                 ("indpred", index.condition.clone().map_or(Value::Null, text)),
@@ -1086,12 +1232,12 @@ impl Snapshot {
                     .find(|index| index.primary && std::ptr::eq(index.table, each.table));
                 values.push(("conindid", int(index.map_or(0, |index| index.oid))));
             }
-            if let Some((parent, columns, index, action)) = &each.parent {
+            if let Some((parent, columns, index, action, update_action)) = &each.parent {
                 values.extend([
                     ("confrelid", int(table_oid(parent))),
                     ("confkey", numbers(columns)),
                     ("conindid", int(*index)),
-                    ("confupdtype", text("a")),
+                    ("confupdtype", text(*update_action)),
                     ("confdeltype", text(*action)),
                     ("confmatchtype", text("s")),
                 ]);
@@ -1125,9 +1271,33 @@ fn class<'a>(
         ("relkind", text(kind)),
         ("relreplident", text(if kind == "r" { "d" } else { "n" })),
     ];
+    // Tables, views and sequences have a type of their rows, which tools look for.
+    if matches!(kind, "r" | "v" | "S") {
+        values.push(("reltype", int(oid_of_name("row type", name))));
+    }
     values.extend(others.iter().cloned());
     values
 }
+
+/// The operator class that a btree index uses by default for each type, as `pg_opclass` has
+/// them, by the OID of the type. A VARCHAR uses that of TEXT, as in PostgreSQL.
+const BTREE_CLASSES: &[(&str, i32)] = &[
+    ("bool_ops", 16),
+    ("bytea_ops", 17),
+    ("int8_ops", 20),
+    ("int2_ops", 21),
+    ("int4_ops", 23),
+    ("text_ops", 25),
+    ("float8_ops", 701),
+    ("bpchar_ops", 1042),
+    ("text_ops", 1043),
+    ("date_ops", 1082),
+    ("timestamp_ops", 1114),
+    ("timestamptz_ops", 1184),
+    ("numeric_ops", 1700),
+    ("uuid_ops", 2950),
+    ("jsonb_ops", 3802),
+];
 
 /// The default of a column, as SQL.
 fn default_text(column: &Column) -> Option<String> {

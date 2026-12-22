@@ -459,6 +459,22 @@ impl Scope<'_> {
             return Ok(Expression::Column(key));
         }
         match expression {
+            // All rows of a group have the same primary key of its table, so they are one
+            // row of it, and have the same value.
+            Expression::Column(column)
+                if let Some(aggregates) = self.aggregates
+                    && self.has_key_in(column, keys) =>
+            {
+                let mut aggregates = aggregates.borrow_mut();
+                aggregates.push(Aggregate {
+                    function: Function::Min,
+                    argument: Some(expression),
+                    distinct: false,
+                    separator: None,
+                    order: Vec::new(),
+                });
+                Ok(Expression::Column(keys.len() + aggregates.len() - 1))
+            }
             Expression::Subquery(position) => {
                 let applied = self.applied.map(RefCell::borrow);
                 if let Some(applied) = applied.as_ref().map(|all| &all[position]) {
@@ -477,6 +493,7 @@ impl Scope<'_> {
                     argument: Some(expression),
                     distinct: false,
                     separator: None,
+                    order: Vec::new(),
                 });
                 Ok(Expression::Column(keys.len() + aggregates.len() - 1))
             }
@@ -491,6 +508,21 @@ impl Scope<'_> {
             }
             _ => expression.map_parts(&mut |part| self.of_group(part, keys)),
         }
+    }
+
+    /// Returns whether all columns of the primary key of the table with this column are
+    /// keys of the groups.
+    fn has_key_in(&self, column: usize, keys: &[Expression]) -> bool {
+        let found = self
+            .tables
+            .iter()
+            .find(|each| (each.start..each.start + each.width).contains(&column));
+        let Some((start, table)) = found.and_then(|each| Some((each.start, each.table()?))) else {
+            return false;
+        };
+        let mut key = table.primary_key.iter();
+        !table.primary_key.is_empty()
+            && key.all(|column| keys.contains(&Expression::Column(start + column)))
     }
 
     /// Returns the value of LIMIT or OFFSET.
@@ -777,6 +809,17 @@ impl Scope<'_> {
                 self.learn(right, left_type);
                 expect_number(left_type)?;
                 expect_number(right_type)?;
+                if matches!(
+                    operator,
+                    super::syntax::Arithmetic::BitAnd | super::syntax::Arithmetic::BitOr
+                ) && [left_type, right_type]
+                    .iter()
+                    .flatten()
+                    .any(|each| !each.is_integer())
+                {
+                    let reason = "& and | need integers";
+                    return Err(Error::InvalidQuery(reason.into()));
+                }
                 let result = match (left_type, right_type) {
                     (None, _) | (_, None) => None,
                     (Some(left), Some(right)) => calculated(common_type(left, right)),
@@ -960,9 +1003,10 @@ impl Scope<'_> {
                 argument,
                 distinct,
                 separator,
+                order,
             } => {
                 let argument = argument.as_deref();
-                return self.aggregate(*function, argument, *distinct, separator, depth);
+                return self.aggregate(*function, argument, *distinct, separator, order, depth);
             }
         })
     }
@@ -1037,7 +1081,23 @@ impl Scope<'_> {
             return Ok(constant(&Value::Text(value)));
         }
         let mut bound = Vec::with_capacity(arguments.len());
+        // An array in `= ANY($1)` has elements of the type of the value.
+        let mut element = None;
         for (position, argument) in arguments.iter().enumerate() {
+            if let (PgFunction::ArrayContains, 1, syntax::Expression::Parameter(_)) =
+                (function, position, argument)
+            {
+                self.learn(argument, element.or(Some(Type::Text)));
+                bound.push(self.bind(argument, depth + 1)?.0);
+                continue;
+            }
+            if let (PgFunction::ArrayContains, 0) = (function, position) {
+                let (value, found) = self.bind(argument, depth + 1)?;
+                self.learn(argument, Some(found.unwrap_or(Type::Text)));
+                element = found;
+                bound.push(value);
+                continue;
+            }
             let expected = match (function, position) {
                 (
                     PgFunction::Match { .. }
@@ -1049,6 +1109,7 @@ impl Scope<'_> {
                 | (
                     PgFunction::ArrayLength
                     | PgFunction::ArrayUpper
+                    | PgFunction::ArrayLower
                     | PgFunction::ArrayElement
                     | PgFunction::Element,
                     0,
@@ -1226,6 +1287,7 @@ impl Scope<'_> {
         argument: Option<&syntax::Expression>,
         distinct: bool,
         separator: &Option<String>,
+        order: &[syntax::OrderTerm],
         depth: usize,
     ) -> Result<Typed> {
         let Some(aggregates) = self.aggregates else {
@@ -1238,9 +1300,15 @@ impl Scope<'_> {
         let argument = argument.map(|argument| inner.bind(argument, depth + 1));
         let (argument, found) = argument.transpose()?.unzip();
         let found = found.flatten();
+        let order = order.iter().map(|term| {
+            let (bound, found) = inner.bind(&term.expression, depth + 1)?;
+            expect_sortable(found, "ORDER BY")?;
+            Ok((bound, term.direction))
+        });
+        let order = order.collect::<Result<Vec<_>>>()?;
         let result = match function {
             Function::Count => Some(Type::Integer),
-            Function::StringAgg => Some(Type::Text),
+            Function::StringAgg | Function::ArrayAgg => Some(Type::Text),
             Function::Min | Function::Max => {
                 expect_sortable(found, "MIN and MAX")?;
                 found
@@ -1262,6 +1330,7 @@ impl Scope<'_> {
             argument,
             distinct,
             separator: separator.clone(),
+            order,
         };
         let mut aggregates = aggregates.borrow_mut();
         let same = aggregates.iter().position(|each| *each == aggregate);

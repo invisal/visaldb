@@ -10,7 +10,7 @@ use pgwire::{
     },
     error::PgWireResult,
 };
-use postgres_types::{IsNull, ToSql, to_sql_checked};
+use postgres_types::{IsNull, Kind, ToSql, to_sql_checked};
 use visaldb::relational::{
     Date, Decimal, Json, Jsonb, Timestamp, Type, Uuid, Value, read_blob, show_real,
 };
@@ -39,8 +39,33 @@ pub fn pg_type(value_type: Option<Type>) -> PgType {
     }
 }
 
-/// Returns the type of a parameter for which the client has chosen one.
+/// Returns the type of an array of values of this type.
+pub fn array_type(element: &PgType) -> PgType {
+    match *element {
+        PgType::BOOL => PgType::BOOL_ARRAY,
+        PgType::INT8 => PgType::INT8_ARRAY,
+        PgType::INT4 => PgType::INT4_ARRAY,
+        PgType::INT2 => PgType::INT2_ARRAY,
+        PgType::FLOAT8 => PgType::FLOAT8_ARRAY,
+        PgType::NUMERIC => PgType::NUMERIC_ARRAY,
+        PgType::BYTEA => PgType::BYTEA_ARRAY,
+        PgType::TIMESTAMP => PgType::TIMESTAMP_ARRAY,
+        PgType::TIMESTAMPTZ => PgType::TIMESTAMPTZ_ARRAY,
+        PgType::DATE => PgType::DATE_ARRAY,
+        PgType::UUID => PgType::UUID_ARRAY,
+        PgType::JSON => PgType::JSON_ARRAY,
+        PgType::JSONB => PgType::JSONB_ARRAY,
+        PgType::BPCHAR => PgType::BPCHAR_ARRAY,
+        _ => PgType::TEXT_ARRAY,
+    }
+}
+
+/// Returns the type of a parameter for which the client has chosen one. An array is a text,
+/// as PostgreSQL writes it, such as `{1,2}`.
 pub fn chosen_type(chosen: &PgType) -> Option<Type> {
+    if let Kind::Array(element) = chosen.kind() {
+        return chosen_type(element).map(|_| Type::Text);
+    }
     Some(match *chosen {
         PgType::BOOL => Type::Boolean,
         PgType::INT2 => Type::Int16,
@@ -83,11 +108,12 @@ pub fn decode(
         let reason = format!("not supported: type {name} for parameter ${number}");
         return Err(failure("0A000", reason));
     };
-    let value = match format {
-        FieldFormat::Text => std::str::from_utf8(bytes)
+    let value = match (format, pg_type.kind()) {
+        (FieldFormat::Binary, Kind::Array(element)) => decode_array(bytes, element),
+        (FieldFormat::Text, _) => std::str::from_utf8(bytes)
             .ok()
             .and_then(|text| decode_text(text, value_type)),
-        FieldFormat::Binary => decode_binary(bytes, pg_type, value_type),
+        (FieldFormat::Binary, _) => decode_binary(bytes, pg_type, value_type),
     };
     value.ok_or_else(|| {
         let code = match format {
@@ -181,6 +207,45 @@ fn decode_binary(bytes: &[u8], pg_type: &PgType, value_type: Type) -> Option<Val
         }
         _ => return None,
     })
+}
+
+/// Reads an array in one dimension, and returns it as a text, such as `{1,2}`: the number of
+/// dimensions, whether there is NULL, the type of the elements, then for each dimension its
+/// length and where it starts, and then each element with its length first.
+fn decode_array(bytes: &[u8], element: &PgType) -> Option<Value> {
+    let element_type = chosen_type(element)?;
+    fn next(rest: &mut &[u8]) -> Option<i32> {
+        let (number, after) = rest.split_first_chunk::<4>()?;
+        *rest = after;
+        Some(i32::from_be_bytes(*number))
+    }
+    let mut rest = bytes;
+    let (dimensions, _has_null, _oid) = (next(&mut rest)?, next(&mut rest)?, next(&mut rest)?);
+    let length = match dimensions {
+        0 => 0,
+        1 => {
+            let (length, _start) = (next(&mut rest)?, next(&mut rest)?);
+            usize::try_from(length).ok()?
+        }
+        _ => return None,
+    };
+    let mut values = Vec::with_capacity(length.min(rest.len()));
+    for _ in 0..length {
+        let size = next(&mut rest)?;
+        let Ok(size) = usize::try_from(size) else {
+            values.push(Value::Null); // -1
+            continue;
+        };
+        let (value, after) = rest.split_at_checked(size)?;
+        values.push(decode_binary(value, element, element_type)?);
+        rest = after;
+    }
+    if !rest.is_empty() {
+        return None;
+    }
+    Some(Value::Text(visaldb::sql::pg::functions::array_text(
+        &values,
+    )))
 }
 
 /// Reads a decimal number: how many digits it has, the place of the first one, the sign,
@@ -482,6 +547,55 @@ mod tests {
             let bytes = days.to_be_bytes();
             assert!(decode(&bytes, FieldFormat::Binary, &PgType::DATE, 1).is_err());
         }
+    }
+
+    #[test]
+    fn arrays_are_read_as_texts() {
+        // int4[] of 1, NULL and -2, as PostgreSQL sends it.
+        let mut bytes = Vec::new();
+        for number in [1i32, 1, 23, 3, 1] {
+            bytes.extend(number.to_be_bytes());
+        }
+        for element in [Some(1i32), None, Some(-2)] {
+            match element {
+                Some(number) => {
+                    bytes.extend(4i32.to_be_bytes());
+                    bytes.extend(number.to_be_bytes());
+                }
+                None => bytes.extend((-1i32).to_be_bytes()),
+            }
+        }
+        let found = decode(&bytes, FieldFormat::Binary, &PgType::INT4_ARRAY, 1).unwrap();
+        assert_eq!(found, Value::Text("{1,NULL,-2}".into()));
+        // Texts get quotes where they need them.
+        let mut bytes = Vec::new();
+        for number in [1i32, 0, 25, 2, 1] {
+            bytes.extend(number.to_be_bytes());
+        }
+        for text in ["a b", "c"] {
+            bytes.extend((text.len() as i32).to_be_bytes());
+            bytes.extend(text.as_bytes());
+        }
+        let found = decode(&bytes, FieldFormat::Binary, &PgType::TEXT_ARRAY, 1).unwrap();
+        assert_eq!(found, Value::Text("{\"a b\",c}".into()));
+        // Empty, and as text.
+        let empty = [0i32, 0, 23].map(i32::to_be_bytes).concat();
+        let found = decode(&empty, FieldFormat::Binary, &PgType::INT4_ARRAY, 1).unwrap();
+        assert_eq!(found, Value::Text("{}".into()));
+        let found = decode(b"{1,2}", FieldFormat::Text, &PgType::INT8_ARRAY, 1).unwrap();
+        assert_eq!(found, Value::Text("{1,2}".into()));
+        // Too short, and more than one dimension.
+        assert!(
+            decode(
+                &bytes[..bytes.len() - 1],
+                FieldFormat::Binary,
+                &PgType::TEXT_ARRAY,
+                1
+            )
+            .is_err()
+        );
+        let two = [2i32, 0, 23, 1, 1, 1, 1].map(i32::to_be_bytes).concat();
+        assert!(decode(&two, FieldFormat::Binary, &PgType::INT4_ARRAY, 1).is_err());
     }
 
     #[test]

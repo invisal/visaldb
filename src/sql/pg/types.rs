@@ -144,6 +144,8 @@ pub fn of_column(column_type: Type, size: Size) -> (i32, i32) {
         // As PostgreSQL, which adds the size of the length of a text.
         Size::Characters(most) => most as i32 + 4,
         Size::Digits { precision, scale } => ((precision as i32) << 16 | scale as i32) + 4,
+        // The digits after the second, without the 4 of the others.
+        Size::Fraction(digits) => digits.into(),
         Size::Any => -1,
     };
     (oid, modifier)
@@ -160,6 +162,10 @@ pub fn format(oid: i32, modifier: Option<i32>) -> String {
     let Some(found) = find(oid) else {
         return "???".to_owned();
     };
+    if let (1114 | 1184, Some(digits @ 0..=6)) = (oid, modifier) {
+        let zone = if oid == 1184 { "with" } else { "without" };
+        return format!("timestamp({digits}) {zone} time zone");
+    }
     let modifier = modifier.filter(|modifier| *modifier >= 4);
     match (oid, modifier) {
         (1042 | 1043, Some(modifier)) => format!("{}({})", found.shown, modifier - 4),

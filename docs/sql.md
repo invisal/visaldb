@@ -19,9 +19,14 @@ this page says otherwise.
 | `avg(x)` | |
 | `min(x)`, `max(x)` | |
 | `string_agg(x, ', ')` | The separator must be a text in quotes |
+| `array_agg(x)` | An array as a text, such as `{1,NULL,3}` |
 
-Each takes one argument, and `DISTINCT` works with all of them. `FILTER`, `WITHIN GROUP` and
-`ORDER BY` inside the parentheses are not supported. There are no window functions (`OVER`).
+Each takes one argument, and `DISTINCT` works with all of them. `ORDER BY` inside the
+parentheses, as in `string_agg(name, ', ' ORDER BY name DESC)`, sorts what the aggregate
+gets. `FILTER` and `WITHIN GROUP` are not supported. There are no window functions (`OVER`).
+
+A query with `GROUP BY` can use any column of a table whose whole primary key is in
+`GROUP BY`, as in PostgreSQL.
 
 ### Text
 
@@ -92,11 +97,14 @@ array is a text, as PostgreSQL writes it: `{1,2}`.
 |---|---|
 | `x = ANY (ARRAY[1, 2])`, `x <> ALL (ARRAY[...])` | The same as `IN` and `NOT IN` |
 | `t LIKE ANY (ARRAY[...])`, `LIKE ALL`, `ILIKE ANY`, `ILIKE ALL` | |
-| `x = ANY (column)`, `x = ANY ($1)` | For an array in a table of the catalog, or a parameter with an array as a text, such as `{a,b}` |
-| `array_to_string(a, separator)`, `array_length(a, 1)`, `array_upper(a, 1)` | |
-| `a[i]` | |
+| `x = ANY (column)`, `x = ANY ($1)` | For an array in a table of the catalog, or a parameter with an array, such as `{a,b}` or an array that a client sends |
+| `array_to_string(a, separator)`, `array_length(a, 1)`, `array_lower(a, 1)`, `array_upper(a, 1)` | |
+| `a[i]`, `t.a[i]`, `(expression)[i]` | |
 | `array(SELECT ...)` | |
-| `unnest(a)` | In FROM |
+| `unnest(a)`, `generate_subscripts(a, 1)` | In FROM, or in the select list |
+
+The server reads an array parameter, such as one that Django or Prisma sends, as that text.
+`$1::integer[]` is then an array of numbers: `unnest($1::integer[])` gives integers.
 
 ### Rows from a function
 
@@ -105,8 +113,14 @@ These can be in FROM, also `WITH ORDINALITY`:
 | Function | Notes |
 |---|---|
 | `generate_series(first, last [, step])` | With numbers in the statement, up to a million of them. With a column as a bound, only from 0 to 1600 |
-| `unnest(array)` | |
+| `unnest(array [, array ...])` | With several arrays, one column for each, and NULL where an array is shorter |
 | `pg_partition_ancestors(oid)` | Only the table itself, as no table has partitions |
+
+A function in FROM can use the columns of the tables before it, as `LATERAL` would allow:
+`FROM pg_index i, unnest(i.indkey) AS k(column)`.
+
+`unnest(a)` and `generate_subscripts(a, 1)` in the select list give a row for each element,
+next to each other: `SELECT unnest(a), unnest(b)` has as many rows as the longest array.
 
 ### Sizes
 
@@ -136,12 +150,14 @@ Tools such as psql and DBeaver call these. [clients.md](clients.md) says more ab
 | `pg_is_in_recovery()`, `pg_relation_is_publishable(...)` | False |
 | `pg_stat_get_numscans(...)` | 0 |
 | `pg_tablespace_location(...)` | An empty text |
-| `obj_description`, `col_description`, `shobj_description`, `pg_get_function_*`, `pg_get_partkeydef`, `pg_get_serial_sequence`, `pg_get_statisticsobjdef_columns`, `pg_get_ruledef`, `pg_get_triggerdef` | NULL, or the same as for nothing |
+| `obj_description`, `col_description`, `shobj_description`, `pg_get_function_*`, `pg_get_functiondef`, `pg_get_partkeydef`, `pg_get_serial_sequence`, `pg_get_statisticsobjdef_columns`, `pg_get_ruledef`, `pg_get_triggerdef` | NULL, or the same as for nothing |
 | `nextval`, `setval` | Only in the forms that `pg_dump` writes. See [Sequences](#sequences) |
 
 Casts to `regclass`, `regtype`, `regnamespace`, `regproc`, `oid`, `name`, `int2vector` and
 `oidvector` work as in PostgreSQL. The tables of `pg_catalog` are those of PostgreSQL 17,
-with the same columns.
+with the same columns. Each column of an index has the default operator class of its type in
+`pg_opclass`. The index that visaldb makes for a foreign key is not in the catalog, as
+PostgreSQL has none. Of `information_schema`, there are `columns` and `sequences`, which Prisma reads.
 
 ### Server settings
 
@@ -152,6 +168,11 @@ server (`cli/src/serve/settings.rs`), not by the database. It knows the settings
 change when they connect, such as `client_encoding`, `datestyle`, `search_path`,
 `timezone` and `extra_float_digits`. A value that would ask for something we do not do, such
 as `statement_timeout` other than 0, is an error.
+
+The server also has the advisory locks of a session, which Prisma takes during migrations:
+`pg_advisory_lock(key)`, `pg_try_advisory_lock(key)`, `pg_advisory_unlock(key)` and
+`pg_advisory_unlock_all()`, each alone in `SELECT`, with a number as the key. Each database
+has its own, and they go when the session ends.
 
 ## Data types
 
@@ -173,8 +194,8 @@ as `statement_timeout` other than 0, is an error.
 | `TIMESTAMPTZ` | `TIMESTAMP WITH TIME ZONE` | The same, in UTC. The zone of the text only finds the time in UTC, and is then forgotten, as in PostgreSQL |
 | `DATE` | | Years 1 to 9999 |
 
-Times always have 6 digits after the second, so `TIMESTAMP(3)` is not supported. There is
-no `TIME`, `INTERVAL`, array or user-defined type.
+`TIMESTAMP(p)` and `TIMESTAMPTZ(p)` keep `p` digits after the second, 0 to 6, and round
+the rest as PostgreSQL does. There is no `TIME`, `INTERVAL`, array or user-defined type.
 
 `SERIAL`, `BIGSERIAL`, `SMALLSERIAL`, `GENERATED BY DEFAULT AS IDENTITY` and
 `AUTOINCREMENT` give a column the numbers 1, 2, 3 and so on, when a row has none.
@@ -213,8 +234,8 @@ DROP TABLE [IF EXISTS] t [, u] [CASCADE];
 ```
 
 - Constraints: `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `CHECK`, `REFERENCES` / `FOREIGN KEY`.
-- `ON DELETE` of a foreign key: `NO ACTION`, `RESTRICT`, `CASCADE`, `SET NULL`. `ON UPDATE`
-  can only be `NO ACTION` or `RESTRICT`.
+- `ON DELETE` and `ON UPDATE` of a foreign key: `NO ACTION`, `RESTRICT`, `CASCADE`,
+  `SET NULL`. Not `SET DEFAULT`.
 - `DEFAULT` is a constant, `now()`, `current_date`, `localtimestamp` or `gen_random_uuid()`.
 - A table without a primary key gets a hidden one.
 - A foreign key can be `DEFERRABLE INITIALLY DEFERRED`, as Django makes them. It is still
@@ -288,17 +309,18 @@ INSERT INTO t [(a, b)] VALUES (1, DEFAULT), (2, 'x')
   [ON CONFLICT [(a) [WHERE ...] | ON CONSTRAINT name] DO NOTHING | DO UPDATE SET b = excluded.b [WHERE ...]]
   [RETURNING ...];
 INSERT INTO t SELECT ...;
-UPDATE t SET a = 1, b = b + 1 [WHERE ...];
-DELETE FROM t [WHERE ...];
+UPDATE t SET a = 1, b = b + 1 [WHERE ...] [RETURNING ...];
+DELETE FROM t [WHERE ...] [RETURNING ...];
 COPY t [(a, b)] FROM STDIN [WITH (FORMAT csv, HEADER, DELIMITER ',', NULL '', QUOTE '"', ESCAPE '"')];
 ```
 
-Not supported: `RETURNING` on `UPDATE` and `DELETE`, `UPDATE ... FROM`, `DELETE ... USING`,
+Not supported: `UPDATE ... FROM`, `DELETE ... USING`,
 `SET (a, b) = (...)`, and `COPY` with anything else than `FROM STDIN`.
 
 ### Queries
 
 ```sql
+[WITH name [(c1, c2)] AS (SELECT ...) [, ...]]
 SELECT [DISTINCT] *, t.*, a AS x, (SELECT ...) AS y
 FROM t [AS x]
   [[INNER | CROSS] JOIN u ON ... | LEFT [OUTER] JOIN u ON ...]
@@ -318,23 +340,35 @@ Conditions: `=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, `NOT`, `IS [NOT]
 
 A query in an expression can use the columns of the query around it.
 
+A query of `WITH` is the same as writing it where its name is used. `WITH RECURSIVE`,
+`MATERIALIZED` and `WITH` before `INSERT`, `UPDATE` or `DELETE` are not supported.
+
+`&` and `|` are the bitwise operators of integers.
+
 `SELECT ... FOR UPDATE` works, as every transaction is serializable anyway.
 
-Not supported: `WITH` (common table expressions), `RIGHT JOIN`, `FULL JOIN`, `NATURAL JOIN`,
-`JOIN ... USING`, `LATERAL`, `DISTINCT ON`, `GROUPING SETS`, `ROLLUP`, `CUBE`, window
+Not supported: `RIGHT JOIN`, `FULL JOIN`, `NATURAL JOIN`,
+`JOIN ... USING`, `LATERAL` before a query, `DISTINCT ON`, `GROUPING SETS`, `ROLLUP`, `CUBE`, window
 functions, `IS DISTINCT FROM` and `COLLATE`.
 
 ### Transactions
 
 ```sql
 BEGIN;  -- or START TRANSACTION
+SAVEPOINT name;
+ROLLBACK TO [SAVEPOINT] name;
+RELEASE [SAVEPOINT] name;
 COMMIT;
 ROLLBACK;
 ```
 
 Every transaction is serializable. `COMMIT` fails if another transaction has changed what
-this one read, and a statement outside a transaction is then tried again on its own. Not
-supported: `SAVEPOINT`, `ROLLBACK TO`, `READ ONLY` and `COMMIT AND CHAIN`.
+this one read, and a statement outside a transaction is then tried again on its own.
+
+After an error, `ROLLBACK TO` a savepoint undoes what came after it, and the transaction goes
+on, as Django does for `transaction.atomic()`. What the transaction read after the savepoint
+still counts for conflicts. Each savepoint keeps a copy of the changes so far, so it costs as
+much memory as they take. Not supported: `READ ONLY` and `COMMIT AND CHAIN`.
 
 ### Branches
 
@@ -385,7 +419,7 @@ Where we are different on purpose:
 |---|---|---|
 | `REAL`, `FLOAT4` | 32 bits | 64 bits |
 | `DECIMAL` | Up to 131,072 digits before the point | Up to 36 digits in all |
-| Time | Up to microseconds, any precision | Always microseconds. Years 1 to 9999 |
+| Time | Up to microseconds | The same. Years 1 to 9999 |
 | Time zone | The setting `timezone` | Always UTC |
 | Isolation | `READ COMMITTED` unless asked | Always `SERIALIZABLE`, whatever is asked |
 | Schemas | Any | Only `public`, and `pg_catalog` for reading |

@@ -92,6 +92,10 @@ impl Prepared {
             Statement::Begin => "BEGIN",
             Statement::Commit => "COMMIT",
             Statement::Rollback => "ROLLBACK",
+            // Its tag in PostgreSQL is ROLLBACK.
+            Statement::RollbackTo(_) => "ROLLBACK TO",
+            Statement::Savepoint(_) => "SAVEPOINT",
+            Statement::Release(_) => "RELEASE",
             Statement::Branch(statement) => statement.command(),
             Statement::Sequence(statement) => statement.command(),
             Statement::Comment => "COMMENT",
@@ -123,7 +127,14 @@ impl Prepared {
             types.clone_from(&parameters);
             outputs = describe(reader, &expanded.parsed, &self.known, &mut types).await;
         }
-        let (parameters, outputs) = (types, outputs?);
+        let (mut parameters, outputs) = (types, outputs?);
+        let mut arrays = vec![false; parameters.len()];
+        for (position, element) in &parsed.arrays {
+            arrays[*position] = true;
+            if element.is_some() {
+                parameters[*position] = *element;
+            }
+        }
         let (columns, types) = match matches!(parsed.statement, Statement::Explain(_)) {
             true => (vec!["plan".to_owned()], vec![Some(Type::Text)]),
             false => outputs
@@ -133,6 +144,7 @@ impl Prepared {
         };
         Ok(Description {
             parameters,
+            arrays,
             columns,
             types,
         })
@@ -168,6 +180,9 @@ async fn describe(
 pub struct Description {
     /// The type of each parameter. `None` if any type is possible.
     pub parameters: Vec<Option<Type>>,
+    /// Which parameters are arrays of values of that type. They are texts, as PostgreSQL
+    /// writes them, such as `{1,2}`. Can be shorter than `parameters`.
+    pub arrays: Vec<bool>,
     /// As in the result.
     pub columns: Vec<String>,
     /// The type of each column. `None` if it is always NULL, or if it depends on a

@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 crc32fast = "1.5.6"
 getrandom = { version = "0.4.4", features = ["std"] }
-sqlparser = "0.64.0"
+sqlparser = { version = "0.64.0", features = ["visitor"] }
 # For `~` of PostgreSQL, which tools use to find names. Small, as it has no tables for Unicode.
 regex-lite = "0.1"
 

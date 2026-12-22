@@ -32,6 +32,10 @@ pub enum Statement {
     Begin,
     Commit,
     Rollback,
+    /// SAVEPOINT, RELEASE and ROLLBACK TO, with the name of the savepoint.
+    Savepoint(String),
+    Release(String),
+    RollbackTo(String),
     Branch(BranchStatement),
     Sequence(SequenceStatement),
     /// COMMENT ON, which changes nothing.
@@ -49,6 +53,9 @@ pub struct Parsed {
     pub uses_sizes: bool,
     /// It reads the catalog, or uses a function that does.
     pub uses_catalog: bool,
+    /// The parameters that are arrays, such as in `= ANY($1)` or `$1::int[]`, with the type
+    /// of their elements if the statement says it. An array is a text, as PostgreSQL writes it.
+    pub arrays: Vec<(usize, Option<Type>)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -66,6 +73,9 @@ pub struct Subquery {
     pub columns: Vec<String>,
     /// This is the query of a view, which can only use its own tables.
     pub is_view: bool,
+    /// A function in FROM, such as `unnest(i.indkey)`, which can use the tables before it in
+    /// FROM, as in PostgreSQL.
+    pub is_lateral: bool,
 }
 
 impl Statement {
@@ -225,6 +235,7 @@ pub struct ForeignKeyDefinition {
     /// Empty for the primary key.
     pub parent_columns: Vec<String>,
     pub on_delete: OnDelete,
+    pub on_update: OnDelete,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -326,12 +337,16 @@ pub struct Update {
     /// The new value for each column that changes.
     pub assignments: Vec<(String, Expression)>,
     pub filter: Option<Expression>,
+    /// What to return of each changed row, as it is afterwards.
+    pub returning: Vec<SelectItem>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Delete {
     pub table: TableReference,
     pub filter: Option<Expression>,
+    /// What to return of each deleted row.
+    pub returning: Vec<SelectItem>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -457,6 +472,8 @@ pub enum Expression {
         distinct: bool,
         /// For `string_agg`: what is put between the texts.
         separator: Option<String>,
+        /// ORDER BY inside the parentheses: the order in which the values are taken.
+        order: Vec<OrderTerm>,
     },
 }
 
@@ -483,6 +500,9 @@ pub enum Function {
     Max,
     /// `string_agg(text, separator)`, in the order of the rows.
     StringAgg,
+    /// `array_agg(value)`: the values, NULL too, as an array written as a text, such as
+    /// `{a,b}`.
+    ArrayAgg,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -502,6 +522,9 @@ pub enum Arithmetic {
     Multiply,
     Divide,
     Remainder,
+    /// `&` and `|` of integers.
+    BitAnd,
+    BitOr,
 }
 
 impl Expression {
@@ -563,9 +586,14 @@ impl Expression {
                     then.for_each_query(visit);
                 }
             }
-            Expression::Aggregate { argument, .. } => {
+            Expression::Aggregate {
+                argument, order, ..
+            } => {
                 if let Some(each) = argument {
                     each.for_each_query(visit);
+                }
+                for term in order {
+                    term.expression.for_each_query(visit);
                 }
             }
         }
@@ -644,10 +672,18 @@ impl Statement {
                 let values = update.assignments.iter_mut().map(|(_, value)| value);
                 let values = values.chain(&mut update.filter);
                 values.for_each(|value| value.for_each_query(visit));
+                update
+                    .returning
+                    .iter_mut()
+                    .for_each(|item| item.for_each_query(visit));
             }
             Statement::Delete(delete) => {
                 let filter = delete.filter.iter_mut();
                 filter.for_each(|filter| filter.for_each_query(visit));
+                delete
+                    .returning
+                    .iter_mut()
+                    .for_each(|item| item.for_each_query(visit));
             }
             _ => {}
         }

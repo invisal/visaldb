@@ -16,7 +16,7 @@ pub use reader::{KeyRange, Reader};
 pub use snapshot::Snapshot;
 pub(crate) use track::{Keys, Tracked};
 pub(crate) use write::KeyChange;
-pub use write::WriteTxn;
+pub use write::{Saved, WriteTxn};
 
 use std::{borrow::Cow, ops::Bound};
 

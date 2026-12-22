@@ -34,6 +34,8 @@ still hold.
 | [A seed that ran two ways](a-seed-that-ran-two-ways.md) | What a seeded test depends on must not come in the order of a `HashMap` |
 | [A tool that opened the database without its log](a-tool-without-the-log.md) | Every program that opens a database must use the same log |
 | [A sync that also saves the size](a-sync-that-saves-the-size.md) | A file that is synced on every write should not grow on every write |
+| [The status of a failed transaction](status-of-a-failed-transaction.md) | Know who keeps a state, and change it before they read it |
+| [A tool that fails without a word](a-tool-that-fails-without-a-word.md) | Get the tool's own error before you guess |
 
 ## Adding a note
 

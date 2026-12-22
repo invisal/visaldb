@@ -33,6 +33,8 @@ pub enum PgFunction {
     /// `array_upper(array, dimension)`: the length, or one less for a vector such as
     /// `int2vector`, which counts from 0.
     ArrayUpper,
+    /// `array_lower(array, dimension)`: 0 for a vector such as `int2vector`, else 1.
+    ArrayLower,
     /// `array[position]`, for the arrays of numbers in the catalog, such as `indkey[0]`.
     /// A vector counts from 0, others from 1.
     ArrayElement,
@@ -43,6 +45,8 @@ pub enum PgFunction {
     /// `visaldb_element(array, position)`: an element as a text, counted from 1. It is what
     /// `unnest(array)` reads.
     Element,
+    /// The same as a number, for the arrays of numbers in the catalog.
+    NumberElement,
     /// The bound of a `generate_series` that is only known while the query runs. It reads
     /// a table of the numbers from 0 to `SERIES_END`, so others are refused.
     SeriesBound,
@@ -82,8 +86,10 @@ pub fn find(name: &str) -> Option<Found> {
         "array_to_string" => Function(PgFunction::ArrayToString),
         "array_length" => Function(PgFunction::ArrayLength),
         "array_upper" => Function(PgFunction::ArrayUpper),
+        "array_lower" => Function(PgFunction::ArrayLower),
         "visaldb_series_bound" => Function(PgFunction::SeriesBound),
         "visaldb_element" => Function(PgFunction::Element),
+        "visaldb_number_element" => Function(PgFunction::NumberElement),
         "quote_ident" => Function(PgFunction::QuoteIdent),
         "pg_size_pretty" => Function(PgFunction::SizePretty),
         // There is one role, which may do everything.
@@ -124,6 +130,7 @@ pub fn find(name: &str) -> Option<Found> {
         | "col_description"
         | "shobj_description"
         | "pg_get_function_result"
+        | "pg_get_functiondef"
         | "pg_get_function_arguments"
         | "pg_get_function_identity_arguments"
         | "pg_get_statisticsobjdef_columns"
@@ -140,8 +147,10 @@ impl PgFunction {
             | PgFunction::ArrayToString
             | PgFunction::ArrayLength
             | PgFunction::ArrayUpper
+            | PgFunction::ArrayLower
             | PgFunction::ArrayElement
             | PgFunction::Element
+            | PgFunction::NumberElement
             | PgFunction::ArrayContains
             | PgFunction::Match { .. } => (2, 2),
             // pg_get_indexdef(oid, column, pretty), and the others with `pretty`.
@@ -157,7 +166,9 @@ impl PgFunction {
             PgFunction::RelationOid => Type::Int32,
             PgFunction::ArrayLength
             | PgFunction::ArrayUpper
+            | PgFunction::ArrayLower
             | PgFunction::ArrayElement
+            | PgFunction::NumberElement
             | PgFunction::SeriesBound => Type::Int32,
             PgFunction::ArrayContains | PgFunction::Match { .. } => Type::Boolean,
             _ => Type::Text,
@@ -230,7 +241,8 @@ impl PgFunction {
                     Some(Value::Text(separator)) => separator.as_str(),
                     _ => return Ok(Value::Null),
                 };
-                Value::Text(elements(first).join(separator))
+                let all = elements_or_null(first).into_iter().flatten();
+                Value::Text(all.collect::<Vec<_>>().join(separator))
             }
             PgFunction::ArrayLength => match elements(first).len() {
                 0 => Value::Null,
@@ -239,6 +251,10 @@ impl PgFunction {
             PgFunction::ArrayUpper => match elements(first).len() {
                 0 => Value::Null,
                 count => Value::Integer(count as i64 - i64::from(is_vector(first))),
+            },
+            PgFunction::ArrayLower => match elements(first).len() {
+                0 => Value::Null,
+                _ => Value::Integer(i64::from(!is_vector(first))),
             },
             PgFunction::ArrayElement => {
                 let Some(Value::Integer(position)) = arguments.get(1) else {
@@ -266,9 +282,21 @@ impl PgFunction {
                     return Ok(Value::Null);
                 };
                 let element = usize::try_from(*position - 1).ok();
-                let all = elements(first);
+                let all = elements_or_null(first);
                 match element.and_then(|element| all.get(element)) {
-                    Some(element) => Value::Text(element.clone()),
+                    Some(Some(element)) => Value::Text(element.clone()),
+                    _ => Value::Null,
+                }
+            }
+            PgFunction::NumberElement => {
+                let Some(Value::Integer(position)) = arguments.get(1) else {
+                    return Ok(Value::Null);
+                };
+                let element = usize::try_from(*position - 1).ok();
+                let all = elements(first);
+                let element = element.and_then(|element| all.get(element));
+                match element.and_then(|element| element.parse().ok()) {
+                    Some(number) => Value::Integer(number),
                     None => Value::Null,
                 }
             }
@@ -288,7 +316,7 @@ impl PgFunction {
                     return Ok(Value::Null);
                 }
                 let wanted = crate::sql::expression::as_text(first).unwrap_or_default();
-                Value::Boolean(elements(array).contains(&wanted))
+                Value::Boolean(elements_or_null(array).contains(&Some(wanted)))
             }
             // The binder makes these constants.
             PgFunction::Database | PgFunction::User => Value::Null,
@@ -365,9 +393,39 @@ fn is_vector(value: &Value) -> bool {
     matches!(value, Value::Text(text) if !text.trim_start().starts_with('{'))
 }
 
+/// Writes an element of an array as PostgreSQL does: in double quotes if it would be read as
+/// something else without them.
+pub(crate) fn array_element(text: &str) -> String {
+    let needs_quotes = text.is_empty()
+        || text.eq_ignore_ascii_case("NULL")
+        || text.contains(|c: char| c.is_whitespace() || "{},\"\\".contains(c));
+    if !needs_quotes {
+        return text.to_owned();
+    }
+    let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+/// Writes values as an array, as PostgreSQL does, such as `{1,NULL,"a b"}`. This is how
+/// arrays are kept.
+pub fn array_text(values: &[Value]) -> String {
+    let elements = values.iter().map(|value| match value {
+        Value::Null => "NULL".to_owned(),
+        value => array_element(&crate::sql::expression::as_text(value).unwrap_or_default()),
+    });
+    format!("{{{}}}", elements.collect::<Vec<_>>().join(","))
+}
+
 /// The elements of an array as PostgreSQL writes it: `{a,b}`, or `1 2` for the vectors of
 /// the catalog.
 pub fn elements(value: &Value) -> Vec<String> {
+    let all = elements_or_null(value).into_iter();
+    all.map(|element| element.unwrap_or_else(|| "NULL".to_owned()))
+        .collect()
+}
+
+/// Like `elements`, with `None` for NULL, which has no quotes.
+pub fn elements_or_null(value: &Value) -> Vec<Option<String>> {
     let Value::Text(text) = value else {
         return Vec::new();
     };
@@ -376,14 +434,23 @@ pub fn elements(value: &Value) -> Vec<String> {
         .strip_prefix('{')
         .and_then(|text| text.strip_suffix('}'))
     else {
-        return text.split_whitespace().map(str::to_owned).collect();
+        return text
+            .split_whitespace()
+            .map(|each| Some(each.to_owned()))
+            .collect();
     };
     if inner.is_empty() {
         return Vec::new();
     }
     let mut all = Vec::new();
     let mut current = String::new();
-    let (mut quoted, mut escaped) = (false, false);
+    let (mut quoted, mut escaped, mut had_quotes) = (false, false, false);
+    let mut finish = |current: &mut String, had_quotes: &mut bool| {
+        let element = std::mem::take(current);
+        let is_null = !*had_quotes && element.eq_ignore_ascii_case("NULL");
+        *had_quotes = false;
+        all.push((!is_null).then_some(element));
+    };
     for character in inner.chars() {
         match character {
             _ if escaped => {
@@ -391,12 +458,15 @@ pub fn elements(value: &Value) -> Vec<String> {
                 escaped = false;
             }
             '\\' => escaped = true,
-            '"' => quoted = !quoted,
-            ',' if !quoted => all.push(std::mem::take(&mut current)),
+            '"' => {
+                quoted = !quoted;
+                had_quotes = true;
+            }
+            ',' if !quoted => finish(&mut current, &mut had_quotes),
             _ => current.push(character),
         }
     }
-    all.push(current);
+    finish(&mut current, &mut had_quotes);
     all
 }
 

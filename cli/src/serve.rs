@@ -4,6 +4,7 @@
 //! and this way only the client that needs it has to wait.
 
 mod admin;
+mod locks;
 mod pages;
 mod query;
 mod server;
@@ -51,9 +52,11 @@ use pgwire::{
         copy::{CopyData, CopyDone, CopyFail},
         data::{NoData, ParameterDescription},
         extendedquery::{
-            Close, CloseComplete, Describe, Parse, ParseComplete, TARGET_TYPE_BYTE_STATEMENT,
+            Close, CloseComplete, Describe, Execute, Parse, ParseComplete,
+            TARGET_TYPE_BYTE_STATEMENT,
         },
         response::TransactionStatus,
+        simplequery::Query,
     },
     tokio::process_socket,
 };
@@ -70,7 +73,7 @@ use server::{Attached, Refusal, Running, Served, Server, Store};
 use settings::{Request, Settings};
 use tls::Tls;
 pub use tls::TlsFiles;
-use value::{chosen_type, decode, encode, formats, pg_type};
+use value::{array_type, chosen_type, decode, encode, formats, pg_type};
 
 use crate::{Failure, HELP, config, is_empty};
 
@@ -236,6 +239,18 @@ struct Session {
 
 impl Session {
     /// For a statement. Fails, and ends the session, if the database can no longer be used.
+    /// pgwire keeps a failed transaction failed until it ends. But a savepoint can undo
+    /// what failed. Then the statement starts as in an open transaction, and anything
+    /// but ROLLBACK or ROLLBACK TO fails it again.
+    async fn may_go_back(&self, client: &mut impl ClientInfo) {
+        if client.transaction_status() == TransactionStatus::Error
+            && let Ok(state) = self.state().await
+            && state.connection.can_go_back()
+        {
+            client.set_transaction_status(TransactionStatus::Transaction);
+        }
+    }
+
     async fn state(&self) -> PgWireResult<Active<'_>> {
         let stopped = || fatal("57P01", "the server is shutting down");
         let running = self.server.begin().ok_or_else(stopped)?;
@@ -291,6 +306,8 @@ struct State {
     /// Those that DEALLOCATE has closed, but that are still stored.
     closed: Vec<String>,
     copy: Option<Incoming>,
+    /// The advisory locks that the session has.
+    locks: locks::Held,
 }
 
 /// A COPY whose data is on its way.
@@ -394,6 +411,7 @@ impl StartupHandler for Session {
             prepared: HashSet::new(),
             closed: Vec::new(),
             copy: None,
+            locks: locks::Held::default(),
         });
         driver.complete_authentication(client, last).await
     }
@@ -432,6 +450,17 @@ impl ErrorHandler for Session {
 
 #[async_trait]
 impl SimpleQueryHandler for Session {
+    async fn on_query<C>(&self, client: &mut C, query: Query) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        self.may_go_back(client).await;
+        self._on_query(client, query).await
+    }
+
     async fn do_query<C>(&self, client: &mut C, query: &str) -> PgWireResult<Vec<Response>>
     where
         C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
@@ -476,6 +505,17 @@ impl ExtendedQueryHandler for Session {
 
     fn query_parser(&self) -> Arc<Self> {
         Arc::new(self.clone())
+    }
+
+    async fn on_execute<C>(&self, client: &mut C, message: Execute) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        self.may_go_back(client).await;
+        self._on_execute(client, message).await
     }
 
     async fn on_parse<C>(&self, client: &mut C, message: Parse) -> PgWireResult<()>
@@ -613,7 +653,11 @@ impl QueryParser for Session {
         let parameters = description.parameters.iter().enumerate();
         let parameters = parameters.map(|(index, found)| {
             let chosen = chosen.get(index).copied().flatten();
-            chosen.cloned().unwrap_or_else(|| pg_type(*found))
+            let is_array = description.arrays.get(index) == Some(&true);
+            chosen.cloned().unwrap_or_else(|| match is_array {
+                true => array_type(&pg_type(*found)),
+                false => pg_type(*found),
+            })
         });
         Ok(Some(Arc::new(Statement {
             command,
@@ -746,8 +790,10 @@ async fn run_all(
     }
     let is_control = |command: &&str| {
         // Statements about branches cannot be in a transaction.
-        matches!(*command, "BEGIN" | "COMMIT" | "ROLLBACK" | "RESTORE")
-            || command.contains("BRANCH")
+        matches!(
+            *command,
+            "BEGIN" | "COMMIT" | "ROLLBACK" | "RESTORE" | "SAVEPOINT" | "RELEASE" | "ROLLBACK TO"
+        ) || command.contains("BRANCH")
     };
     let is_together =
         !is_one && !state.connection.in_transaction() && !commands.iter().any(is_control);
@@ -843,19 +889,37 @@ async fn run_command(
             state.closed.push(name);
             return Ok(Response::Execution(Tag::new("DEALLOCATE")));
         }
-        Command::Setting(request @ (Request::Show(_) | Request::SetConfig(..))) => {
+        Command::Setting(
+            request @ (Request::Show(_)
+            | Request::SetConfig(..)
+            | Request::Lock { .. }
+            | Request::Unlock(_)),
+        ) => {
             let (value, tag) = match request {
-                Request::Show(name) => (state.settings.get(name), "SHOW"),
+                Request::Show(name) => (Value::Text(state.settings.get(name)), "SHOW"),
                 Request::SetConfig(name, value) => {
                     state.settings.set(name, value);
-                    (value.clone(), "SELECT")
+                    (Value::Text(value.clone()), "SELECT")
+                }
+                Request::Lock { key, wait } => {
+                    let served = state.served;
+                    let taken = state.locks.take(&served.locks, *key, *wait).await;
+                    match wait {
+                        true => (Value::Text(String::new()), "SELECT"),
+                        false => (Value::Boolean(taken), "SELECT"),
+                    }
+                }
+                Request::Unlock(Some(key)) => (Value::Boolean(state.locks.release(*key)), "SELECT"),
+                Request::Unlock(None) => {
+                    state.locks.release_all();
+                    (Value::Text(String::new()), "SELECT")
                 }
                 _ => unreachable!("was checked above"),
             };
             let Description { columns, types, .. } = request.describe();
             let result = QueryResult {
                 columns,
-                rows: vec![vec![Value::Text(value)]],
+                rows: vec![vec![value]],
                 types,
                 changes: 0,
             };
@@ -890,11 +954,16 @@ async fn run_command(
         "SELECT" | "EXPLAIN" => Response::Query(rows(result, types, format, command)?),
         "BEGIN" => Response::TransactionStart(Tag::new(command)),
         "COMMIT" | "ROLLBACK" => Response::TransactionEnd(Tag::new(command)),
+        // The transaction goes on.
+        "ROLLBACK TO" => Response::Execution(Tag::new("ROLLBACK")),
         "INSERT" if !result.columns.is_empty() => {
             Response::Query(rows(result, types, format, "INSERT 0")?)
         }
         // The 0 was once the ID of the new row.
         "INSERT" => Response::Execution(changes.with_oid(0)),
+        "UPDATE" | "DELETE" if !result.columns.is_empty() => {
+            Response::Query(rows(result, types, format, command)?)
+        }
         "UPDATE" | "DELETE" => Response::Execution(changes),
         _ if !result.columns.is_empty() => Response::Query(rows(result, types, format, command)?),
         _ => Response::Execution(Tag::new(command)),

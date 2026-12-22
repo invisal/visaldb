@@ -266,6 +266,7 @@ pub struct NewForeignKey<'a> {
     /// If there are none, this is the primary key.
     pub parent_columns: &'a [&'a str],
     pub on_delete: OnDelete,
+    pub on_update: OnDelete,
 }
 
 /// Adds a foreign key to a table, whose rows must all have their parents. If no index can
@@ -324,6 +325,7 @@ pub async fn add_foreign_key<S: PageStore>(
         parent: parent.name.clone(),
         parent_columns,
         on_delete: new.on_delete,
+        on_update: new.on_update,
     });
     adjust_indexes(txn, &mut table).await?;
     let mut parent = parent;

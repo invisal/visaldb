@@ -118,6 +118,7 @@ fn add(
         name: from.table.alias.as_ref().unwrap_or(&view.name).clone(),
         columns: view.columns.clone(),
         is_view: true,
+        is_lateral: false,
     });
     Ok(position)
 }

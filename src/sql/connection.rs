@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     Database, Error, Result, Writer,
+    btree::Saved,
     relational::{Table, Type, Value, View, list_tables, list_views},
     store::PageStore,
 };
@@ -20,7 +21,8 @@ use crate::{
 /// ROLLBACK or dropping the connection discards them.
 ///
 /// If a statement fails in a transaction, all of it has failed: the only thing left
-/// to do is ROLLBACK. COMMIT then also ends it, but with an error.
+/// to do is ROLLBACK. COMMIT then also ends it, but with an error. After SAVEPOINT,
+/// ROLLBACK TO undoes what came after it, and the transaction goes on.
 ///
 /// COMMIT fails with [`Error::Conflict`] if someone else changed what the transaction
 /// has read. Then everything from BEGIN on must be run again. A transaction also has
@@ -29,13 +31,16 @@ pub struct Connection<'a, S> {
     database: &'a Database<S>,
     branch: String,
     transaction: Transaction<'a, S>,
+    /// The changes at each SAVEPOINT of the open transaction, the latest last.
+    savepoints: Vec<(String, Saved)>,
     session: Session,
 }
 
 enum Transaction<'a, S> {
     None,
     Open(Box<Writer<'a, S>>),
-    Failed,
+    /// The transaction is kept only if there is a savepoint to go back to.
+    Failed(Option<Box<Writer<'a, S>>>),
 }
 
 impl<S: PageStore> Database<S> {
@@ -45,6 +50,7 @@ impl<S: PageStore> Database<S> {
             database: self,
             branch: branch.to_owned(),
             transaction: Transaction::None,
+            savepoints: Vec::new(),
             session: Session::default(),
         }
     }
@@ -59,9 +65,8 @@ impl<'a, S: PageStore> Connection<'a, S> {
 
     /// Runs one SQL statement. See [`Database::execute`] for the parameters.
     pub async fn execute(&mut self, sql: &str, parameters: &[Value]) -> Result<QueryResult> {
-        let transaction = self.take();
-        let prepared = Prepared::new(sql)?;
-        self.run_in(transaction, &prepared, parameters).await
+        let prepared = Prepared::new(sql).inspect_err(|_| self.fail())?;
+        self.run(&prepared, parameters).await
     }
 
     /// The same as [`Database::prepare`]. A mistake does not fail the transaction yet.
@@ -72,7 +77,11 @@ impl<'a, S: PageStore> Connection<'a, S> {
     /// Like `execute`, for a statement from [`Database::prepare`].
     pub async fn run(&mut self, prepared: &Prepared, parameters: &[Value]) -> Result<QueryResult> {
         let transaction = self.take();
-        self.run_in(transaction, prepared, parameters).await
+        let result = self.run_in(transaction, prepared, parameters).await;
+        if !self.in_transaction() {
+            self.savepoints.clear();
+        }
+        result
     }
 
     /// Returns the types of the parameters and of the result, without running the
@@ -83,8 +92,12 @@ impl<'a, S: PageStore> Connection<'a, S> {
         prepared: &Prepared,
         types: &[Option<Type>],
     ) -> Result<Description> {
-        if let Statement::Begin | Statement::Commit | Statement::Rollback =
-            prepared.parsed.statement
+        if let Statement::Begin
+        | Statement::Commit
+        | Statement::Rollback
+        | Statement::Savepoint(_)
+        | Statement::Release(_)
+        | Statement::RollbackTo(_) = prepared.parsed.statement
         {
             return Ok(Description::default());
         }
@@ -97,28 +110,54 @@ impl<'a, S: PageStore> Connection<'a, S> {
                 prepared.describe(&reader, types).await
             }
             Transaction::Open(txn) => {
-                let description = prepared.describe(&**txn, types).await?;
-                self.transaction = Transaction::Open(txn);
-                Ok(description)
+                let description = prepared.describe(&**txn, types).await;
+                match description {
+                    Ok(_) => self.transaction = Transaction::Open(txn),
+                    Err(_) => self.keep_failed(Transaction::Open(txn)),
+                }
+                description
             }
-            Transaction::Failed => Err(Error::TransactionFailed),
+            failed => {
+                self.keep_failed(failed);
+                Err(Error::TransactionFailed)
+            }
         }
     }
 
     /// Fails the open transaction, as an error in a statement does. This is for a program
     /// that finds a mistake before it runs the statement.
     pub fn fail(&mut self) {
-        self.take();
+        let transaction = self.take();
+        self.keep_failed(transaction);
     }
 
     /// Only a statement that succeeds puts the transaction back. If it fails, or if its
     /// future is dropped, it may have changed only some of its rows.
     fn take(&mut self) -> Transaction<'a, S> {
         let next = match self.in_transaction() {
-            true => Transaction::Failed,
+            true => Transaction::Failed(None),
             false => Transaction::None,
         };
         std::mem::replace(&mut self.transaction, next)
+    }
+
+    /// After an error, keeps the transaction if a savepoint can undo what went wrong.
+    fn keep_failed(&mut self, transaction: Transaction<'a, S>) {
+        self.transaction = match transaction {
+            Transaction::None => Transaction::None,
+            Transaction::Open(txn) | Transaction::Failed(Some(txn))
+                if !self.savepoints.is_empty() =>
+            {
+                Transaction::Failed(Some(txn))
+            }
+            _ => Transaction::Failed(None),
+        };
+    }
+
+    /// Returns where the latest savepoint with this name is.
+    fn savepoint(&self, name: &str) -> Result<usize> {
+        let found = self.savepoints.iter().rposition(|(each, _)| each == name);
+        found.ok_or_else(|| Error::InvalidQuery(format!("savepoint {name:?} does not exist")))
     }
 
     async fn run_in(
@@ -127,8 +166,47 @@ impl<'a, S: PageStore> Connection<'a, S> {
         prepared: &Prepared,
         parameters: &[Value],
     ) -> Result<QueryResult> {
-        prepared.check(parameters)?;
+        if let Err(error) = prepared.check(parameters) {
+            self.keep_failed(transaction);
+            return Err(error);
+        }
         match (transaction, &prepared.parsed.statement) {
+            (
+                Transaction::None,
+                Statement::Savepoint(_) | Statement::Release(_) | Statement::RollbackTo(_),
+            ) => return Err(Error::NoTransaction),
+            (Transaction::Open(txn), Statement::Savepoint(name)) => {
+                self.savepoints.push((name.clone(), txn.savepoint()));
+                self.transaction = Transaction::Open(txn);
+            }
+            (Transaction::Open(txn), Statement::Release(name)) => {
+                // It goes, with those after it.
+                let found = self.savepoint(name);
+                self.savepoints
+                    .truncate(*found.as_ref().unwrap_or(&self.savepoints.len()));
+                match found {
+                    Ok(_) => self.transaction = Transaction::Open(txn),
+                    Err(error) => {
+                        self.keep_failed(Transaction::Open(txn));
+                        return Err(error);
+                    }
+                }
+            }
+            (
+                Transaction::Open(mut txn) | Transaction::Failed(Some(mut txn)),
+                Statement::RollbackTo(name),
+            ) => match self.savepoint(name) {
+                // It stays, to go back to again.
+                Ok(position) => {
+                    self.savepoints.truncate(position + 1);
+                    txn.go_back(self.savepoints[position].1.clone());
+                    self.transaction = Transaction::Open(txn);
+                }
+                Err(error) => {
+                    self.keep_failed(Transaction::Failed(Some(txn)));
+                    return Err(error);
+                }
+            },
             (Transaction::None, Statement::Begin) => {
                 let txn = self.database.write(&self.branch).await?;
                 self.transaction = Transaction::Open(Box::new(txn));
@@ -155,16 +233,22 @@ impl<'a, S: PageStore> Connection<'a, S> {
                 txn.commit().await?;
             }
             (Transaction::Open(mut txn), statement) if *statement != Statement::Rollback => {
-                let result = execute::run(&mut txn, prepared, parameters, &self.session).await?;
-                self.transaction = Transaction::Open(txn);
-                return Ok(result);
+                let result = execute::run(&mut txn, prepared, parameters, &self.session).await;
+                match result {
+                    Ok(_) => self.transaction = Transaction::Open(txn),
+                    Err(_) => self.keep_failed(Transaction::Open(txn)),
+                }
+                return result;
             }
             (_, Statement::Rollback) => self.transaction = Transaction::None,
             (_, Statement::Commit) => {
                 self.transaction = Transaction::None;
                 return Err(Error::TransactionFailed);
             }
-            _ => return Err(Error::TransactionFailed),
+            (failed, _) => {
+                self.keep_failed(failed);
+                return Err(Error::TransactionFailed);
+            }
         }
         Ok(QueryResult::default())
     }
@@ -185,7 +269,10 @@ impl<'a, S: PageStore> Connection<'a, S> {
                 self.transaction = Transaction::Open(txn);
                 Ok(count)
             }
-            Transaction::Failed => Err(Error::TransactionFailed),
+            failed => {
+                self.keep_failed(failed);
+                Err(Error::TransactionFailed)
+            }
         }
     }
 
@@ -217,7 +304,7 @@ impl<'a, S: PageStore> Connection<'a, S> {
                     }
                 }
             }
-            Transaction::Failed => Err(Error::TransactionFailed),
+            Transaction::Failed(_) => Err(Error::TransactionFailed),
         }
     }
 
@@ -226,7 +313,7 @@ impl<'a, S: PageStore> Connection<'a, S> {
         match &self.transaction {
             Transaction::Open(txn) => list_tables(&***txn).await,
             Transaction::None => list_tables(&self.database.read(&self.branch).await?).await,
-            Transaction::Failed => Err(Error::TransactionFailed),
+            Transaction::Failed(_) => Err(Error::TransactionFailed),
         }
     }
 
@@ -235,8 +322,14 @@ impl<'a, S: PageStore> Connection<'a, S> {
         match &self.transaction {
             Transaction::Open(txn) => list_views(&***txn).await,
             Transaction::None => list_views(&self.database.read(&self.branch).await?).await,
-            Transaction::Failed => Err(Error::TransactionFailed),
+            Transaction::Failed(_) => Err(Error::TransactionFailed),
         }
+    }
+
+    /// Returns whether a transaction has failed, but ROLLBACK TO a savepoint can undo
+    /// what went wrong.
+    pub fn can_go_back(&self) -> bool {
+        matches!(self.transaction, Transaction::Failed(Some(_)))
     }
 
     /// Returns whether a transaction was started and not ended yet, also if it failed.
@@ -388,6 +481,57 @@ mod tests {
         run(&mut connection, TAKE);
         drop(connection);
         assert_eq!(money(&mut db.connect(MAIN_BRANCH)), [100, 100]);
+    }
+
+    #[test]
+    fn rollback_to_a_savepoint_undoes_what_came_after() {
+        let db = accounts();
+        let mut connection = db.connect(MAIN_BRANCH);
+        run(&mut connection, "BEGIN");
+        run(&mut connection, TAKE);
+        run(&mut connection, "SAVEPOINT a");
+        run(&mut connection, GIVE);
+        run(&mut connection, "CREATE TABLE other (id INT PRIMARY KEY)");
+        run(&mut connection, "SAVEPOINT \"b\"");
+        run(&mut connection, GIVE);
+        run(&mut connection, "ROLLBACK TO b");
+        assert_eq!(money(&mut connection), [90, 110]);
+        // The savepoint stays, and the one before it too.
+        run(&mut connection, GIVE);
+        run(&mut connection, "ROLLBACK TO SAVEPOINT b");
+        run(&mut connection, "ROLLBACK TO a");
+        assert_eq!(money(&mut connection), [90, 100]);
+        fail(&mut connection, "SELECT * FROM other");
+        // Back to where the transaction was, which can then go on.
+        run(&mut connection, "ROLLBACK TO a");
+        fail(&mut connection, "ROLLBACK TO b");
+        run(&mut connection, "ROLLBACK TO a");
+        run(&mut connection, GIVE);
+        run(&mut connection, "RELEASE a");
+        fail(&mut connection, "ROLLBACK TO a");
+        fail(&mut connection, "SELECT 1");
+        run(&mut connection, "ROLLBACK");
+        assert_eq!(money(&mut connection), [100, 100]);
+        fail(&mut connection, "SAVEPOINT a");
+
+        run(&mut connection, "BEGIN");
+        run(&mut connection, "SAVEPOINT a");
+        run(&mut connection, TAKE);
+        run(&mut connection, "SAVEPOINT b");
+        run(&mut connection, GIVE);
+        // Also those after it go.
+        run(&mut connection, "RELEASE SAVEPOINT a");
+        fail(&mut connection, "ROLLBACK TO b");
+        run(&mut connection, "ROLLBACK");
+
+        run(&mut connection, "BEGIN");
+        run(&mut connection, "SAVEPOINT a");
+        run(&mut connection, TAKE);
+        run(&mut connection, "COMMIT");
+        assert_eq!(money(&mut connection), [90, 100]);
+        // A new transaction has none of the old savepoints.
+        run(&mut connection, "BEGIN");
+        fail(&mut connection, "ROLLBACK TO a");
     }
 
     #[test]

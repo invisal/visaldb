@@ -66,6 +66,8 @@ pub struct Served {
     pub database: Database<Store>,
     /// How many sessions use it. It cannot be dropped while any do.
     sessions: AtomicUsize,
+    /// What `pg_advisory_lock` takes.
+    pub locks: super::locks::Locks,
     /// The thread that looks after it, and what ends that thread once it is dropped.
     care: Mutex<Option<(JoinHandle<()>, Sender<()>)>>,
 }
@@ -165,6 +167,7 @@ impl Server {
             database: Database::new(Cache::with_pool(store, &self.pool)),
             name: name.clone(),
             sessions: AtomicUsize::new(0),
+            locks: super::locks::Locks::default(),
             care: Mutex::default(),
         }));
         start_care(served);
