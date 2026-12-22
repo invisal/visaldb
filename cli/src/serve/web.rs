@@ -1,0 +1,351 @@
+//! The admin pages, for a browser. They log in as a user of the config, and see what the
+//! server has.
+//!
+//! A browser also runs pages of other sites, which can send requests here. So every request to
+//! `/api` needs a header that another site cannot send without asking first, and this server
+//! never says yes to that. Without users there is no login, and then the name in `Host` must be
+//! an address or `localhost`: a site that points its own name at this computer gets nothing.
+
+use std::{
+    collections::HashMap,
+    io::Write as _,
+    net::{IpAddr, TcpListener},
+    sync::{Arc, Mutex, PoisonError},
+    thread,
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Json, Router,
+    extract::{Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use hyper::server::conn::http1;
+use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+use serde_json::{Value, json};
+
+use super::server::Server;
+use crate::{Failure, config::Admin};
+
+/// The header that every request to `/api` needs.
+pub const HEADER: &str = "x-visaldb";
+
+const COOKIE: &str = "visaldb_session";
+
+/// How long a login lasts.
+const LOGIN_LASTS: Duration = Duration::from_secs(12 * 3600);
+
+/// Until the pages are built.
+const PAGE: &str = "<!DOCTYPE html>
+<html><head><meta charset=\"utf-8\"><title>VisalDB</title></head>
+<body><h1>VisalDB</h1><p>The admin pages are not built yet. The API is at /api.</p></body>
+</html>
+";
+
+/// Listens for the admin pages. If the port of the default is taken, it says so and returns
+/// `None`, and the server goes on without them.
+pub fn listen(admin: &Admin) -> Result<Option<TcpListener>, Failure> {
+    match TcpListener::bind(admin.listen) {
+        Ok(listener) => Ok(Some(listener)),
+        Err(error) if admin.is_default => {
+            eprintln!(
+                "admin pages: cannot listen on {}: {error}. The server goes on without them; \
+                 \"admin\": {{ \"listen\": \"...\" }} in a config chooses another address",
+                admin.listen
+            );
+            Ok(None)
+        }
+        Err(error) => {
+            Err(format!("admin pages: cannot listen on {}: {error}", admin.listen).into())
+        }
+    }
+}
+
+/// Serves the admin pages on a thread of their own.
+pub fn start(server: &'static Server, listener: TcpListener) -> Result<(), Failure> {
+    let address = listener.local_addr()?;
+    // On this computer nobody on the way can read it, and a certificate is rarely for
+    // localhost.
+    let tls = server.tls.as_ref().filter(|_| !address.ip().is_loopback());
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    // After "listening on", which is the first line. Nobody may read it.
+    let _ = writeln!(std::io::stdout(), "admin pages on {scheme}://{address}");
+    listener.set_nonblocking(true)?;
+    let web = Arc::new(Web {
+        server,
+        sessions: Mutex::default(),
+        is_secure: tls.is_some(),
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    thread::Builder::new()
+        .name("admin pages".to_owned())
+        .spawn(move || runtime.block_on(serve(listener, web)))?;
+    Ok(())
+}
+
+async fn serve(listener: TcpListener, web: Arc<Web>) {
+    let listener = match tokio::net::TcpListener::from_std(listener) {
+        Ok(listener) => listener,
+        Err(error) => return eprintln!("admin pages: {error}"),
+    };
+    let tls = web.is_secure.then_some(web.server.tls.as_ref()).flatten();
+    let service = TowerToHyperService::new(router(web.clone()));
+    loop {
+        let socket = match listener.accept().await {
+            Ok((socket, _)) => socket,
+            Err(error) => {
+                // Such as too many open files. Others may still work later.
+                eprintln!("admin pages: {error}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let service = service.clone();
+        let acceptor = tls.map(|tls| tls.identity().web);
+        tokio::spawn(async move {
+            let http = http1::Builder::new();
+            let served = match acceptor {
+                Some(acceptor) => match acceptor.accept(socket).await {
+                    Ok(socket) => http.serve_connection(TokioIo::new(socket), service).await,
+                    Err(_) => return,
+                },
+                None => http.serve_connection(TokioIo::new(socket), service).await,
+            };
+            // A browser that went away is nothing to report.
+            drop(served);
+        });
+    }
+}
+
+struct Web {
+    server: &'static Server,
+    /// By the token in the cookie.
+    sessions: Mutex<HashMap<String, Login>>,
+    /// Whether browsers come with TLS, so that the cookie is only sent that way.
+    is_secure: bool,
+}
+
+struct Login {
+    user: String,
+    until: Instant,
+}
+
+/// Who made a request: a user, or anyone if the server has no users.
+#[derive(Clone)]
+struct Who(Option<String>);
+
+fn router(web: Arc<Web>) -> Router {
+    let api = Router::new()
+        .route("/login", post(login))
+        .route("/logout", post(logout))
+        .route("/me", get(me))
+        .route("/databases", get(databases))
+        .fallback(|| async { failure(StatusCode::NOT_FOUND, "no such API") })
+        .layer(middleware::from_fn_with_state(web.clone(), guard));
+    Router::new()
+        .route("/", get(|| async { Html(PAGE) }))
+        .nest("/api", api)
+        .layer(middleware::from_fn_with_state(web.clone(), check_host))
+        .with_state(web)
+}
+
+fn failure(status: StatusCode, reason: &str) -> Response {
+    (status, Json(json!({ "error": reason }))).into_response()
+}
+
+async fn check_host(State(web): State<Arc<Web>>, request: Request, next: Next) -> Response {
+    let host = request.headers().get(header::HOST);
+    let host = host.and_then(|host| host.to_str().ok()).unwrap_or_default();
+    if web.server.users.is_none() && !is_local_name(host) {
+        let reason = "without users, the admin pages are only at an address or localhost";
+        return failure(StatusCode::FORBIDDEN, reason);
+    }
+    next.run(request).await
+}
+
+/// Whether `Host` names no site: an address, or localhost. Only a site's own name can be made
+/// to point here.
+fn is_local_name(host: &str) -> bool {
+    if host.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    let name = match host.rsplit_once(':') {
+        // An IPv6 address has colons, and brackets when it has a port.
+        Some((name, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => name,
+        _ => host,
+    };
+    let name = name.trim_start_matches('[').trim_end_matches(']');
+    name.eq_ignore_ascii_case("localhost") || name.parse::<IpAddr>().is_ok()
+}
+
+async fn guard(State(web): State<Arc<Web>>, mut request: Request, next: Next) -> Response {
+    if !request.headers().contains_key(HEADER) {
+        let reason = "requests to /api need the header X-VisalDB";
+        return failure(StatusCode::FORBIDDEN, reason);
+    }
+    let who = match web.server.users {
+        None => Who(None),
+        Some(_) if request.uri().path() == "/login" => Who(None),
+        Some(_) => match web.user(request.headers()) {
+            Some(user) => Who(Some(user)),
+            None => return failure(StatusCode::UNAUTHORIZED, "log in first"),
+        },
+    };
+    request.extensions_mut().insert(who);
+    next.run(request).await
+}
+
+impl Web {
+    fn sessions(&self) -> std::sync::MutexGuard<'_, HashMap<String, Login>> {
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Who the cookie is of, if it is of a login that still lasts.
+    fn user(&self, headers: &HeaderMap) -> Option<String> {
+        let token = token(headers)?;
+        let sessions = self.sessions();
+        let login = sessions
+            .get(token)
+            .filter(|login| login.until > Instant::now())?;
+        Some(login.user.clone())
+    }
+
+    fn cookie(&self, token: &str, lasts: Duration) -> HeaderValue {
+        let secure = if self.is_secure { "; Secure" } else { "" };
+        let seconds = lasts.as_secs();
+        let cookie = format!(
+            "{COOKIE}={token}; Path=/; Max-Age={seconds}; HttpOnly; SameSite=Strict{secure}"
+        );
+        HeaderValue::try_from(cookie).expect("a cookie of letters")
+    }
+}
+
+fn token(headers: &HeaderMap) -> Option<&str> {
+    let cookies = headers.get_all(header::COOKIE).into_iter();
+    let pairs = cookies.filter_map(|cookies| cookies.to_str().ok());
+    let mut pairs = pairs.flat_map(|cookies| cookies.split(';'));
+    pairs.find_map(|pair| {
+        let (name, value) = pair.trim().split_once('=')?;
+        (name == COOKIE).then_some(value)
+    })
+}
+
+async fn login(State(web): State<Arc<Web>>, body: Option<Json<Value>>) -> Response {
+    let Some(users) = web.server.users.clone() else {
+        let reason = "this server has no users: everyone who can connect may use it";
+        return failure(StatusCode::BAD_REQUEST, reason);
+    };
+    let field = |key| {
+        let body = body.as_ref()?;
+        body.get(key)?.as_str().map(str::to_owned)
+    };
+    let (Some(user), Some(password)) = (field("user"), field("password")) else {
+        let reason = "send JSON: { \"user\": \"...\", \"password\": \"...\" }";
+        return failure(StatusCode::BAD_REQUEST, reason);
+    };
+    // As long as a login of PostgreSQL, on purpose: not while other requests wait.
+    let checked = {
+        let user = user.clone();
+        tokio::task::spawn_blocking(move || users.check(&user, &password)).await
+    };
+    if !matches!(checked, Ok(true)) {
+        return failure(
+            StatusCode::UNAUTHORIZED,
+            "the user or the password is wrong",
+        );
+    }
+    let token = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+    let cookie = web.cookie(&token, LOGIN_LASTS);
+    {
+        let mut sessions = web.sessions();
+        let now = Instant::now();
+        sessions.retain(|_, login| login.until > now);
+        let until = now + LOGIN_LASTS;
+        sessions.insert(
+            token,
+            Login {
+                user: user.clone(),
+                until,
+            },
+        );
+    }
+    let mut response = Json(json!({ "user": user })).into_response();
+    response.headers_mut().insert(header::SET_COOKIE, cookie);
+    response
+}
+
+async fn logout(State(web): State<Arc<Web>>, headers: HeaderMap) -> Response {
+    if let Some(token) = token(&headers) {
+        web.sessions().remove(token);
+    }
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    let cookie = web.cookie("", Duration::ZERO);
+    response.headers_mut().insert(header::SET_COOKIE, cookie);
+    response
+}
+
+/// Who is logged in, and whether the server has users at all.
+async fn me(State(web): State<Arc<Web>>, request: Request) -> Json<Value> {
+    let Who(user) = request
+        .extensions()
+        .get::<Who>()
+        .cloned()
+        .unwrap_or(Who(None));
+    Json(json!({ "user": user, "has_users": web.server.users.is_some() }))
+}
+
+async fn databases(State(web): State<Arc<Web>>) -> Json<Value> {
+    let databases = web
+        .server
+        .databases()
+        .into_iter()
+        .map(|(name, sessions)| json!({ "name": name, "sessions": sessions }));
+    Json(json!({ "databases": databases.collect::<Vec<_>>() }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_addresses_and_localhost_are_local_names() {
+        for host in [
+            "localhost",
+            "localhost:5480",
+            "LOCALHOST:1",
+            "127.0.0.1",
+            "127.0.0.1:5480",
+            "10.0.0.5:80",
+            "[::1]:5480",
+            "[::1]",
+            "::1",
+        ] {
+            assert!(is_local_name(host), "{host}");
+        }
+        for host in [
+            "",
+            "example.com",
+            "example.com:5480",
+            "localhost.example.com",
+            "127.0.0.1.nip.io:5480",
+        ] {
+            assert!(!is_local_name(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn the_token_is_read_from_the_cookies() {
+        let mut headers = HeaderMap::new();
+        headers.append(header::COOKIE, "a=1; visaldb_session=abc".parse().unwrap());
+        assert_eq!(token(&headers), Some("abc"));
+        headers.clear();
+        headers.append(header::COOKIE, "other_visaldb_session=abc".parse().unwrap());
+        assert_eq!(token(&headers), None);
+    }
+}

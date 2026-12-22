@@ -60,6 +60,13 @@ Other computers can connect if "listen" is an address that they can reach, such 
 Without one, "dangerous_allow_no_tls": true sends everything unencrypted. Without
 "users", it needs "dangerous_allow_no_password": true, which lets everyone in.
 
+The admin pages are for a browser, at http://127.0.0.1:5480. With "users", they ask
+for the same login. "admin": false turns them off, and another address for them is
+
+    "admin": { "listen": "127.0.0.1:5480" }
+
+Where other computers can reach them, they need what the server needs: TLS and users.
+
 check reads everything, and looks for mistakes such as an index that does not match
 its table. It prints them, or nothing if there are none.
 

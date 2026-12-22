@@ -142,6 +142,26 @@ impl Users {
     }
 }
 
+impl Users {
+    /// Whether this user has this password. Takes as long for a user that does not exist.
+    pub fn check(&self, name: &str, password: &str) -> bool {
+        match self.users.get(name) {
+            Some(verifier) => verifier.check(password),
+            None => {
+                // Random keys, which no password has.
+                let nobody = Verifier {
+                    iterations: SCRAM_ITERATIONS,
+                    salt: rand::random::<[u8; 16]>().to_vec(),
+                    stored_key: rand::random::<[u8; KEY_BYTES]>().to_vec(),
+                    server_key: Vec::new(),
+                };
+                nobody.check(password);
+                false
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl AuthSource for Users {
     /// Only for other ways to log in.

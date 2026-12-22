@@ -227,6 +227,16 @@ impl Server {
         served
     }
 
+    /// The names of the databases, in order, and how many sessions use each.
+    pub fn databases(&self) -> Vec<(String, usize)> {
+        let databases = read(&self.databases);
+        let sessions = |served: &Served| served.sessions.load(Ordering::SeqCst);
+        databases
+            .iter()
+            .map(|(name, served)| (name.clone(), sessions(served)))
+            .collect()
+    }
+
     /// The database with this name, which cannot be dropped until the result is.
     pub fn attach(&self, name: &str) -> Option<Attached> {
         // Counted while the lock keeps others from dropping it.

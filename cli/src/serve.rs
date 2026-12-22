@@ -8,6 +8,7 @@ mod server;
 mod settings;
 mod tls;
 mod value;
+mod web;
 
 use std::{
     collections::HashSet,
@@ -103,23 +104,31 @@ pub fn run(arguments: &[String]) -> Result<(), Failure> {
     }
 
     // First the port, so that a wrong one does not create a file.
-    let (listener, server) = if config::is_config(path) {
-        let config = config::read(path)?;
+    let (listener, server, admin) = if config::is_config(path) {
+        let mut config = config::read(path)?;
         if port.is_some() {
             return Err("with a config, the port is in its \"listen\", not in --port".into());
         }
         let tls = config.tls.clone();
         let tls = tls.map(|files| Tls::load(files, config.allow_no_tls));
         let tls = tls.transpose().map_err(|error| format!("tls: {error}"))?;
-        (listen(config.listen)?, Server::of_config(config, tls)?)
+        let listener = listen(config.listen)?;
+        let admin = config.admin.take().map(|admin| web::listen(&admin));
+        (listener, Server::of_config(config, tls)?, admin)
     } else {
         let address = (Ipv4Addr::LOCALHOST, port.unwrap_or(DEFAULT_PORT));
-        (listen(address.into())?, Server::of_file(path)?)
+        let listener = listen(address.into())?;
+        let admin = web::listen(&config::Admin::default());
+        (listener, Server::of_file(path)?, Some(admin))
     };
+    let admin = admin.transpose()?.flatten();
     // It is used until the program ends. To end it is safe at any time, as after a crash.
     let server: &'static _ = Box::leak(Box::new(server));
     end_on_signal(server)?;
     println!("listening on {}", listener.local_addr()?);
+    if let Some(admin) = admin {
+        web::start(server, admin)?;
+    }
     std::io::stdout().flush()?;
     for socket in listener.incoming() {
         let client = socket.and_then(|socket| {

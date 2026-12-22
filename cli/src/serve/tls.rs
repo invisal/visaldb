@@ -31,6 +31,9 @@ const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// What clients say that they speak, when they start with TLS at once.
 const PROTOCOL: &[u8] = b"postgresql";
 
+/// What browsers say that they speak, for the admin pages.
+const WEB_PROTOCOL: &[u8] = b"http/1.1";
+
 /// Where the certificate is, in PEM.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TlsFiles {
@@ -69,12 +72,15 @@ impl TlsFiles {
             .with_single_cert(chain, secret);
         let mut config =
             config.map_err(|error| format!("cannot use {certificate} with {key}: {error}"))?;
+        let mut web = config.clone();
+        web.alpn_protocols = vec![WEB_PROTOCOL.to_vec()];
         config.alpn_protocols = vec![PROTOCOL.to_vec()];
         // Not possible with some kinds, such as Ed25519. Then clients log in without it.
         let mut scram = ScramAuth::<()>::new(Arc::new(Users::new(Default::default())));
         let can_bind = scram.configure_certificate(&contents.certificate).is_ok();
         Ok(Identity {
             acceptor: TlsAcceptor::from(Arc::new(config)),
+            web: TlsAcceptor::from(Arc::new(web)),
             binding: can_bind.then(|| contents.certificate.as_slice().into()),
         })
     }
@@ -90,6 +96,8 @@ struct Contents {
 #[derive(Clone)]
 pub struct Identity {
     pub acceptor: TlsAcceptor,
+    /// The same certificate, for the admin pages.
+    pub web: TlsAcceptor,
     /// The certificate that a login is bound to, so that nobody in between can pass it on.
     pub binding: Option<Arc<[u8]>>,
 }

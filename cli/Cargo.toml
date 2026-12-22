@@ -13,9 +13,13 @@ path = "src/main.rs"
 
 [dependencies]
 async-trait = "0.1"
+# The admin pages. hyper and tower are there already, for S3.
+axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1", "json"] }
 base64 = "0.23.1"
 bytes = "1"
 futures = { version = "0.3", default-features = false }
+hyper = { version = "1.13.1", features = ["server", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio", "service"] }
 pgwire = { version = "0.44.0", default-features = false, features = ["server-api-aws-lc-rs"] }
 # The same version as in pgwire, whose values have to be of its types.
 postgres-types = "0.2"

@@ -28,6 +28,7 @@ that look unnecessary, and the damage only shows after a disk error or a power f
 | [A wake that was left over](a-wake-left-over.md) | Parking is shared by everything on the thread, `block_on` too |
 | [A part of a statement that is written and read again](text-read-twice.md) | What the parser returned is never written as text to be read again |
 | [Leftovers known by their name](leftovers-by-name.md) | Delete only what you can prove is not in use, and the proof must come first |
+| [The first line of the output](first-line-of-output.md) | `listening on` comes first, and later lines must not fail |
 
 ## Adding a note
 
