@@ -152,6 +152,7 @@ fn router(web: Arc<Web>) -> Router {
         .route("/login", post(login))
         .route("/logout", post(logout))
         .route("/me", get(me))
+        .route("/server", get(server))
         .route("/databases", get(databases).post(create_database))
         .route("/databases/{name}", delete(drop_database))
         .route("/databases/{name}/query", post(run_query))
@@ -323,6 +324,11 @@ async fn me(State(web): State<Arc<Web>>, request: Request) -> Json<Value> {
         .cloned()
         .unwrap_or(Who(None));
     Json(json!({ "user": user, "has_users": web.server.users.is_some() }))
+}
+
+/// How the server keeps its databases, as its config says.
+async fn server(State(web): State<Arc<Web>>) -> Json<Value> {
+    Json(web.server.describe())
 }
 
 async fn databases(State(web): State<Arc<Web>>) -> Json<Value> {

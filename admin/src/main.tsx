@@ -3,16 +3,19 @@ import { TooltipProvider } from "@cloudflare/kumo/components/tooltip";
 import { QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import { createBrowserRouter, Navigate, RouterProvider, useLocation } from "react-router";
+import {
+  createBrowserRouter,
+  Navigate,
+  RouterProvider,
+  useLocation,
+  useParams,
+} from "react-router";
 import { isUnauthorized } from "./api";
 import { Layout } from "./Layout";
-import { Branches } from "./pages/Branches";
 import { Dashboard } from "./pages/Dashboard";
 import { Database } from "./pages/Database";
-import { Explorer } from "./pages/Explorer";
 import { Login } from "./pages/Login";
-import { Overview } from "./pages/Overview";
-import { Table } from "./pages/Table";
+import { startTheme } from "./theme";
 import "./index.css";
 
 const queryClient: QueryClient = new QueryClient({
@@ -40,10 +43,12 @@ function Waiting() {
   );
 }
 
-/** The first page of a database, with the branch that was chosen. */
-function ToTables() {
+/** The pages a database had before its tabs, such as `/databases/shop/sql`: to the database,
+ * with the branch that was chosen. */
+function ToDatabase() {
   const { search } = useLocation();
-  return <Navigate to={{ pathname: "tables", search }} replace />;
+  const { name = "" } = useParams();
+  return <Navigate to={{ pathname: `/databases/${encodeURIComponent(name)}`, search }} replace />;
 }
 
 const router = createBrowserRouter([
@@ -54,38 +59,13 @@ const router = createBrowserRouter([
     hydrateFallbackElement: <Waiting />,
     children: [
       { index: true, element: <Dashboard /> },
-      {
-        path: "databases/:name",
-        element: <Database />,
-        children: [
-          { index: true, element: <ToTables /> },
-          {
-            path: "tables",
-            element: <Explorer />,
-            children: [
-              { index: true, element: <Overview /> },
-              { path: ":table", element: <Table /> },
-            ],
-          },
-          { path: "branches", element: <Branches /> },
-          // CodeMirror is most of the code, so it comes only with the page that has it.
-          {
-            path: "sql",
-            lazy: async () => ({ Component: (await import("./pages/Sql")).Sql }),
-          },
-        ],
-      },
+      { path: "databases/:name", element: <Database /> },
+      { path: "databases/:name/*", element: <ToDatabase /> },
     ],
   },
 ]);
 
-// Kumo follows data-mode, so follow the system.
-const dark = window.matchMedia("(prefers-color-scheme: dark)");
-const setMode = () => {
-  document.documentElement.dataset.mode = dark.matches ? "dark" : "light";
-};
-setMode();
-dark.addEventListener("change", setMode);
+startTheme();
 
 const root = document.getElementById("root");
 if (!root) {

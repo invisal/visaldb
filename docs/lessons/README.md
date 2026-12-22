@@ -36,6 +36,7 @@ still hold.
 | [A sync that also saves the size](a-sync-that-saves-the-size.md) | A file that is synced on every write should not grow on every write |
 | [The status of a failed transaction](status-of-a-failed-transaction.md) | Know who keeps a state, and change it before they read it |
 | [A tool that fails without a word](a-tool-that-fails-without-a-word.md) | Get the tool's own error before you guess |
+| [Kumo's base size is only a token](kumo-base-size.md) | Tokens size what uses them: set the base size on `body` yourself |
 
 ## Adding a note
 

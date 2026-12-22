@@ -3,3 +3,11 @@
 
 /* Tailwind does not look in node_modules by itself. */
 @source "../node_modules/@cloudflare/kumo/dist/**/*.{js,jsx,ts,tsx}";
+
+/* Kumo's sizes are tokens: text with no size of its own takes the browser's 16px, not Kumo's 14px. */
+@layer base {
+  body {
+    font-size: var(--text-base);
+    line-height: var(--text-base--line-height);
+  }
+}

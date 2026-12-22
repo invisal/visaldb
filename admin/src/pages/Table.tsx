@@ -5,36 +5,41 @@ import { Tabs } from "@cloudflare/kumo/components/tabs";
 import { Text } from "@cloudflare/kumo/components/text";
 import { CaretLeftIcon, CaretRightIcon, CodeIcon } from "@phosphor-icons/react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router";
+import { useState } from "react";
+import { useParams } from "react-router";
+import { useBranch } from "../branch";
 import { formatBytes, getRows, getTable, ident, PAGE_SIZE, type TableDetails } from "../catalog";
 import { Grid } from "../components/Results";
-import { useBranch } from "./Database";
-import { useTables } from "./Explorer";
+import { type Tab, type TableView, useWorkspace } from "../workspace";
+import { useTables } from "./Tables";
 
-/** One table: its rows, or how it is made. */
-export function Table() {
-  const { name = "", table = "" } = useParams();
+/** One table, in a tab: its rows, or how it is made. */
+export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
+  const { name = "" } = useParams();
   const branch = useBranch();
-  const navigate = useNavigate();
-  const [search, setSearch] = useSearchParams();
-  const view = search.get("view") === "structure" ? "structure" : "data";
+  const dispatch = useWorkspace();
+  const { table, view } = tab;
   const kind = useTables().data?.find((each) => each.name === table)?.kind ?? "table";
   const details = useQuery({
     queryKey: ["table", name, branch, table],
     queryFn: () => getTable(name, table, kind, branch),
   });
 
-  const openInSql = () => {
-    localStorage.setItem(`visaldb.sql.${name}`, `SELECT * FROM ${ident(table)} LIMIT 100;`);
-    navigate({ pathname: `/databases/${encodeURIComponent(name)}/sql`, search: searchOf(branch) });
-  };
-
   return (
-    <div className="flex flex-col gap-4">
-      <div className="flex flex-wrap items-center gap-3">
-        <Text variant="heading" size="lg" as="h3">
-          <span className="font-mono">{table}</span>
-        </Text>
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="flex shrink-0 flex-wrap items-center gap-3 border-kumo-hairline border-b px-4 py-2">
+        <Tabs
+          variant="segmented"
+          size="sm"
+          value={view}
+          tabs={[
+            { value: "data", label: "Data" },
+            { value: "structure", label: "Structure" },
+          ]}
+          onValueChange={(value) =>
+            dispatch({ type: "setView", id: tab.id, view: value as TableView })
+          }
+        />
         {kind === "view" && <Badge variant="neutral">view</Badge>}
         {details.data && (
           <Text variant="secondary" size="sm" as="span">
@@ -47,44 +52,34 @@ export function Table() {
           variant="ghost"
           icon={<CodeIcon />}
           className="ml-auto"
-          onClick={openInSql}
+          onClick={() =>
+            dispatch({ type: "newQuery", text: `SELECT * FROM ${ident(table)} LIMIT 100;` })
+          }
         >
-          Open in SQL
+          Open in a query
         </Button>
       </div>
-      <Tabs
-        variant="segmented"
-        size="sm"
-        value={view}
-        tabs={[
-          { value: "data", label: "Data" },
-          { value: "structure", label: "Structure" },
-        ]}
-        onValueChange={(value) => {
-          const next = new URLSearchParams(search);
-          next.set("view", value);
-          next.delete("page");
-          setSearch(next);
-        }}
-      />
-      {details.isPending && <Loader />}
-      {details.isError && <Text variant="error">{details.error.message}</Text>}
-      {details.data &&
-        (view === "data" ? <Data details={details.data} /> : <Structure details={details.data} />)}
+      <div className="min-h-0 flex-1 overflow-auto p-4">
+        {details.isPending && <Loader />}
+        {details.isError && <Text variant="error">{details.error.message}</Text>}
+        {details.data &&
+          (view === "data" ? (
+            <Data table={table} details={details.data} />
+          ) : (
+            <Structure details={details.data} />
+          ))}
+      </div>
     </div>
   );
 }
 
-const searchOf = (branch: string) =>
-  branch === "main" ? "" : `?branch=${encodeURIComponent(branch)}`;
-
-function Data({ details }: { details: TableDetails }) {
-  const { name = "", table = "" } = useParams();
+function Data({ table, details }: { table: string; details: TableDetails }) {
+  const { name = "" } = useParams();
   const branch = useBranch();
-  const [search, setSearch] = useSearchParams();
+  const [chosen, setPage] = useState(0);
   const pages = Math.max(1, Math.ceil(details.rows / PAGE_SIZE));
-  // An old address, or rows that were deleted since.
-  const page = Math.min(pages - 1, Math.max(0, Number(search.get("page") ?? 0) || 0));
+  // Rows that were deleted since.
+  const page = Math.min(pages - 1, chosen);
   const orderBy = details.columns
     .filter((column) => column.primaryKey)
     .map((column) => column.name);
@@ -93,18 +88,14 @@ function Data({ details }: { details: TableDetails }) {
     queryFn: () => getRows(name, table, branch, orderBy, page),
     placeholderData: keepPreviousData,
   });
-  const go = (to: number) => {
-    const next = new URLSearchParams(search);
-    next.set("page", String(to));
-    setSearch(next);
-  };
+  const go = setPage;
   const first = details.rows === 0 ? 0 : page * PAGE_SIZE + 1;
   const last = Math.min(details.rows, (page + 1) * PAGE_SIZE);
 
   return (
     <div className="flex flex-col gap-2">
       {rows.isError && <Text variant="error">{rows.error.message}</Text>}
-      {rows.data && <Grid result={rows.data} className="max-h-[36rem]" />}
+      {rows.data && <Grid result={rows.data} />}
       <div className="flex items-center gap-2">
         <Button
           size="sm"
@@ -195,21 +186,14 @@ function Structure({ details }: { details: TableDetails }) {
   );
 }
 
-/** `users(id)`, as a link to the table. */
+/** `users(id)`, which opens how that table is made. */
 function Reference({ target }: { target: string }) {
-  const { name = "" } = useParams();
-  const branch = useBranch();
+  const dispatch = useWorkspace();
   const table = target.split("(")[0]?.replace(/^"(.*)"$/, "$1") ?? target;
-  const to = `/databases/${encodeURIComponent(name)}/tables/${encodeURIComponent(table)}`;
   return (
-    <Link
-      to={{
-        pathname: to,
-        search: `${searchOf(branch)}${branch === "main" ? "?" : "&"}view=structure`,
-      }}
-    >
+    <button type="button" onClick={() => dispatch({ type: "openTable", table, view: "structure" })}>
       <Badge variant="blue">→ {target}</Badge>
-    </Link>
+    </button>
   );
 }
 
@@ -242,7 +226,7 @@ function SimpleTable({
   }
   return (
     <div className="overflow-auto rounded-lg border border-kumo-hairline bg-kumo-base">
-      <table className="min-w-full border-collapse text-sm">
+      <table className="min-w-full border-collapse">
         <thead className="bg-kumo-elevated">
           <tr>
             {head.map((label, i) => (

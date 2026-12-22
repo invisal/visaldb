@@ -9,16 +9,18 @@ import { Select } from "@cloudflare/kumo/components/select";
 import { Text } from "@cloudflare/kumo/components/text";
 import {
   ArrowCounterClockwiseIcon,
+  CheckIcon,
   GitBranchIcon,
   PlusIcon,
-  TrashIcon,
   WarningIcon,
 } from "@phosphor-icons/react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, type ReactNode, useId, useState } from "react";
-import { Link, useParams } from "react-router";
+import { useParams, useSearchParams } from "react-router";
 import { ApiError, getBranches, getDatabases, runQuery } from "../api";
+import { useBranch } from "../branch";
 import { ident, literal } from "../catalog";
+import { RowMenu } from "../components/RowMenu";
 
 /** How far back the server keeps history, or `null` until it is known. */
 function useRetention() {
@@ -26,9 +28,12 @@ function useRetention() {
   return databases.data?.retention_seconds ?? null;
 }
 
-/** The branches of a database, and what can be done with them. */
-export function Branches() {
+/** The branches of a database: one is chosen for the tabs, and each can be branched from,
+ * restored, or dropped. */
+export function BranchesPanel() {
   const { name = "" } = useParams();
+  const current = useBranch();
+  const [search, setSearch] = useSearchParams();
   const branches = useQuery({ queryKey: ["branches", name], queryFn: () => getBranches(name) });
   const [dialog, setDialog] = useState<
     | { kind: "create"; from: string }
@@ -37,75 +42,81 @@ export function Branches() {
     | null
   >(null);
   const close = () => setDialog(null);
+  const choose = (branch: string) => {
+    const next = new URLSearchParams(search);
+    if (branch === "main") {
+      next.delete("branch");
+    } else {
+      next.set("branch", branch);
+    }
+    setSearch(next);
+  };
 
   return (
-    <div className="flex flex-col gap-4">
-      <div className="flex items-center gap-3">
-        <Text variant="secondary" size="sm" as="span">
-          A branch is a copy of the database that changes on its own, made at once whatever the
-          size.
-        </Text>
-        <Button
-          className="ml-auto"
-          variant="primary"
-          icon={<PlusIcon />}
-          onClick={() => setDialog({ kind: "create", from: "main" })}
-        >
-          New branch
-        </Button>
-      </div>
+    <div className="flex flex-col gap-3 p-3">
+      <Button
+        icon={<PlusIcon />}
+        size="sm"
+        onClick={() => setDialog({ kind: "create", from: current })}
+      >
+        New branch
+      </Button>
       {branches.isPending && <Loader />}
       {branches.isError && <Text variant="error">{branches.error.message}</Text>}
       {branches.data && (
-        <div className="overflow-hidden rounded-lg border border-kumo-hairline bg-kumo-base">
-          {branches.data.map((branch) => (
-            <div
-              key={branch.name}
-              className="flex items-center gap-3 border-b border-kumo-hairline px-4 py-3 last:border-b-0"
-            >
-              <GitBranchIcon className="text-kumo-subtle" />
-              <Link
-                to={{
-                  pathname: `/databases/${encodeURIComponent(name)}/tables`,
-                  search:
-                    branch.name === "main" ? "" : `?branch=${encodeURIComponent(branch.name)}`,
-                }}
-                className="font-mono text-kumo-link hover:underline"
+        <nav className="-mx-1 flex flex-col">
+          {branches.data.map((branch) => {
+            const isCurrent = branch.name === current;
+            return (
+              <div
+                key={branch.name}
+                className={`group flex items-center rounded-md pr-1 hover:bg-kumo-tint ${
+                  isCurrent ? "bg-kumo-tint" : ""
+                }`}
               >
-                {branch.name}
-              </Link>
-              {branch.name === "main" && <Badge variant="neutral">default</Badge>}
-              <div className="ml-auto flex items-center gap-1">
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  icon={<GitBranchIcon />}
-                  onClick={() => setDialog({ kind: "create", from: branch.name })}
+                <button
+                  type="button"
+                  aria-current={isCurrent ? "true" : undefined}
+                  onClick={() => choose(branch.name)}
+                  className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left"
                 >
-                  Branch from here
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  icon={<ArrowCounterClockwiseIcon />}
-                  onClick={() => setDialog({ kind: "restore", branch: branch.name })}
-                >
-                  Restore
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  shape="square"
-                  aria-label={`Drop ${branch.name}`}
-                  icon={<TrashIcon />}
-                  disabled={branch.name === "main"}
-                  onClick={() => setDialog({ kind: "drop", branch: branch.name })}
+                  <GitBranchIcon className="shrink-0 text-kumo-subtle" />
+                  <span className={`truncate font-mono ${isCurrent ? "font-medium" : ""}`}>
+                    {branch.name}
+                  </span>
+                  {branch.name === "main" && <Badge variant="neutral">default</Badge>}
+                  {isCurrent && <CheckIcon className="ml-auto shrink-0 text-kumo-brand" />}
+                </button>
+                <RowMenu
+                  name={branch.name}
+                  dropLabel="Drop branch"
+                  blocked={
+                    branch.name === "main"
+                      ? "main is the default branch: it cannot be dropped."
+                      : null
+                  }
+                  onDrop={() => setDialog({ kind: "drop", branch: branch.name })}
+                  actions={[
+                    {
+                      label: "Branch from here…",
+                      icon: <GitBranchIcon />,
+                      onClick: () => setDialog({ kind: "create", from: branch.name }),
+                    },
+                    {
+                      label: "Restore…",
+                      icon: <ArrowCounterClockwiseIcon />,
+                      onClick: () => setDialog({ kind: "restore", branch: branch.name }),
+                    },
+                  ]}
                 />
               </div>
-            </div>
-          ))}
-        </div>
+            );
+          })}
+        </nav>
       )}
+      <Text variant="secondary" size="xs">
+        A branch is a copy of the database that changes on its own, made at once whatever the size.
+      </Text>
       {/* Each is made when it opens, so that it starts empty. */}
       {dialog?.kind === "create" && (
         <CreateBranch
@@ -119,7 +130,17 @@ export function Branches() {
         <RestoreBranch database={name} branch={dialog.branch} onDone={close} />
       )}
       {dialog?.kind === "drop" && (
-        <DropBranch database={name} branch={dialog.branch} onDone={close} />
+        <DropBranch
+          database={name}
+          branch={dialog.branch}
+          onDone={() => {
+            // The branch that was chosen is gone: back to main.
+            if (dialog.branch === current) {
+              choose("main");
+            }
+            close();
+          }}
+        />
       )}
     </div>
   );
@@ -335,6 +356,7 @@ function DropBranch({
   onDone: () => void;
 }) {
   const drop = useStatement(database, onDone);
+  const [typed, setTyped] = useState("");
   return (
     // An alert: a click beside it does not close it.
     <LayerDialog.Alert
@@ -347,20 +369,29 @@ function DropBranch({
           Drop <span className="font-mono">{branch}</span>?
         </LayerDialog.Title>
         <LayerDialog.Description>
-          The branch and what was written on it are gone. Other branches keep what they have.
+          The branch and what was written on it are gone, and cannot be had back. Other branches
+          keep what they have.
         </LayerDialog.Description>
         <LayerDialog.Body>
-          {drop.isError ? (
-            <ErrorBanner message={drop.error.message} />
-          ) : (
-            <Text variant="secondary" size="sm">
-              This cannot be undone.
-            </Text>
-          )}
+          <div className="flex flex-col gap-4">
+            <Input
+              label={
+                <>
+                  Type <span className="font-mono font-semibold">{branch}</span> to confirm
+                </>
+              }
+              value={typed}
+              onChange={(event) => setTyped(event.target.value)}
+              placeholder={branch}
+              autoFocus
+            />
+            {drop.isError && <ErrorBanner message={drop.error.message} />}
+          </div>
         </LayerDialog.Body>
         <LayerDialog.Actions>
           <LayerDialog.Action
             variant="destructive"
+            disabled={typed !== branch}
             loading={drop.isPending}
             onClick={() => drop.mutate(`DROP BRANCH ${ident(branch)}`)}
           >

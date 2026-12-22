@@ -7,6 +7,7 @@
 use std::{
     collections::BTreeMap,
     io::Write as _,
+    net::SocketAddr,
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, RwLock,
@@ -91,6 +92,8 @@ pub struct Server {
     /// Without any, everyone may use every database.
     pub users: Option<Arc<Users>>,
     pub tls: Option<Tls>,
+    /// Where PostgreSQL clients connect.
+    listen: SocketAddr,
     /// One CREATE or DROP DATABASE at a time.
     changing: Mutex<()>,
     stopping: AtomicBool,
@@ -115,6 +118,7 @@ impl Server {
             pool,
             users,
             tls,
+            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             changing: Mutex::default(),
             stopping: AtomicBool::new(false),
             running: AtomicUsize::new(0),
@@ -126,7 +130,8 @@ impl Server {
         let pool = Arc::new(Pool::new(config.memory_cache));
         let home = Home::connect(config.place)?;
         let users = config.users.map(|users| Arc::new(Users::new(users)));
-        let server = Self::new(home, pool, users, tls);
+        let mut server = Self::new(home, pool, users, tls);
+        server.listen = config.listen;
         let names = server.find_all()?;
         for name in &names {
             server
@@ -186,6 +191,53 @@ impl Server {
     /// How far back a database can go.
     pub fn retention(&self) -> Duration {
         self.home.retention
+    }
+
+    /// What the config says about where the databases are and how they are kept, for the admin
+    /// pages. Never the keys of S3.
+    pub fn describe(&self) -> serde_json::Value {
+        let flush = |flush: &Flush| {
+            serde_json::json!({
+                "interval_seconds": flush.interval.as_secs_f64(),
+                "size_bytes": flush.size,
+            })
+        };
+        // As the config says it, it may be relative to where the server started.
+        let absolute = |path: &PathBuf| {
+            let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            path.display().to_string()
+        };
+        let storage = match &self.home.place {
+            Where::Files {
+                directory,
+                flush: each,
+            } => serde_json::json!({
+                "kind": "files",
+                "path": absolute(directory),
+                "flush": flush(each),
+            }),
+            Where::S3 { config, .. } => {
+                let options = &config.options;
+                serde_json::json!({
+                    "kind": "s3",
+                    "bucket": options.bucket,
+                    "prefix": options.prefix,
+                    "region": options.region,
+                    "endpoint": options.endpoint,
+                    "local_path": absolute(&config.local_path),
+                    "disk_cache_bytes": config.disk_cache,
+                    "flush": flush(&config.flush),
+                })
+            }
+        };
+        serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "listen": self.listen.to_string(),
+            "tls": self.tls.is_some(),
+            "users": self.users.is_some(),
+            "retention_seconds": self.home.retention.as_secs(),
+            "storage": storage,
+        })
     }
 
     /// The names of the databases, in order, and how many sessions use each.

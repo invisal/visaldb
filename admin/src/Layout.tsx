@@ -1,10 +1,35 @@
-import { Button } from "@cloudflare/kumo/components/button";
+import { Breadcrumbs } from "@cloudflare/kumo/components/breadcrumbs";
 import { Loader } from "@cloudflare/kumo/components/loader";
 import { Text } from "@cloudflare/kumo/components/text";
-import { DatabaseIcon, SignOutIcon } from "@phosphor-icons/react";
+import { type LinkComponentProps, LinkProvider } from "@cloudflare/kumo/utils";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Navigate, Outlet, useNavigate } from "react-router";
+import { forwardRef } from "react";
+import { Link, Navigate, Outlet, useMatch, useNavigate } from "react-router";
 import { getMe, isUnauthorized, logout } from "./api";
+import { AppMenu } from "./components/AppMenu";
+
+/** Kumo's links, such as in the breadcrumbs, go through the router rather than load the page. */
+const RouterLink = forwardRef<HTMLAnchorElement, LinkComponentProps>(
+  ({ href, to, ...rest }, ref) => <Link ref={ref} to={href ?? to ?? ""} {...rest} />,
+);
+
+/** Where the page is: home, then the database if one is open. */
+function Trail() {
+  const database = useMatch("/databases/:name/*")?.params.name;
+  return (
+    <Breadcrumbs>
+      {database === undefined ? (
+        <Breadcrumbs.Current>Home</Breadcrumbs.Current>
+      ) : (
+        <>
+          <Breadcrumbs.Link href="/">Home</Breadcrumbs.Link>
+          <Breadcrumbs.Separator />
+          <Breadcrumbs.Current>{database}</Breadcrumbs.Current>
+        </>
+      )}
+    </Breadcrumbs>
+  );
+}
 
 /** The pages after login: a header, and the page below it. */
 export function Layout() {
@@ -38,34 +63,21 @@ export function Layout() {
   }
 
   return (
-    <div className="min-h-screen bg-kumo-recessed">
-      <header className="flex items-center justify-between border-b border-kumo-hairline bg-kumo-base px-6 py-3">
-        <div className="flex items-center gap-2">
-          <DatabaseIcon size={20} weight="duotone" />
-          <Text variant="heading" as="h1">
-            VisalDB
-          </Text>
-        </div>
-        {me.data.has_users && (
-          <div className="flex items-center gap-3">
-            <Text variant="secondary" as="span">
-              {me.data.user}
-            </Text>
-            <Button
-              variant="ghost"
-              size="sm"
-              icon={<SignOutIcon />}
-              loading={signOut.isPending}
-              onClick={() => signOut.mutate()}
-            >
-              Log out
-            </Button>
+    <LinkProvider component={RouterLink}>
+      <div className="flex h-dvh flex-col bg-kumo-canvas">
+        {/* No padding up and down, so that the line after the name goes from edge to edge. */}
+        <header className="flex items-stretch gap-4 border-b border-kumo-hairline bg-kumo-base px-6">
+          <div className="flex items-center">
+            <AppMenu onLogout={me.data.has_users ? () => signOut.mutate() : null} />
           </div>
-        )}
-      </header>
-      <main className="mx-auto max-w-7xl p-6">
-        <Outlet />
-      </main>
-    </div>
+          <div className="w-px bg-kumo-hairline" />
+          <Trail />
+        </header>
+        {/* The full width and the rest of the height: a page scrolls in it, or in its own panes. */}
+        <main className="flex min-h-0 flex-1 flex-col overflow-auto">
+          <Outlet />
+        </main>
+      </div>
+    </LinkProvider>
   );
 }

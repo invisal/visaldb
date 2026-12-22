@@ -7,19 +7,14 @@ import { LayerCard } from "@cloudflare/kumo/components/layer-card";
 import { LayerDialog } from "@cloudflare/kumo/components/layer-dialog";
 import { Loader } from "@cloudflare/kumo/components/loader";
 import { Text } from "@cloudflare/kumo/components/text";
-import { DatabaseIcon, PlusIcon, TrashIcon, WarningIcon } from "@phosphor-icons/react";
+import { DatabaseIcon, PlusIcon, WarningIcon } from "@phosphor-icons/react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useId, useState } from "react";
 import { Link } from "react-router";
-import {
-  createDatabase,
-  type Databases,
-  dropDatabase,
-  getDatabaseSize,
-  getDatabases,
-} from "../api";
+import { createDatabase, dropDatabase, getDatabaseSize, getDatabases } from "../api";
 import { formatBytes } from "../catalog";
-import { Disabled } from "../components/Disabled";
+import { RowMenu } from "../components/RowMenu";
+import { ServerPanel } from "../components/ServerPanel";
 
 /** The overview after login: where the databases are, and each of them. */
 export function Dashboard() {
@@ -35,136 +30,105 @@ export function Dashboard() {
   const close = () => setDialog(null);
 
   return (
-    <div className="flex flex-col gap-4">
-      <div className="flex flex-wrap items-center gap-3">
-        <Text variant="heading" size="lg" as="h2">
-          Databases
-        </Text>
-        {databases.data && <StorageBadge databases={databases.data} />}
-        <div className="ml-auto">
-          <Button
-            variant="primary"
-            icon={<PlusIcon />}
-            disabled={!databases.data}
-            onClick={() => setDialog({ kind: "create" })}
-          >
-            New database
-          </Button>
+    <div className="flex flex-1 flex-col lg:flex-row">
+      <div className="flex min-w-0 flex-1 flex-col gap-4 p-6">
+        <div className="flex flex-wrap items-center gap-3">
+          <Text variant="heading" size="lg" as="h2">
+            Databases
+          </Text>
+          <div className="ml-auto">
+            <Button
+              variant="primary"
+              icon={<PlusIcon />}
+              disabled={!databases.data}
+              onClick={() => setDialog({ kind: "create" })}
+            >
+              New database
+            </Button>
+          </div>
         </div>
-      </div>
-      <LayerCard className="p-0">
-        {databases.isPending ? (
-          <div className="flex justify-center p-8">
-            <Loader />
-          </div>
-        ) : databases.isError ? (
-          <div className="p-6">
-            <Text variant="error">{databases.error.message}</Text>
-          </div>
-        ) : databases.data.databases.length === 0 ? (
-          <Empty
-            icon={<DatabaseIcon size={32} />}
-            title="No databases"
-            description="New database adds one, as CREATE DATABASE does."
-          />
-        ) : (
-          <table className="w-full border-collapse text-sm">
-            <thead>
-              <tr className="text-left text-kumo-subtle">
-                <th className="border-b border-kumo-hairline px-4 py-2 font-medium">Name</th>
-                <th className="border-b border-kumo-hairline px-4 py-2 text-right font-medium">
-                  Size
-                </th>
-                <th className="border-b border-kumo-hairline px-4 py-2 font-medium">Sessions</th>
-                <th className="border-b border-kumo-hairline px-4 py-2" />
-              </tr>
-            </thead>
-            <tbody>
-              {databases.data.databases.map((database) => (
-                <tr key={database.name} className="hover:bg-kumo-tint">
-                  <td className="border-b border-kumo-hairline px-4 py-2">
-                    <Link
-                      to={`/databases/${encodeURIComponent(database.name)}`}
-                      className="font-mono text-kumo-link hover:underline"
-                    >
-                      {database.name}
-                    </Link>
-                  </td>
-                  <td className="border-b border-kumo-hairline px-4 py-2 text-right tabular-nums">
-                    <Size database={database.name} />
-                  </td>
-                  <td className="border-b border-kumo-hairline px-4 py-2">
-                    {database.sessions > 0 ? (
-                      <Badge variant="success" appearance="dot">
-                        {database.sessions} open
-                      </Badge>
-                    ) : (
-                      <Badge variant="neutral" appearance="dot">
-                        idle
-                      </Badge>
-                    )}
-                  </td>
-                  <td className="border-b border-kumo-hairline px-2 py-1 text-right">
-                    <Disabled
-                      reason={
-                        database.sessions > 0
-                          ? "Sessions use it. It can be dropped once they end."
-                          : null
-                      }
-                    >
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        shape="square"
-                        aria-label={`Drop ${database.name}`}
-                        icon={<TrashIcon />}
-                        disabled={database.sessions > 0}
-                        onClick={() => setDialog({ kind: "drop", name: database.name })}
-                      />
-                    </Disabled>
-                  </td>
+        <LayerCard className="p-0">
+          {databases.isPending ? (
+            <div className="flex justify-center p-8">
+              <Loader />
+            </div>
+          ) : databases.isError ? (
+            <div className="p-6">
+              <Text variant="error">{databases.error.message}</Text>
+            </div>
+          ) : databases.data.databases.length === 0 ? (
+            <Empty
+              icon={<DatabaseIcon size={32} />}
+              title="No databases"
+              description="New database adds one, as CREATE DATABASE does."
+            />
+          ) : (
+            <table className="w-full border-collapse">
+              <thead>
+                <tr className="text-left text-kumo-subtle">
+                  <th className="border-b border-kumo-hairline px-4 py-2 font-medium">Name</th>
+                  <th className="border-b border-kumo-hairline px-4 py-2 text-right font-medium">
+                    Size
+                  </th>
+                  <th className="border-b border-kumo-hairline px-4 py-2 font-medium">Sessions</th>
+                  <th className="border-b border-kumo-hairline px-4 py-2" />
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-      </LayerCard>
+              </thead>
+              <tbody>
+                {databases.data.databases.map((database) => (
+                  <tr key={database.name} className="hover:bg-kumo-tint">
+                    <td className="border-b border-kumo-hairline px-4 py-2">
+                      <Link
+                        to={`/databases/${encodeURIComponent(database.name)}`}
+                        className="font-mono text-kumo-link hover:underline"
+                      >
+                        {database.name}
+                      </Link>
+                    </td>
+                    <td className="border-b border-kumo-hairline px-4 py-2 text-right tabular-nums">
+                      <Size database={database.name} />
+                    </td>
+                    <td className="border-b border-kumo-hairline px-4 py-2">
+                      {database.sessions > 0 ? (
+                        <Badge variant="success" appearance="dot">
+                          {database.sessions} open
+                        </Badge>
+                      ) : (
+                        <Badge variant="neutral" appearance="dot">
+                          idle
+                        </Badge>
+                      )}
+                    </td>
+                    <td className="border-b border-kumo-hairline px-2 py-1 text-right">
+                      <RowMenu
+                        name={database.name}
+                        dropLabel="Drop database"
+                        blocked={
+                          database.sessions > 0
+                            ? "Sessions use it. It can be dropped once they end."
+                            : null
+                        }
+                        onDrop={() => setDialog({ kind: "drop", name: database.name })}
+                      />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </LayerCard>
+      </div>
+      <aside
+        aria-label="Server"
+        className="order-first border-kumo-hairline border-b lg:order-none lg:w-96 lg:shrink-0 lg:border-b-0 lg:border-l"
+      >
+        <ServerPanel />
+      </aside>
       {/* Each is made when it opens, so that it starts empty. */}
       {dialog?.kind === "create" && <CreateDatabase onDone={close} />}
       {dialog?.kind === "drop" && <DropDatabase name={dialog.name} onDone={close} />}
     </div>
   );
-}
-
-function StorageBadge({ databases }: { databases: Databases }) {
-  switch (databases.storage) {
-    case "files":
-      return (
-        <Badge variant="neutral">
-          files · history {formatDuration(databases.retention_seconds)}
-        </Badge>
-      );
-    case "s3":
-      return (
-        <Badge variant="blue">S3 · history {formatDuration(databases.retention_seconds)}</Badge>
-      );
-  }
-}
-
-/** Such as `7 days` or `1 hour`, as the config says it. */
-function formatDuration(seconds: number): string {
-  const units: [number, string][] = [
-    [86_400, "day"],
-    [3_600, "hour"],
-    [60, "minute"],
-  ];
-  for (const [size, name] of units) {
-    if (seconds >= size && seconds % size === 0) {
-      const count = seconds / size;
-      return `${count} ${name}${count === 1 ? "" : "s"}`;
-    }
-  }
-  return `${seconds} seconds`;
 }
 
 /** Asked for on its own, so that a slow database does not hold up the list. */

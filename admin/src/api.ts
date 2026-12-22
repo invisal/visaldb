@@ -65,6 +65,34 @@ export type Databases = {
 
 export const getDatabases = () => api<Databases>("/databases");
 
+/** When the log of a database is written out: after this long, or once it is this large. */
+export type Flush = { interval_seconds: number; size_bytes: number };
+
+/** How the server keeps its databases, as its config says. */
+export type ServerInfo = {
+  version: string;
+  /** Where PostgreSQL clients connect, such as `127.0.0.1:5432`. */
+  listen: string;
+  tls: boolean;
+  /** Whether clients and these pages need a login. */
+  users: boolean;
+  retention_seconds: number;
+  storage:
+    | { kind: "files"; path: string; flush: Flush }
+    | {
+        kind: "s3";
+        bucket: string;
+        prefix: string;
+        region: string | null;
+        endpoint: string | null;
+        local_path: string;
+        disk_cache_bytes: number;
+        flush: Flush;
+      };
+};
+
+export const getServer = () => api<ServerInfo>("/server");
+
 /** The same as CREATE DATABASE. */
 export const createDatabase = (name: string) =>
   api<void>("/databases", { method: "POST", body: JSON.stringify({ name }) });

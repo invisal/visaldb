@@ -8,9 +8,9 @@ const server = process.env.VISALDB_ADMIN ?? "http://127.0.0.1:5480";
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   build: {
-    // Served from the binary of the server, on a page that is opened now and then: about 180 kB
-    // gzipped, mostly React and Kumo, is fine.
-    chunkSizeWarningLimit: 800,
+    // Served from the binary of the server, on a page that is opened now and then: about 260 kB
+    // gzipped, mostly React and Kumo, is fine. CodeMirror is a chunk of its own.
+    chunkSizeWarningLimit: 900,
   },
   server: {
     proxy: { "/api": server },

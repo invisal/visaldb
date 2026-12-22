@@ -112,6 +112,8 @@ pub fn run(arguments: &[String]) -> Result<(), Failure> {
     let tls = tls.map(|files| Tls::load(files, config.allow_no_tls));
     let tls = tls.transpose().map_err(|error| format!("tls: {error}"))?;
     let listener = listen(config.listen)?;
+    // Such as port 0: the one that was given, for the admin pages.
+    config.listen = listener.local_addr()?;
     let admin = config.admin.take().map(|admin| web::listen(&admin));
     let server = Server::of_config(config, tls)?;
     let admin = admin.transpose()?.flatten();
