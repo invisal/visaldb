@@ -1,5 +1,6 @@
 # Runs the tests of the database, the command line program and the S3 crate, on Linux and macOS,
-# and builds the binaries that are distributed, for each platform.
+# checks the admin pages, and builds the binaries that are distributed, for each platform, with
+# the admin pages in them.
 #
 # On Linux, the tests that need a real S3 use RustFS. On macOS they skip themselves, as they do
 # without VISALDB_TEST_S3_BUCKET. The long simulations are in nightly.yml.
@@ -70,6 +71,29 @@ jobs:
         working-directory: s3
         run: cargo test --locked
 
+  admin:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: admin
+    steps:
+      - uses: actions/checkout@v7
+
+      # The version is the packageManager of admin/package.json.
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: admin/package.json
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: pnpm
+          cache-dependency-path: admin/pnpm-lock.yaml
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+      - run: pnpm build
+
   # The binaries that are distributed, built as they are for a release. On master they are kept
   # for a few days, so that npm/scripts/release.sh can publish the ones that were tested.
   build:
@@ -100,9 +124,24 @@ jobs:
           workspaces: cli -> target
           key: ${{ matrix.target }}
 
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: admin/package.json
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: pnpm
+          cache-dependency-path: admin/pnpm-lock.yaml
+
+      # Into admin/dist, which the feature admin-ui puts in the binary.
+      - name: Build the admin pages
+        working-directory: admin
+        run: pnpm install --frozen-lockfile && pnpm build
+
       - name: Build
         working-directory: cli
-        run: cargo build --locked --profile dist --target ${{ matrix.target }}
+        run: cargo build --locked --profile dist --features admin-ui --target ${{ matrix.target }}
 
       - name: Check that it needs no libraries
         if: contains(matrix.target, 'musl')
@@ -117,6 +156,15 @@ jobs:
           "$binary" query "$RUNNER_TEMP/try.db" "CREATE TABLE t (a INT); INSERT INTO t VALUES (41)"
           "$binary" query "$RUNNER_TEMP/try.db" "SELECT a + 1 FROM t" | grep -q 42
           "$binary" check "$RUNNER_TEMP/try.db"
+          # The admin pages are in it, not the page that says how to build them.
+          "$binary" serve --port 0 "$RUNNER_TEMP/try.db" > "$RUNNER_TEMP/serve.txt" &
+          for attempt in $(seq 1 30); do
+            grep -q "admin pages on" "$RUNNER_TEMP/serve.txt" && break
+            sleep 1
+          done
+          address=$(sed -n 's/^admin pages on //p' "$RUNNER_TEMP/serve.txt")
+          curl -sSf "$address/" | grep -q 'id="root"'
+          kill %1
 
       - uses: actions/upload-artifact@v7
         if: github.event_name == 'push' && github.ref == 'refs/heads/master'

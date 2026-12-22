@@ -4,6 +4,7 @@
 //! and this way only the client that needs it has to wait.
 
 mod admin;
+mod pages;
 mod server;
 mod settings;
 mod tls;

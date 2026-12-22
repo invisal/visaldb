@@ -166,6 +166,10 @@ fn without_users_the_pages_are_open_on_this_computer() {
     let page = server.get("/", &[]);
     assert_eq!(page.status, 200);
     assert!(page.body.contains("<!DOCTYPE html>"));
+    assert_eq!(
+        page.header("content-type"),
+        Some("text/html; charset=utf-8")
+    );
 
     let me = server.get("/api/me", &[API]);
     assert_eq!(me.status, 200, "{}", me.body);
@@ -311,6 +315,52 @@ fn other_computers_use_tls_with_the_certificate_of_the_server() {
     assert!(answer.header("set-cookie").unwrap().contains("Secure"));
     let cookie = format!("Cookie: {}", answer.cookie());
     assert_eq!(server.get("/api/databases", &[API, &cookie]).status, 200);
+}
+
+#[test]
+fn paths_of_the_app_get_its_page_and_missing_files_get_nothing() {
+    let directory = Directory::new("paths");
+    let server = Server::start(
+        &directory.config(r#""admin": { "listen": "127.0.0.1:0" }"#),
+        true,
+    );
+    let page = server.get("/", &[]).body;
+    // The app finds out in the browser which of its pages this is.
+    for path in ["/login", "/databases/shop", "/databases/shop/tables/users"] {
+        let answer = server.get(path, &[]);
+        assert_eq!((answer.status, &answer.body), (200, &page), "{path}");
+        assert_eq!(answer.header("cache-control"), Some("no-cache"), "{path}");
+    }
+    for path in ["/assets/missing.js", "/favicon.ico", "/databases/shop.csv"] {
+        assert_eq!(server.get(path, &[]).status, 404, "{path}");
+    }
+    // Not the page in place of the API.
+    assert_eq!(server.get("/api/nothing", &[API]).status, 404);
+    assert!(
+        server
+            .get("/api/nothing", &[API])
+            .body
+            .contains("no such API")
+    );
+}
+
+#[test]
+fn browsers_are_told_to_allow_the_least() {
+    let directory = Directory::new("headers");
+    let server = Server::start(
+        &directory.config(r#""admin": { "listen": "127.0.0.1:0" }"#),
+        true,
+    );
+    for answer in [
+        server.get("/", &[]),
+        server.get("/api/me", &[API]),
+        server.get("/api/me", &[]),
+    ] {
+        let policy = answer.header("content-security-policy").unwrap();
+        assert!(policy.contains("default-src 'self'") && policy.contains("frame-ancestors 'none'"));
+        assert_eq!(answer.header("x-frame-options"), Some("DENY"));
+        assert_eq!(answer.header("x-content-type-options"), Some("nosniff"));
+    }
 }
 
 #[test]

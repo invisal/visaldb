@@ -2,6 +2,7 @@
   "name": "visaldb-admin",
   "private": true,
   "type": "module",
+  "packageManager": "pnpm@12.23.0",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",

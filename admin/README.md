@@ -20,3 +20,9 @@ sends it to another server. Start one with a config, such as:
 ```
 
 Every request to `/api` must carry the header `X-VisalDB`, which `src/api.ts` adds.
+
+## In the binary
+
+`cargo build --features admin-ui` in `cli` puts `admin/dist` in the binary, so run `pnpm build`
+first. Without the feature, which is the default, the server shows a page that says how to
+build them, and building and testing the server needs no Node. CI and releases build with it.

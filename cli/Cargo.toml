@@ -20,6 +20,8 @@ bytes = "1"
 futures = { version = "0.3", default-features = false }
 hyper = { version = "1.13.1", features = ["server", "http1"] }
 hyper-util = { version = "0.1.22", features = ["tokio", "service"] }
+# The built admin pages, with the feature admin-ui.
+include_dir = { version = "0.7.4", optional = true }
 pgwire = { version = "0.44.0", default-features = false, features = ["server-api-aws-lc-rs"] }
 # The same version as in pgwire, whose values have to be of its types.
 postgres-types = "0.2"
@@ -31,6 +33,11 @@ tokio = { version = "1", features = ["net", "rt", "signal", "sync", "time"] }
 unicode-width = "0.2.3"
 visaldb = { path = ".." }
 visaldb-s3 = { path = "../s3" }
+
+[features]
+# Puts admin/dist in the binary: run `pnpm build` in admin first. Without it, the admin pages
+# are a page that says how to build them, so that building needs no Node.
+admin-ui = ["dep:include_dir"]
 
 [dev-dependencies]
 postgres = "0.19"
@@ -56,3 +63,4 @@ opt-level = 3
 
 [profile.dist.package.sqlparser]
 opt-level = 3
+

@@ -20,7 +20,7 @@ use axum::{
     extract::{Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Response},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -28,7 +28,7 @@ use hyper::server::conn::http1;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use serde_json::{Value, json};
 
-use super::server::Server;
+use super::{pages, server::Server};
 use crate::{Failure, config::Admin};
 
 /// The header that every request to `/api` needs.
@@ -39,12 +39,11 @@ const COOKIE: &str = "visaldb_session";
 /// How long a login lasts.
 const LOGIN_LASTS: Duration = Duration::from_secs(12 * 3600);
 
-/// Until the pages are built.
-const PAGE: &str = "<!DOCTYPE html>
-<html><head><meta charset=\"utf-8\"><title>VisalDB</title></head>
-<body><h1>VisalDB</h1><p>The admin pages are not built yet. The API is at /api.</p></body>
-</html>
-";
+/// Only files of this server run on its pages, and no other site can show them in a frame,
+/// where a click could be made to do something else. Base UI sets styles on elements.
+const CONTENT_POLICY: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; \
+                              img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; \
+                              form-action 'self'";
 
 /// Listens for the admin pages. If the port of the default is taken, it says so and returns
 /// `None`, and the server goes on without them.
@@ -149,10 +148,26 @@ fn router(web: Arc<Web>) -> Router {
         .fallback(|| async { failure(StatusCode::NOT_FOUND, "no such API") })
         .layer(middleware::from_fn_with_state(web.clone(), guard));
     Router::new()
-        .route("/", get(|| async { Html(PAGE) }))
         .nest("/api", api)
+        .fallback(get(pages::page))
         .layer(middleware::from_fn_with_state(web.clone(), check_host))
+        .layer(middleware::from_fn(protect))
         .with_state(web)
+}
+
+/// Headers for every answer, so that a browser does the least that it could be tricked into.
+async fn protect(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    for (name, value) in [
+        (header::CONTENT_SECURITY_POLICY, CONTENT_POLICY),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::X_FRAME_OPTIONS, "DENY"),
+        (header::REFERRER_POLICY, "no-referrer"),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    response
 }
 
 fn failure(status: StatusCode, reason: &str) -> Response {
