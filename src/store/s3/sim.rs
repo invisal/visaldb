@@ -766,10 +766,14 @@ fn simulate_s3_with_random_faults() {
 }
 
 /// Seeds with which `simulate_s3_for_long` failed, so that what they found stays fixed.
+const SEEDS_THAT_FAILED: &[u64] = &[
+    // A restore into a branch that the delete just before deleted, after all.
+    1797895366999416510,
+];
+
 #[test]
 fn simulate_s3_with_seeds_that_failed() {
-    // A restore into a branch that the delete just before deleted, after all.
-    for seed in [1797895366999416510] {
+    for &seed in SEEDS_THAT_FAILED {
         with_seed(seed, || simulate(seed));
     }
 }
