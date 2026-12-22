@@ -1,0 +1,1198 @@
+//! The tables of `pg_catalog`, made from the definitions of the database each time a
+//! statement reads them. Tools for databases read them to show what a database has.
+//!
+//! Everything has an OID, which must stay the same between statements, as clients keep them:
+//! DBeaver reads all tables, and later the columns of one with `WHERE attrelid = $1`. Tables
+//! and indexes have IDs already. Everything else gets one from its name.
+//!
+//! What does not exist here, such as functions, triggers and rules, has empty tables, so that
+//! the queries of clients for them work.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock},
+};
+
+use super::{Session, types};
+use crate::{
+    Result,
+    btree::{Order, Reader},
+    relational::{
+        Column, DefaultValue, Numbering, OnDelete, Sequence, Size, Table, Type, Value, View,
+        list_sequences, list_tables, list_views,
+    },
+};
+
+pub const PG_CATALOG: i32 = 11;
+pub const PUBLIC: i32 = 2200;
+pub const INFORMATION_SCHEMA: i32 = 13_000;
+/// The only role, which is whoever is connected.
+pub const ROLE: i32 = 10;
+const HEAP: i32 = 2;
+const BTREE: i32 = 403;
+/// The collation of texts, as `pg_collation` has it.
+const DEFAULT_COLLATION: i32 = 100;
+/// Where the OIDs of tables and indexes start, as in PostgreSQL.
+const FIRST_OID: i32 = 16_384;
+
+/// A table of the catalog: its definition, and the type of each column in PostgreSQL.
+pub struct Definition {
+    pub table: Arc<Table>,
+    kinds: Vec<&'static str>,
+}
+
+static DEFINITIONS: LazyLock<HashMap<&'static str, Definition>> = LazyLock::new(|| {
+    let lines = include_str!("columns.txt").lines();
+    let lines = lines.filter(|line| !line.starts_with('#') && !line.is_empty());
+    lines
+        .map(|line| {
+            let (name, columns) = line.split_once('|').expect("a name and columns");
+            let mut kinds = Vec::new();
+            let mut columns: Vec<Column> = columns
+                .split(", ")
+                .map(|column| {
+                    let (name, kind) = column.split_once(' ').expect("a name and a type");
+                    kinds.push(kind);
+                    Column {
+                        name: name.to_owned(),
+                        column_type: types::of_catalog(kind),
+                        size: Size::Any,
+                        not_null: false,
+                        default: DefaultValue::default(),
+                        numbering: Numbering::None,
+                    }
+                })
+                .collect();
+            // A column of the system in PostgreSQL, which `SELECT *` does not show. Here it does.
+            columns.push(Column {
+                name: "tableoid".to_owned(),
+                column_type: Type::Int32,
+                size: Size::Any,
+                not_null: false,
+                default: DefaultValue::default(),
+                numbering: Numbering::None,
+            });
+            kinds.push("oid");
+            columns.push(Column::hidden_key());
+            let table = Table {
+                id: 0,
+                name: name.to_owned(),
+                primary_key: vec![columns.len() - 1],
+                columns,
+                indexes: Vec::new(),
+                computed: Vec::new(),
+                foreign_keys: Vec::new(),
+                checks: Vec::new(),
+                referenced_by: Vec::new(),
+            };
+            let table = Arc::new(table);
+            (name, Definition { table, kinds })
+        })
+        .collect()
+});
+
+/// Returns the name of the table of the catalog that `name` is, such as `pg_class` for
+/// `pg_catalog.pg_class`. As in PostgreSQL, these come before tables with the same name.
+pub fn table_name(name: &str) -> Option<&'static str> {
+    let name = name.to_ascii_lowercase();
+    let name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
+    if series(name).is_some() {
+        return Some(SERIES);
+    }
+    DEFINITIONS.get_key_value(name).map(|(name, _)| *name)
+}
+
+/// The table of numbers that `generate_series` reads. The name says which numbers.
+const SERIES: &str = "visaldb series";
+
+/// The name of the table with the numbers from `first` to `last`, `step` apart.
+pub fn series_name(first: i32, last: i32, step: i32) -> String {
+    format!("pg_catalog.{SERIES} {first} {last} {step}")
+}
+
+/// The most numbers that a series can have.
+pub const MAX_SERIES: i64 = 1_000_000;
+
+/// Returns the first number, the last and the step of the table with this name, without
+/// `pg_catalog.`.
+fn series(name: &str) -> Option<(i32, i32, i32)> {
+    let rest = name.strip_prefix(SERIES)?.strip_prefix(' ')?;
+    let mut numbers = rest.split(' ').map(str::parse::<i32>);
+    let (Some(Ok(first)), Some(Ok(last)), Some(Ok(step)), None) = (
+        numbers.next(),
+        numbers.next(),
+        numbers.next(),
+        numbers.next(),
+    ) else {
+        return None;
+    };
+    (step != 0).then_some((first, last, step))
+}
+
+pub fn definition(name: &str) -> Option<Arc<Table>> {
+    let found = DEFINITIONS.get(table_name(name)?)?;
+    Some(found.table.clone())
+}
+
+/// The rows of a table of the catalog, which are built by name.
+struct Rows<'a> {
+    definition: &'a Definition,
+    rows: Vec<Vec<Value>>,
+    /// The OID of the table, for its column `tableoid`, which is the last.
+    table_oid: i32,
+}
+
+impl<'a> Rows<'a> {
+    fn new(name: &str) -> Self {
+        Self {
+            definition: &DEFINITIONS[name],
+            rows: Vec::new(),
+            table_oid: catalog_oid(name).unwrap_or(0),
+        }
+    }
+
+    /// Adds a row with these values, and for the other columns what PostgreSQL has where
+    /// there is nothing.
+    fn add(&mut self, values: &[(&str, Value)]) {
+        let columns = self.definition.table.visible_columns();
+        let mut row: Vec<Value> = (columns.iter().zip(&self.definition.kinds))
+            .map(|(column, kind)| match (column.column_type, *kind) {
+                (Type::Boolean, _) => Value::Boolean(false),
+                (Type::Integer | Type::Int32 | Type::Int16, _) => Value::Integer(0),
+                (Type::Real, _) => Value::Real(0.0),
+                (_, "name" | "\"char\"" | "regproc") => Value::Text(String::new()),
+                _ => Value::Null,
+            })
+            .collect();
+        for (name, value) in values {
+            let position = columns.iter().position(|column| column.name == *name);
+            let position = position.unwrap_or_else(|| panic!("no column {name}"));
+            row[position] = value.clone();
+        }
+        if let Some(last) = row.last_mut() {
+            *last = int(self.table_oid);
+        }
+        self.rows.push(row);
+    }
+}
+
+/// How PostgreSQL keeps values of a type: `x` (extended) for those of any length, and `p`
+/// (plain) for the others.
+fn storage(type_oid: i32) -> &'static str {
+    match types::find(type_oid).is_some_and(|found| found.length == -1) {
+        true => "x",
+        false => "p",
+    }
+}
+
+fn text(text: impl Into<String>) -> Value {
+    Value::Text(text.into())
+}
+
+fn int(value: i32) -> Value {
+    Value::Integer(value.into())
+}
+
+fn yes(value: bool) -> Value {
+    Value::Boolean(value)
+}
+
+/// An OID for something that has only a name. These are below 2^31, as they are integers.
+pub fn oid_of_name(kind: &str, name: &str) -> i32 {
+    // FNV-1a, which is the same everywhere and in every version.
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in kind
+        .bytes()
+        .chain([0])
+        .chain(name.to_ascii_lowercase().bytes())
+    {
+        hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+    }
+    0x2000_0000 | (hash & 0x1fff_ffff) as i32
+}
+
+fn table_oid(table: &Table) -> i32 {
+    FIRST_OID + table.id as i32
+}
+
+/// What a statement that reads the catalog needs from the database, read before it runs.
+pub struct Snapshot {
+    tables: Vec<Table>,
+    views: Vec<View>,
+    /// The columns of each view, with their types. None for a view that cannot be read, such
+    /// as one of a table that was dropped.
+    view_columns: Vec<Vec<(String, Option<Type>)>>,
+    sequences: Vec<Sequence>,
+}
+
+/// A constraint as `pg_constraint` has it.
+struct Constraint<'a> {
+    oid: i32,
+    name: String,
+    table: &'a Table,
+    /// `p`, `f` or `c`.
+    kind: &'static str,
+    columns: Vec<usize>,
+    /// The definition, as `pg_get_constraintdef` writes it.
+    definition: String,
+    /// For a foreign key: the table, its columns, the index that finds the rows, and what
+    /// happens on delete.
+    parent: Option<(&'a Table, Vec<usize>, i32, &'static str)>,
+    /// For a check: its condition.
+    condition: Option<String>,
+}
+
+/// An index as `pg_index` has it, also for primary keys.
+struct IndexInfo<'a> {
+    oid: i32,
+    name: String,
+    table: &'a Table,
+    /// Position in the columns of the table, or of a computed value after them.
+    columns: Vec<usize>,
+    descending: Vec<bool>,
+    unique: bool,
+    primary: bool,
+    condition: Option<String>,
+}
+
+impl IndexInfo<'_> {
+    fn definition(&self) -> String {
+        let unique = if self.unique { "UNIQUE " } else { "" };
+        let parts = self
+            .columns
+            .iter()
+            .zip(&self.descending)
+            .map(|(position, descending)| {
+                let part = match self.table.columns.get(*position) {
+                    Some(column) => quote(&column.name),
+                    None => format!("({})", self.table.key_column(*position).name),
+                };
+                match descending {
+                    true => format!("{part} DESC"),
+                    false => part,
+                }
+            });
+        let parts = parts.collect::<Vec<_>>().join(", ");
+        let condition = match &self.condition {
+            Some(condition) => format!(" WHERE ({condition})"),
+            None => String::new(),
+        };
+        format!(
+            "CREATE {unique}INDEX {} ON public.{} USING btree ({parts}){condition}",
+            quote(&self.name),
+            quote(&self.table.name),
+        )
+    }
+
+    /// `indkey`: the number of each column, or 0 for an expression.
+    fn keys(&self) -> String {
+        let keys = self
+            .columns
+            .iter()
+            .map(|position| match self.table.columns.get(*position) {
+                Some(_) => (position + 1).to_string(),
+                None => "0".to_owned(),
+            });
+        keys.collect::<Vec<_>>().join(" ")
+    }
+
+    fn expressions(&self) -> Option<String> {
+        let expressions = self
+            .columns
+            .iter()
+            .filter(|position| **position >= self.table.columns.len());
+        let expressions: Vec<_> = expressions
+            .map(|position| self.table.key_column(*position).name.clone())
+            .collect();
+        (!expressions.is_empty()).then(|| expressions.join(", "))
+    }
+}
+
+/// Writes a name in double quotes if it needs them, as PostgreSQL does.
+/// The reserved words of PostgreSQL, which `quote_ident` puts in quotes.
+const RESERVED: &[&str] = &[
+    "all",
+    "analyse",
+    "analyze",
+    "and",
+    "any",
+    "array",
+    "as",
+    "asc",
+    "asymmetric",
+    "both",
+    "case",
+    "cast",
+    "check",
+    "collate",
+    "column",
+    "constraint",
+    "create",
+    "current_catalog",
+    "current_date",
+    "current_role",
+    "current_time",
+    "current_timestamp",
+    "current_user",
+    "default",
+    "deferrable",
+    "desc",
+    "distinct",
+    "do",
+    "else",
+    "end",
+    "except",
+    "false",
+    "fetch",
+    "for",
+    "foreign",
+    "from",
+    "grant",
+    "group",
+    "having",
+    "in",
+    "initially",
+    "intersect",
+    "into",
+    "lateral",
+    "leading",
+    "limit",
+    "localtime",
+    "localtimestamp",
+    "not",
+    "null",
+    "offset",
+    "on",
+    "only",
+    "or",
+    "order",
+    "placing",
+    "primary",
+    "references",
+    "returning",
+    "select",
+    "session_user",
+    "some",
+    "symmetric",
+    "system_user",
+    "table",
+    "then",
+    "to",
+    "trailing",
+    "true",
+    "union",
+    "unique",
+    "user",
+    "using",
+    "variadic",
+    "when",
+    "where",
+    "window",
+    "with",
+];
+
+/// Puts a name in quotes if it needs them, as `quote_ident` does.
+pub fn quote(name: &str) -> String {
+    let is_plain = name
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase() || first == '_')
+        && name
+            .chars()
+            .all(|each| each.is_ascii_lowercase() || each.is_ascii_digit() || each == '_')
+        && !RESERVED.contains(&name);
+    match is_plain {
+        true => name.to_owned(),
+        false => format!("\"{}\"", name.replace('"', "\"\"")),
+    }
+}
+
+fn names(table: &Table, columns: &[usize]) -> String {
+    let names = columns
+        .iter()
+        .map(|position| quote(&table.columns[*position].name));
+    names.collect::<Vec<_>>().join(", ")
+}
+
+fn array(values: impl IntoIterator<Item = impl ToString>) -> Value {
+    let values: Vec<_> = values.into_iter().map(|value| value.to_string()).collect();
+    text(format!("{{{}}}", values.join(",")))
+}
+
+impl Snapshot {
+    pub async fn read(reader: &impl Reader) -> Result<Self> {
+        let views = list_views(reader).await?;
+        let mut view_columns = Vec::with_capacity(views.len());
+        for view in &views {
+            let described = match crate::sql::Prepared::new(&view.query) {
+                Ok(prepared) => prepared.describe(reader, &[]).await.ok(),
+                Err(_) => None,
+            };
+            let columns = described.map_or_else(Vec::new, |described| {
+                let names = described.columns.into_iter().enumerate();
+                // The view can name them.
+                let names = names
+                    .map(|(position, name)| view.columns.get(position).cloned().unwrap_or(name));
+                names.zip(described.types).collect()
+            });
+            view_columns.push(columns);
+        }
+        Ok(Self {
+            tables: list_tables(reader).await?,
+            views,
+            view_columns,
+            sequences: list_sequences(reader).await?,
+        })
+    }
+
+    fn table(&self, name: &str) -> Option<&Table> {
+        self.tables
+            .iter()
+            .find(|table| table.name.eq_ignore_ascii_case(name))
+    }
+
+    fn indexes(&self) -> Vec<IndexInfo<'_>> {
+        let mut all = Vec::new();
+        for table in &self.tables {
+            if !table
+                .primary_key
+                .iter()
+                .any(|position| table.columns[*position].is_hidden())
+            {
+                let name = format!("{}_pkey", table.name);
+                all.push(IndexInfo {
+                    oid: oid_of_name("index", &name),
+                    name,
+                    table,
+                    columns: table.primary_key.clone(),
+                    descending: vec![false; table.primary_key.len()],
+                    unique: true,
+                    primary: true,
+                    condition: None,
+                });
+            }
+            for index in &table.indexes {
+                all.push(IndexInfo {
+                    oid: FIRST_OID + index.id as i32,
+                    name: index.name.clone(),
+                    table,
+                    columns: index.columns.clone(),
+                    descending: (index.orders.iter())
+                        .map(|order| *order == Order::Descending)
+                        .collect(),
+                    unique: index.unique,
+                    primary: false,
+                    condition: index.condition.as_ref().map(|each| each.text().to_owned()),
+                });
+            }
+        }
+        all
+    }
+
+    fn constraints(&self) -> Vec<Constraint<'_>> {
+        let indexes = self.indexes();
+        let mut all = Vec::new();
+        for table in &self.tables {
+            let constraint =
+                |name: &str| oid_of_name("constraint", &format!("{}.{name}", table.name));
+            if let Some(key) = indexes
+                .iter()
+                .find(|each| each.primary && std::ptr::eq(each.table, table))
+            {
+                all.push(Constraint {
+                    oid: constraint(&key.name),
+                    name: key.name.clone(),
+                    table,
+                    kind: "p",
+                    columns: key.columns.clone(),
+                    definition: format!("PRIMARY KEY ({})", names(table, &key.columns)),
+                    parent: None,
+                    condition: None,
+                });
+            }
+            for foreign in &table.foreign_keys {
+                let Some(parent) = self.table(&foreign.parent) else {
+                    continue;
+                };
+                let (action, on_delete) = match foreign.on_delete {
+                    OnDelete::NoAction => ("a", ""),
+                    OnDelete::Cascade => ("c", " ON DELETE CASCADE"),
+                    OnDelete::SetNull => ("n", " ON DELETE SET NULL"),
+                };
+                let mut sorted = foreign.parent_columns.clone();
+                sorted.sort_unstable();
+                let index = indexes.iter().find(|each| {
+                    let mut columns = each.columns.clone();
+                    columns.sort_unstable();
+                    std::ptr::eq(each.table, parent) && each.unique && columns == sorted
+                });
+                all.push(Constraint {
+                    oid: constraint(&foreign.name),
+                    name: foreign.name.clone(),
+                    table,
+                    kind: "f",
+                    columns: foreign.columns.clone(),
+                    definition: format!(
+                        "FOREIGN KEY ({}) REFERENCES {}({}){on_delete}",
+                        names(table, &foreign.columns),
+                        quote(&parent.name),
+                        names(parent, &foreign.parent_columns),
+                    ),
+                    parent: Some((
+                        parent,
+                        foreign.parent_columns.clone(),
+                        index.map_or(0, |index| index.oid),
+                        action,
+                    )),
+                    condition: None,
+                });
+            }
+            for check in &table.checks {
+                all.push(Constraint {
+                    oid: constraint(&check.name),
+                    name: check.name.clone(),
+                    table,
+                    kind: "c",
+                    columns: Vec::new(),
+                    definition: format!("CHECK (({}))", check.condition),
+                    parent: None,
+                    condition: Some(check.condition.clone()),
+                });
+            }
+        }
+        all
+    }
+
+    /// The name of a table, view, sequence or index, as `oid::regclass` writes it.
+    pub fn relation_name(&self, oid: i32) -> Option<String> {
+        let tables = self
+            .tables
+            .iter()
+            .map(|table| (table_oid(table), table.name.clone()));
+        let views = self
+            .views
+            .iter()
+            .map(|view| (oid_of_name("view", &view.name), view.name.clone()));
+        let sequences = (self.sequences.iter()).map(|sequence| {
+            (
+                oid_of_name("sequence", &sequence.name),
+                sequence.name.clone(),
+            )
+        });
+        let indexes = self
+            .indexes()
+            .into_iter()
+            .map(|index| (index.oid, index.name));
+        let mut all = tables.chain(views).chain(sequences).chain(indexes);
+        all.find(|(each, _)| *each == oid)
+            .map(|(_, name)| quote(&name))
+    }
+
+    /// The OID of a table, view, sequence or index by its name, as `'name'::regclass`.
+    pub fn relation_oid(&self, name: &str) -> Option<i32> {
+        let name = name.strip_prefix("public.").unwrap_or(name);
+        let name = match name
+            .strip_prefix('"')
+            .and_then(|name| name.strip_suffix('"'))
+        {
+            Some(quoted) => quoted.replace("\"\"", "\""),
+            None => name.to_ascii_lowercase(),
+        };
+        let is = |other: &str| other.eq_ignore_ascii_case(&name);
+        if let Some(table) = self.tables.iter().find(|table| is(&table.name)) {
+            return Some(table_oid(table));
+        }
+        if let Some(view) = self.views.iter().find(|view| is(&view.name)) {
+            return Some(oid_of_name("view", &view.name));
+        }
+        if let Some(sequence) = self.sequences.iter().find(|sequence| is(&sequence.name)) {
+            return Some(oid_of_name("sequence", &sequence.name));
+        }
+        let indexes = self.indexes();
+        let index = indexes.iter().find(|index| is(&index.name));
+        index.map(|index| index.oid).or_else(|| catalog_oid(&name))
+    }
+
+    /// What `pg_get_constraintdef`, `pg_get_indexdef` and `pg_get_viewdef` return.
+    pub fn definition_of(&self, oid: i32) -> Option<String> {
+        let constraints = self.constraints();
+        if let Some(found) = constraints.iter().find(|each| each.oid == oid) {
+            return Some(found.definition.clone());
+        }
+        let indexes = self.indexes();
+        if let Some(found) = indexes.iter().find(|each| each.oid == oid) {
+            return Some(found.definition());
+        }
+        let views = self.views.iter();
+        let mut views = views.filter(|view| oid_of_name("view", &view.name) == oid);
+        views
+            .next()
+            .map(|view| format!(" {};", view.query.trim_end_matches(';')))
+    }
+
+    /// Returns the rows of a table of the catalog.
+    pub fn rows(&self, name: &str, session: &Session) -> Vec<Vec<Value>> {
+        let full_name = name.to_ascii_lowercase();
+        let name = table_name(name).expect("a table of the catalog");
+        let mut rows = Rows::new(name);
+        match name {
+            SERIES => {
+                let short = full_name.strip_prefix("pg_catalog.").unwrap_or(&full_name);
+                let (first, last, step) = series(short).expect("was checked by its name");
+                let (first, last, step) = (i64::from(first), i64::from(last), i64::from(step));
+                let count = ((last - first) / step + 1).clamp(0, MAX_SERIES);
+                for number in (0..count).map(|each| first + each * step) {
+                    rows.add(&[("generate_series", Value::Integer(number))]);
+                }
+            }
+            "pg_namespace" => {
+                for (oid, name) in [
+                    (PG_CATALOG, "pg_catalog"),
+                    (PUBLIC, "public"),
+                    (INFORMATION_SCHEMA, "information_schema"),
+                ] {
+                    rows.add(&[
+                        ("oid", int(oid)),
+                        ("nspname", text(name)),
+                        ("nspowner", int(ROLE)),
+                    ]);
+                }
+            }
+            "pg_database" => rows.add(&[
+                ("oid", int(oid_of_name("database", &session.database))),
+                ("datname", text(&session.database)),
+                ("datdba", int(ROLE)),
+                ("encoding", int(6)),
+                ("datlocprovider", text("c")),
+                ("datallowconn", yes(true)),
+                ("datconnlimit", int(-1)),
+                ("dattablespace", int(1663)),
+                ("datcollate", text("C.UTF-8")),
+                ("datctype", text("C.UTF-8")),
+            ]),
+            "pg_roles" | "pg_authid" | "pg_user" => {
+                let user = text(&session.user);
+                rows.add(&match name {
+                    "pg_user" => vec![
+                        ("usename", user),
+                        ("usesysid", int(ROLE)),
+                        ("usecreatedb", yes(true)),
+                        ("usesuper", yes(true)),
+                        ("passwd", text("********")),
+                    ],
+                    _ => vec![
+                        ("oid", int(ROLE)),
+                        ("rolname", user),
+                        ("rolsuper", yes(true)),
+                        ("rolinherit", yes(true)),
+                        ("rolcreaterole", yes(true)),
+                        ("rolcreatedb", yes(true)),
+                        ("rolcanlogin", yes(true)),
+                        ("rolconnlimit", int(-1)),
+                        ("rolbypassrls", yes(true)),
+                    ],
+                });
+            }
+            "pg_settings" => {
+                for (setting, value) in SETTINGS {
+                    rows.add(&[
+                        ("name", text(*setting)),
+                        ("setting", text(*value)),
+                        ("reset_val", text(*value)),
+                        ("boot_val", text(*value)),
+                        ("vartype", text("string")),
+                        ("context", text("user")),
+                        ("source", text("default")),
+                        ("pending_restart", yes(false)),
+                    ]);
+                }
+            }
+            "pg_am" => {
+                rows.add(&[
+                    ("oid", int(HEAP)),
+                    ("amname", text("heap")),
+                    ("amtype", text("t")),
+                ]);
+                rows.add(&[
+                    ("oid", int(BTREE)),
+                    ("amname", text("btree")),
+                    ("amtype", text("i")),
+                ]);
+            }
+            "pg_tablespace" => {
+                for (oid, name) in [(1663, "pg_default"), (1664, "pg_global")] {
+                    rows.add(&[
+                        ("oid", int(oid)),
+                        ("spcname", text(name)),
+                        ("spcowner", int(ROLE)),
+                    ]);
+                }
+            }
+            "pg_collation" => {
+                for (oid, name, provider) in [
+                    (DEFAULT_COLLATION, "default", "d"),
+                    (950, "C", "c"),
+                    (951, "POSIX", "c"),
+                ] {
+                    rows.add(&[
+                        ("oid", int(oid)),
+                        ("collname", text(name)),
+                        ("collnamespace", int(PG_CATALOG)),
+                        ("collowner", int(ROLE)),
+                        ("collprovider", text(provider)),
+                        ("collisdeterministic", yes(true)),
+                        ("collencoding", int(-1)),
+                    ]);
+                }
+            }
+            "pg_language" => {
+                for (oid, name) in [(12, "internal"), (13, "c"), (14, "sql")] {
+                    rows.add(&[
+                        ("oid", int(oid)),
+                        ("lanname", text(name)),
+                        ("lanowner", int(ROLE)),
+                    ]);
+                }
+            }
+            "pg_type" => self.types(&mut rows),
+            "pg_class" => self.classes(&mut rows),
+            "pg_attribute" => self.attributes(&mut rows),
+            "pg_attrdef" => self.defaults(&mut rows),
+            "pg_index" => self.index_rows(&mut rows),
+            "pg_constraint" => self.constraint_rows(&mut rows),
+            "pg_sequence" => {
+                for sequence in &self.sequences {
+                    rows.add(&[
+                        ("seqrelid", int(oid_of_name("sequence", &sequence.name))),
+                        ("seqtypid", int(20)),
+                        ("seqstart", Value::Integer(sequence.start)),
+                        ("seqincrement", Value::Integer(1)),
+                        ("seqmax", Value::Integer(i64::MAX)),
+                        ("seqmin", Value::Integer(1)),
+                        ("seqcache", Value::Integer(1)),
+                    ]);
+                }
+            }
+            "pg_tables" => {
+                for table in &self.tables {
+                    rows.add(&[
+                        ("schemaname", text("public")),
+                        ("tablename", text(&table.name)),
+                        ("tableowner", text(&session.user)),
+                        ("hasindexes", yes(!table.indexes.is_empty())),
+                    ]);
+                }
+            }
+            "pg_views" => {
+                for view in &self.views {
+                    rows.add(&[
+                        ("schemaname", text("public")),
+                        ("viewname", text(&view.name)),
+                        ("viewowner", text(&session.user)),
+                        ("definition", text(&view.query)),
+                    ]);
+                }
+            }
+            "pg_indexes" => {
+                for index in self.indexes() {
+                    rows.add(&[
+                        ("schemaname", text("public")),
+                        ("tablename", text(&index.table.name)),
+                        ("indexname", text(&index.name)),
+                        ("indexdef", text(index.definition())),
+                    ]);
+                }
+            }
+            "pg_sequences" => {
+                for sequence in &self.sequences {
+                    rows.add(&[
+                        ("schemaname", text("public")),
+                        ("sequencename", text(&sequence.name)),
+                        ("sequenceowner", text(&session.user)),
+                        ("data_type", text("bigint")),
+                        ("start_value", Value::Integer(sequence.start)),
+                        ("min_value", Value::Integer(1)),
+                        ("max_value", Value::Integer(i64::MAX)),
+                        ("increment_by", Value::Integer(1)),
+                        ("cache_size", Value::Integer(1)),
+                    ]);
+                }
+            }
+            "pg_get_keywords" => {
+                for word in sqlparser::keywords::ALL_KEYWORDS {
+                    rows.add(&[
+                        ("word", text(word.to_ascii_lowercase())),
+                        ("catcode", text("U")),
+                        ("barelabel", yes(true)),
+                        ("catdesc", text("unreserved")),
+                        ("baredesc", text("can be bare label")),
+                    ]);
+                }
+            }
+            // What does not exist here.
+            _ => {}
+        }
+        rows.rows
+    }
+
+    fn types(&self, rows: &mut Rows<'_>) {
+        for each in types::BASE_TYPES
+            .iter()
+            .chain(&types::array_types().collect::<Vec<_>>())
+        {
+            let is_text = matches!(each.oid, 25 | 1042 | 1043 | 19);
+            let input = match each.element {
+                0 => format!("{}in", each.name),
+                _ => "array_in".to_owned(),
+            };
+            rows.add(&[
+                ("oid", int(each.oid)),
+                ("typname", text(each.name)),
+                ("typnamespace", int(PG_CATALOG)),
+                ("typowner", int(ROLE)),
+                ("typlen", int(each.length.into())),
+                ("typbyval", yes((1..=8).contains(&each.length))),
+                ("typtype", text(each.kind)),
+                ("typcategory", text(each.category)),
+                ("typispreferred", yes(false)),
+                ("typisdefined", yes(true)),
+                ("typdelim", text(",")),
+                ("typelem", int(each.element)),
+                ("typarray", int(each.array)),
+                ("typinput", text(input)),
+                ("typalign", text(if each.length == 8 { "d" } else { "i" })),
+                (
+                    "typstorage",
+                    text(if each.length == -1 { "x" } else { "p" }),
+                ),
+                ("typtypmod", int(-1)),
+                (
+                    "typcollation",
+                    int(if is_text { DEFAULT_COLLATION } else { 0 }),
+                ),
+            ]);
+        }
+    }
+
+    fn classes(&self, rows: &mut Rows<'_>) {
+        let indexes = self.indexes();
+        let constraints = self.constraints();
+        for table in &self.tables {
+            let has_index = indexes.iter().any(|each| std::ptr::eq(each.table, table));
+            let checks = constraints
+                .iter()
+                .filter(|each| std::ptr::eq(each.table, table) && each.kind == "c");
+            // In PostgreSQL, a foreign key is kept by triggers on both tables. psql shows
+            // foreign keys only for a table that has them.
+            let has_triggers = constraints.iter().any(|each| {
+                let parent = each.parent.as_ref().map(|parent| parent.0);
+                std::ptr::eq(each.table, table) && each.kind == "f"
+                    || parent.is_some_and(|parent| std::ptr::eq(parent, table))
+            });
+            rows.add(&class(
+                table_oid(table),
+                &table.name,
+                "r",
+                HEAP,
+                &[
+                    ("relnatts", int(table.visible_columns().len() as i32)),
+                    ("relhasindex", yes(has_index)),
+                    ("relchecks", int(checks.count() as i32)),
+                    ("relhastriggers", yes(has_triggers)),
+                ],
+            ));
+        }
+        for (view, columns) in self.views.iter().zip(&self.view_columns) {
+            rows.add(&class(
+                oid_of_name("view", &view.name),
+                &view.name,
+                "v",
+                0,
+                &[
+                    ("relnatts", int(columns.len() as i32)),
+                    ("relhasrules", yes(true)),
+                ],
+            ));
+        }
+        for sequence in &self.sequences {
+            rows.add(&class(
+                oid_of_name("sequence", &sequence.name),
+                &sequence.name,
+                "S",
+                0,
+                &[("relnatts", int(3))],
+            ));
+        }
+        for index in &indexes {
+            rows.add(&class(
+                index.oid,
+                &index.name,
+                "i",
+                BTREE,
+                &[("relnatts", int(index.columns.len() as i32))],
+            ));
+        }
+    }
+
+    fn attributes(&self, rows: &mut Rows<'_>) {
+        for table in &self.tables {
+            for (position, column) in table.visible_columns().iter().enumerate() {
+                let (type_oid, modifier) = types::of_column(column.column_type, column.size);
+                let identity = match column.numbering {
+                    Numbering::None => "",
+                    Numbering::IfMissing => "d",
+                    Numbering::Always => "a",
+                };
+                let is_text = matches!(column.column_type, Type::Text | Type::Character);
+                rows.add(&[
+                    ("attrelid", int(table_oid(table))),
+                    ("attname", text(&column.name)),
+                    ("atttypid", int(type_oid)),
+                    (
+                        "attlen",
+                        int(types::find(type_oid).map_or(-1, |found| found.length.into())),
+                    ),
+                    ("attnum", int(position as i32 + 1)),
+                    ("attcacheoff", int(-1)),
+                    ("atttypmod", int(modifier)),
+                    ("attnotnull", yes(column.not_null)),
+                    ("atthasdef", yes(default_text(column).is_some())),
+                    ("attidentity", text(identity)),
+                    ("attislocal", yes(true)),
+                    ("attstorage", text(storage(type_oid))),
+                    ("attalign", text("i")),
+                    (
+                        "attcollation",
+                        int(if is_text { DEFAULT_COLLATION } else { 0 }),
+                    ),
+                    ("attstattarget", int(-1)),
+                ]);
+            }
+        }
+        for (view, columns) in self.views.iter().zip(&self.view_columns) {
+            for (position, (name, column_type)) in columns.iter().enumerate() {
+                // A column that is always NULL is a text, as in PostgreSQL.
+                let (type_oid, modifier) =
+                    types::of_column(column_type.unwrap_or(Type::Text), Size::Any);
+                rows.add(&[
+                    ("attrelid", int(oid_of_name("view", &view.name))),
+                    ("attname", text(name)),
+                    ("atttypid", int(type_oid)),
+                    (
+                        "attlen",
+                        int(types::find(type_oid).map_or(-1, |found| found.length.into())),
+                    ),
+                    ("attnum", int(position as i32 + 1)),
+                    ("attcacheoff", int(-1)),
+                    ("atttypmod", int(modifier)),
+                    ("attislocal", yes(true)),
+                    ("attstorage", text(storage(type_oid))),
+                    ("attalign", text("i")),
+                    ("attstattarget", int(-1)),
+                ]);
+            }
+        }
+        for index in self.indexes() {
+            for (position, column) in index.columns.iter().enumerate() {
+                let column = index.table.key_column(*column);
+                let (type_oid, modifier) = types::of_column(column.column_type, column.size);
+                rows.add(&[
+                    ("attrelid", int(index.oid)),
+                    ("attname", text(&column.name)),
+                    ("atttypid", int(type_oid)),
+                    ("attnum", int(position as i32 + 1)),
+                    ("atttypmod", int(modifier)),
+                    ("attislocal", yes(true)),
+                ]);
+            }
+        }
+    }
+
+    fn defaults(&self, rows: &mut Rows<'_>) {
+        for table in &self.tables {
+            for (position, column) in table.visible_columns().iter().enumerate() {
+                if let Some(default) = default_text(column) {
+                    rows.add(&[
+                        (
+                            "oid",
+                            int(oid_of_name(
+                                "default",
+                                &format!("{}.{}", table.name, column.name),
+                            )),
+                        ),
+                        ("adrelid", int(table_oid(table))),
+                        ("adnum", int(position as i32 + 1)),
+                        ("adbin", text(default)),
+                    ]);
+                }
+            }
+        }
+    }
+
+    fn index_rows(&self, rows: &mut Rows<'_>) {
+        for index in self.indexes() {
+            let options = index.descending.iter().map(|descending| match descending {
+                // Descending, and so NULL first, as PostgreSQL has it then.
+                true => "3",
+                false => "0",
+            });
+            let zeros = || vec!["0"; index.columns.len()].join(" ");
+            rows.add(&[
+                ("indexrelid", int(index.oid)),
+                ("indrelid", int(table_oid(index.table))),
+                ("indnatts", int(index.columns.len() as i32)),
+                ("indnkeyatts", int(index.columns.len() as i32)),
+                ("indisunique", yes(index.unique)),
+                ("indisprimary", yes(index.primary)),
+                ("indimmediate", yes(true)),
+                ("indisvalid", yes(true)),
+                ("indisready", yes(true)),
+                ("indislive", yes(true)),
+                ("indkey", text(index.keys())),
+                ("indcollation", text(zeros())),
+                ("indclass", text(zeros())),
+                ("indoption", text(options.collect::<Vec<_>>().join(" "))),
+                ("indexprs", index.expressions().map_or(Value::Null, text)),
+                ("indpred", index.condition.clone().map_or(Value::Null, text)),
+            ]);
+        }
+    }
+
+    fn constraint_rows(&self, rows: &mut Rows<'_>) {
+        let indexes = self.indexes();
+        for each in self.constraints() {
+            let numbers = |columns: &[usize]| array(columns.iter().map(|column| column + 1));
+            let mut values = vec![
+                ("oid", int(each.oid)),
+                ("conname", text(&each.name)),
+                ("connamespace", int(PUBLIC)),
+                ("contype", text(each.kind)),
+                ("condeferrable", yes(false)),
+                ("condeferred", yes(false)),
+                ("convalidated", yes(true)),
+                ("conrelid", int(table_oid(each.table))),
+                ("conislocal", yes(true)),
+                ("connoinherit", yes(each.kind == "c")),
+                ("confupdtype", text(" ")),
+                ("confdeltype", text(" ")),
+                ("confmatchtype", text(" ")),
+            ];
+            if !each.columns.is_empty() {
+                values.push(("conkey", numbers(&each.columns)));
+            }
+            if each.kind == "p" {
+                let index = indexes
+                    .iter()
+                    .find(|index| index.primary && std::ptr::eq(index.table, each.table));
+                values.push(("conindid", int(index.map_or(0, |index| index.oid))));
+            }
+            if let Some((parent, columns, index, action)) = &each.parent {
+                values.extend([
+                    ("confrelid", int(table_oid(parent))),
+                    ("confkey", numbers(columns)),
+                    ("conindid", int(*index)),
+                    ("confupdtype", text("a")),
+                    ("confdeltype", text(*action)),
+                    ("confmatchtype", text("s")),
+                ]);
+            }
+            if let Some(condition) = &each.condition {
+                values.push(("conbin", text(condition)));
+            }
+            rows.add(&values);
+        }
+    }
+}
+
+/// A row of `pg_class`.
+fn class<'a>(
+    oid: i32,
+    name: &str,
+    kind: &str,
+    method: i32,
+    others: &[(&'a str, Value)],
+) -> Vec<(&'a str, Value)> {
+    let mut values = vec![
+        ("oid", int(oid)),
+        ("relname", text(name)),
+        ("relnamespace", int(PUBLIC)),
+        ("relowner", int(ROLE)),
+        ("relam", int(method)),
+        ("relfilenode", int(oid)),
+        ("relpages", int(0)),
+        ("reltuples", Value::Real(-1.0)),
+        ("relpersistence", text("p")),
+        ("relkind", text(kind)),
+        ("relreplident", text(if kind == "r" { "d" } else { "n" })),
+    ];
+    values.extend(others.iter().cloned());
+    values
+}
+
+/// The default of a column, as SQL.
+fn default_text(column: &Column) -> Option<String> {
+    match &column.default {
+        DefaultValue::Constant(Value::Null) => None,
+        DefaultValue::Constant(value) => Some(literal(value)),
+        DefaultValue::Now => Some("now()".to_owned()),
+        DefaultValue::RandomUuid => Some("gen_random_uuid()".to_owned()),
+    }
+}
+
+fn literal(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".to_owned(),
+        Value::Boolean(value) => value.to_string(),
+        Value::Integer(value) => value.to_string(),
+        Value::Real(value) => crate::relational::show_real(*value),
+        Value::Decimal(value) => value.to_string(),
+        other => {
+            let text = crate::sql::expression::as_text(other).unwrap_or_default();
+            format!("'{}'", text.replace('\'', "''"))
+        }
+    }
+}
+
+/// The OIDs of the tables of the catalog itself, which `'pg_class'::regclass` and the like
+/// are compared with.
+pub fn catalog_oid(name: &str) -> Option<i32> {
+    let name = name.strip_prefix("pg_catalog.").unwrap_or(name);
+    Some(match name {
+        "pg_type" => 1247,
+        "pg_attribute" => 1249,
+        "pg_proc" => 1255,
+        "pg_class" => 1259,
+        "pg_database" => 1262,
+        "pg_authid" => 1260,
+        "pg_constraint" => 2606,
+        "pg_namespace" => 2615,
+        "pg_index" => 2610,
+        "pg_trigger" => 2620,
+        "pg_rewrite" => 2618,
+        "pg_description" => 2609,
+        "pg_attrdef" => 2604,
+        "pg_am" => 2601,
+        "pg_language" => 2612,
+        "pg_collation" => 3456,
+        "pg_tablespace" => 1213,
+        "pg_sequence" => 2224,
+        _ => return None,
+    })
+}
+
+/// What `pg_settings` shows. Changes with SET are not in it.
+const SETTINGS: &[(&str, &str)] = &[
+    ("client_encoding", "UTF8"),
+    ("DateStyle", "ISO, MDY"),
+    ("default_transaction_isolation", "serializable"),
+    ("integer_datetimes", "on"),
+    ("IntervalStyle", "postgres"),
+    ("max_identifier_length", "63"),
+    ("search_path", "\"$user\", public"),
+    ("server_encoding", "UTF8"),
+    ("server_version", super::SERVER_VERSION),
+    ("server_version_num", super::SERVER_VERSION_NUMBER),
+    ("standard_conforming_strings", "on"),
+    ("TimeZone", "UTC"),
+    ("transaction_isolation", "serializable"),
+];

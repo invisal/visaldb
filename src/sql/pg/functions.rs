@@ -1,0 +1,400 @@
+//! The functions of PostgreSQL that tools call to show what a database has.
+//!
+//! Many only matter for what does not exist here, such as the size of a tablespace or the
+//! comment on an object, and return what PostgreSQL would for nothing. The others read the
+//! [`Snapshot`] of the statement, or calculate from their arguments.
+
+use std::{fmt, sync::Arc};
+
+use super::{SERVER_VERSION, catalog::Snapshot, types};
+use crate::{
+    Error, Result,
+    relational::{Type, Value},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PgFunction {
+    /// `format_type(type, modifier)`.
+    FormatType,
+    /// `oid::regclass`: the name of a table, view, sequence or index.
+    RelationName,
+    /// `'name'::regclass`: its OID.
+    RelationOid,
+    /// `oid::regtype`.
+    TypeName,
+    /// `oid::regnamespace`.
+    NamespaceName,
+    /// `pg_get_constraintdef`, `pg_get_indexdef` and `pg_get_viewdef`.
+    Definition,
+    /// `array_to_string(array, separator)`, for an array as PostgreSQL writes it.
+    ArrayToString,
+    /// `array_length(array, dimension)`.
+    ArrayLength,
+    /// `array_upper(array, dimension)`: the length, or one less for a vector such as
+    /// `int2vector`, which counts from 0.
+    ArrayUpper,
+    /// `array[position]`, for the arrays of numbers in the catalog, such as `indkey[0]`.
+    /// A vector counts from 0, others from 1.
+    ArrayElement,
+    /// `quote_ident(name)`.
+    QuoteIdent,
+    /// `pg_size_pretty(bytes)`, such as `16 kB`.
+    SizePretty,
+    /// `visaldb_element(array, position)`: an element as a text, counted from 1. It is what
+    /// `unnest(array)` reads.
+    Element,
+    /// The bound of a `generate_series` that is only known while the query runs. It reads
+    /// a table of the numbers from 0 to `SERIES_END`, so others are refused.
+    SeriesBound,
+    /// `value = ANY(array)`.
+    ArrayContains,
+    /// `text ~ pattern`, or `!~` if negated, and `~*` and `!~*`, which ignore case.
+    Match { negated: bool, ignores_case: bool },
+    /// `current_database()`.
+    Database,
+    /// `session_user` and `pg_get_userbyid`: there is one role, whoever is connected.
+    User,
+}
+
+/// What a name of a function in PostgreSQL is here.
+pub enum Found {
+    Function(PgFunction),
+    /// The same for any arguments.
+    Constant(Value),
+    /// Its first argument, such as `pg_get_expr`, whose argument is the text already here.
+    First,
+}
+
+/// Returns what a function is, by its name without `pg_catalog.`, in lower case.
+pub fn find(name: &str) -> Option<Found> {
+    use Found::{Constant, Function};
+    let yes = || Constant(Value::Boolean(true));
+    let null = || Constant(Value::Null);
+    Some(match name {
+        "format_type" => Function(PgFunction::FormatType),
+        "pg_get_constraintdef"
+        | "pg_get_indexdef"
+        | "pg_get_viewdef"
+        | "pg_get_ruledef"
+        | "pg_get_triggerdef" => Function(PgFunction::Definition),
+        "array_to_string" => Function(PgFunction::ArrayToString),
+        "array_length" => Function(PgFunction::ArrayLength),
+        "array_upper" => Function(PgFunction::ArrayUpper),
+        "visaldb_series_bound" => Function(PgFunction::SeriesBound),
+        "visaldb_element" => Function(PgFunction::Element),
+        "quote_ident" => Function(PgFunction::QuoteIdent),
+        "pg_size_pretty" => Function(PgFunction::SizePretty),
+        // There is one role, which may do everything.
+        "pg_has_role" => yes(),
+        name if name.ends_with("_is_visible")
+            || name.starts_with("has_") && name.ends_with("_privilege") =>
+        {
+            yes()
+        }
+        // For tables that are not partitions, it is the table itself, as a `regclass`.
+        "pg_partition_ancestors" | "pg_partition_root" => Function(PgFunction::RelationOid),
+        "pg_get_expr" => Found::First,
+        "current_database" => Function(PgFunction::Database),
+        "current_user" | "session_user" | "user" | "pg_get_userbyid" => Function(PgFunction::User),
+        "current_schema" => Constant(Value::Text("public".into())),
+        "current_schemas" => Constant(Value::Text("{pg_catalog,public}".into())),
+        "version" => Constant(Value::Text(format!(
+            "PostgreSQL {SERVER_VERSION} (visaldb {})",
+            env!("CARGO_PKG_VERSION")
+        ))),
+        "pg_encoding_to_char" => Constant(Value::Text("UTF8".into())),
+        "pg_tablespace_location" => Constant(Value::Text(String::new())),
+        "pg_table_is_visible"
+        | "pg_type_is_visible"
+        | "pg_function_is_visible"
+        | "has_table_privilege"
+        | "has_schema_privilege"
+        | "has_database_privilege"
+        | "has_column_privilege"
+        | "has_sequence_privilege"
+        | "has_any_column_privilege" => yes(),
+        "pg_relation_is_publishable" | "pg_is_in_recovery" => Constant(Value::Boolean(false)),
+        "pg_stat_get_numscans" => Constant(Value::Integer(0)),
+        "pg_backend_pid" => Constant(Value::Integer(1)),
+        "pg_get_partkeydef"
+        | "obj_description"
+        | "col_description"
+        | "shobj_description"
+        | "pg_get_function_result"
+        | "pg_get_function_arguments"
+        | "pg_get_function_identity_arguments"
+        | "pg_get_statisticsobjdef_columns"
+        | "pg_get_serial_sequence" => null(),
+        _ => return None,
+    })
+}
+
+impl PgFunction {
+    /// The number of arguments, or the fewest and the most.
+    pub fn arguments(self) -> (usize, usize) {
+        match self {
+            PgFunction::FormatType
+            | PgFunction::ArrayToString
+            | PgFunction::ArrayLength
+            | PgFunction::ArrayUpper
+            | PgFunction::ArrayElement
+            | PgFunction::Element
+            | PgFunction::ArrayContains
+            | PgFunction::Match { .. } => (2, 2),
+            // pg_get_indexdef(oid, column, pretty), and the others with `pretty`.
+            PgFunction::Definition => (1, 3),
+            PgFunction::Database | PgFunction::User => (0, 1),
+            _ => (1, 1),
+        }
+    }
+
+    pub fn result_type(self) -> Type {
+        match self {
+            PgFunction::RelationOid => Type::Int32,
+            PgFunction::ArrayLength
+            | PgFunction::ArrayUpper
+            | PgFunction::ArrayElement
+            | PgFunction::SeriesBound => Type::Int32,
+            PgFunction::ArrayContains | PgFunction::Match { .. } => Type::Boolean,
+            _ => Type::Text,
+        }
+    }
+
+    /// Whether it reads the catalog.
+    pub fn uses_catalog(self) -> bool {
+        matches!(
+            self,
+            PgFunction::RelationName | PgFunction::RelationOid | PgFunction::Definition
+        )
+    }
+
+    pub fn call(self, arguments: &[Value], catalog: Option<&Snapshot>) -> Result<Value> {
+        let first = arguments.first().unwrap_or(&Value::Null);
+        if *first == Value::Null && self != PgFunction::ArrayContains {
+            return Ok(Value::Null);
+        }
+        let catalog = || catalog.ok_or_else(|| Error::Unsupported("the catalog here".into()));
+        let oid = |value: &Value| match value {
+            Value::Integer(oid) => i32::try_from(*oid).ok(),
+            Value::Text(text) => text.trim().parse().ok(),
+            _ => None,
+        };
+        let text = |value: Option<String>| value.map_or(Value::Null, Value::Text);
+        Ok(match self {
+            PgFunction::FormatType => {
+                let modifier = arguments.get(1).and_then(oid);
+                let Some(found) = oid(first) else {
+                    return Ok(Value::Null);
+                };
+                Value::Text(types::format(found, modifier))
+            }
+            PgFunction::RelationName => match oid(first) {
+                Some(found) => text(catalog()?.relation_name(found).or(Some(found.to_string()))),
+                None => Value::Null,
+            },
+            PgFunction::RelationOid => {
+                let Value::Text(name) = first else {
+                    return Ok(first.clone());
+                };
+                if let Ok(number) = name.trim().parse::<i64>() {
+                    return Ok(Value::Integer(number));
+                }
+                match catalog()?.relation_oid(name) {
+                    Some(found) => Value::Integer(found.into()),
+                    None => {
+                        let reason = format!("relation \"{name}\" does not exist");
+                        return Err(Error::InvalidQuery(reason));
+                    }
+                }
+            }
+            PgFunction::TypeName => match oid(first) {
+                Some(found) => Value::Text(types::format(found, None)),
+                None => Value::Null,
+            },
+            PgFunction::NamespaceName => Value::Text(match oid(first) {
+                Some(super::catalog::PG_CATALOG) => "pg_catalog".into(),
+                Some(super::catalog::INFORMATION_SCHEMA) => "information_schema".into(),
+                Some(super::catalog::PUBLIC) => "public".into(),
+                found => found.map_or_else(String::new, |found| found.to_string()),
+            }),
+            PgFunction::Definition => match oid(first) {
+                Some(found) => text(catalog()?.definition_of(found)),
+                None => Value::Null,
+            },
+            PgFunction::ArrayToString => {
+                let separator = match arguments.get(1) {
+                    Some(Value::Text(separator)) => separator.as_str(),
+                    _ => return Ok(Value::Null),
+                };
+                Value::Text(elements(first).join(separator))
+            }
+            PgFunction::ArrayLength => match elements(first).len() {
+                0 => Value::Null,
+                count => Value::Integer(count as i64),
+            },
+            PgFunction::ArrayUpper => match elements(first).len() {
+                0 => Value::Null,
+                count => Value::Integer(count as i64 - i64::from(is_vector(first))),
+            },
+            PgFunction::ArrayElement => {
+                let Some(Value::Integer(position)) = arguments.get(1) else {
+                    return Ok(Value::Null);
+                };
+                let start = i64::from(!is_vector(first));
+                let element = usize::try_from(*position - start).ok();
+                let all = elements(first);
+                let element = element.and_then(|element| all.get(element));
+                match element.and_then(|element| element.parse().ok()) {
+                    Some(number) => Value::Integer(number),
+                    None => Value::Null,
+                }
+            }
+            PgFunction::QuoteIdent => match first {
+                Value::Text(name) => Value::Text(super::catalog::quote(name)),
+                _ => Value::Null,
+            },
+            PgFunction::SizePretty => match first {
+                Value::Integer(bytes) => Value::Text(size_pretty(*bytes)),
+                _ => Value::Null,
+            },
+            PgFunction::Element => {
+                let Some(Value::Integer(position)) = arguments.get(1) else {
+                    return Ok(Value::Null);
+                };
+                let element = usize::try_from(*position - 1).ok();
+                let all = elements(first);
+                match element.and_then(|element| all.get(element)) {
+                    Some(element) => Value::Text(element.clone()),
+                    None => Value::Null,
+                }
+            }
+            PgFunction::SeriesBound => match first {
+                Value::Integer(bound) if (0..=SERIES_END).contains(bound) => first.clone(),
+                Value::Null => Value::Null,
+                _ => {
+                    return Err(Error::Unsupported(format!(
+                        "generate_series with a bound that is only known while the query \
+                         runs, and is not from 0 to {SERIES_END}"
+                    )));
+                }
+            },
+            PgFunction::ArrayContains => {
+                let array = arguments.get(1).unwrap_or(&Value::Null);
+                if *first == Value::Null || *array == Value::Null {
+                    return Ok(Value::Null);
+                }
+                let wanted = crate::sql::expression::as_text(first).unwrap_or_default();
+                Value::Boolean(elements(array).contains(&wanted))
+            }
+            // The binder makes these constants.
+            PgFunction::Database | PgFunction::User => Value::Null,
+            PgFunction::Match {
+                negated,
+                ignores_case,
+            } => {
+                let (Value::Text(text), Some(Value::Text(pattern))) = (first, arguments.get(1))
+                else {
+                    return Ok(Value::Null);
+                };
+                let mut builder = regex_lite::RegexBuilder::new(pattern);
+                let pattern = builder
+                    .case_insensitive(ignores_case)
+                    .build()
+                    .map_err(|error| {
+                        Error::InvalidQuery(format!("invalid regular expression: {error}"))
+                    })?;
+                Value::Boolean(pattern.is_match(text) != negated)
+            }
+        })
+    }
+}
+
+/// Writes a number of bytes as `pg_size_pretty` does: in bytes below 10 kB, and otherwise in
+/// the largest unit that gives fewer than 20 * 1024 - 1 of it, rounded half away from zero.
+fn size_pretty(bytes: i64) -> String {
+    // The units, how many there must be fewer of, and whether they are rounded.
+    const UNITS: [(&str, u64, bool, u32); 6] = [
+        ("bytes", 10 * 1024, false, 0),
+        ("kB", 20 * 1024 - 1, true, 10),
+        ("MB", 20 * 1024 - 1, true, 20),
+        ("GB", 20 * 1024 - 1, true, 30),
+        ("TB", 20 * 1024 - 1, true, 40),
+        ("PB", 20 * 1024 - 1, true, 50),
+    ];
+    let mut size = bytes;
+    for (position, (name, limit, rounds, bits)) in UNITS.iter().enumerate() {
+        let next = UNITS.get(position + 1);
+        if size.unsigned_abs() < *limit || next.is_none() {
+            if *rounds {
+                // In halves of the unit, which are rounded away from zero.
+                size = (size + size.signum()) / 2;
+            }
+            return format!("{size} {name}");
+        }
+        let (_, _, next_rounds, next_bits) = next.expect("was checked above");
+        let shift = next_bits - bits - u32::from(*next_rounds) + u32::from(*rounds);
+        size /= 1 << shift;
+    }
+    unreachable!("the last unit is always used")
+}
+
+/// The largest number of the table that `generate_series` reads when its bounds are only known
+/// while the query runs. There are at most this many columns in a table of PostgreSQL, whose
+/// numbers are what the catalog queries of tools count.
+pub const SERIES_END: i64 = 1600;
+
+/// Whether an array is written like a vector, such as `1 2`, which counts from 0.
+fn is_vector(value: &Value) -> bool {
+    matches!(value, Value::Text(text) if !text.trim_start().starts_with('{'))
+}
+
+/// The elements of an array as PostgreSQL writes it: `{a,b}`, or `1 2` for the vectors of
+/// the catalog.
+pub fn elements(value: &Value) -> Vec<String> {
+    let Value::Text(text) = value else {
+        return Vec::new();
+    };
+    let text = text.trim();
+    let Some(inner) = text
+        .strip_prefix('{')
+        .and_then(|text| text.strip_suffix('}'))
+    else {
+        return text.split_whitespace().map(str::to_owned).collect();
+    };
+    if inner.is_empty() {
+        return Vec::new();
+    }
+    let mut all = Vec::new();
+    let mut current = String::new();
+    let (mut quoted, mut escaped) = (false, false);
+    for character in inner.chars() {
+        match character {
+            _ if escaped => {
+                current.push(character);
+                escaped = false;
+            }
+            '\\' => escaped = true,
+            '"' => quoted = !quoted,
+            ',' if !quoted => all.push(std::mem::take(&mut current)),
+            _ => current.push(character),
+        }
+    }
+    all.push(current);
+    all
+}
+
+/// The catalog that a bound expression reads, compared by identity.
+#[derive(Clone)]
+pub struct CatalogRef(pub Arc<Snapshot>);
+
+impl fmt::Debug for CatalogRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the catalog")
+    }
+}
+
+impl PartialEq for CatalogRef {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}

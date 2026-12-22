@@ -36,6 +36,8 @@ pub struct Aggregate {
     pub argument: Option<Expression>,
     /// Use equal values only once.
     pub distinct: bool,
+    /// For `string_agg`: what is put between the texts.
+    pub separator: Option<String>,
 }
 
 impl Grouping {
@@ -169,7 +171,7 @@ impl<'p> Groups<'p> {
 
     fn start_group(&mut self) -> usize {
         let states = self.grouping.aggregates.iter().map(|aggregate| State {
-            result: Partial::new(aggregate.function),
+            result: Partial::new(aggregate),
             seen: aggregate.distinct.then(HashSet::new),
         });
         self.states.extend(states);
@@ -200,11 +202,16 @@ enum Partial {
     Average(Sum, i64),
     /// The smallest or largest value, if it compares like this with all others.
     Extreme(Ordering, Option<Value>),
+    /// The texts so far, and what goes between them.
+    Texts(Option<String>, String),
 }
 
 impl Partial {
-    fn new(function: Function) -> Self {
-        match function {
+    fn new(aggregate: &Aggregate) -> Self {
+        match aggregate.function {
+            Function::StringAgg => {
+                Partial::Texts(None, aggregate.separator.clone().unwrap_or_default())
+            }
             Function::Count => Partial::Count(0),
             Function::Sum => Partial::Sum(Sum::Nothing),
             Function::Average => Partial::Average(Sum::Nothing, 0),
@@ -227,6 +234,16 @@ impl Partial {
                 let is_better = |best: &Value| value.compare(best) == Some(*wanted);
                 if best.as_ref().is_none_or(is_better) {
                     *best = Some(value.clone());
+                }
+            }
+            Partial::Texts(texts, separator) => {
+                let text = crate::sql::expression::as_text(value).unwrap_or_default();
+                match texts {
+                    Some(texts) => {
+                        texts.push_str(separator);
+                        texts.push_str(&text);
+                    }
+                    None => *texts = Some(text),
                 }
             }
         }
@@ -254,6 +271,7 @@ impl Partial {
             Partial::Sum(sum) => Value::Real(sum.total()),
             Partial::Average(sum, count) => Value::Real(sum.total() / count as f64),
             Partial::Extreme(_, best) => best.unwrap_or(Value::Null),
+            Partial::Texts(texts, _) => texts.map_or(Value::Null, Value::Text),
         })
     }
 }

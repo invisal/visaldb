@@ -28,8 +28,8 @@ pub(crate) use key::encode_equal;
 pub use key::{decode_key, encode_key, prefix_range};
 pub use row::{Row, decode_row, encode_row};
 pub use sequence::{
-    NewNumbers, Sequence, create_sequence, drop_sequence, find_sequence, number_column,
-    own_sequence, set_sequence,
+    NewNumbers, Sequence, create_sequence, drop_sequence, find_sequence, list_sequences,
+    number_column, own_sequence, set_sequence,
 };
 pub(crate) use table::remove_spaces;
 pub use table::{

@@ -3115,13 +3115,13 @@ fn views_are_used_like_tables() {
     let db = users_and_visits();
     for sql in [
         "CREATE VIEW Busy (who, visits) AS SELECT who, COUNT(*) FROM visits GROUP BY who;",
-        "CREATE VIEW named AS\n  SELECT id, name ~ 'x' AS n FROM users",
+        "CREATE VIEW named AS\n  SELECT id, name <=> 'x' AS n FROM users",
         "CREATE VIEW small AS SELECT id, name, score FROM users WHERE id < 3 -- it's ; here",
         "CREATE VIEW smaller AS SELECT * FROM small WHERE id IN (SELECT who FROM busy) OR EXISTS (SELECT 1 FROM busy WHERE who = small.id)",
         "CREATE VIEW IF NOT EXISTS small AS SELECT 1 AS one",
     ] {
         let result = run(&db, sql);
-        if sql.contains(" ~ ") {
+        if sql.contains(" <=> ") {
             result.unwrap_err();
         } else {
             result.unwrap();
@@ -5055,7 +5055,7 @@ fn texts_can_be_changed() {
         ("left('a', 'b')", "needs an integer"),
         ("substr('a', 1, -1)", "negative substring length"),
         ("replace('a', 'b')", "wrong number of arguments"),
-        ("a ~* 'b'", "operator ~*"),
+        ("'a' <=> 'b'", "operator <=>"),
     ] {
         let found = error(&db, &format!("SELECT {expression}"));
         assert!(found.contains(expected), "{expression}: {found}");
@@ -5477,11 +5477,204 @@ fn sizes_are_found_from_the_tree() {
         "table \"nope\" not found"
     );
     assert!(error(&db, "SELECT pg_table_size(name) FROM items").contains("not given"));
-    assert!(error(&db, "SELECT pg_table_size(1)").contains("must be text"));
+    // An OID, as tools pass for each row of the catalog. Those sizes are not known.
+    assert_eq!(rows(&db, "SELECT pg_table_size(1)"), "NULL");
+    assert!(error(&db, "SELECT pg_table_size(true)").contains("must be text"));
     assert!(error(&db, "SELECT pg_table_size()").contains("wrong number"));
 
     // Smaller after deleting, at once and without GC.
     run(&db, "DELETE FROM items WHERE id >= 1000").unwrap();
     let after = size("SELECT pg_table_size('items')");
     assert!(after < table * 6 / 10, "{after} of {table}");
+}
+
+/// Tables like those that tools for PostgreSQL show, with what their catalog queries ask about.
+fn parents_and_children() -> Db {
+    let db = Database::new(MemoryStore::new());
+    for sql in [
+        "CREATE TABLE parents (id INT PRIMARY KEY, name VARCHAR(20) NOT NULL)",
+        "CREATE TABLE children (
+             id SERIAL PRIMARY KEY,
+             parent_id INT REFERENCES parents (id) ON DELETE CASCADE,
+             note TEXT DEFAULT 'x' CHECK (length(note) > 0),
+             price NUMERIC(10, 2)
+         )",
+        "CREATE INDEX children_by_note ON children (note DESC)",
+        "CREATE VIEW cheap AS SELECT id, price FROM children WHERE price < 10",
+        "CREATE TABLE lonely (a INT)",
+    ] {
+        run(&db, sql).unwrap();
+    }
+    db
+}
+
+#[test]
+fn the_catalog_describes_the_tables() {
+    let db = parents_and_children();
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT relname, relkind, relhastriggers FROM pg_catalog.pg_class
+                   WHERE relnamespace = 2200 AND relkind IN ('r', 'v') ORDER BY relname"
+        ),
+        // In PostgreSQL, a foreign key is kept by triggers on both tables.
+        "cheap|v|false, children|r|true, lonely|r|false, parents|r|true"
+    );
+    assert_eq!(
+        rows(&db, "SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, a.attidentity,
+                          pg_get_expr(d.adbin, d.adrelid)
+                   FROM pg_catalog.pg_attribute a
+                   LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+                   WHERE a.attrelid = 'children'::regclass ORDER BY a.attnum"),
+        "id|integer|true|d|NULL, parent_id|integer|false||NULL, note|text|false||'x', \
+         price|numeric(10,2)|false||NULL"
+    );
+    // The columns of a view are those of its query.
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute
+                   WHERE attrelid = 'cheap'::regclass ORDER BY attnum"
+        ),
+        "id|integer, price|numeric"
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT conname, contype, pg_get_constraintdef(oid) FROM pg_constraint
+                   WHERE conrelid = 'children'::regclass ORDER BY conname"
+        ),
+        "children_note_check|c|CHECK ((length(note) > 0)), \
+         children_parent_id_fkey|f|FOREIGN KEY (parent_id) REFERENCES parents(id) ON DELETE CASCADE, \
+         children_pkey|p|PRIMARY KEY (id)"
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT pg_get_indexdef(i.indexrelid), i.indkey, i.indoption FROM pg_index i
+                   JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'children_by_note'"
+        ),
+        "CREATE INDEX children_by_note ON public.children USING btree (note DESC)|3|3"
+    );
+    // A name and an OID, both ways. Tools write the OID in quotes.
+    let oid = rows(&db, "SELECT 'parents'::regclass");
+    assert_eq!(
+        rows(
+            &db,
+            &format!("SELECT relname, oid::regclass FROM pg_class WHERE oid = '{oid}'")
+        ),
+        "parents|parents"
+    );
+    assert!(error(&db, "SELECT 'nothing'::regclass").contains("does not exist"));
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT current_database(), session_user, current_schema(), \
+                   quote_ident('Parents'), quote_ident('select'), quote_ident('_x1')"
+        ),
+        "visaldb|visaldb|public|\"Parents\"|\"select\"|_x1"
+    );
+    // Tables of the catalog that this has no rows for.
+    assert_eq!(rows(&db, "SELECT count(*) FROM pg_catalog.pg_trigger"), "0");
+    assert_eq!(
+        rows(&db, "SELECT tableoid FROM pg_catalog.pg_class LIMIT 1"),
+        "1259"
+    );
+}
+
+#[test]
+fn the_sql_that_catalog_queries_use_works() {
+    let db = users();
+    for (sql, expected) in [
+        // string_agg, in the order of the rows, without NULL.
+        (
+            "SELECT string_agg(name, ',') FROM (SELECT name FROM users ORDER BY id) AS s",
+            "ann,bob,cat,dan",
+        ),
+        (
+            "SELECT string_agg(CAST(age AS TEXT), '+') FROM users",
+            "30+25",
+        ),
+        (
+            "SELECT string_agg(name, ',') FROM users WHERE id > 9",
+            "NULL",
+        ),
+        // Regular expressions.
+        (
+            "SELECT 'Abc' ~ 'b', 'Abc' ~ '^a', 'Abc' ~* '^a', 'Abc' !~ '^a', 'Abc' !~* '^a'",
+            "true|false|true|true|false",
+        ),
+        // A text in quotes is of the type that it is compared with.
+        ("SELECT name FROM users WHERE id = '2'", "bob"),
+        ("SELECT count(*) FROM users WHERE (age > 26) = 't'", "1"),
+        // Arrays are texts, as PostgreSQL writes them. Vectors count from 0.
+        (
+            "SELECT ('10 20 30'::int2vector)[0], ('10 20 30'::int2vector)[2], ('{4,5}'::int[])[1]",
+            "10|30|4",
+        ),
+        (
+            "SELECT array_upper('10 20'::int2vector, 1), array_upper('{4,5}'::int[], 1)",
+            "1|2",
+        ),
+        (
+            "SELECT array(SELECT name FROM users ORDER BY 1), array(SELECT 1 WHERE false)",
+            "{ann,bob,cat,dan}|{}",
+        ),
+        (
+            "SELECT name FROM users WHERE id = ANY ('{1,3}'::int[]) ORDER BY 1",
+            "ann, cat",
+        ),
+        // Functions that return rows.
+        ("SELECT * FROM generate_series(1, 3)", "1, 2, 3"),
+        (
+            "SELECT s, s * 2 FROM generate_series(10, 1, -4) s",
+            "10|20, 6|12, 2|4",
+        ),
+        (
+            "SELECT t.x, t.n FROM generate_series(5, 6) WITH ORDINALITY AS t(x, n)",
+            "5|1, 6|2",
+        ),
+        (
+            "SELECT u.name, s FROM users u, generate_series(1, 2) s WHERE u.id = 1",
+            "ann|1, ann|2",
+        ),
+        (
+            "SELECT (SELECT string_agg(CAST(s AS TEXT), ',') FROM generate_series(1, u.id) s) FROM users u ORDER BY u.id",
+            "1, 1,2, 1,2,3, 1,2,3,4",
+        ),
+        ("SELECT x FROM unnest('{a,b}') x", "a, b"),
+        (
+            "SELECT t.x, t.n FROM unnest('{a,b}'::text[]) WITH ORDINALITY AS t(x, n)",
+            "a|1, b|2",
+        ),
+        (
+            "SELECT id FROM users WHERE id IN (SELECT 1 UNION ALL VALUES (3)) ORDER BY 1",
+            "1, 3",
+        ),
+        // As PostgreSQL writes them.
+        (
+            "SELECT pg_size_pretty(0), pg_size_pretty(10239), pg_size_pretty(10240), pg_size_pretty(1000000), \
+             pg_size_pretty(20971519), pg_size_pretty(-10240), pg_size_pretty(9223372036854775807)",
+            "0 bytes|10239 bytes|10 kB|977 kB|20 MB|-10 kB|8192 PB",
+        ),
+    ] {
+        assert_eq!(rows(&db, sql), expected, "{sql}");
+    }
+    for (sql, expected) in [
+        (
+            "SELECT * FROM generate_series(1, 2000000)",
+            "more than 1000000",
+        ),
+        // Bounds that are only known while the query runs read a table of 0 to 1600.
+        (
+            "SELECT (SELECT count(*) FROM generate_series(1, u.id * 1000) s) FROM users u",
+            "not from 0 to 1600",
+        ),
+        ("SELECT string_agg(name, name) FROM users", "text in quotes"),
+        ("VALUES (1), (2)", "this kind of query"),
+        ("SELECT 'a' ~ '('", "invalid regular expression"),
+    ] {
+        let found = error(&db, sql);
+        assert!(found.contains(expected), "{sql}: {found}");
+    }
 }

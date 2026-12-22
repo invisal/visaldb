@@ -327,7 +327,9 @@ impl StartupHandler for Session {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let driver: AuthDriver<_> = AuthDriver::new(DefaultServerParameterProvider::default());
+        let mut parameters = DefaultServerParameterProvider::default();
+        parameters.server_version = visaldb::sql::pg::SERVER_VERSION.to_owned();
+        let driver: AuthDriver<_> = AuthDriver::new(parameters);
         let last = match message {
             PgWireFrontendMessage::Startup(startup) => {
                 protocol_negotiation(client, &startup).await?;
@@ -370,13 +372,20 @@ impl StartupHandler for Session {
             }
             _ => return Ok(()),
         };
-        let attached = self.chosen(client)?;
+        let (attached, name) = self.chosen(client)?;
         let served = attached.0;
+        let mut connection = served.database.connect(MAIN_BRANCH);
+        let user = client.metadata().get(METADATA_USER);
+        connection.set_session(visaldb::sql::pg::Session {
+            // A server of one file serves it by any name.
+            database: name,
+            user: user.cloned().unwrap_or_default(),
+        });
         *self.state.lock().await = Some(State {
             server: self.server,
             served,
             _attached: attached,
-            connection: served.database.connect(MAIN_BRANCH),
+            connection,
             settings: Settings::default(),
             prepared: HashSet::new(),
             closed: Vec::new(),
@@ -387,8 +396,8 @@ impl StartupHandler for Session {
 }
 
 impl Session {
-    /// The database that the client asks for.
-    fn chosen(&self, client: &impl ClientInfo) -> PgWireResult<Attached> {
+    /// The database that the client asks for, and the name it asks for it by.
+    fn chosen(&self, client: &impl ClientInfo) -> PgWireResult<(Attached, String)> {
         let metadata = client.metadata();
         // Without one, it is the name of the user, as in PostgreSQL.
         let name = metadata
@@ -400,7 +409,7 @@ impl Session {
         let attached =
             attached.ok_or_else(|| fatal("3D000", format!("database {name:?} does not exist")))?;
         check_owner(attached.0)?;
-        Ok(attached)
+        Ok((attached, name.to_owned()))
     }
 }
 

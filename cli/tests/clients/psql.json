@@ -1,0 +1,362 @@
+[
+ {
+  "sql": "SELECT\n\t  d.datname as \"Name\",\n\t  pg_catalog.pg_get_userbyid(d.datdba) as \"Owner\",\n\t  pg_catalog.pg_encoding_to_char(d.encoding) as \"Encoding\",\n\t  CASE d.datlocprovider WHEN 'b' THEN 'builtin' WHEN 'c' THEN 'libc' WHEN 'i' THEN 'icu' END AS \"Locale Provider\",\n\t  d.datcollate as \"Collate\",\n\t  d.datctype as \"Ctype\",\n\t  d.datlocale as \"Locale\",\n\t  d.daticurules as \"ICU Rules\",\n\t  CASE WHEN pg_catalog.array_length(d.datacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(d.datacl, E'\\n') END AS \"Access privileges\"\n\tFROM pg_catalog.pg_database d\n\tORDER BY 1;",
+  "params": []
+ },
+ {
+  "sql": "SELECT n.nspname AS \"Name\",\n\t  pg_catalog.pg_get_userbyid(n.nspowner) AS \"Owner\"\n\tFROM pg_catalog.pg_namespace n\n\tWHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'\n\tORDER BY 1;",
+  "params": []
+ },
+ {
+  "sql": "SELECT n.nspname as \"Schema\",\n\t  c.relname as \"Name\",\n\t  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as \"Type\",\n\t  pg_catalog.pg_get_userbyid(c.relowner) as \"Owner\"\n\tFROM pg_catalog.pg_class c\n\t     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n\t     LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam\n\tWHERE c.relkind IN ('r','p','')\n\t      AND n.nspname <> 'pg_catalog'\n\t      AND n.nspname !~ '^pg_toast'\n\t      AND n.nspname <> 'information_schema'\n\t  AND pg_catalog.pg_table_is_visible(c.oid)\n\tORDER BY 1,2;",
+  "params": []
+ },
+ {
+  "sql": "SELECT n.nspname as \"Schema\",\n\t  c.relname as \"Name\",\n\t  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as \"Type\",\n\t  pg_catalog.pg_get_userbyid(c.relowner) as \"Owner\"\n\tFROM pg_catalog.pg_class c\n\t     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n\t     LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam\n\tWHERE c.relkind IN ('r','p','v','m','S','f','')\n\t      AND n.nspname <> 'pg_catalog'\n\t      AND n.nspname !~ '^pg_toast'\n\t      AND n.nspname <> 'information_schema'\n\t  AND pg_catalog.pg_table_is_visible(c.oid)\n\tORDER BY 1,2;",
+  "params": []
+ },
+ {
+  "sql": "SELECT c.oid,\n\t  n.nspname,\n\t  c.relname\n\tFROM pg_catalog.pg_class c\n\t     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n\tWHERE c.relname OPERATOR(pg_catalog.~) '^(orders)$' COLLATE pg_catalog.default\n\t  AND pg_catalog.pg_table_is_visible(c.oid)\n\tORDER BY 2, 3;",
+  "params": []
+ },
+ {
+  "sql": "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, '', c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname\n\tFROM pg_catalog.pg_class c\n\t LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)\n\tLEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)\n\tWHERE c.oid = '{oid:orders}';",
+  "params": []
+ },
+ {
+  "sql": "SELECT a.attname,\n\t  pg_catalog.format_type(a.atttypid, a.atttypmod),\n\t  (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true)\n\t   FROM pg_catalog.pg_attrdef d\n\t   WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef),\n\t  a.attnotnull,\n\t  (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t\n\t   WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation,\n\t  a.attidentity,\n\t  a.attgenerated\n\tFROM pg_catalog.pg_attribute a\n\tWHERE a.attrelid = '{oid:orders}' AND a.attnum > 0 AND NOT a.attisdropped\n\tORDER BY a.attnum;",
+  "params": []
+ },
+ {
+  "sql": "SELECT c2.relname, i.indisprimary, i.indisunique, i.indisclustered, i.indisvalid, pg_catalog.pg_get_indexdef(i.indexrelid, 0, true),\n\t  pg_catalog.pg_get_constraintdef(con.oid, true), contype, condeferrable, condeferred, i.indisreplident, c2.reltablespace\n\tFROM pg_catalog.pg_class c, pg_catalog.pg_class c2, pg_catalog.pg_index i\n\t  LEFT JOIN pg_catalog.pg_constraint con ON (conrelid = i.indrelid AND conindid = i.indexrelid AND contype IN ('p','u','x'))\n\tWHERE c.oid = '{oid:orders}' AND c.oid = i.indrelid AND i.indexrelid = c2.oid\n\tORDER BY i.indisprimary DESC, c2.relname;",
+  "params": []
+ },
+ {
+  "sql": "SELECT true as sametable, conname,\n\t  pg_catalog.pg_get_constraintdef(r.oid, true) as condef,\n\t  conrelid::pg_catalog.regclass AS ontable\n\tFROM pg_catalog.pg_constraint r\n\tWHERE r.conrelid = '{oid:orders}' AND r.contype = 'f'\n\t     AND conparentid = 0\n\tORDER BY conname",
+  "params": []
+ },
+ {
+  "sql": "SELECT conname, conrelid::pg_catalog.regclass AS ontable,\n\t       pg_catalog.pg_get_constraintdef(oid, true) AS condef\n\t  FROM pg_catalog.pg_constraint c\n\t WHERE confrelid IN (SELECT pg_catalog.pg_partition_ancestors('{oid:orders}')\n\t                     UNION ALL VALUES ('{oid:orders}'::pg_catalog.regclass))\n\t       AND contype = 'f' AND conparentid = 0\n\tORDER BY conname;",
+  "params": []
+ },
+ {
+  "sql": "SELECT pol.polname, pol.polpermissive,\n\t  CASE WHEN pol.polroles = '{0}' THEN NULL ELSE pg_catalog.array_to_string(array(select rolname from pg_catalog.pg_roles where oid = any (pol.polroles) order by 1),',') END,\n\t  pg_catalog.pg_get_expr(pol.polqual, pol.polrelid),\n\t  pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid),\n\t  CASE pol.polcmd\n\t    WHEN 'r' THEN 'SELECT'\n\t    WHEN 'a' THEN 'INSERT'\n\t    WHEN 'w' THEN 'UPDATE'\n\t    WHEN 'd' THEN 'DELETE'\n\t    END AS cmd\n\tFROM pg_catalog.pg_policy pol\n\tWHERE pol.polrelid = '{oid:orders}' ORDER BY 1;",
+  "params": []
+ },
+ {
+  "sql": "SELECT oid, stxrelid::pg_catalog.regclass, stxnamespace::pg_catalog.regnamespace::pg_catalog.text AS nsp, stxname,\n\tpg_catalog.pg_get_statisticsobjdef_columns(oid) AS columns,\n\t  'd' = any(stxkind) AS ndist_enabled,\n\t  'f' = any(stxkind) AS deps_enabled,\n\t  'm' = any(stxkind) AS mcv_enabled,\n\tstxstattarget\n\tFROM pg_catalog.pg_statistic_ext\n\tWHERE stxrelid = '{oid:orders}'\n\tORDER BY nsp, stxname;",
+  "params": []
+ },
+ {
+  "sql": "SELECT pubname\n\t     , NULL\n\t     , NULL\n\tFROM pg_catalog.pg_publication p\n\t     JOIN pg_catalog.pg_publication_namespace pn ON p.oid = pn.pnpubid\n\t     JOIN pg_catalog.pg_class pc ON pc.relnamespace = pn.pnnspid\n\tWHERE pc.oid ='{oid:orders}' and pg_catalog.pg_relation_is_publishable('{oid:orders}')\n\tUNION\n\tSELECT pubname\n\t     , pg_get_expr(pr.prqual, c.oid)\n\t     , (CASE WHEN pr.prattrs IS NOT NULL THEN\n\t         (SELECT string_agg(attname, ', ')\n\t           FROM pg_catalog.generate_series(0, pg_catalog.array_upper(pr.prattrs::pg_catalog.int2[], 1)) s,\n\t                pg_catalog.pg_attribute\n\t          WHERE attrelid = pr.prrelid AND attnum = prattrs[s])\n\t        ELSE NULL END) FROM pg_catalog.pg_publication p\n\t     JOIN pg_catalog.pg_publication_rel pr ON p.oid = pr.prpubid\n\t     JOIN pg_catalog.pg_class c ON c.oid = pr.prrelid\n\tWHERE pr.prrelid = '{oid:orders}'\n\tUNION\n\tSELECT pubname\n\t     , NULL\n\t     , NULL\n\tFROM pg_catalog.pg_publication p\n\tWHERE p.puballtables AND pg_catalog.pg_relation_is_publishable('{oid:orders}')\n\tORDER BY 1;",
+  "params": []
+ },
+ {
+  "sql": "SELECT t.tgname, pg_catalog.pg_get_triggerdef(t.oid, true), t.tgenabled, t.tgisinternal,\n\t  CASE WHEN t.tgparentid != 0 THEN\n\t    (SELECT u.tgrelid::pg_catalog.regclass\n\t     FROM pg_catalog.pg_trigger AS u,\n\t          pg_catalog.pg_partition_ancestors(t.tgrelid) WITH ORDINALITY AS a(relid, depth)\n\t     WHERE u.tgname = t.tgname AND u.tgrelid = a.relid\n\t           AND u.tgparentid = 0\n\t     ORDER BY a.depth LIMIT 1)\n\t  END AS parent\n\tFROM pg_catalog.pg_trigger t\n\tWHERE t.tgrelid = '{oid:orders}' AND (NOT t.tgisinternal OR (t.tgisinternal AND t.tgenabled = 'D'))\n\tORDER BY 1;",
+  "params": []
+ },
+ {
+  "sql": "SELECT c.oid::pg_catalog.regclass\n\tFROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n\tWHERE c.oid = i.inhparent AND i.inhrelid = '{oid:orders}'\n\t  AND c.relkind != 'p' AND c.relkind != 'I'\n\tORDER BY inhseqno;",
+  "params": []
+ },
+ {
+  "sql": "SELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)\n\tFROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n\tWHERE c.oid = i.inhrelid AND i.inhparent = '{oid:orders}'\n\tORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;",
+  "params": []
+ },
+ {
+  "sql": "SELECT c.oid,\n\t  n.nspname,\n\t  c.relname\n\tFROM pg_catalog.pg_class c\n\t     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n\tWHERE c.relname OPERATOR(pg_catalog.~) '^(order_details)$' COLLATE pg_catalog.default\n\t  AND pg_catalog.pg_table_is_visible(c.oid)\n\tORDER BY 2, 3;",
+  "params": []
+ },
+ {
+  "sql": "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, '', c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname\n\tFROM pg_catalog.pg_class c\n\t LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)\n\tLEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)\n\tWHERE c.oid = '{oid:order_details}';",
+  "params": []
+ },
+ {
+  "sql": "SELECT a.attname,\n\t  pg_catalog.format_type(a.atttypid, a.atttypmod),\n\t  (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true)\n\t   FROM pg_catalog.pg_attrdef d\n\t   WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef),\n\t  a.attnotnull,\n\t  (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t\n\t   WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation,\n\t  a.attidentity,\n\t  a.attgenerated\n\tFROM pg_catalog.pg_attribute a\n\tWHERE a.attrelid = '{oid:order_details}' AND a.attnum > 0 AND NOT a.attisdropped\n\tORDER BY a.attnum;",
+  "params": []
+ },
+ {
+  "sql": "SELECT c2.relname, i.indisprimary, i.indisunique, i.indisclustered, i.indisvalid, pg_catalog.pg_get_indexdef(i.indexrelid, 0, true),\n\t  pg_catalog.pg_get_constraintdef(con.oid, true), contype, condeferrable, condeferred, i.indisreplident, c2.reltablespace\n\tFROM pg_catalog.pg_class c, pg_catalog.pg_class c2, pg_catalog.pg_index i\n\t  LEFT JOIN pg_catalog.pg_constraint con ON (conrelid = i.indrelid AND conindid = i.indexrelid AND contype IN ('p','u','x'))\n\tWHERE c.oid = '{oid:order_details}' AND c.oid = i.indrelid AND i.indexrelid = c2.oid\n\tORDER BY i.indisprimary DESC, c2.relname;",
+  "params": []
+ },
+ {
+  "sql": "SELECT true as sametable, conname,\n\t  pg_catalog.pg_get_constraintdef(r.oid, true) as condef,\n\t  conrelid::pg_catalog.regclass AS ontable\n\tFROM pg_catalog.pg_constraint r\n\tWHERE r.conrelid = '{oid:order_details}' AND r.contype = 'f'\n\t     AND conparentid = 0\n\tORDER BY conname",
+  "params": []
+ },
+ {
+  "sql": "SELECT conname, conrelid::pg_catalog.regclass AS ontable,\n\t       pg_catalog.pg_get_constraintdef(oid, true) AS condef\n\t  FROM pg_catalog.pg_constraint c\n\t WHERE confrelid IN (SELECT pg_catalog.pg_partition_ancestors('{oid:order_details}')\n\t                     UNION ALL VALUES ('{oid:order_details}'::pg_catalog.regclass))\n\t       AND contype = 'f' AND conparentid = 0\n\tORDER BY conname;",
+  "params": []
+ },
+ {
+  "sql": "SELECT pol.polname, pol.polpermissive,\n\t  CASE WHEN pol.polroles = '{0}' THEN NULL ELSE pg_catalog.array_to_string(array(select rolname from pg_catalog.pg_roles where oid = any (pol.polroles) order by 1),',') END,\n\t  pg_catalog.pg_get_expr(pol.polqual, pol.polrelid),\n\t  pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid),\n\t  CASE pol.polcmd\n\t    WHEN 'r' THEN 'SELECT'\n\t    WHEN 'a' THEN 'INSERT'\n\t    WHEN 'w' THEN 'UPDATE'\n\t    WHEN 'd' THEN 'DELETE'\n\t    END AS cmd\n\tFROM pg_catalog.pg_policy pol\n\tWHERE pol.polrelid = '{oid:order_details}' ORDER BY 1;",
+  "params": []
+ },
+ {
+  "sql": "SELECT oid, stxrelid::pg_catalog.regclass, stxnamespace::pg_catalog.regnamespace::pg_catalog.text AS nsp, stxname,\n\tpg_catalog.pg_get_statisticsobjdef_columns(oid) AS columns,\n\t  'd' = any(stxkind) AS ndist_enabled,\n\t  'f' = any(stxkind) AS deps_enabled,\n\t  'm' = any(stxkind) AS mcv_enabled,\n\tstxstattarget\n\tFROM pg_catalog.pg_statistic_ext\n\tWHERE stxrelid = '{oid:order_details}'\n\tORDER BY nsp, stxname;",
+  "params": []
+ },
+ {
+  "sql": "SELECT pubname\n\t     , NULL\n\t     , NULL\n\tFROM pg_catalog.pg_publication p\n\t     JOIN pg_catalog.pg_publication_namespace pn ON p.oid = pn.pnpubid\n\t     JOIN pg_catalog.pg_class pc ON pc.relnamespace = pn.pnnspid\n\tWHERE pc.oid ='{oid:order_details}' and pg_catalog.pg_relation_is_publishable('{oid:order_details}')\n\tUNION\n\tSELECT pubname\n\t     , pg_get_expr(pr.prqual, c.oid)\n\t     , (CASE WHEN pr.prattrs IS NOT NULL THEN\n\t         (SELECT string_agg(attname, ', ')\n\t           FROM pg_catalog.generate_series(0, pg_catalog.array_upper(pr.prattrs::pg_catalog.int2[], 1)) s,\n\t                pg_catalog.pg_attribute\n\t          WHERE attrelid = pr.prrelid AND attnum = prattrs[s])\n\t        ELSE NULL END) FROM pg_catalog.pg_publication p\n\t     JOIN pg_catalog.pg_publication_rel pr ON p.oid = pr.prpubid\n\t     JOIN pg_catalog.pg_class c ON c.oid = pr.prrelid\n\tWHERE pr.prrelid = '{oid:order_details}'\n\tUNION\n\tSELECT pubname\n\t     , NULL\n\t     , NULL\n\tFROM pg_catalog.pg_publication p\n\tWHERE p.puballtables AND pg_catalog.pg_relation_is_publishable('{oid:order_details}')\n\tORDER BY 1;",
+  "params": []
+ },
+ {
+  "sql": "SELECT t.tgname, pg_catalog.pg_get_triggerdef(t.oid, true), t.tgenabled, t.tgisinternal,\n\t  CASE WHEN t.tgparentid != 0 THEN\n\t    (SELECT u.tgrelid::pg_catalog.regclass\n\t     FROM pg_catalog.pg_trigger AS u,\n\t          pg_catalog.pg_partition_ancestors(t.tgrelid) WITH ORDINALITY AS a(relid, depth)\n\t     WHERE u.tgname = t.tgname AND u.tgrelid = a.relid\n\t           AND u.tgparentid = 0\n\t     ORDER BY a.depth LIMIT 1)\n\t  END AS parent\n\tFROM pg_catalog.pg_trigger t\n\tWHERE t.tgrelid = '{oid:order_details}' AND (NOT t.tgisinternal OR (t.tgisinternal AND t.tgenabled = 'D'))\n\tORDER BY 1;",
+  "params": []
+ },
+ {
+  "sql": "SELECT c.oid::pg_catalog.regclass\n\tFROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n\tWHERE c.oid = i.inhparent AND i.inhrelid = '{oid:order_details}'\n\t  AND c.relkind != 'p' AND c.relkind != 'I'\n\tORDER BY inhseqno;",
+  "params": []
+ },
+ {
+  "sql": "SELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)\n\tFROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n\tWHERE c.oid = i.inhrelid AND i.inhparent = '{oid:order_details}'\n\tORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;",
+  "params": []
+ },
+ {
+  "sql": "SELECT n.nspname as \"Schema\",\n\t  c.relname as \"Name\",\n\t  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as \"Type\",\n\t  pg_catalog.pg_get_userbyid(c.relowner) as \"Owner\",\n\t  c2.relname as \"Table\"\n\tFROM pg_catalog.pg_class c\n\t     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n\t     LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam\n\t     LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid\n\t     LEFT JOIN pg_catalog.pg_class c2 ON i.indrelid = c2.oid\n\tWHERE c.relkind IN ('i','I','')\n\t      AND n.nspname <> 'pg_catalog'\n\t      AND n.nspname !~ '^pg_toast'\n\t      AND n.nspname <> 'information_schema'\n\t  AND pg_catalog.pg_table_is_visible(c.oid)\n\tORDER BY 1,2;",
+  "params": []
+ },
+ {
+  "sql": "SELECT n.nspname as \"Schema\",\n\t  c.relname as \"Name\",\n\t  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as \"Type\",\n\t  pg_catalog.pg_get_userbyid(c.relowner) as \"Owner\"\n\tFROM pg_catalog.pg_class c\n\t     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n\tWHERE c.relkind IN ('v','')\n\t      AND n.nspname <> 'pg_catalog'\n\t      AND n.nspname !~ '^pg_toast'\n\t      AND n.nspname <> 'information_schema'\n\t  AND pg_catalog.pg_table_is_visible(c.oid)\n\tORDER BY 1,2;",
+  "params": []
+ },
+ {
+  "sql": "SELECT n.nspname as \"Schema\",\n\t  c.relname as \"Name\",\n\t  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as \"Type\",\n\t  pg_catalog.pg_get_userbyid(c.relowner) as \"Owner\"\n\tFROM pg_catalog.pg_class c\n\t     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n\tWHERE c.relkind IN ('S','')\n\t      AND n.nspname <> 'pg_catalog'\n\t      AND n.nspname !~ '^pg_toast'\n\t      AND n.nspname <> 'information_schema'\n\t  AND pg_catalog.pg_table_is_visible(c.oid)\n\tORDER BY 1,2;",
+  "params": []
+ },
+ {
+  "sql": "SELECT n.nspname as \"Schema\",\n\t  p.proname as \"Name\",\n\t  pg_catalog.pg_get_function_result(p.oid) as \"Result data type\",\n\t  pg_catalog.pg_get_function_arguments(p.oid) as \"Argument data types\",\n\t CASE p.prokind\n\t  WHEN 'a' THEN 'agg'\n\t  WHEN 'w' THEN 'window'\n\t  WHEN 'p' THEN 'proc'\n\t  ELSE 'func'\n\t END as \"Type\"\n\tFROM pg_catalog.pg_proc p\n\t     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace\n\tWHERE pg_catalog.pg_function_is_visible(p.oid)\n\t      AND n.nspname <> 'pg_catalog'\n\t      AND n.nspname <> 'information_schema'\n\tORDER BY 1, 2, 4;",
+  "params": []
+ },
+ {
+  "sql": "SELECT r.rolname, r.rolsuper, r.rolinherit,\n\t  r.rolcreaterole, r.rolcreatedb, r.rolcanlogin,\n\t  r.rolconnlimit, r.rolvaliduntil\n\t, r.rolreplication\n\t, r.rolbypassrls\n\tFROM pg_catalog.pg_roles r\n\tWHERE r.rolname !~ '^pg_'\n\tORDER BY 1;",
+  "params": []
+ },
+ {
+  "sql": "SELECT r.conname, pg_catalog.pg_get_constraintdef(r.oid, true)\n\tFROM pg_catalog.pg_constraint r\n\tWHERE r.conrelid = '{oid:orders}' AND r.contype = 'c'\n\tORDER BY 1;",
+  "params": []
+ },
+ {
+  "sql": "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, pg_catalog.array_to_string(c.reloptions || array(select 'toast.' || x from pg_catalog.unnest(tc.reloptions) x), ', ')\n\t, c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname\n\tFROM pg_catalog.pg_class c\n\t LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)\n\tLEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)\n\tWHERE c.oid = '{oid:orders}';",
+  "params": []
+ },
+ {
+  "sql": "SELECT a.attname,\n\t  pg_catalog.format_type(a.atttypid, a.atttypmod),\n\t  (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true)\n\t   FROM pg_catalog.pg_attrdef d\n\t   WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef),\n\t  a.attnotnull,\n\t  (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t\n\t   WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation,\n\t  a.attidentity,\n\t  a.attgenerated,\n\t  a.attstorage,\n\t  a.attcompression AS attcompression,\n\t  CASE WHEN a.attstattarget=-1 THEN NULL ELSE a.attstattarget END AS attstattarget,\n\t  pg_catalog.col_description(a.attrelid, a.attnum)\n\tFROM pg_catalog.pg_attribute a\n\tWHERE a.attrelid = '{oid:orders}' AND a.attnum > 0 AND NOT a.attisdropped\n\tORDER BY a.attnum;",
+  "params": []
+ },
+ {
+  "sql": "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, pg_catalog.array_to_string(c.reloptions || array(select 'toast.' || x from pg_catalog.unnest(tc.reloptions) x), ', ')\n\t, c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname\n\tFROM pg_catalog.pg_class c\n\t LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)\n\tLEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)\n\tWHERE c.oid = '{oid:order_details}';",
+  "params": []
+ },
+ {
+  "sql": "SELECT a.attname,\n\t  pg_catalog.format_type(a.atttypid, a.atttypmod),\n\t  (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true)\n\t   FROM pg_catalog.pg_attrdef d\n\t   WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef),\n\t  a.attnotnull,\n\t  (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t\n\t   WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation,\n\t  a.attidentity,\n\t  a.attgenerated,\n\t  a.attstorage,\n\t  a.attcompression AS attcompression,\n\t  CASE WHEN a.attstattarget=-1 THEN NULL ELSE a.attstattarget END AS attstattarget,\n\t  pg_catalog.col_description(a.attrelid, a.attnum)\n\tFROM pg_catalog.pg_attribute a\n\tWHERE a.attrelid = '{oid:order_details}' AND a.attnum > 0 AND NOT a.attisdropped\n\tORDER BY a.attnum;",
+  "params": []
+ },
+ {
+  "sql": "SELECT c.oid,\n\t  n.nspname,\n\t  c.relname\n\tFROM pg_catalog.pg_class c\n\t     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n\tWHERE c.relname OPERATOR(pg_catalog.~) '^(customers)$' COLLATE pg_catalog.default\n\t  AND pg_catalog.pg_table_is_visible(c.oid)\n\tORDER BY 2, 3;",
+  "params": []
+ },
+ {
+  "sql": "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, '', c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname\n\tFROM pg_catalog.pg_class c\n\t LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)\n\tLEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)\n\tWHERE c.oid = '{oid:customers}';",
+  "params": []
+ },
+ {
+  "sql": "SELECT a.attname,\n\t  pg_catalog.format_type(a.atttypid, a.atttypmod),\n\t  (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true)\n\t   FROM pg_catalog.pg_attrdef d\n\t   WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef),\n\t  a.attnotnull,\n\t  (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t\n\t   WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation,\n\t  a.attidentity,\n\t  a.attgenerated\n\tFROM pg_catalog.pg_attribute a\n\tWHERE a.attrelid = '{oid:customers}' AND a.attnum > 0 AND NOT a.attisdropped\n\tORDER BY a.attnum;",
+  "params": []
+ },
+ {
+  "sql": "SELECT c2.relname, i.indisprimary, i.indisunique, i.indisclustered, i.indisvalid, pg_catalog.pg_get_indexdef(i.indexrelid, 0, true),\n\t  pg_catalog.pg_get_constraintdef(con.oid, true), contype, condeferrable, condeferred, i.indisreplident, c2.reltablespace\n\tFROM pg_catalog.pg_class c, pg_catalog.pg_class c2, pg_catalog.pg_index i\n\t  LEFT JOIN pg_catalog.pg_constraint con ON (conrelid = i.indrelid AND conindid = i.indexrelid AND contype IN ('p','u','x'))\n\tWHERE c.oid = '{oid:customers}' AND c.oid = i.indrelid AND i.indexrelid = c2.oid\n\tORDER BY i.indisprimary DESC, c2.relname;",
+  "params": []
+ },
+ {
+  "sql": "SELECT r.conname, pg_catalog.pg_get_constraintdef(r.oid, true)\n\tFROM pg_catalog.pg_constraint r\n\tWHERE r.conrelid = '{oid:customers}' AND r.contype = 'c'\n\tORDER BY 1;",
+  "params": []
+ },
+ {
+  "sql": "SELECT true as sametable, conname,\n\t  pg_catalog.pg_get_constraintdef(r.oid, true) as condef,\n\t  conrelid::pg_catalog.regclass AS ontable\n\tFROM pg_catalog.pg_constraint r\n\tWHERE r.conrelid = '{oid:customers}' AND r.contype = 'f'\n\t     AND conparentid = 0\n\tORDER BY conname",
+  "params": []
+ },
+ {
+  "sql": "SELECT conname, conrelid::pg_catalog.regclass AS ontable,\n\t       pg_catalog.pg_get_constraintdef(oid, true) AS condef\n\t  FROM pg_catalog.pg_constraint c\n\t WHERE confrelid IN (SELECT pg_catalog.pg_partition_ancestors('{oid:customers}')\n\t                     UNION ALL VALUES ('{oid:customers}'::pg_catalog.regclass))\n\t       AND contype = 'f' AND conparentid = 0\n\tORDER BY conname;",
+  "params": []
+ },
+ {
+  "sql": "SELECT pol.polname, pol.polpermissive,\n\t  CASE WHEN pol.polroles = '{0}' THEN NULL ELSE pg_catalog.array_to_string(array(select rolname from pg_catalog.pg_roles where oid = any (pol.polroles) order by 1),',') END,\n\t  pg_catalog.pg_get_expr(pol.polqual, pol.polrelid),\n\t  pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid),\n\t  CASE pol.polcmd\n\t    WHEN 'r' THEN 'SELECT'\n\t    WHEN 'a' THEN 'INSERT'\n\t    WHEN 'w' THEN 'UPDATE'\n\t    WHEN 'd' THEN 'DELETE'\n\t    END AS cmd\n\tFROM pg_catalog.pg_policy pol\n\tWHERE pol.polrelid = '{oid:customers}' ORDER BY 1;",
+  "params": []
+ },
+ {
+  "sql": "SELECT oid, stxrelid::pg_catalog.regclass, stxnamespace::pg_catalog.regnamespace::pg_catalog.text AS nsp, stxname,\n\tpg_catalog.pg_get_statisticsobjdef_columns(oid) AS columns,\n\t  'd' = any(stxkind) AS ndist_enabled,\n\t  'f' = any(stxkind) AS deps_enabled,\n\t  'm' = any(stxkind) AS mcv_enabled,\n\tstxstattarget\n\tFROM pg_catalog.pg_statistic_ext\n\tWHERE stxrelid = '{oid:customers}'\n\tORDER BY nsp, stxname;",
+  "params": []
+ },
+ {
+  "sql": "SELECT pubname\n\t     , NULL\n\t     , NULL\n\tFROM pg_catalog.pg_publication p\n\t     JOIN pg_catalog.pg_publication_namespace pn ON p.oid = pn.pnpubid\n\t     JOIN pg_catalog.pg_class pc ON pc.relnamespace = pn.pnnspid\n\tWHERE pc.oid ='{oid:customers}' and pg_catalog.pg_relation_is_publishable('{oid:customers}')\n\tUNION\n\tSELECT pubname\n\t     , pg_get_expr(pr.prqual, c.oid)\n\t     , (CASE WHEN pr.prattrs IS NOT NULL THEN\n\t         (SELECT string_agg(attname, ', ')\n\t           FROM pg_catalog.generate_series(0, pg_catalog.array_upper(pr.prattrs::pg_catalog.int2[], 1)) s,\n\t                pg_catalog.pg_attribute\n\t          WHERE attrelid = pr.prrelid AND attnum = prattrs[s])\n\t        ELSE NULL END) FROM pg_catalog.pg_publication p\n\t     JOIN pg_catalog.pg_publication_rel pr ON p.oid = pr.prpubid\n\t     JOIN pg_catalog.pg_class c ON c.oid = pr.prrelid\n\tWHERE pr.prrelid = '{oid:customers}'\n\tUNION\n\tSELECT pubname\n\t     , NULL\n\t     , NULL\n\tFROM pg_catalog.pg_publication p\n\tWHERE p.puballtables AND pg_catalog.pg_relation_is_publishable('{oid:customers}')\n\tORDER BY 1;",
+  "params": []
+ },
+ {
+  "sql": "SELECT t.tgname, pg_catalog.pg_get_triggerdef(t.oid, true), t.tgenabled, t.tgisinternal,\n\t  CASE WHEN t.tgparentid != 0 THEN\n\t    (SELECT u.tgrelid::pg_catalog.regclass\n\t     FROM pg_catalog.pg_trigger AS u,\n\t          pg_catalog.pg_partition_ancestors(t.tgrelid) WITH ORDINALITY AS a(relid, depth)\n\t     WHERE u.tgname = t.tgname AND u.tgrelid = a.relid\n\t           AND u.tgparentid = 0\n\t     ORDER BY a.depth LIMIT 1)\n\t  END AS parent\n\tFROM pg_catalog.pg_trigger t\n\tWHERE t.tgrelid = '{oid:customers}' AND (NOT t.tgisinternal OR (t.tgisinternal AND t.tgenabled = 'D'))\n\tORDER BY 1;",
+  "params": []
+ },
+ {
+  "sql": "SELECT c.oid::pg_catalog.regclass\n\tFROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n\tWHERE c.oid = i.inhparent AND i.inhrelid = '{oid:customers}'\n\t  AND c.relkind != 'p' AND c.relkind != 'I'\n\tORDER BY inhseqno;",
+  "params": []
+ },
+ {
+  "sql": "SELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)\n\tFROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n\tWHERE c.oid = i.inhrelid AND i.inhparent = '{oid:customers}'\n\tORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;",
+  "params": []
+ },
+ {
+  "sql": "SELECT c.oid,\n\t  n.nspname,\n\t  c.relname\n\tFROM pg_catalog.pg_class c\n\t     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n\tWHERE c.relname OPERATOR(pg_catalog.~) '^(big_orders)$' COLLATE pg_catalog.default\n\t  AND pg_catalog.pg_table_is_visible(c.oid)\n\tORDER BY 2, 3;",
+  "params": []
+ },
+ {
+  "sql": "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, '', c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname\n\tFROM pg_catalog.pg_class c\n\t LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)\n\tLEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)\n\tWHERE c.oid = '{oid:big_orders}';",
+  "params": []
+ },
+ {
+  "sql": "SELECT a.attname,\n\t  pg_catalog.format_type(a.atttypid, a.atttypmod),\n\t  (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true)\n\t   FROM pg_catalog.pg_attrdef d\n\t   WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef),\n\t  a.attnotnull,\n\t  (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t\n\t   WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation,\n\t  a.attidentity,\n\t  a.attgenerated\n\tFROM pg_catalog.pg_attribute a\n\tWHERE a.attrelid = '{oid:big_orders}' AND a.attnum > 0 AND NOT a.attisdropped\n\tORDER BY a.attnum;",
+  "params": []
+ },
+ {
+  "sql": "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, pg_catalog.array_to_string(c.reloptions || array(select 'toast.' || x from pg_catalog.unnest(tc.reloptions) x), ', ')\n\t, c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname\n\tFROM pg_catalog.pg_class c\n\t LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)\n\tLEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)\n\tWHERE c.oid = '{oid:big_orders}';",
+  "params": []
+ },
+ {
+  "sql": "SELECT a.attname,\n\t  pg_catalog.format_type(a.atttypid, a.atttypmod),\n\t  (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true)\n\t   FROM pg_catalog.pg_attrdef d\n\t   WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef),\n\t  a.attnotnull,\n\t  (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t\n\t   WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation,\n\t  a.attidentity,\n\t  a.attgenerated,\n\t  a.attstorage,\n\t  pg_catalog.col_description(a.attrelid, a.attnum)\n\tFROM pg_catalog.pg_attribute a\n\tWHERE a.attrelid = '{oid:big_orders}' AND a.attnum > 0 AND NOT a.attisdropped\n\tORDER BY a.attnum;",
+  "params": []
+ },
+ {
+  "sql": "SELECT pg_catalog.pg_get_viewdef('{oid:big_orders}'::pg_catalog.oid, true);",
+  "params": []
+ },
+ {
+  "sql": "SELECT r.rulename, trim(trailing ';' from pg_catalog.pg_get_ruledef(r.oid, true))\n\tFROM pg_catalog.pg_rewrite r\n\tWHERE r.ev_class = '{oid:big_orders}' AND r.rulename != '_RETURN' ORDER BY 1;",
+  "params": []
+ },
+ {
+  "sql": "SELECT c.oid,\n\t  n.nspname,\n\t  c.relname\n\tFROM pg_catalog.pg_class c\n\t     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n\tWHERE c.relname OPERATOR(pg_catalog.~) '^(invoice_numbers)$' COLLATE pg_catalog.default\n\t  AND pg_catalog.pg_table_is_visible(c.oid)\n\tORDER BY 2, 3;",
+  "params": []
+ },
+ {
+  "sql": "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, '', c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname\n\tFROM pg_catalog.pg_class c\n\t LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)\n\tLEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)\n\tWHERE c.oid = '{oid:invoice_numbers}';",
+  "params": []
+ },
+ {
+  "sql": "SELECT pg_catalog.format_type(seqtypid, NULL) AS \"Type\",\n\t       seqstart AS \"Start\",\n\t       seqmin AS \"Minimum\",\n\t       seqmax AS \"Maximum\",\n\t       seqincrement AS \"Increment\",\n\t       CASE WHEN seqcycle THEN 'yes' ELSE 'no' END AS \"Cycles?\",\n\t       seqcache AS \"Cache\"\n\tFROM pg_catalog.pg_sequence\n\tWHERE seqrelid = '{oid:invoice_numbers}';",
+  "params": []
+ },
+ {
+  "sql": "SELECT pg_catalog.quote_ident(nspname) || '.' ||\n\t   pg_catalog.quote_ident(relname) || '.' ||\n\t   pg_catalog.quote_ident(attname),\n\t   d.deptype\n\tFROM pg_catalog.pg_class c\n\tINNER JOIN pg_catalog.pg_depend d ON c.oid=d.refobjid\n\tINNER JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace\n\tINNER JOIN pg_catalog.pg_attribute a ON (\n\t a.attrelid=c.oid AND\n\t a.attnum=d.refobjsubid)\n\tWHERE d.classid='pg_catalog.pg_class'::pg_catalog.regclass\n\t AND d.refclassid='pg_catalog.pg_class'::pg_catalog.regclass\n\t AND d.objid='{oid:invoice_numbers}'\n\t AND d.deptype IN ('a', 'i')",
+  "params": []
+ },
+ {
+  "sql": "SELECT c.oid,\n\t  n.nspname,\n\t  c.relname\n\tFROM pg_catalog.pg_class c\n\t     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n\tWHERE c.relname OPERATOR(pg_catalog.~) '^(orders_pkey)$' COLLATE pg_catalog.default\n\t  AND pg_catalog.pg_table_is_visible(c.oid)\n\tORDER BY 2, 3;",
+  "params": []
+ },
+ {
+  "sql": "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, '', c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname\n\tFROM pg_catalog.pg_class c\n\t LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)\n\tLEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)\n\tWHERE c.oid = '{oid:orders_pkey}';",
+  "params": []
+ },
+ {
+  "sql": "SELECT a.attname,\n\t  pg_catalog.format_type(a.atttypid, a.atttypmod),\n\t  CASE WHEN a.attnum <= (SELECT i.indnkeyatts FROM pg_catalog.pg_index i WHERE i.indexrelid = '{oid:orders_pkey}') THEN 'yes' ELSE 'no' END AS is_key,\n\t  pg_catalog.pg_get_indexdef(a.attrelid, a.attnum, TRUE) AS indexdef\n\tFROM pg_catalog.pg_attribute a\n\tWHERE a.attrelid = '{oid:orders_pkey}' AND a.attnum > 0 AND NOT a.attisdropped\n\tORDER BY a.attnum;",
+  "params": []
+ },
+ {
+  "sql": "SELECT i.indisunique, i.indisprimary, i.indisclustered, i.indisvalid,\n\t  (NOT i.indimmediate) AND EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = i.indrelid AND conindid = i.indexrelid AND contype IN ('p','u','x') AND condeferrable) AS condeferrable,\n\t  (NOT i.indimmediate) AND EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = i.indrelid AND conindid = i.indexrelid AND contype IN ('p','u','x') AND condeferred) AS condeferred,\n\ti.indisreplident,\n\ti.indnullsnotdistinct,\n\t  a.amname, c2.relname, pg_catalog.pg_get_expr(i.indpred, i.indrelid, true)\n\tFROM pg_catalog.pg_index i, pg_catalog.pg_class c, pg_catalog.pg_class c2, pg_catalog.pg_am a\n\tWHERE i.indexrelid = c.oid AND c.oid = '{oid:orders_pkey}' AND c.relam = a.oid\n\tAND i.indrelid = c2.oid;",
+  "params": []
+ },
+ {
+  "sql": "SELECT n.nspname as \"Schema\",\n\t  c.relname as \"Name\",\n\t  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as \"Type\",\n\t  pg_catalog.pg_get_userbyid(c.relowner) as \"Owner\",\n\t  CASE c.relpersistence WHEN 'p' THEN 'permanent' WHEN 't' THEN 'temporary' WHEN 'u' THEN 'unlogged' END as \"Persistence\",\n\t  am.amname as \"Access method\",\n\t  pg_catalog.pg_size_pretty(pg_catalog.pg_table_size(c.oid)) as \"Size\",\n\t  pg_catalog.obj_description(c.oid, 'pg_class') as \"Description\"\n\tFROM pg_catalog.pg_class c\n\t     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n\t     LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam\n\tWHERE c.relkind IN ('r','p','')\n\t      AND n.nspname <> 'pg_catalog'\n\t      AND n.nspname !~ '^pg_toast'\n\t      AND n.nspname <> 'information_schema'\n\t  AND pg_catalog.pg_table_is_visible(c.oid)\n\tORDER BY 1,2;",
+  "params": []
+ },
+ {
+  "sql": "SELECT n.nspname as \"Schema\",\n\t  c.relname as \"Name\",\n\t  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as \"Type\",\n\t  pg_catalog.pg_get_userbyid(c.relowner) as \"Owner\",\n\t  c2.relname as \"Table\",\n\t  CASE c.relpersistence WHEN 'p' THEN 'permanent' WHEN 't' THEN 'temporary' WHEN 'u' THEN 'unlogged' END as \"Persistence\",\n\t  am.amname as \"Access method\",\n\t  pg_catalog.pg_size_pretty(pg_catalog.pg_table_size(c.oid)) as \"Size\",\n\t  pg_catalog.obj_description(c.oid, 'pg_class') as \"Description\"\n\tFROM pg_catalog.pg_class c\n\t     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n\t     LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam\n\t     LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid\n\t     LEFT JOIN pg_catalog.pg_class c2 ON i.indrelid = c2.oid\n\tWHERE c.relkind IN ('i','I','')\n\t      AND n.nspname <> 'pg_catalog'\n\t      AND n.nspname !~ '^pg_toast'\n\t      AND n.nspname <> 'information_schema'\n\t  AND pg_catalog.pg_table_is_visible(c.oid)\n\tORDER BY 1,2;",
+  "params": []
+ },
+ {
+  "sql": "SELECT n.nspname as \"Schema\",\n\t  c.relname as \"Name\",\n\t  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as \"Type\",\n\t  pg_catalog.pg_get_userbyid(c.relowner) as \"Owner\",\n\t  CASE c.relpersistence WHEN 'p' THEN 'permanent' WHEN 't' THEN 'temporary' WHEN 'u' THEN 'unlogged' END as \"Persistence\",\n\t  pg_catalog.pg_size_pretty(pg_catalog.pg_table_size(c.oid)) as \"Size\",\n\t  pg_catalog.obj_description(c.oid, 'pg_class') as \"Description\"\n\tFROM pg_catalog.pg_class c\n\t     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n\tWHERE c.relkind IN ('v','')\n\t      AND n.nspname <> 'pg_catalog'\n\t      AND n.nspname !~ '^pg_toast'\n\t      AND n.nspname <> 'information_schema'\n\t  AND pg_catalog.pg_table_is_visible(c.oid)\n\tORDER BY 1,2;",
+  "params": []
+ },
+ {
+  "sql": "SELECT n.nspname as \"Schema\",\n\t  c.relname as \"Name\",\n\t  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as \"Type\",\n\t  pg_catalog.pg_get_userbyid(c.relowner) as \"Owner\",\n\t  CASE c.relpersistence WHEN 'p' THEN 'permanent' WHEN 't' THEN 'temporary' WHEN 'u' THEN 'unlogged' END as \"Persistence\",\n\t  pg_catalog.pg_size_pretty(pg_catalog.pg_table_size(c.oid)) as \"Size\",\n\t  pg_catalog.obj_description(c.oid, 'pg_class') as \"Description\"\n\tFROM pg_catalog.pg_class c\n\t     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n\tWHERE c.relkind IN ('S','')\n\t      AND n.nspname <> 'pg_catalog'\n\t      AND n.nspname !~ '^pg_toast'\n\t      AND n.nspname <> 'information_schema'\n\t  AND pg_catalog.pg_table_is_visible(c.oid)\n\tORDER BY 1,2;",
+  "params": []
+ },
+ {
+  "sql": "SELECT n.nspname AS \"Name\",\n\t  pg_catalog.pg_get_userbyid(n.nspowner) AS \"Owner\",\n\t  CASE WHEN pg_catalog.array_length(n.nspacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(n.nspacl, E'\\n') END AS \"Access privileges\",\n\t  pg_catalog.obj_description(n.oid, 'pg_namespace') AS \"Description\"\n\tFROM pg_catalog.pg_namespace n\n\tWHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'\n\tORDER BY 1;",
+  "params": []
+ },
+ {
+  "sql": "SELECT\n\t  d.datname as \"Name\",\n\t  pg_catalog.pg_get_userbyid(d.datdba) as \"Owner\",\n\t  pg_catalog.pg_encoding_to_char(d.encoding) as \"Encoding\",\n\t  CASE d.datlocprovider WHEN 'b' THEN 'builtin' WHEN 'c' THEN 'libc' WHEN 'i' THEN 'icu' END AS \"Locale Provider\",\n\t  d.datcollate as \"Collate\",\n\t  d.datctype as \"Ctype\",\n\t  d.datlocale as \"Locale\",\n\t  d.daticurules as \"ICU Rules\",\n\t  CASE WHEN pg_catalog.array_length(d.datacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(d.datacl, E'\\n') END AS \"Access privileges\",\n\t  CASE WHEN pg_catalog.has_database_privilege(d.datname, 'CONNECT')\n\t       OR pg_catalog.pg_has_role('pg_read_all_stats', 'USAGE')\n\t       THEN pg_catalog.pg_size_pretty(pg_catalog.pg_database_size(d.datname))\n\t       ELSE 'No Access'\n\t  END as \"Size\",\n\t  t.spcname as \"Tablespace\",\n\t  pg_catalog.shobj_description(d.oid, 'pg_database') as \"Description\"\n\tFROM pg_catalog.pg_database d\n\t  JOIN pg_catalog.pg_tablespace t on d.dattablespace = t.oid\n\tORDER BY 1;",
+  "params": []
+ },
+ {
+  "sql": "SELECT n.nspname as \"Schema\",\n\t  pg_catalog.format_type(t.oid, NULL) AS \"Name\",\n\t  pg_catalog.obj_description(t.oid, 'pg_type') as \"Description\"\n\tFROM pg_catalog.pg_type t\n\t     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace\n\tWHERE (t.typrelid = 0 OR (SELECT c.relkind = 'c' FROM pg_catalog.pg_class c WHERE c.oid = t.typrelid))\n\t  AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_type el WHERE el.oid = t.typelem AND el.typarray = t.oid)\n\t      AND n.nspname <> 'pg_catalog'\n\t      AND n.nspname <> 'information_schema'\n\t  AND pg_catalog.pg_type_is_visible(t.oid)\n\tORDER BY 1, 2;",
+  "params": []
+ },
+ {
+  "sql": "SELECT e.extname AS \"Name\", e.extversion AS \"Version\", n.nspname AS \"Schema\", c.description AS \"Description\"\n\tFROM pg_catalog.pg_extension e LEFT JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace LEFT JOIN pg_catalog.pg_description c ON c.objoid = e.oid AND c.classoid = 'pg_catalog.pg_extension'::pg_catalog.regclass\n\tORDER BY 1;",
+  "params": []
+ },
+ {
+  "sql": "SELECT n.nspname as \"Schema\",\n\t  c.relname as \"Name\",\n\t  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'S' THEN 'sequence' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' END as \"Type\",\n\t  CASE WHEN pg_catalog.array_length(c.relacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(c.relacl, E'\\n') END AS \"Access privileges\",\n\t  pg_catalog.array_to_string(ARRAY(\n\t    SELECT attname || E':\\n  ' || pg_catalog.array_to_string(attacl, E'\\n  ')\n\t    FROM pg_catalog.pg_attribute a\n\t    WHERE attrelid = c.oid AND NOT attisdropped AND attacl IS NOT NULL\n\t  ), E'\\n') AS \"Column privileges\",\n\t  pg_catalog.array_to_string(ARRAY(\n\t    SELECT polname\n\t    || CASE WHEN NOT polpermissive THEN\n\t       E' (RESTRICTIVE)'\n\t       ELSE '' END\n\t    || CASE WHEN polcmd != '*' THEN\n\t           E' (' || polcmd::pg_catalog.text || E'):'\n\t       ELSE E':'\n\t       END\n\t    || CASE WHEN polqual IS NOT NULL THEN\n\t           E'\\n  (u): ' || pg_catalog.pg_get_expr(polqual, polrelid)\n\t       ELSE E''\n\t       END\n\t    || CASE WHEN polwithcheck IS NOT NULL THEN\n\t           E'\\n  (c): ' || pg_catalog.pg_get_expr(polwithcheck, polrelid)\n\t       ELSE E''\n\t       END    || CASE WHEN polroles <> '{0}' THEN\n\t           E'\\n  to: ' || pg_catalog.array_to_string(\n\t               ARRAY(\n\t                   SELECT rolname\n\t                   FROM pg_catalog.pg_roles\n\t                   WHERE oid = ANY (polroles)\n\t                   ORDER BY 1\n\t               ), E', ')\n\t       ELSE E''\n\t       END\n\t    FROM pg_catalog.pg_policy pol\n\t    WHERE polrelid = c.oid), E'\\n')\n\t    AS \"Policies\"\n\tFROM pg_catalog.pg_class c\n\t     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n\tWHERE c.relkind IN ('r','v','m','S','f','p')\n\t      AND n.nspname <> 'pg_catalog'\n\t      AND n.nspname <> 'information_schema'\n\t  AND pg_catalog.pg_table_is_visible(c.oid)\n\tORDER BY 1, 2;",
+  "params": []
+ },
+ {
+  "sql": "SELECT n.nspname as \"Schema\",\n\t  c.relname as \"Name\",\n\t  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'S' THEN 'sequence' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' END as \"Type\",\n\t  CASE WHEN pg_catalog.array_length(c.relacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(c.relacl, E'\\n') END AS \"Access privileges\",\n\t  pg_catalog.array_to_string(ARRAY(\n\t    SELECT attname || E':\\n  ' || pg_catalog.array_to_string(attacl, E'\\n  ')\n\t    FROM pg_catalog.pg_attribute a\n\t    WHERE attrelid = c.oid AND NOT attisdropped AND attacl IS NOT NULL\n\t  ), E'\\n') AS \"Column privileges\",\n\t  pg_catalog.array_to_string(ARRAY(\n\t    SELECT polname\n\t    || CASE WHEN NOT polpermissive THEN\n\t       E' (RESTRICTIVE)'\n\t       ELSE '' END\n\t    || CASE WHEN polcmd != '*' THEN\n\t           E' (' || polcmd::pg_catalog.text || E'):'\n\t       ELSE E':'\n\t       END\n\t    || CASE WHEN polqual IS NOT NULL THEN\n\t           E'\\n  (u): ' || pg_catalog.pg_get_expr(polqual, polrelid)\n\t       ELSE E''\n\t       END\n\t    || CASE WHEN polwithcheck IS NOT NULL THEN\n\t           E'\\n  (c): ' || pg_catalog.pg_get_expr(polwithcheck, polrelid)\n\t       ELSE E''\n\t       END    || CASE WHEN polroles <> '{0}' THEN\n\t           E'\\n  to: ' || pg_catalog.array_to_string(\n\t               ARRAY(\n\t                   SELECT rolname\n\t                   FROM pg_catalog.pg_roles\n\t                   WHERE oid = ANY (polroles)\n\t                   ORDER BY 1\n\t               ), E', ')\n\t       ELSE E''\n\t       END\n\t    FROM pg_catalog.pg_policy pol\n\t    WHERE polrelid = c.oid), E'\\n')\n\t    AS \"Policies\"\n\tFROM pg_catalog.pg_class c\n\t     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n\tWHERE c.relkind IN ('r','v','m','S','f','p')\n\t  AND c.relname OPERATOR(pg_catalog.~) '^(orders)$' COLLATE pg_catalog.default\n\t  AND pg_catalog.pg_table_is_visible(c.oid)\n\tORDER BY 1, 2;",
+  "params": []
+ },
+ {
+  "sql": "SELECT DISTINCT tt.nspname AS \"Schema\", tt.name AS \"Name\", tt.object AS \"Object\", d.description AS \"Description\"\n\tFROM (\n\t  SELECT pgc.oid as oid, pgc.tableoid AS tableoid,\n\t  n.nspname as nspname,\n\t  CAST(pgc.conname AS pg_catalog.text) as name,  CAST('table constraint' AS pg_catalog.text) as object\n\t  FROM pg_catalog.pg_constraint pgc\n\t    JOIN pg_catalog.pg_class c ON c.oid = pgc.conrelid\n\t    LEFT JOIN pg_catalog.pg_namespace n     ON n.oid = c.relnamespace\n\tWHERE n.nspname <> 'pg_catalog'\n\t      AND n.nspname <> 'information_schema'\n\t  AND pg_catalog.pg_table_is_visible(c.oid)\n\tUNION ALL\n\t  SELECT pgc.oid as oid, pgc.tableoid AS tableoid,\n\t  n.nspname as nspname,\n\t  CAST(pgc.conname AS pg_catalog.text) as name,  CAST('domain constraint' AS pg_catalog.text) as object\n\t  FROM pg_catalog.pg_constraint pgc\n\t    JOIN pg_catalog.pg_type t ON t.oid = pgc.contypid\n\t    LEFT JOIN pg_catalog.pg_namespace n     ON n.oid = t.typnamespace\n\tWHERE n.nspname <> 'pg_catalog'\n\t      AND n.nspname <> 'information_schema'\n\t  AND pg_catalog.pg_type_is_visible(t.oid)\n\tUNION ALL\n\t  SELECT o.oid as oid, o.tableoid as tableoid,\n\t  n.nspname as nspname,\n\t  CAST(o.opcname AS pg_catalog.text) as name,\n\t  CAST('operator class' AS pg_catalog.text) as object\n\t  FROM pg_catalog.pg_opclass o\n\t    JOIN pg_catalog.pg_am am ON o.opcmethod = am.oid\n\t    JOIN pg_catalog.pg_namespace n ON n.oid = o.opcnamespace\n\t      AND n.nspname <> 'pg_catalog'\n\t      AND n.nspname <> 'information_schema'\n\t  AND pg_catalog.pg_opclass_is_visible(o.oid)\n\tUNION ALL\n\t  SELECT opf.oid as oid, opf.tableoid as tableoid,\n\t  n.nspname as nspname,\n\t  CAST(opf.opfname AS pg_catalog.text) AS name,\n\t  CAST('operator family' AS pg_catalog.text) as object\n\t  FROM pg_catalog.pg_opfamily opf\n\t    JOIN pg_catalog.pg_am am ON opf.opfmethod = am.oid\n\t    JOIN pg_catalog.pg_namespace n ON opf.opfnamespace = n.oid\n\t      AND n.nspname <> 'pg_catalog'\n\t      AND n.nspname <> 'information_schema'\n\t  AND pg_catalog.pg_opfamily_is_visible(opf.oid)\n\tUNION ALL\n\t  SELECT r.oid as oid, r.tableoid as tableoid,\n\t  n.nspname as nspname,\n\t  CAST(r.rulename AS pg_catalog.text) as name,  CAST('rule' AS pg_catalog.text) as object\n\t  FROM pg_catalog.pg_rewrite r\n\t       JOIN pg_catalog.pg_class c ON c.oid = r.ev_class\n\t       LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n\t  WHERE r.rulename != '_RETURN'\n\t      AND n.nspname <> 'pg_catalog'\n\t      AND n.nspname <> 'information_schema'\n\t  AND pg_catalog.pg_table_is_visible(c.oid)\n\tUNION ALL\n\t  SELECT t.oid as oid, t.tableoid as tableoid,\n\t  n.nspname as nspname,\n\t  CAST(t.tgname AS pg_catalog.text) as name,  CAST('trigger' AS pg_catalog.text) as object\n\t  FROM pg_catalog.pg_trigger t\n\t       JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid\n\t       LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n\tWHERE n.nspname <> 'pg_catalog'\n\t      AND n.nspname <> 'information_schema'\n\t  AND pg_catalog.pg_table_is_visible(c.oid)\n\t) AS tt\n\t  JOIN pg_catalog.pg_description d ON (tt.oid = d.objoid AND tt.tableoid = d.classoid AND d.objsubid = 0)\n\tORDER BY 1, 2, 3;",
+  "params": []
+ },
+ {
+  "sql": "SELECT spcname AS \"Name\",\n\t  pg_catalog.pg_get_userbyid(spcowner) AS \"Owner\",\n\t  pg_catalog.pg_tablespace_location(oid) AS \"Location\"\n\tFROM pg_catalog.pg_tablespace\n\tORDER BY 1;",
+  "params": []
+ },
+ {
+  "sql": "SELECT n.nspname as \"Schema\",\n\t  c.relname as \"Name\",\n\t  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as \"Type\",\n\t  pg_catalog.pg_get_userbyid(c.relowner) as \"Owner\"\n\tFROM pg_catalog.pg_class c\n\t     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n\tWHERE c.relkind IN ('f','')\n\t      AND n.nspname <> 'pg_catalog'\n\t      AND n.nspname !~ '^pg_toast'\n\t      AND n.nspname <> 'information_schema'\n\t  AND pg_catalog.pg_table_is_visible(c.oid)\n\tORDER BY 1,2;",
+  "params": []
+ },
+ {
+  "sql": "SELECT n.nspname as \"Schema\",\n\t  c.relname as \"Name\",\n\t  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as \"Type\",\n\t  pg_catalog.pg_get_userbyid(c.relowner) as \"Owner\"\n\tFROM pg_catalog.pg_class c\n\t     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n\t     LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam\n\tWHERE c.relkind IN ('m','')\n\t      AND n.nspname <> 'pg_catalog'\n\t      AND n.nspname !~ '^pg_toast'\n\t      AND n.nspname <> 'information_schema'\n\t  AND pg_catalog.pg_table_is_visible(c.oid)\n\tORDER BY 1,2;",
+  "params": []
+ },
+ {
+  "sql": "SELECT evtname as \"Name\", evtevent as \"Event\", pg_catalog.pg_get_userbyid(e.evtowner) as \"Owner\",\n\t case evtenabled when 'O' then 'enabled'  when 'R' then 'replica'  when 'A' then 'always'  when 'D' then 'disabled' end as \"Enabled\",\n\t e.evtfoid::pg_catalog.regproc as \"Function\", pg_catalog.array_to_string(array(select x from pg_catalog.unnest(evttags) as t(x)), ', ') as \"Tags\"\n\tFROM pg_catalog.pg_event_trigger e ORDER BY 1",
+  "params": []
+ },
+ {
+  "sql": "SELECT n.nspname as \"Schema\",\n\t       t.typname as \"Name\",\n\t       pg_catalog.format_type(t.typbasetype, t.typtypmod) as \"Type\",\n\t       (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type bt\n\t        WHERE c.oid = t.typcollation AND bt.oid = t.typbasetype AND t.typcollation <> bt.typcollation) as \"Collation\",\n\t       CASE WHEN t.typnotnull THEN 'not null' END as \"Nullable\",\n\t       t.typdefault as \"Default\",\n\t       pg_catalog.array_to_string(ARRAY(\n\t         SELECT pg_catalog.pg_get_constraintdef(r.oid, true) FROM pg_catalog.pg_constraint r WHERE t.oid = r.contypid AND r.contype = 'c' ORDER BY r.conname\n\t       ), ' ') as \"Check\"\n\tFROM pg_catalog.pg_type t\n\t     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace\n\tWHERE t.typtype = 'd'\n\t      AND n.nspname <> 'pg_catalog'\n\t      AND n.nspname <> 'information_schema'\n\t  AND pg_catalog.pg_type_is_visible(t.oid)\n\tORDER BY 1, 2;",
+  "params": []
+ },
+ {
+  "sql": "SELECT pg_catalog.format_type(castsource, NULL) AS \"Source type\",\n\t       pg_catalog.format_type(casttarget, NULL) AS \"Target type\",\n\t       CASE WHEN c.castmethod = 'b' THEN '(binary coercible)'\n\t            WHEN c.castmethod = 'i' THEN '(with inout)'\n\t            ELSE p.proname\n\t       END AS \"Function\",\n\t       CASE WHEN c.castcontext = 'e' THEN 'no'\n\t            WHEN c.castcontext = 'a' THEN 'in assignment'\n\t            ELSE 'yes'\n\t       END AS \"Implicit?\"\n\tFROM pg_catalog.pg_cast c LEFT JOIN pg_catalog.pg_proc p\n\t     ON c.castfunc = p.oid\n\t     LEFT JOIN pg_catalog.pg_type ts\n\t     ON c.castsource = ts.oid\n\t     LEFT JOIN pg_catalog.pg_namespace ns\n\t     ON ns.oid = ts.typnamespace\n\t     LEFT JOIN pg_catalog.pg_type tt\n\t     ON c.casttarget = tt.oid\n\t     LEFT JOIN pg_catalog.pg_namespace nt\n\t     ON nt.oid = tt.typnamespace\n\tWHERE ( (true  AND pg_catalog.pg_type_is_visible(ts.oid)\n\t) OR (true  AND pg_catalog.pg_type_is_visible(tt.oid)\n\t) )\n\tORDER BY 1, 2;",
+  "params": []
+ },
+ {
+  "sql": "SELECT n.nspname as \"Schema\",\n\t  o.oprname AS \"Name\",\n\t  CASE WHEN o.oprkind='l' THEN NULL ELSE pg_catalog.format_type(o.oprleft, NULL) END AS \"Left arg type\",\n\t  CASE WHEN o.oprkind='r' THEN NULL ELSE pg_catalog.format_type(o.oprright, NULL) END AS \"Right arg type\",\n\t  pg_catalog.format_type(o.oprresult, NULL) AS \"Result type\",\n\t  coalesce(pg_catalog.obj_description(o.oid, 'pg_operator'),\n\t           pg_catalog.obj_description(o.oprcode, 'pg_proc')) AS \"Description\"\n\tFROM pg_catalog.pg_operator o\n\t     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = o.oprnamespace\n\tWHERE n.nspname <> 'pg_catalog'\n\t      AND n.nspname <> 'information_schema'\n\t  AND pg_catalog.pg_operator_is_visible(o.oid)\n\tORDER BY 1, 2, 3, 4;",
+  "params": []
+ },
+ {
+  "sql": "SELECT n.nspname AS \"Schema\",\n\t       c.conname AS \"Name\",\n\t       pg_catalog.pg_encoding_to_char(c.conforencoding) AS \"Source\",\n\t       pg_catalog.pg_encoding_to_char(c.contoencoding) AS \"Destination\",\n\t       CASE WHEN c.condefault THEN 'yes'\n\t       ELSE 'no' END AS \"Default?\"\n\tFROM pg_catalog.pg_conversion c\n\t     JOIN pg_catalog.pg_namespace n ON n.oid = c.connamespace\n\tWHERE true\n\t  AND n.nspname <> 'pg_catalog'\n\t  AND n.nspname <> 'information_schema'\n\t  AND pg_catalog.pg_conversion_is_visible(c.oid)\n\tORDER BY 1, 2;",
+  "params": []
+ },
+ {
+  "sql": "SELECT l.lanname AS \"Name\",\n\t       pg_catalog.pg_get_userbyid(l.lanowner) as \"Owner\",\n\t       l.lanpltrusted AS \"Trusted\",\n\t       d.description AS \"Description\"\n\tFROM pg_catalog.pg_language l\n\tLEFT JOIN pg_catalog.pg_description d\n\t  ON d.classoid = l.tableoid AND d.objoid = l.oid\n\t  AND d.objsubid = 0\n\tWHERE l.lanplcallfoid != 0\n\tORDER BY 1;",
+  "params": []
+ },
+ {
+  "sql": "SELECT s.srvname AS \"Name\",\n\t  pg_catalog.pg_get_userbyid(s.srvowner) AS \"Owner\",\n\t  f.fdwname AS \"Foreign-data wrapper\"\n\tFROM pg_catalog.pg_foreign_server s\n\t     JOIN pg_catalog.pg_foreign_data_wrapper f ON f.oid=s.srvfdw\n\tORDER BY 1;",
+  "params": []
+ },
+ {
+  "sql": "SELECT pubname AS \"Name\",\n\t  pg_catalog.pg_get_userbyid(pubowner) AS \"Owner\",\n\t  puballtables AS \"All tables\",\n\t  pubinsert AS \"Inserts\",\n\t  pubupdate AS \"Updates\",\n\t  pubdelete AS \"Deletes\",\n\t  pubtruncate AS \"Truncates\",\n\t  pubviaroot AS \"Via root\"\n\tFROM pg_catalog.pg_publication\n\tORDER BY 1;",
+  "params": []
+ },
+ {
+  "sql": "SELECT subname AS \"Name\"\n\t,  pg_catalog.pg_get_userbyid(subowner) AS \"Owner\"\n\t,  subenabled AS \"Enabled\"\n\t,  subpublications AS \"Publication\"\n\tFROM pg_catalog.pg_subscription\n\tWHERE subdbid = (SELECT oid\n\t                 FROM pg_catalog.pg_database\n\t                 WHERE datname = pg_catalog.current_database())ORDER BY 1;",
+  "params": []
+ },
+ {
+  "sql": "SELECT rolname AS \"Role\", datname AS \"Database\",\n\tpg_catalog.array_to_string(setconfig, E'\\n') AS \"Settings\"\n\tFROM pg_catalog.pg_db_role_setting s\n\tLEFT JOIN pg_catalog.pg_database d ON d.oid = setdatabase\n\tLEFT JOIN pg_catalog.pg_roles r ON r.oid = setrole\n\tORDER BY 1, 2;",
+  "params": []
+ }
+]

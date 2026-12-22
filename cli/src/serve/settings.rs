@@ -46,7 +46,15 @@ const KNOWN: &[(&str, &str, &[&str])] = &[
     (
         "search_path",
         "public",
-        &["public", "", "$user, public", "public, pg_catalog"],
+        // DBeaver sets the second, from what `pg_settings` says.
+        &[
+            "public",
+            "",
+            "$user, public",
+            "public, $user",
+            "public, pg_catalog",
+            "pg_catalog, public",
+        ],
     ),
     ("standard_conforming_strings", "on", &["on", "true"]),
     ("xmloption", "content", &["content"]),

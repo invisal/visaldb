@@ -18,6 +18,7 @@ use sqlparser::{
 use super::branch;
 use super::copy::{Copy, Format};
 use super::like::Like;
+use super::pg::{self, functions::PgFunction};
 use super::sequence;
 use super::split::is_array;
 use super::syntax::{
@@ -50,6 +51,7 @@ pub fn parse(sql: &str) -> Result<Parsed> {
             subqueries: Vec::new(),
             parameters: 0,
             uses_sizes: false,
+            uses_catalog: false,
         });
     }
     let view_query = view_query(sql, &tokens);
@@ -78,6 +80,7 @@ pub fn parse(sql: &str) -> Result<Parsed> {
         subqueries: converter.subqueries,
         parameters: converter.parameters,
         uses_sizes: converter.uses_sizes,
+        uses_catalog: converter.uses_catalog,
     };
     if parsed
         .subqueries
@@ -127,10 +130,16 @@ impl Dialect for WithArrays {
     }
 }
 
-/// Returns whether there can be an `ARRAY[1, 2]`.
+/// Returns whether there can be an `ARRAY[1, 2]`, a type like `text[]`, or a subscript like
+/// `indkey[0]`. In SQLite, `[a]` is a name, but not right after another name.
 fn has_array(sql: &str) -> bool {
     let mut starts = sql.match_indices('[');
-    starts.any(|(position, _)| is_array(&sql[..position]))
+    let is_subscript = |position: usize| {
+        let before = sql[..position].chars().next_back();
+        before.is_some_and(|before| before.is_alphanumeric() || before == '_' || before == ')')
+    };
+    starts.any(|(position, _)| is_array(&sql[..position]) || is_subscript(position))
+        || sql.contains("[]")
 }
 
 fn tokenize(sql: &str) -> Result<Vec<TokenWithSpan>> {
@@ -142,7 +151,83 @@ fn tokenize(sql: &str) -> Result<Vec<TokenWithSpan>> {
     let tokens = tokens.map_err(|error| Error::Syntax(error.to_string()))?;
     check_length(&tokens)?;
     let tokens = join_like_operators(rename_array_types(tokens));
-    Ok(rename_auto_increment(tokens))
+    Ok(postgresql_tokens(rename_auto_increment(tokens)))
+}
+
+/// Rewrites what only PostgreSQL has, and tools that read its catalog write:
+///
+/// - `a OPERATOR(pg_catalog.=) b` is `a = b`.
+/// - `COLLATE pg_catalog.default` is what a text has anyway.
+/// - `E'a\nb'` is a text with escapes.
+fn postgresql_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut rewritten: Vec<TokenWithSpan> = Vec::with_capacity(tokens.len());
+    let mut position = 0;
+    while position < tokens.len() {
+        let token = &tokens[position];
+        // The positions of the next tokens that are not spaces.
+        let next = |count: usize| {
+            let rest = (position + 1..tokens.len())
+                .filter(|index| !matches!(tokens[*index].token, Token::Whitespace(_)));
+            rest.take(count).collect::<Vec<_>>()
+        };
+        let is_word = |index: usize, word: &str| matches!(&tokens[index].token, Token::Word(found) if found.quote_style.is_none() && found.value.eq_ignore_ascii_case(word));
+        if is_keyword(&token.token, Keyword::OPERATOR)
+            && let [open, schema, period, operator, close] = next(5)[..]
+            && tokens[open].token == Token::LParen
+            && is_word(schema, "pg_catalog")
+            && tokens[period].token == Token::Period
+            && tokens[close].token == Token::RParen
+        {
+            rewritten.push(tokens[operator].clone());
+            position = close + 1;
+            continue;
+        }
+        if is_keyword(&token.token, Keyword::COLLATE)
+            && let [schema, period, name] = next(3)[..]
+            && is_word(schema, "pg_catalog")
+            && tokens[period].token == Token::Period
+            && matches!(&tokens[name].token, Token::Word(found) if found.value.eq_ignore_ascii_case("default"))
+        {
+            position = name + 1;
+            continue;
+        }
+        if let Token::Word(word) = &token.token
+            && word.quote_style.is_none()
+            && word.value.eq_ignore_ascii_case("e")
+            && let Some(Token::SingleQuotedString(text)) =
+                tokens.get(position + 1).map(|next| &next.token)
+        {
+            rewritten.push(TokenWithSpan {
+                token: Token::SingleQuotedString(unescape(text)),
+                span: token.span,
+            });
+            position += 2;
+            continue;
+        }
+        rewritten.push(token.clone());
+        position += 1;
+    }
+    rewritten
+}
+
+/// The escapes of `E'...'` in PostgreSQL that tools use.
+fn unescape(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut characters = text.chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            result.push(character);
+            continue;
+        }
+        match characters.next() {
+            Some('n') => result.push('\n'),
+            Some('t') => result.push('\t'),
+            Some('r') => result.push('\r'),
+            Some(other) => result.push(other),
+            None => result.push('\\'),
+        }
+    }
+    result
 }
 
 /// Writes the type `text[]` as `text ARRAY`, which means the same in standard SQL, and which
@@ -321,11 +406,13 @@ fn new_owner(tokens: &[TokenWithSpan]) -> Option<Statement> {
 
 fn parse_tokens(mut tokens: Vec<TokenWithSpan>) -> Result<Vec<ast::Statement>> {
     // In this dialect, || comes before + and *, but in PostgreSQL after them. So this uses an
-    // operator with the right precedence instead, which we do not support.
+    // operator with the right precedence instead, ~*. That one becomes <=>, which has the same
+    // precedence, and which we do not support.
     for token in &mut tokens {
         match token.token {
             Token::StringConcat => token.token = Token::TildeAsterisk,
-            Token::TildeAsterisk => return unsupported("operator ~*"),
+            Token::TildeAsterisk => token.token = Token::Spaceship,
+            Token::Spaceship => return unsupported("operator <=>"),
             _ => {}
         }
     }
@@ -812,6 +899,8 @@ struct Converter {
     randoms: usize,
     /// Whether there was a function for sizes.
     uses_sizes: bool,
+    /// Whether the statement reads the catalog.
+    uses_catalog: bool,
     /// For each ADD in ALTER TABLE, whether it had IF NOT EXISTS.
     if_not_exists: std::vec::IntoIter<bool>,
     /// Set by the first parameter: whether they have numbers.
@@ -1383,6 +1472,28 @@ impl Converter {
         }
     }
 
+    /// Like `body`, for a part of UNION and the others. That can also be one row of VALUES,
+    /// such as in `... UNION ALL VALUES (1, 2)`, which psql writes.
+    fn combined_part(&mut self, body: ast::SetExpr) -> Result<Select> {
+        let ast::SetExpr::Values(ast::Values {
+            explicit_row: false,
+            rows,
+            ..
+        }) = &body
+        else {
+            return self.body(body);
+        };
+        let [row] = rows.as_slice() else {
+            return unsupported("VALUES with more than one row here");
+        };
+        let items = (0..row.len())
+            .map(|position| format!("visaldb_slot_{position} AS column{}", position + 1));
+        let sql = format!("SELECT {}", items.collect::<Vec<_>>().join(", "));
+        let mut query = template_query(&sql)?;
+        fill_query(&mut query, row);
+        self.body(*query.body)
+    }
+
     /// Converts UNION, EXCEPT and INTERSECT to a query of all rows that they return.
     fn combined(&mut self, mut body: ast::SetExpr) -> Result<Select> {
         // `a UNION b UNION c` is `(a UNION b) UNION c`. This is one list, as there can be
@@ -1415,7 +1526,7 @@ impl Converter {
         let mut combined = Vec::new();
         for (operation, is_all, body) in parts.into_iter().rev() {
             combined.push(Combined {
-                query: self.add_query(|this| this.body(body), Wanted::Rows)?,
+                query: self.add_query(|this| this.combined_part(body), Wanted::Rows)?,
                 operation,
                 is_all,
             });
@@ -1582,6 +1693,7 @@ impl Converter {
         relation: ast::TableFactor,
         tables: &mut Vec<FromTable>,
     ) -> Result<()> {
+        let relation = set_function(relation)?;
         let (table, query) = match relation {
             ast::TableFactor::NestedJoin {
                 table_with_joins,
@@ -1619,7 +1731,13 @@ impl Converter {
                 };
                 (table, Some(query))
             }
-            relation => (table_reference(relation)?, None),
+            relation => {
+                let table = table_reference(relation)?;
+                if pg::catalog::table_name(&table.name).is_some() {
+                    self.uses_catalog = true;
+                }
+                (table, None)
+            }
         };
         tables.push(FromTable {
             table,
@@ -1729,6 +1847,14 @@ impl Converter {
             false => expression,
         };
         Ok(match expression {
+            // Functions without parentheses, as in standard SQL.
+            Expr::Identifier(name)
+                if name.quote_style.is_none()
+                    && ["session_user", "current_user", "current_role"]
+                        .contains(&name.value.to_ascii_lowercase().as_str()) =>
+            {
+                Expression::Pg(PgFunction::User, Vec::new())
+            }
             Expr::Identifier(name) => Expression::Column {
                 table: None,
                 name: name.value,
@@ -1822,6 +1948,19 @@ impl Converter {
                 let text = self.expression(*r#in)?;
                 Expression::Text(TextFunction::Position, vec![text, wanted])
             }
+            // An array in a column of the catalog, as a text.
+            Expr::AnyOp {
+                left,
+                compare_op: ast::BinaryOperator::Eq,
+                right,
+                is_some: _,
+            } if matches!(*right, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) => {
+                let value = self.expression(*left)?;
+                Expression::Pg(
+                    PgFunction::ArrayContains,
+                    vec![value, self.expression(*right)?],
+                )
+            }
             // This is how PostgreSQL shows `a IN (1, 2)`.
             Expr::AnyOp {
                 left,
@@ -1899,10 +2038,39 @@ impl Converter {
                 expr,
                 data_type,
                 format: None,
-            } => {
-                let (to, size) = cast_type(&data_type)?;
-                Expression::Cast(boxed(self, expr)?, to, size)
-            }
+            } => match catalog_type(&data_type) {
+                Some(CatalogType::Relation) => {
+                    let function = match &*expr {
+                        Expr::Value(value)
+                            if matches!(value.value, ast::Value::SingleQuotedString(_)) =>
+                        {
+                            PgFunction::RelationOid
+                        }
+                        _ => PgFunction::RelationName,
+                    };
+                    self.uses_catalog = true;
+                    Expression::Pg(function, vec![self.expression(*expr)?])
+                }
+                Some(CatalogType::Function(function)) => {
+                    Expression::Pg(function, vec![self.expression(*expr)?])
+                }
+                Some(CatalogType::Procedure) => match *expr {
+                    // Only names of functions, which are compared with others.
+                    Expr::Value(ast::ValueWithSpan {
+                        value: ast::Value::SingleQuotedString(name),
+                        ..
+                    }) => {
+                        let name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
+                        Expression::Constant(Value::Text(name.to_owned()))
+                    }
+                    other => self.expression(other)?,
+                },
+                Some(CatalogType::Same(to)) => Expression::Cast(boxed(self, expr)?, to, Size::Any),
+                None => {
+                    let (to, size) = cast_type(&data_type)?;
+                    Expression::Cast(boxed(self, expr)?, to, size)
+                }
+            },
             Expr::Cast { .. } => return unsupported("this kind of CAST"),
             Expr::TypedString(text) if !text.uses_odbc_syntax => {
                 let (to, size) = match text.data_type {
@@ -1916,6 +2084,23 @@ impl Converter {
             }
             Expr::Collate { .. } => return unsupported("COLLATE"),
             Expr::Function(function) => self.function(function)?,
+            // `indkey[0]`, for the arrays of numbers in the catalog.
+            Expr::CompoundFieldAccess {
+                root,
+                mut access_chain,
+            } if matches!(
+                access_chain.as_slice(),
+                [ast::AccessExpr::Subscript(ast::Subscript::Index { .. })]
+            ) =>
+            {
+                let Some(ast::AccessExpr::Subscript(ast::Subscript::Index { index })) =
+                    access_chain.pop()
+                else {
+                    unreachable!("was matched above");
+                };
+                let arguments = vec![self.expression(*root)?, self.expression(index)?];
+                Expression::Pg(PgFunction::ArrayElement, arguments)
+            }
             Expr::In {
                 expr,
                 target: ast::InTarget::Subquery(query),
@@ -1943,8 +2128,20 @@ impl Converter {
         // PostgreSQL shows some names in quotes, such as `"left"`.
         let lower_name = match &function.name.0[..] {
             [ObjectNamePart::Identifier(name)] => name.value.to_ascii_lowercase(),
+            [
+                ObjectNamePart::Identifier(schema),
+                ObjectNamePart::Identifier(name),
+            ] if schema.value.eq_ignore_ascii_case("pg_catalog") => name.value.to_ascii_lowercase(),
             _ => name.to_ascii_lowercase(),
         };
+        if let Some(found) = pg::functions::find(&lower_name) {
+            return self.pg_call(function, found);
+        }
+        if lower_name == "array"
+            && let ast::FunctionArguments::Subquery(query) = function.args
+        {
+            return self.array_of_rows(*query);
+        }
         if ["current_timestamp", "localtimestamp", "now"].contains(&lower_name.as_str()) {
             // With an argument, it would have fewer digits.
             let text = function.to_string().to_ascii_lowercase();
@@ -1982,6 +2179,7 @@ impl Converter {
             "avg" => Some(Function::Average),
             "min" => Some(Function::Min),
             "max" => Some(Function::Max),
+            "string_agg" => Some(Function::StringAgg),
             "coalesce" | "nullif" | "abs" => None,
             name if text_function(name).is_some() || size_function(name).is_some() => None,
             _ => return unsupported(format!("function {name}")),
@@ -2055,6 +2253,20 @@ impl Converter {
                 }
             };
         };
+        let mut separator = None;
+        if found == Function::StringAgg {
+            let last = list.args.pop();
+            let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(
+                ast::ValueWithSpan {
+                    value: ast::Value::SingleQuotedString(text),
+                    ..
+                },
+            )))) = last
+            else {
+                return unsupported(format!("{name} without a text in quotes after the value"));
+            };
+            separator = Some(text);
+        }
         let argument = match (list.args.pop(), list.args.is_empty()) {
             (Some(FunctionArg::Unnamed(argument)), true) => argument,
             _ => return unsupported(format!("{name} without exactly one argument")),
@@ -2076,6 +2288,96 @@ impl Converter {
             function: found,
             argument,
             distinct,
+            separator,
+        })
+    }
+
+    /// Converts a function of PostgreSQL for its catalog.
+    /// `array(SELECT ...)`: the values of the rows as an array, written as PostgreSQL writes it,
+    /// such as `{a,b}`.
+    fn array_of_rows(&mut self, mut query: ast::Query) -> Result<Expression> {
+        let ast::SetExpr::Select(select) = &mut *query.body else {
+            return unsupported("array with something else than a SELECT");
+        };
+        let [ast::SelectItem::UnnamedExpr(_) | ast::SelectItem::ExprWithAlias { .. }] =
+            select.projection.as_slice()
+        else {
+            return unsupported("array of a query without exactly one value");
+        };
+        let (ast::SelectItem::UnnamedExpr(value)
+        | ast::SelectItem::ExprWithAlias { expr: value, .. }) = select.projection.remove(0)
+        else {
+            unreachable!("was matched above");
+        };
+        select.projection.push(ast::SelectItem::ExprWithAlias {
+            expr: value,
+            alias: Ident::with_quote('"', "element"),
+        });
+        let sql = "SELECT '{' || COALESCE(string_agg(CAST(element AS TEXT), ','), '') || '}' \
+                   FROM (SELECT 1) AS elements";
+        let mut template = template_query(sql)?;
+        let ast::SetExpr::Select(select) = &mut *template.body else {
+            unreachable!("it is a SELECT");
+        };
+        let ast::TableFactor::Derived { subquery, .. } = &mut select.from[0].relation else {
+            unreachable!("it is a query in FROM");
+        };
+        **subquery = query;
+        self.expression(Expr::Subquery(template))
+    }
+
+    fn pg_call(
+        &mut self,
+        function: ast::Function,
+        found: pg::functions::Found,
+    ) -> Result<Expression> {
+        use ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+        use pg::functions::Found;
+
+        let name = function.name.to_string();
+        let ast::Function {
+            uses_odbc_syntax: false,
+            parameters: FunctionArguments::None,
+            filter: None,
+            null_treatment: None,
+            over: None,
+            within_group,
+            args,
+            ..
+        } = function
+        else {
+            return unsupported(format!("this use of {name}"));
+        };
+        let arguments = match args {
+            FunctionArguments::None => Vec::new(),
+            FunctionArguments::List(list)
+                if list.duplicate_treatment.is_none() && list.clauses.is_empty() =>
+            {
+                list.args
+            }
+            _ => return unsupported(format!("this use of {name}")),
+        };
+        if !within_group.is_empty() {
+            return unsupported(format!("this use of {name}"));
+        }
+        // All of them, also where they are not used, so that the parameters are counted.
+        let arguments = arguments.into_iter().map(|argument| match argument {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(argument)) => self.expression(argument),
+            _ => unsupported(format!("this argument of {name}")),
+        });
+        let mut arguments: Vec<_> = arguments.collect::<Result<_>>()?;
+        Ok(match found {
+            Found::Function(function) => {
+                if function.uses_catalog() {
+                    self.uses_catalog = true;
+                }
+                Expression::Pg(function, arguments)
+            }
+            Found::Constant(value) => Expression::Constant(value),
+            Found::First if !arguments.is_empty() => arguments.swap_remove(0),
+            Found::First => {
+                return Err(Error::InvalidQuery(format!("{name} needs an argument")));
+            }
         })
     }
 
@@ -2213,8 +2515,26 @@ impl Converter {
                     data_type: ast::DataType::Array(ast::ArrayElemTypeDef::Qualified(to, None)),
                     format: None,
                 } => {
-                    types.push(cast_type(&to)?);
+                    types.push(match catalog_type(&to) {
+                        Some(CatalogType::Same(to)) => (to, Size::Any),
+                        _ => cast_type(&to)?,
+                    });
                     *expr
+                }
+                // An array as PostgreSQL writes it: '{a,b}'::text[].
+                Expr::Value(ast::ValueWithSpan {
+                    value: ast::Value::SingleQuotedString(text),
+                    ..
+                }) if !types.is_empty() => {
+                    let elements = pg::functions::elements(&Value::Text(text));
+                    let values = elements.into_iter().map(|element| {
+                        let value = Expression::Constant(Value::Text(element));
+                        let types = types.iter().rev();
+                        types.fold(value, |value, (to, size)| {
+                            Expression::Cast(Box::new(value), *to, *size)
+                        })
+                    });
+                    return Ok(values.collect());
                 }
                 Expr::Array(ast::Array { elem, named: true }) => {
                     let values = elem.into_iter().map(|value| {
@@ -2285,6 +2605,17 @@ fn combine(left: Expression, op: ast::BinaryOperator, right: Expression) -> Resu
             left => Expression::Or(vec![left, right]),
         },
         Op::Eq => compare(Comparison::Equal, left, right),
+        Op::PGRegexMatch | Op::PGRegexNotMatch | Op::Spaceship | Op::PGRegexNotIMatch => {
+            let negated = matches!(op, Op::PGRegexNotMatch | Op::PGRegexNotIMatch);
+            let ignores_case = matches!(op, Op::Spaceship | Op::PGRegexNotIMatch);
+            Expression::Pg(
+                PgFunction::Match {
+                    negated,
+                    ignores_case,
+                },
+                vec![left, right],
+            )
+        }
         Op::NotEq => compare(Comparison::NotEqual, left, right),
         Op::Lt => compare(Comparison::Less, left, right),
         Op::LtEq => compare(Comparison::LessOrEqual, left, right),
@@ -2412,21 +2743,274 @@ fn without_joins(table: ast::TableWithJoins) -> Result<TableReference> {
 }
 
 fn table_reference(mut relation: ast::TableFactor) -> Result<TableReference> {
-    let ast::TableFactor::Table { name, alias, .. } = &mut relation else {
+    let ast::TableFactor::Table {
+        name, alias, args, ..
+    } = &mut relation
+    else {
         return unsupported("FROM with something else than a table");
     };
     let name = std::mem::replace(name, no_name());
     let alias = alias.take();
+    // A function of the catalog without arguments, such as `pg_get_keywords()`, is read like
+    // one of its tables.
+    let is_function =
+        matches!(args, Some(found) if found.args.is_empty() && found.settings.is_none());
+    if is_function {
+        *args = None;
+    }
     check_rest(&relation, &EMPTY.from, "FROM")?;
     if let Some(alias) = &alias
         && (!alias.columns.is_empty() || alias.at.is_some())
     {
         return unsupported(alias);
     }
+    let (name, shown) = catalog_table_name(name)?;
+    if is_function && pg::catalog::table_name(&name).is_none() {
+        return unsupported(format!("function {name} in FROM"));
+    }
     Ok(TableReference {
-        name: table_name(name)?,
-        alias: alias.map(|alias| alias.name.value),
+        name,
+        alias: alias.map(|alias| alias.name.value).or(shown),
     })
+}
+
+/// Makes a function in FROM that returns rows a query in FROM, such as
+/// `generate_series(1, 3) AS s` and `pg_partition_ancestors(oid) WITH ORDINALITY AS a(relid, depth)`.
+/// Returns others as they are.
+fn set_function(relation: ast::TableFactor) -> Result<ast::TableFactor> {
+    use ast::{FunctionArg, FunctionArgExpr};
+
+    let ast::TableFactor::Table {
+        name,
+        alias,
+        args: Some(arguments),
+        with_ordinality,
+        ..
+    } = &relation
+    else {
+        return Ok(relation);
+    };
+    let function = match name.0.as_slice() {
+        [ObjectNamePart::Identifier(name)] => name,
+        [
+            ObjectNamePart::Identifier(schema),
+            ObjectNamePart::Identifier(name),
+        ] if schema.value.eq_ignore_ascii_case("pg_catalog") => name,
+        _ => return Ok(relation),
+    };
+    let function = function.value.to_ascii_lowercase();
+    if !["generate_series", "pg_partition_ancestors", "unnest"].contains(&function.as_str())
+        || arguments.args.is_empty()
+    {
+        return Ok(relation);
+    }
+    if arguments.settings.is_some() || alias.as_ref().is_some_and(|alias| alias.at.is_some()) {
+        return unsupported(format!("this use of {function}"));
+    }
+    let mut values = Vec::new();
+    for argument in &arguments.args {
+        let FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) = argument else {
+            return unsupported(format!("this argument of {function}"));
+        };
+        values.push(value);
+    }
+    // As in PostgreSQL, a function with one column and an alias without names of columns
+    // names its column like the alias.
+    let mut names = alias
+        .iter()
+        .flat_map(|alias| &alias.columns)
+        .map(|each| each.name.value.clone());
+    let only_name = alias
+        .as_ref()
+        .filter(|alias| alias.columns.is_empty())
+        .map(|alias| alias.name.value.clone());
+    let mut name_or = |default: &str| {
+        names
+            .next()
+            .or_else(|| only_name.clone())
+            .unwrap_or_else(|| default.to_owned())
+    };
+    let column = quoted(&name_or(&function));
+    let ordinality = quoted(&name_or("ordinality"));
+    let query = match (function.as_str(), values.as_slice()) {
+        ("pg_partition_ancestors", [_]) => {
+            let ordinality = match with_ordinality {
+                true => format!(", 1 AS {ordinality}"),
+                false => String::new(),
+            };
+            format!("SELECT visaldb_slot_0 AS {column}{ordinality}")
+        }
+        // The elements of an array of the catalog, which is a text such as `{a,b}`.
+        ("unnest", [_]) => {
+            let end = pg::functions::SERIES_END as i32;
+            let table = pg::catalog::series_name(0, end, 1);
+            let table = table.strip_prefix("pg_catalog.").unwrap_or(&table);
+            let ordinality = match with_ordinality {
+                true => format!(", generate_series AS {ordinality}"),
+                false => String::new(),
+            };
+            format!(
+                "SELECT pg_catalog.visaldb_element(visaldb_slot_0, generate_series) AS {column}{ordinality} \
+                 FROM pg_catalog.{} WHERE generate_series >= 1 AND generate_series <= \
+                 pg_catalog.visaldb_series_bound(pg_catalog.array_length(visaldb_slot_0, 1))",
+                quoted(table)
+            )
+        }
+        ("generate_series", [first, last, step @ ..]) if step.len() <= 1 => {
+            let numbers = [Some(*first), Some(*last), step.first().copied()];
+            let numbers = numbers.map(|value| value.map_or(Some(1), integer_literal));
+            match numbers {
+                [Some(first), Some(last), Some(step)] if step != 0 => {
+                    let count = (i64::from(last) - i64::from(first)) / i64::from(step) + 1;
+                    if count > pg::catalog::MAX_SERIES {
+                        return unsupported(format!(
+                            "generate_series with more than {} numbers",
+                            pg::catalog::MAX_SERIES
+                        ));
+                    }
+                    let ordinality = match with_ordinality {
+                        true => {
+                            format!(", (generate_series - {first}) / {step} + 1 AS {ordinality}")
+                        }
+                        false => String::new(),
+                    };
+                    let table = pg::catalog::series_name(first, last, step);
+                    let table = table.strip_prefix("pg_catalog.").unwrap_or(&table);
+                    format!(
+                        "SELECT generate_series AS {column}{ordinality} FROM pg_catalog.{}",
+                        quoted(table)
+                    )
+                }
+                // The bounds are only known while the query runs. They read the numbers that
+                // can be read like this.
+                [_, _, Some(1)] => {
+                    let end = pg::functions::SERIES_END as i32;
+                    let table = pg::catalog::series_name(0, end, 1);
+                    let table = table.strip_prefix("pg_catalog.").unwrap_or(&table);
+                    let ordinality = match with_ordinality {
+                        true => format!(", generate_series - visaldb_slot_0 + 1 AS {ordinality}"),
+                        false => String::new(),
+                    };
+                    format!(
+                        "SELECT generate_series AS {column}{ordinality} FROM pg_catalog.{} \
+                         WHERE generate_series >= pg_catalog.visaldb_series_bound(visaldb_slot_0) \
+                         AND generate_series <= pg_catalog.visaldb_series_bound(visaldb_slot_1)",
+                        quoted(table)
+                    )
+                }
+                _ => return unsupported("generate_series with these arguments"),
+            }
+        }
+        _ => return unsupported(format!("{function} with these arguments")),
+    };
+    let alias = alias
+        .as_ref()
+        .map_or(function.clone(), |alias| alias.name.value.clone());
+    let wrapped = format!("SELECT 1 FROM ({query}) AS {}", quoted(&alias));
+    let mut query = template_query(&wrapped)?;
+    let ast::SetExpr::Select(select) = &mut *query.body else {
+        unreachable!("it is a SELECT");
+    };
+    let mut relation = select.from.remove(0).relation;
+    if let ast::TableFactor::Derived { subquery, .. } = &mut relation {
+        let values: Vec<Expr> = values.into_iter().cloned().collect();
+        fill_query(subquery, &values);
+    }
+    Ok(relation)
+}
+
+/// Puts the expressions of the statement where a query that this writes has
+/// `visaldb_slot_0` and so on. They are not written as text and read again: what is read
+/// has some operators changed already, such as `||`.
+fn fill_query(query: &mut ast::Query, slots: &[Expr]) {
+    let ast::SetExpr::Select(select) = &mut *query.body else {
+        return;
+    };
+    for item in &mut select.projection {
+        if let ast::SelectItem::UnnamedExpr(value)
+        | ast::SelectItem::ExprWithAlias { expr: value, .. } = item
+        {
+            fill(value, slots);
+        }
+    }
+    if let Some(filter) = &mut select.selection {
+        fill(filter, slots);
+    }
+}
+
+/// Like `fill_query`, for the kinds of expressions that those queries have.
+fn fill(expression: &mut Expr, slots: &[Expr]) {
+    use ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+
+    match expression {
+        Expr::Identifier(name) => {
+            let slot = name.value.strip_prefix("visaldb_slot_");
+            if let Some(slot) = slot.and_then(|slot| slot.parse::<usize>().ok()) {
+                *expression = Expr::Nested(Box::new(slots[slot].clone()));
+            }
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            fill(left, slots);
+            fill(right, slots);
+        }
+        Expr::UnaryOp { expr, .. } | Expr::Nested(expr) => fill(expr, slots),
+        Expr::Function(function) => {
+            if let FunctionArguments::List(list) = &mut function.args {
+                for argument in &mut list.args {
+                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) = argument {
+                        fill(value, slots);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Returns this integer, if it is one in the statement.
+fn integer_literal(value: &Expr) -> Option<i32> {
+    match value {
+        Expr::Value(ast::ValueWithSpan {
+            value: ast::Value::Number(number, _),
+            ..
+        }) => number.parse().ok(),
+        Expr::UnaryOp {
+            op: ast::UnaryOperator::Minus,
+            expr,
+        } => integer_literal(expr).and_then(i32::checked_neg),
+        Expr::Nested(inner) => integer_literal(inner),
+        _ => None,
+    }
+}
+
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Parses a query that this writes for one in the statement.
+fn template_query(sql: &str) -> Result<Box<ast::Query>> {
+    let statements = parse_tokens(tokenize(sql)?)?;
+    match statements.into_iter().next() {
+        Some(ast::Statement::Query(query)) => Ok(query),
+        _ => Err(Error::Syntax(format!("{sql} is not a query"))),
+    }
+}
+
+/// Like `table_name`, but also for the tables of the catalog, such as `pg_catalog.pg_class`.
+/// Those keep their schema in the name, and are called without it in the query.
+fn catalog_table_name(name: ObjectName) -> Result<(String, Option<String>)> {
+    if let [
+        ObjectNamePart::Identifier(schema),
+        ObjectNamePart::Identifier(table),
+    ] = name.0.as_slice()
+        && schema.value.eq_ignore_ascii_case("pg_catalog")
+    {
+        return Ok((
+            format!("pg_catalog.{}", table.value),
+            Some(table.value.clone()),
+        ));
+    }
+    Ok((table_name(name)?, None))
 }
 
 fn copy_format(
@@ -2688,6 +3272,60 @@ fn today() -> Expression {
 }
 
 /// Returns the type in a CAST. PostgreSQL writes `bpchar` for CHAR of any length in dumps.
+/// What a cast to a type of the catalog of PostgreSQL is.
+enum CatalogType {
+    /// `regclass`: from a name to an OID, or the other way.
+    Relation,
+    /// `regproc`: the name of a function.
+    Procedure,
+    Function(PgFunction),
+    /// A type that is one of ours here, such as `oid` or `name`.
+    Same(Type),
+}
+
+fn catalog_type(data_type: &ast::DataType) -> Option<CatalogType> {
+    if let ast::DataType::Regclass = data_type {
+        return Some(CatalogType::Relation);
+    }
+    // Arrays are texts, as PostgreSQL writes them, such as `{1,2}`. That is what the catalog
+    // has.
+    if let ast::DataType::Array(ast::ArrayElemTypeDef::Qualified(element, None)) = data_type
+        && (catalog_type(element).is_some() || cast_type(element).is_ok())
+    {
+        return Some(CatalogType::Same(Type::Text));
+    }
+    let name = match data_type {
+        ast::DataType::Custom(name, modifiers) if modifiers.is_empty() => name,
+        _ => return None,
+    };
+    let name = match &name.0[..] {
+        [ObjectNamePart::Identifier(only)] => only,
+        [
+            ObjectNamePart::Identifier(schema),
+            ObjectNamePart::Identifier(only),
+        ] if schema.value.eq_ignore_ascii_case("pg_catalog") => only,
+        _ => return None,
+    };
+    // `"char"` is a type of its own, unlike `char`.
+    if name.quote_style == Some('"') && name.value == "char" {
+        return Some(CatalogType::Same(Type::Text));
+    }
+    Some(match name.value.to_ascii_lowercase().as_str() {
+        "regclass" => CatalogType::Relation,
+        "regproc" | "regprocedure" => CatalogType::Procedure,
+        "regtype" => CatalogType::Function(PgFunction::TypeName),
+        "regnamespace" => CatalogType::Function(PgFunction::NamespaceName),
+        "oid" | "xid" | "regrole" | "int4" => CatalogType::Same(Type::Int32),
+        "int2" => CatalogType::Same(Type::Int16),
+        "int8" => CatalogType::Same(Type::Integer),
+        "bool" => CatalogType::Same(Type::Boolean),
+        "name" | "text" | "varchar" | "int2vector" | "oidvector" | "pg_node_tree" => {
+            CatalogType::Same(Type::Text)
+        }
+        _ => return None,
+    })
+}
+
 fn cast_type(data_type: &ast::DataType) -> Result<(Type, Size)> {
     match data_type {
         ast::DataType::Custom(name, modifiers)
@@ -2852,7 +3490,6 @@ mod tests {
             "SELECT a FROM t LIMIT 1 BY a",
             "SELECT a FROM t LIMIT ALL BY a",
             "SELECT a FROM t FETCH FIRST 1 ROW ONLY",
-            "VALUES (1) ORDER BY 1",
             "INSERT INTO t VALUES (1) ORDER BY 1",
             "SELECT DISTINCT ON (a) a FROM t",
             "SELECT a FROM t GROUP BY a WITH ROLLUP",
@@ -2882,13 +3519,11 @@ mod tests {
             "SELECT a FROM t FOR UPDATE OF t",
             "SELECT main.t.* FROM t",
             "SELECT a FROM t UNION BY NAME SELECT 1",
-            "SELECT a FROM t UNION VALUES (1)",
             "WITH x AS (SELECT 1) SELECT a FROM x",
             "VALUES (1)",
             "SELECT a WHERE a SIMILAR TO 'x'",
-            "SELECT a WHERE a ~ 'x'",
+            "SELECT a WHERE a <=> 'x'",
             "SELECT a WHERE a LIKE 'x' ESCAPE b",
-            "SELECT a ~* b",
             "SELECT TRY_CAST(a AS INT)",
             "SELECT a WHERE a IN t",
             "SELECT a WHERE a = ANY (SELECT 1)",
@@ -2983,8 +3618,7 @@ mod tests {
         for (sql, expected) in [
             ("drop schema t", "DROP SCHEMA"),
             ("SELECT soundex(a)", "function soundex"),
-            ("SELECT a ~ 'x'", "operator ~"),
-            ("SELECT a ~* b", "operator ~*"),
+            ("SELECT a <=> 'x'", "operator <=>"),
             (
                 "CREATE TABLE t (a INT COLLATE x)",
                 "an option of column \"a\"",

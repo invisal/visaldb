@@ -4,6 +4,7 @@ use std::{borrow::Cow, cmp::Ordering, sync::Arc};
 
 use super::{
     like::Like,
+    pg::functions::{CatalogRef, PgFunction},
     syntax::{Arithmetic, Comparison},
     text::TextFunction,
 };
@@ -48,6 +49,8 @@ pub enum Expression {
     Absolute(Box<Expression>),
     /// `||` or a function for texts.
     Text(TextFunction, Vec<Expression>),
+    /// A function of PostgreSQL, with the catalog if it reads it.
+    Pg(PgFunction, Vec<Expression>, Option<CatalogRef>),
     /// A member of a JSON object or array, by its name or position.
     Member(Box<Expression>, Box<Expression>),
     /// Like `Member`, but as a text.
@@ -218,6 +221,13 @@ impl Expression {
                 let arguments = arguments.iter().map(|each| each.evaluate(row));
                 function.call(&arguments.collect::<Result<Vec<_>>>()?)?
             }
+            Expression::Pg(function, arguments, catalog) => {
+                let arguments = arguments
+                    .iter()
+                    .map(|each| Ok(each.evaluate(row)?.into_owned()));
+                let arguments = arguments.collect::<Result<Vec<_>>>()?;
+                function.call(&arguments, catalog.as_ref().map(|catalog| &*catalog.0))?
+            }
             Expression::Cast(value, to, size) => cast(value.evaluate(row)?, *to, *size)?,
             Expression::Arithmetic(operator, left, right) => {
                 calculate(*operator, &*left.evaluate(row)?, &*right.evaluate(row)?)?
@@ -280,6 +290,7 @@ impl Expression {
             | Expression::Member(..)
             | Expression::MemberText(..)
             | Expression::Text(..)
+            | Expression::Pg(..)
             | Expression::Absolute(_) => match *self.evaluate(row)? {
                 Value::Boolean(value) => Some(value),
                 _ => None,
@@ -304,7 +315,8 @@ impl Expression {
             Expression::And(all)
             | Expression::Or(all)
             | Expression::Coalesce(all)
-            | Expression::Text(_, all) => {
+            | Expression::Text(_, all)
+            | Expression::Pg(_, all, _) => {
                 all.iter().for_each(visit);
             }
             Expression::Compare(_, left, right)
@@ -430,6 +442,10 @@ impl Expression {
             Expression::Text(function, all) => {
                 let all = all.into_iter().map(replace);
                 Expression::Text(function, all.collect::<Result<_>>()?)
+            }
+            Expression::Pg(function, all, catalog) => {
+                let all = all.into_iter().map(replace);
+                Expression::Pg(function, all.collect::<Result<_>>()?, catalog)
             }
             Expression::Coalesce(all) => {
                 Expression::Coalesce(all.into_iter().map(replace).collect::<Result<_>>()?)
@@ -794,4 +810,12 @@ fn calculate_integer(operator: Arithmetic, left: i64, right: i64) -> Result<i64>
         Arithmetic::Remainder => Some(left.wrapping_rem(right)),
     };
     result.ok_or(TOO_LARGE)
+}
+
+/// Returns a value as a text, as a cast to TEXT does.
+pub fn as_text(value: &Value) -> Option<String> {
+    match cast_to(Cow::Borrowed(value), Type::Text) {
+        Ok(Value::Text(text)) => Some(text),
+        _ => None,
+    }
 }

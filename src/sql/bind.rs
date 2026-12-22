@@ -5,6 +5,11 @@ use std::{cell::RefCell, sync::Arc};
 use super::{
     expression::{Case, Expression, List, can_cast, has_literals, read_literal},
     group::Aggregate,
+    pg::{
+        Session,
+        catalog::Snapshot,
+        functions::{CatalogRef, PgFunction},
+    },
     plan::{Applied, Relation},
     prepared::Known,
     size::Sizes,
@@ -88,6 +93,9 @@ pub struct Context<'a> {
     pub sizes: Option<&'a Sizes>,
     pub subqueries: &'a [syntax::Subquery],
     pub infos: &'a [SubqueryInfo],
+    /// If the statement reads the catalog.
+    pub catalog: Option<&'a Arc<Snapshot>>,
+    pub session: &'a Session,
 }
 
 /// What binding a subquery found out.
@@ -468,6 +476,7 @@ impl Scope<'_> {
                     function: Function::Min,
                     argument: Some(expression),
                     distinct: false,
+                    separator: None,
                 });
                 Ok(Expression::Column(keys.len() + aggregates.len() - 1))
             }
@@ -587,6 +596,28 @@ impl Scope<'_> {
                 Some(Type::Character) if is_literal(expression) => as_character(bound),
                 Some(common) if has_literals(common) && is_literal(expression) => {
                     as_literal(bound, common)?;
+                }
+                // As in PostgreSQL, a text in quotes is of the type that it is compared with,
+                // such as in `oid = '16412'`, which tools write.
+                Some(common)
+                    if (common.is_integer() || common == Type::Boolean)
+                        && matches!(expression, syntax::Expression::Constant(Value::Text(_))) =>
+                {
+                    let (Expression::Constant(Value::Text(text)), _) = &*bound else {
+                        continue;
+                    };
+                    let value = match common {
+                        Type::Boolean => match text.trim().to_ascii_lowercase().as_str() {
+                            "t" | "true" | "on" | "yes" | "y" | "1" => Value::Boolean(true),
+                            "f" | "false" | "off" | "no" | "n" | "0" => Value::Boolean(false),
+                            _ => continue,
+                        },
+                        _ => match text.trim().parse::<i64>() {
+                            Ok(number) => Value::Integer(number),
+                            Err(_) => continue,
+                        },
+                    };
+                    *bound = (Expression::Constant(value), Some(common));
                 }
                 _ => {}
             }
@@ -828,6 +859,7 @@ impl Scope<'_> {
             }
             Syntax::Text(function, arguments) => self.text_function(*function, arguments, depth)?,
             Syntax::Size(function, name) => self.size(*function, name, depth)?,
+            Syntax::Pg(function, arguments) => self.pg_function(*function, arguments, depth)?,
             Syntax::Absolute(value) => {
                 let (value, found) = bind(value)?;
                 expect_number(found)?;
@@ -927,9 +959,10 @@ impl Scope<'_> {
                 function,
                 argument,
                 distinct,
+                separator,
             } => {
                 let argument = argument.as_deref();
-                return self.aggregate(*function, argument, *distinct, depth);
+                return self.aggregate(*function, argument, *distinct, separator, depth);
             }
         })
     }
@@ -943,6 +976,10 @@ impl Scope<'_> {
     ) -> Result<Typed> {
         self.learn(name, Some(Type::Text));
         let (name, found) = self.bind(name, depth + 1)?;
+        if found.is_some_and(Type::is_integer) {
+            // An OID, which tools read the sizes of for each row. Those are not known.
+            return Ok((Expression::Constant(Value::Null), Some(Type::Integer)));
+        }
         if let Some(found) = found.filter(|found| !matches!(found, Type::Text | Type::Character)) {
             return invalid(&format!("the name of a table must be text, not {found}"));
         }
@@ -960,6 +997,11 @@ impl Scope<'_> {
                 };
                 sizes.get(function, &name)?
             }
+            // A column, as in psql's list of databases. Sizes are found before the statement
+            // runs, for the names in it, so this one is not known.
+            _ if function == SizeFunction::Database => {
+                return Ok((Expression::Constant(Value::Null), Some(Type::Integer)));
+            }
             _ => {
                 return Err(Error::Unsupported(
                     "a size of a name that is not given".into(),
@@ -969,6 +1011,62 @@ impl Scope<'_> {
         Ok((
             Expression::Constant(Value::Integer(size as i64)),
             Some(Type::Integer),
+        ))
+    }
+
+    fn pg_function(
+        &self,
+        function: PgFunction,
+        arguments: &[syntax::Expression],
+        depth: usize,
+    ) -> Result<Typed> {
+        let (fewest, most) = function.arguments();
+        if !(fewest..=most).contains(&arguments.len()) {
+            return invalid("a function has the wrong number of arguments");
+        }
+        if let PgFunction::Database | PgFunction::User = function {
+            let Parameters::Values(inputs) = self.parameters else {
+                return Ok((Expression::Constant(Value::Null), Some(Type::Text)));
+            };
+            let session = inputs.context.map(|context| context.session);
+            let session = session.cloned().unwrap_or_default();
+            let value = match function {
+                PgFunction::Database => session.database,
+                _ => session.user,
+            };
+            return Ok(constant(&Value::Text(value)));
+        }
+        let mut bound = Vec::with_capacity(arguments.len());
+        for (position, argument) in arguments.iter().enumerate() {
+            let expected = match (function, position) {
+                (
+                    PgFunction::Match { .. }
+                    | PgFunction::ArrayToString
+                    | PgFunction::RelationOid
+                    | PgFunction::QuoteIdent,
+                    _,
+                )
+                | (
+                    PgFunction::ArrayLength
+                    | PgFunction::ArrayUpper
+                    | PgFunction::ArrayElement
+                    | PgFunction::Element,
+                    0,
+                )
+                | (PgFunction::ArrayContains, 0..=1) => Type::Text,
+                _ => Type::Int32,
+            };
+            self.learn(argument, Some(expected));
+            bound.push(self.bind(argument, depth + 1)?.0);
+        }
+        let catalog = match self.parameters {
+            Parameters::Values(inputs) => inputs.context.and_then(|context| context.catalog),
+            Parameters::Types { .. } => None,
+        };
+        let catalog = catalog.cloned().map(CatalogRef);
+        Ok((
+            Expression::Pg(function, bound, catalog),
+            Some(function.result_type()),
         ))
     }
 
@@ -1127,6 +1225,7 @@ impl Scope<'_> {
         function: Function,
         argument: Option<&syntax::Expression>,
         distinct: bool,
+        separator: &Option<String>,
         depth: usize,
     ) -> Result<Typed> {
         let Some(aggregates) = self.aggregates else {
@@ -1141,6 +1240,7 @@ impl Scope<'_> {
         let found = found.flatten();
         let result = match function {
             Function::Count => Some(Type::Integer),
+            Function::StringAgg => Some(Type::Text),
             Function::Min | Function::Max => {
                 expect_sortable(found, "MIN and MAX")?;
                 found
@@ -1161,6 +1261,7 @@ impl Scope<'_> {
             function,
             argument,
             distinct,
+            separator: separator.clone(),
         };
         let mut aggregates = aggregates.borrow_mut();
         let same = aggregates.iter().position(|each| *each == aggregate);

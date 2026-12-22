@@ -16,6 +16,7 @@ use crate::{
         bind::{FoundResult, Inputs, Output, Scope, ScopeColumns, ScopeTable},
         bind::{ResultColumn, SubqueryInfo},
         expression::Expression,
+        pg::catalog,
         prepared::Known,
         syntax::{FromTable, Select},
     },
@@ -90,7 +91,10 @@ pub async fn read_tables(
         }
         tables.push(match each.query {
             Some(_) => None,
-            None => Some(known.table(reader, &each.table.name).await?),
+            None => Some(match catalog::definition(&each.table.name) {
+                Some(table) => table,
+                None => known.table(reader, &each.table.name).await?,
+            }),
         });
     }
     Ok(tables)
@@ -138,9 +142,23 @@ pub fn find_tables<'a, R: Reader>(
                 }]
             };
             if let Some(table) = table {
+                let rows = match catalog::table_name(&from.table.name) {
+                    // The name of some says more than which table it is, such as a series.
+                    Some(_) => {
+                        let name = &from.table.name;
+                        let context = inputs.context.and_then(|context| {
+                            context.catalog.map(|catalog| (catalog, context.session))
+                        });
+                        let Some((catalog, session)) = context else {
+                            return Err(Error::Unsupported("the catalog here".into()));
+                        };
+                        Some(Arc::new(catalog.rows(name, session)))
+                    }
+                    None => None,
+                };
                 let relation = Relation {
                     table: table.clone(),
-                    rows: None,
+                    rows,
                 };
                 let width = table.columns.len();
                 all.add(from, width, Content::Table(table), joined(relation));

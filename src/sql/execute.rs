@@ -11,6 +11,7 @@ use super::{
     check::{self, Checks},
     expression::Expression,
     group::{Grouping, Groups},
+    pg::{Session, catalog::Snapshot},
     plan::{
         Part, SelectPlan, SortKey, Source, analyze, assigned_columns, check_inserted, from_of,
         insert_positions, plan_all_at_once, plan_delete, plan_select, plan_subquery, plan_update,
@@ -39,21 +40,25 @@ use crate::{
     store::PageStore,
 };
 
+/// For statements that run without a connection.
+static DEFAULT_SESSION: std::sync::LazyLock<Session> = std::sync::LazyLock::new(Session::default);
+
 /// Runs a statement in a transaction. If this fails, it may have changed some rows
 /// already, so the transaction must not be committed.
 pub async fn run<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     prepared: &Prepared,
     parameters: &[Value],
+    session: &Session,
 ) -> Result<QueryResult> {
     let views = prepared.views(txn).await?;
     let parsed = views.as_ref().map_or(&prepared.parsed, |with| &with.parsed);
-    let result = run_parsed(txn, parsed, &prepared.known, parameters).await;
+    let result = run_parsed(txn, parsed, &prepared.known, parameters, session).await;
     // A statement finds all its tables before it changes anything.
     if let (None, Err(Error::TableNotFound(_))) = (&views, &result)
         && let Some(expanded) = prepared.expand(txn).await?
     {
-        return run_parsed(txn, &expanded.parsed, &prepared.known, parameters).await;
+        return run_parsed(txn, &expanded.parsed, &prepared.known, parameters, session).await;
     }
     result
 }
@@ -63,11 +68,17 @@ async fn run_parsed<S: PageStore>(
     parsed: &Parsed,
     known: &Known,
     parameters: &[Value],
+    session: &Session,
 ) -> Result<QueryResult> {
     // These are all read before the statement changes anything.
     let infos = analyze_subqueries(txn, parsed, known, parameters).await?;
     let sizes = measure(txn, parsed).await?;
-    let context = context(parsed, known, &infos, sizes.as_ref());
+    let catalog = read_catalog(txn, parsed).await?;
+    let context = Context {
+        catalog: catalog.as_ref(),
+        session,
+        ..context(parsed, known, &infos, sizes.as_ref())
+    };
     let subqueries = run_subqueries(txn, &context, parameters).await?;
     let inputs = Inputs {
         parameters,
@@ -133,14 +144,22 @@ pub async fn run_read_only(
     reader: &impl Reader,
     prepared: &Prepared,
     parameters: &[Value],
+    session: &Session,
 ) -> Result<QueryResult> {
     let views = prepared.views(reader).await?;
     let parsed = views.as_ref().map_or(&prepared.parsed, |with| &with.parsed);
-    let result = read_parsed(reader, parsed, &prepared.known, parameters).await;
+    let result = read_parsed(reader, parsed, &prepared.known, parameters, session).await;
     if let (None, Err(Error::TableNotFound(_))) = (&views, &result)
         && let Some(expanded) = prepared.expand(reader).await?
     {
-        return read_parsed(reader, &expanded.parsed, &prepared.known, parameters).await;
+        return read_parsed(
+            reader,
+            &expanded.parsed,
+            &prepared.known,
+            parameters,
+            session,
+        )
+        .await;
     }
     result
 }
@@ -150,10 +169,16 @@ async fn read_parsed(
     parsed: &Parsed,
     known: &Known,
     parameters: &[Value],
+    session: &Session,
 ) -> Result<QueryResult> {
     let infos = analyze_subqueries(reader, parsed, known, parameters).await?;
     let sizes = measure(reader, parsed).await?;
-    let context = context(parsed, known, &infos, sizes.as_ref());
+    let catalog = read_catalog(reader, parsed).await?;
+    let context = Context {
+        catalog: catalog.as_ref(),
+        session,
+        ..context(parsed, known, &infos, sizes.as_ref())
+    };
     let subqueries = run_subqueries(reader, &context, parameters).await?;
     let inputs = Inputs {
         parameters,
@@ -184,6 +209,17 @@ async fn measure(reader: &impl Reader, parsed: &Parsed) -> Result<Option<Sizes>>
     }
 }
 
+/// Reads the definitions of everything, if the statement reads the catalog.
+async fn read_catalog(
+    reader: &impl Reader,
+    parsed: &Parsed,
+) -> Result<Option<std::sync::Arc<Snapshot>>> {
+    match parsed.uses_catalog {
+        true => Ok(Some(std::sync::Arc::new(Snapshot::read(reader).await?))),
+        false => Ok(None),
+    }
+}
+
 fn context<'a>(
     parsed: &'a Parsed,
     known: &'a Known,
@@ -195,6 +231,8 @@ fn context<'a>(
         sizes,
         subqueries: &parsed.subqueries,
         infos,
+        catalog: None,
+        session: &DEFAULT_SESSION,
     }
 }
 

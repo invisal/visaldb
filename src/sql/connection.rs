@@ -3,6 +3,7 @@ use super::{
     Description, Prepared, QueryResult,
     copy::{self, Copy},
     execute,
+    pg::Session,
     syntax::Statement,
 };
 use crate::{
@@ -28,6 +29,7 @@ pub struct Connection<'a, S> {
     database: &'a Database<S>,
     branch: String,
     transaction: Transaction<'a, S>,
+    session: Session,
 }
 
 enum Transaction<'a, S> {
@@ -43,11 +45,18 @@ impl<S: PageStore> Database<S> {
             database: self,
             branch: branch.to_owned(),
             transaction: Transaction::None,
+            session: Session::default(),
         }
     }
 }
 
 impl<'a, S: PageStore> Connection<'a, S> {
+    /// Says who is connected to which database, for `current_database()`, `session_user`
+    /// and the catalog.
+    pub fn set_session(&mut self, session: Session) {
+        self.session = session;
+    }
+
     /// Runs one SQL statement. See [`Database::execute`] for the parameters.
     pub async fn execute(&mut self, sql: &str, parameters: &[Value]) -> Result<QueryResult> {
         let transaction = self.take();
@@ -138,7 +147,7 @@ impl<'a, S: PageStore> Connection<'a, S> {
             }
             (Transaction::None, _) => {
                 let database = self.database;
-                return database.run(&self.branch, prepared, parameters).await;
+                return (database.run_as(&self.branch, prepared, parameters, &self.session)).await;
             }
             (Transaction::Open(_), Statement::Begin) => return Err(Error::TransactionOpen),
             (Transaction::Open(txn), Statement::Commit) => {
@@ -146,7 +155,7 @@ impl<'a, S: PageStore> Connection<'a, S> {
                 txn.commit().await?;
             }
             (Transaction::Open(mut txn), statement) if *statement != Statement::Rollback => {
-                let result = execute::run(&mut txn, prepared, parameters).await?;
+                let result = execute::run(&mut txn, prepared, parameters, &self.session).await?;
                 self.transaction = Transaction::Open(txn);
                 return Ok(result);
             }

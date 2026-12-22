@@ -64,7 +64,7 @@ pub async fn find_sequence(reader: &impl Reader, name: &str) -> Result<Sequence>
     }
 }
 
-async fn list_sequences(reader: &impl Reader) -> Result<Vec<Sequence>> {
+pub async fn list_sequences(reader: &impl Reader) -> Result<Vec<Sequence>> {
     let range = prefix_range(encode_key(SEQUENCES_ID, &[]));
     let mut cursor = reader.scan(range, Order::Ascending).await?;
     let mut sequences = Vec::new();

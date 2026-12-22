@@ -1,8 +1,8 @@
 //! What a SQL statement says, before we know whether it makes sense.
 
 use super::{
-    branch::BranchStatement, copy::Copy, like::Like, sequence::SequenceStatement,
-    text::TextFunction,
+    branch::BranchStatement, copy::Copy, like::Like, pg::functions::PgFunction,
+    sequence::SequenceStatement, text::TextFunction,
 };
 use crate::{
     btree::Order,
@@ -47,6 +47,8 @@ pub struct Parsed {
     pub parameters: usize,
     /// It uses a function for sizes, so these have to be found before it runs.
     pub uses_sizes: bool,
+    /// It reads the catalog, or uses a function that does.
+    pub uses_catalog: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -392,6 +394,8 @@ pub enum Expression {
     Absolute(Box<Expression>),
     /// `||` or a function for texts.
     Text(TextFunction, Vec<Expression>),
+    /// A function of PostgreSQL for its catalog, or one that reads it.
+    Pg(PgFunction, Vec<Expression>),
     /// The size in bytes of the database, or of what the argument names.
     Size(SizeFunction, Box<Expression>),
     /// A member of a JSON object or array: `->`.
@@ -408,6 +412,8 @@ pub enum Expression {
         /// `None` for `COUNT(*)`.
         argument: Option<Box<Expression>>,
         distinct: bool,
+        /// For `string_agg`: what is put between the texts.
+        separator: Option<String>,
     },
 }
 
@@ -432,6 +438,8 @@ pub enum Function {
     Average,
     Min,
     Max,
+    /// `string_agg(text, separator)`, in the order of the rows.
+    StringAgg,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -477,7 +485,8 @@ impl Expression {
             Expression::And(all)
             | Expression::Or(all)
             | Expression::Coalesce(all)
-            | Expression::Text(_, all) => {
+            | Expression::Text(_, all)
+            | Expression::Pg(_, all) => {
                 all.iter_mut().for_each(|each| each.for_each_query(visit));
             }
             Expression::Compare(_, left, right)

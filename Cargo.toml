@@ -7,6 +7,8 @@ edition = "2024"
 crc32fast = "1.5.6"
 getrandom = { version = "0.4.4", features = ["std"] }
 sqlparser = "0.64.0"
+# For `~` of PostgreSQL, which tools use to find names. Small, as it has no tables for Unicode.
+regex-lite = "0.1"
 
 # The crash and random tests are slow without optimization.
 [profile.test]

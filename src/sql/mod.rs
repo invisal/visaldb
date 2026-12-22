@@ -14,6 +14,7 @@ mod expression;
 mod group;
 mod like;
 mod parse;
+pub mod pg;
 mod plan;
 mod prepared;
 mod sequence;
@@ -72,17 +73,29 @@ impl<S: PageStore> Database<S> {
         prepared: &Prepared,
         parameters: &[Value],
     ) -> Result<QueryResult> {
+        self.run_as(branch, prepared, parameters, &pg::Session::default())
+            .await
+    }
+
+    /// Like [`Database::run`], for someone who is connected, as the catalog shows.
+    pub(crate) async fn run_as(
+        &self,
+        branch: &str,
+        prepared: &Prepared,
+        parameters: &[Value],
+        session: &pg::Session,
+    ) -> Result<QueryResult> {
         prepared.check(parameters)?;
         match &prepared.parsed.statement {
             Statement::Branch(statement) => branch::run(self, branch, statement).await,
             Statement::Select(_) | Statement::Explain(_) => {
                 let snapshot = self.read(branch).await?;
-                execute::run_read_only(&snapshot, prepared, parameters).await
+                execute::run_read_only(&snapshot, prepared, parameters, session).await
             }
             statement if statement.is_long() => {
                 // These can take long, and change a lot.
                 let mut txn = self.write_exclusive(branch).await?;
-                let result = execute::run(&mut txn, prepared, parameters).await?;
+                let result = execute::run(&mut txn, prepared, parameters, session).await?;
                 txn.commit().await?;
                 Ok(result)
             }
@@ -90,7 +103,7 @@ impl<S: PageStore> Database<S> {
                 let mut attempt = 0;
                 loop {
                     let mut txn = self.begin_attempt(branch, attempt).await?;
-                    let result = execute::run(&mut txn, prepared, parameters).await?;
+                    let result = execute::run(&mut txn, prepared, parameters, session).await?;
                     match txn.commit().await {
                         Ok(_) => return Ok(result),
                         Err(error) => self.check_retry(error, &mut attempt)?,
