@@ -116,10 +116,13 @@ pub fn run(arguments: &[String]) -> Result<(), Failure> {
     let server: &'static _ = Box::leak(Box::new(server));
     end_on_signal(server)?;
     println!("listening on {}", listener.local_addr()?);
+    std::io::stdout().flush()?;
+    // Whoever started the server may have stopped reading, so nothing from here may fail
+    // because of the output: a closed pipe would end the server without a word.
     if let Some(admin) = admin {
         web::start(server, admin)?;
     }
-    std::io::stdout().flush()?;
+    let _ = std::io::stdout().flush();
     for socket in listener.incoming() {
         let client = socket.and_then(|socket| {
             let thread = thread::Builder::new().stack_size(STACK_BYTES);

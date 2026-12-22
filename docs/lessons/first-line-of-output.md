@@ -25,6 +25,14 @@ Since December 2026 there is no server of one file. A server of a config prints 
 first, so whoever starts it reads up to the line that starts with `listening on`, and may stop
 reading there.
 
+It happened again in December 2026, in CI. After `listening on`, the server started the admin
+pages, which print their address and ignore an error, and only then flushed the output with
+`?`. When the reader had stopped by then, the flush failed with a closed pipe, which `main`
+takes as a normal end: the server stopped without a word, and tests that connected to it then
+found the connection refused or reset. Only the server that got the default admin port, 5480,
+printed that line, so a different test failed each time, about one run in five. Now the
+output is flushed right after `listening on`, and errors of later flushes are ignored.
+
 ## Guarded by
 
 `tests/serve.rs`, `tests/clients.rs` and `tests/crash.rs`, which stop reading after that line.

@@ -153,11 +153,13 @@ jobs:
         if: matrix.run
         run: |
           binary=cli/target/${{ matrix.target }}/dist/visaldb
-          "$binary" query "$RUNNER_TEMP/try.db" "CREATE TABLE t (a INT); INSERT INTO t VALUES (41)"
-          "$binary" query "$RUNNER_TEMP/try.db" "SELECT a + 1 FROM t" | grep -q 42
-          "$binary" check "$RUNNER_TEMP/try.db"
+          "$binary" query "$RUNNER_TEMP/try" "CREATE TABLE t (a INT); INSERT INTO t VALUES (41)"
+          "$binary" query "$RUNNER_TEMP/try" "SELECT a + 1 FROM t" | grep -q 42
+          "$binary" check "$RUNNER_TEMP/try"
           # The admin pages are in it, not the page that says how to build them.
-          "$binary" serve --port 0 "$RUNNER_TEMP/try.db" > "$RUNNER_TEMP/serve.txt" &
+          echo '{ "listen": "127.0.0.1:0", "files": "data", "admin": { "listen": "127.0.0.1:0" } }' \
+            > "$RUNNER_TEMP/visaldb.json"
+          "$binary" serve "$RUNNER_TEMP/visaldb.json" > "$RUNNER_TEMP/serve.txt" &
           for attempt in $(seq 1 30); do
             grep -q "admin pages on" "$RUNNER_TEMP/serve.txt" && break
             sleep 1
