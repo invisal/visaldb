@@ -3,6 +3,11 @@
 # lists it. To repeat one locally:
 #
 #   VISALDB_SIM_SEED=<seed> cargo test --release <simulation> -- --ignored --nocapture
+#
+# It also runs the sqllogictest suite of SQLite, about 5.9 million queries, which fails on any
+# wrong result. To run it locally, clone the files and:
+#
+#   cd slt && cargo run --release -- <sqllogictest>/test
 
 name: Nightly
 
@@ -47,4 +52,44 @@ jobs:
             echo "### ${{ matrix.simulation }} failed"
             echo
             grep -o "VISALDB_SIM_SEED=[0-9]*" output.txt | sort -u | sed 's/^/- `/; s/$/`/' || true
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  sqllogictest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      # 1 GB, so not part of this project. A fixed commit, so that only our changes can make
+      # the run fail. Baseline at this commit, in December 2026: 5,931,106 queries right,
+      # 8,608 not supported, none wrong.
+      - uses: actions/checkout@v7
+        with:
+          repository: gregrahn/sqllogictest
+          ref: c93ac416f05635ff5cc490009add936d9753d01d
+          path: sqllogictest
+          sparse-checkout: test
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: slt
+
+      - name: Run
+        working-directory: slt
+        run: |
+          set -o pipefail
+          cargo run --locked --release -- ../sqllogictest/test 2>&1 | tee output.txt
+
+      - name: Summary
+        if: always()
+        working-directory: slt
+        run: |
+          {
+            echo "### sqllogictest"
+            echo
+            echo '```'
+            grep -E "passed +failed|  all$|^WRONG|files in" output.txt || true
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
