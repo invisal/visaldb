@@ -54,5 +54,84 @@ export const login = (user: string, password: string) =>
 
 export const logout = () => api<void>("/logout", { method: "POST" });
 
-export const getDatabases = () =>
-  api<{ databases: Database[] }>("/databases").then((body) => body.databases);
+export type Storage = "file" | "files" | "s3";
+
+export const getDatabases = () => api<{ storage: Storage; databases: Database[] }>("/databases");
+
+export type Column = { name: string; type: string | null };
+
+/** A cell: numbers that JavaScript holds exactly, and everything else as PostgreSQL shows it. */
+export type Cell = string | number | boolean | null;
+
+export type QueryResult = {
+  command: string;
+  columns: Column[];
+  /** At most 1000; `row_count` says how many there were. */
+  rows: Cell[][];
+  row_count: number;
+  truncated: boolean;
+  changes: number;
+};
+
+export type QueryError = {
+  /** The SQLSTATE of PostgreSQL, such as 42P01. */
+  code: string;
+  message: string;
+  /** Which statement failed, from 0. Those after it did not run. */
+  statement: number;
+};
+
+export type QueryResponse = {
+  results: QueryResult[];
+  error: QueryError | null;
+  /** A transaction was left open, and its changes are gone. */
+  rolled_back: boolean;
+};
+
+export const runQuery = (database: string, sql: string, branch?: string) =>
+  api<QueryResponse>(`/databases/${encodeURIComponent(database)}/query`, {
+    method: "POST",
+    body: JSON.stringify({ sql, branch }),
+  });
+
+/** Runs SQL that is expected to work, and returns its first result. */
+async function select(database: string, sql: string, branch?: string) {
+  const response = await runQuery(database, sql, branch);
+  const result = response.results[0];
+  if (response.error || !result) {
+    throw new ApiError(400, response.error?.message ?? "no result");
+  }
+  return result;
+}
+
+export type Branch = { name: string; current: boolean };
+
+export const getBranches = async (database: string): Promise<Branch[]> => {
+  const result = await select(database, "SHOW BRANCHES");
+  return result.rows.map(([name, current]) => ({ name: String(name), current: current === true }));
+};
+
+/** The columns of each table and view, for completion in the editor. */
+export const getSchema = async (
+  database: string,
+  branch?: string,
+): Promise<Record<string, string[]>> => {
+  const result = await select(
+    database,
+    `SELECT c.relname, a.attname
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       JOIN pg_attribute a ON a.attrelid = c.oid
+      WHERE n.nspname = 'public' AND c.relkind IN ('r', 'v')
+        AND a.attnum > 0 AND NOT a.attisdropped
+      ORDER BY c.relname, a.attnum`,
+    branch,
+  );
+  const schema: Record<string, string[]> = {};
+  for (const [table, column] of result.rows) {
+    const columns = schema[String(table)] ?? [];
+    columns.push(String(column));
+    schema[String(table)] = columns;
+  }
+  return schema;
+};

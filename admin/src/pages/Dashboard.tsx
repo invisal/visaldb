@@ -6,13 +6,14 @@ import { Table } from "@cloudflare/kumo/components/table";
 import { Text } from "@cloudflare/kumo/components/text";
 import { DatabaseIcon } from "@phosphor-icons/react";
 import { useQuery } from "@tanstack/react-query";
+import { Link } from "react-router";
 import { getDatabases } from "../api";
 
 /** The overview after login: the databases of the server. */
 export function Dashboard() {
   const databases = useQuery({
     queryKey: ["databases"],
-    queryFn: getDatabases,
+    queryFn: () => getDatabases().then((body) => body.databases),
     refetchInterval: 5000,
   });
 
@@ -48,7 +49,12 @@ export function Dashboard() {
               {databases.data.map((database) => (
                 <Table.Row key={database.name}>
                   <Table.Cell>
-                    <Text variant="mono">{database.name}</Text>
+                    <Link
+                      to={`/databases/${encodeURIComponent(database.name)}`}
+                      className="font-mono text-kumo-link hover:underline"
+                    >
+                      {database.name}
+                    </Link>
                   </Table.Cell>
                   <Table.Cell>
                     {database.sessions > 0 ? (

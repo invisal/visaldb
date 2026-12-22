@@ -1,10 +1,12 @@
+import { Loader } from "@cloudflare/kumo/components/loader";
 import { QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import { createBrowserRouter, RouterProvider } from "react-router";
+import { createBrowserRouter, Navigate, RouterProvider, useLocation } from "react-router";
 import { isUnauthorized } from "./api";
 import { Layout } from "./Layout";
 import { Dashboard } from "./pages/Dashboard";
+import { Database } from "./pages/Database";
 import { Login } from "./pages/Login";
 import "./index.css";
 
@@ -25,11 +27,41 @@ const queryClient: QueryClient = new QueryClient({
   },
 });
 
+function Waiting() {
+  return (
+    <div className="flex min-h-screen items-center justify-center">
+      <Loader size="lg" />
+    </div>
+  );
+}
+
+/** The first page of a database, with the branch that was chosen. */
+function ToSql() {
+  const { search } = useLocation();
+  return <Navigate to={{ pathname: "sql", search }} replace />;
+}
+
 const router = createBrowserRouter([
   { path: "/login", element: <Login /> },
   {
     element: <Layout />,
-    children: [{ index: true, element: <Dashboard /> }],
+    // While the code of a page that comes later is on its way.
+    hydrateFallbackElement: <Waiting />,
+    children: [
+      { index: true, element: <Dashboard /> },
+      {
+        path: "databases/:name",
+        element: <Database />,
+        children: [
+          { index: true, element: <ToSql /> },
+          // CodeMirror is most of the code, so it comes only with the page that has it.
+          {
+            path: "sql",
+            lazy: async () => ({ Component: (await import("./pages/Sql")).Sql }),
+          },
+        ],
+      },
+    ],
   },
 ]);
 

@@ -31,12 +31,12 @@ build them, and building and testing the server needs no Node. CI and releases b
 
 All under `/api`, with the header `X-VisalDB`, and the cookie of a login if the server has users.
 
-| | |
-|---|---|
-| `POST /login`, `POST /logout`, `GET /me` | `{ user, password }`; who is logged in, and whether the server has users |
-| `GET /databases` | `{ storage, databases: [{ name, sessions }] }`: `storage` is `file`, `files` or `s3`, and only `s3` can go back in time |
-| `POST /databases`, `DELETE /databases/{name}` | `{ name }`; the same as CREATE and DROP DATABASE |
-| `POST /databases/{name}/query` | `{ sql, branch? }`, any number of statements. Returns `{ results, error, rolled_back }` |
+|                                               |                                                                                                                         |
+| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `POST /login`, `POST /logout`, `GET /me`      | `{ user, password }`; who is logged in, and whether the server has users                                                |
+| `GET /databases`                              | `{ storage, databases: [{ name, sessions }] }`: `storage` is `file`, `files` or `s3`, and only `s3` can go back in time |
+| `POST /databases`, `DELETE /databases/{name}` | `{ name }`; the same as CREATE and DROP DATABASE                                                                        |
+| `POST /databases/{name}/query`                | `{ sql, branch? }`, any number of statements. Returns `{ results, error, rolled_back }`                                 |
 
 Each query request is a session of its own: a transaction left open is rolled back, and
 settings are refused. A result has `command`, `columns` (`name`, `type`), at most 1000 `rows`,
