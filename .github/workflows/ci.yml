@@ -1,8 +1,8 @@
 # Runs the tests of the database, the command line program and the S3 crate, on Linux and macOS,
 # and builds the binaries that are distributed, for each platform.
 #
-# The two tests that need a real S3 skip themselves without VISALDB_TEST_S3_BUCKET, and the long
-# simulations are in nightly.yml.
+# On Linux, the tests that need a real S3 use RustFS. On macOS they skip themselves, as they do
+# without VISALDB_TEST_S3_BUCKET. The long simulations are in nightly.yml.
 
 name: CI
 
@@ -35,6 +35,29 @@ jobs:
             . -> target
             cli -> target
             s3 -> target
+
+      # RustFS, which speaks the protocol of S3, so that the tests that need a real S3 run too.
+      # MinIO no longer publishes images. The digest is that of RustFS 1.1.0, which passes
+      # s3_behaves_like_s3.
+      - name: Start an S3 for the tests
+        if: runner.os == 'Linux'
+        run: |
+          docker run -d --name s3 -p 127.0.0.1:9000:9000 \
+            -e RUSTFS_ACCESS_KEY=visaldb -e RUSTFS_SECRET_KEY=visaldb-secret \
+            rustfs/rustfs@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
+          for attempt in $(seq 1 30); do
+            curl -s -o /dev/null http://127.0.0.1:9000/ && break
+            sleep 1
+          done
+          curl -sSf --aws-sigv4 "aws:amz:us-east-1:s3" --user visaldb:visaldb-secret \
+            -X PUT http://127.0.0.1:9000/visaldb-test
+          {
+            echo AWS_ACCESS_KEY_ID=visaldb
+            echo AWS_SECRET_ACCESS_KEY=visaldb-secret
+            echo VISALDB_TEST_S3_BUCKET=visaldb-test
+            echo VISALDB_TEST_S3_REGION=us-east-1
+            echo VISALDB_TEST_S3_ENDPOINT=http://127.0.0.1:9000
+          } >> "$GITHUB_ENV"
 
       - name: Test the database
         run: cargo test --locked
