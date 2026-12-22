@@ -58,6 +58,7 @@ pub fn parse(sql: &str) -> Result<Parsed> {
     let conditions = conditions(sql, &tokens);
     name_conflict_expressions(sql, &mut tokens);
     let if_not_exists = take_if_not_exists(&mut tokens);
+    let usings = take_using(&mut tokens)?;
     let mut converter = Converter {
         item_names: returned_names(&tokens).into_iter(),
         all_item_names: all_item_names(&tokens).into_iter(),
@@ -65,6 +66,7 @@ pub fn parse(sql: &str) -> Result<Parsed> {
         view_query,
         conditions,
         if_not_exists: if_not_exists.into_iter(),
+        usings,
         ..Converter::default()
     };
     let mut statements = parse_tokens(tokens)?.into_iter();
@@ -296,6 +298,44 @@ fn rename_auto_increment(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     tokens
 }
 
+/// Removes USING from the changes of ALTER TABLE, which the parser does not know in this
+/// dialect, and returns it for each change, in the order of the changes.
+fn take_using(tokens: &mut Vec<TokenWithSpan>) -> Result<Vec<Option<Expression>>> {
+    if start(tokens) != "ALTER TABLE" {
+        return Ok(Vec::new());
+    }
+    let mut found = vec![None];
+    let mut kept = Vec::with_capacity(tokens.len());
+    let (mut depth, mut using) = (0_usize, None::<String>);
+    for token in std::mem::take(tokens) {
+        match &token.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        let ends =
+            depth == 0 && matches!(token.token, Token::Comma | Token::SemiColon | Token::EOF);
+        if ends && let Some(text) = using.take() {
+            *found.last_mut().expect("there is one") = Some(parse_condition(&text)?);
+        }
+        if depth == 0 && token.token == Token::Comma {
+            found.push(None);
+        }
+        match &mut using {
+            Some(text) if !ends => text.push_str(&token.token.to_string()),
+            _ if depth == 0 && is_keyword(&token.token, Keyword::USING) => {
+                using = Some(String::new());
+            }
+            _ => kept.push(token),
+        }
+    }
+    if let Some(text) = using {
+        *found.last_mut().expect("there is one") = Some(parse_condition(&text)?);
+    }
+    *tokens = kept;
+    Ok(found)
+}
+
 /// Removes IF NOT EXISTS after ADD and ADD COLUMN in ALTER TABLE, and returns for each
 /// ADD whether it had them. The parser ignores them in this dialect.
 fn take_if_not_exists(tokens: &mut Vec<TokenWithSpan>) -> Vec<bool> {
@@ -350,10 +390,64 @@ fn other_statement(tokens: &[TokenWithSpan]) -> Result<Option<Statement>> {
     if let Some(statement) = sequence::parse(tokens)? {
         return Ok(Some(Statement::Sequence(statement)));
     }
-    if sequence::is_comment(tokens)? {
+    if sequence::is_comment(tokens)? || sequence::is_public_schema(tokens)? {
         return Ok(Some(Statement::Comment));
     }
-    Ok(new_owner(tokens))
+    Ok(new_owner(tokens).or_else(|| renamed_constraint(tokens)))
+}
+
+/// Reads ALTER TABLE ... RENAME CONSTRAINT, which the parser only knows for PostgreSQL.
+fn renamed_constraint(tokens: &[TokenWithSpan]) -> Option<Statement> {
+    if start(tokens) != "ALTER TABLE" {
+        return None;
+    }
+    let tokens = tokens.iter().map(|token| &token.token);
+    let is_empty = |token: &&Token| matches!(token, Token::Whitespace(_) | Token::EOF);
+    let mut tokens: Vec<_> = tokens.filter(|token| !is_empty(token)).collect();
+    tokens.pop_if(|last| **last == Token::SemiColon);
+    let (head, tail) = tokens.split_at(tokens.len().checked_sub(5)?);
+    let [rename, constraint, Token::Word(old), to, Token::Word(new)] = tail else {
+        return None;
+    };
+    let keywords = [
+        (rename, Keyword::RENAME),
+        (constraint, Keyword::CONSTRAINT),
+        (to, Keyword::TO),
+    ];
+    if !keywords
+        .iter()
+        .all(|(token, keyword)| is_keyword(token, *keyword))
+    {
+        return None;
+    }
+    let mut rest = head.get(2..)?;
+    let if_exists =
+        matches!(rest, [a, b, ..] if is_keyword(a, Keyword::IF) && is_keyword(b, Keyword::EXISTS));
+    if if_exists {
+        rest = &rest[2..];
+    }
+    if let [only, name @ ..] = rest
+        && is_keyword(only, Keyword::ONLY)
+    {
+        rest = name;
+    }
+    let name = match rest {
+        [Token::Word(name)] => name,
+        [Token::Word(schema), Token::Period, Token::Word(name)]
+            if schema.value.eq_ignore_ascii_case("public") =>
+        {
+            name
+        }
+        _ => return None,
+    };
+    Some(Statement::AlterTable(AlterTable {
+        name: name.value.clone(),
+        if_exists,
+        changes: vec![TableChange::RenameConstraint {
+            old: old.value.clone(),
+            new: new.value.clone(),
+        }],
+    }))
 }
 
 /// Reads ALTER TABLE or VIEW ... OWNER TO, which the parser does not know. It changes nothing,
@@ -903,6 +997,8 @@ struct Converter {
     uses_catalog: bool,
     /// For each ADD in ALTER TABLE, whether it had IF NOT EXISTS.
     if_not_exists: std::vec::IntoIter<bool>,
+    /// USING of each change of ALTER TABLE, if it has one.
+    usings: Vec<Option<Expression>>,
     /// Set by the first parameter: whether they have numbers.
     numbered: Option<bool>,
     /// Number of expressions around the current one.
@@ -1253,8 +1349,14 @@ impl Converter {
             return unsupported("this ALTER TABLE");
         };
         let mut changes = Vec::new();
-        for operation in operations {
-            let if_not_exists = self.if_not_exists.next().unwrap_or(false);
+        for (position, operation) in operations.into_iter().enumerate() {
+            let is_add = matches!(
+                operation,
+                ast::AlterTableOperation::AddConstraint { .. }
+                    | ast::AlterTableOperation::AddColumn { .. }
+            );
+            let if_not_exists = is_add && self.if_not_exists.next().unwrap_or(false);
+            let using = self.usings.get_mut(position).and_then(Option::take);
             if let ast::AlterTableOperation::AddConstraint {
                 constraint: added,
                 not_valid: false,
@@ -1266,15 +1368,21 @@ impl Converter {
                 changes.push(TableChange::AddConstraint(self.constraint(added)?));
                 continue;
             }
-            let ast::AlterTableOperation::AddColumn {
-                column_keyword: _,
-                if_not_exists: _, // Never set in this dialect.
-                column_def,
-                column_position: None,
-            } = operation
-            else {
-                return unsupported(format!("ALTER TABLE {operation}"));
+            let (column_def, column_position) = match operation {
+                ast::AlterTableOperation::AddColumn {
+                    column_keyword: _,
+                    if_not_exists: _, // Never set in this dialect.
+                    column_def,
+                    column_position,
+                } => (column_def, column_position),
+                operation => {
+                    changes.extend(self.table_change(operation, using)?);
+                    continue;
+                }
             };
+            if let Some(position) = column_position {
+                return unsupported(format!("{position} for a new column"));
+            }
             let (column, mut constraints) = self.column(column_def)?;
             let checks = std::mem::take(&mut constraints.checks);
             if constraints != ColumnConstraints::default() {
@@ -1294,6 +1402,106 @@ impl Converter {
             if_exists,
             changes,
         })
+    }
+
+    /// The changes of ALTER TABLE besides ADD.
+    fn table_change(
+        &mut self,
+        operation: ast::AlterTableOperation,
+        using: Option<Expression>,
+    ) -> Result<Vec<TableChange>> {
+        use ast::{AlterColumnOperation, AlterTableOperation};
+        let is_cascade = |behavior| matches!(behavior, Some(ast::DropBehavior::Cascade));
+        let using_given = using.is_some();
+        let changes = match operation {
+            AlterTableOperation::DropColumn {
+                has_column_keyword: _,
+                column_names,
+                if_exists,
+                drop_behavior,
+            } => (column_names.into_iter())
+                .map(|name| TableChange::DropColumn {
+                    name: name.value,
+                    if_exists,
+                    cascade: is_cascade(drop_behavior),
+                })
+                .collect(),
+            AlterTableOperation::RenameColumn {
+                old_column_name,
+                new_column_name,
+            } => vec![TableChange::RenameColumn {
+                old: old_column_name.value,
+                new: new_column_name.value,
+            }],
+            AlterTableOperation::RenameTable {
+                table_name: ast::RenameTableNameKind::To(name),
+            } => vec![TableChange::RenameTable(table_name(name)?)],
+            AlterTableOperation::DropConstraint {
+                if_exists,
+                name,
+                drop_behavior: _, // A foreign key that needs it is an error either way.
+            } => vec![TableChange::DropConstraint {
+                name: name.value,
+                if_exists,
+            }],
+            AlterTableOperation::RenameConstraint { old_name, new_name } => {
+                vec![TableChange::RenameConstraint {
+                    old: old_name.value,
+                    new: new_name.value,
+                }]
+            }
+            AlterTableOperation::AlterColumn { column_name, op } => {
+                let column = column_name.value;
+                vec![match op {
+                    AlterColumnOperation::SetNotNull => TableChange::SetNotNull {
+                        column,
+                        not_null: true,
+                    },
+                    AlterColumnOperation::DropNotNull => TableChange::SetNotNull {
+                        column,
+                        not_null: false,
+                    },
+                    AlterColumnOperation::DropDefault => TableChange::SetDefault {
+                        column,
+                        default: None,
+                    },
+                    AlterColumnOperation::SetDefault { value } => {
+                        let times = self.times;
+                        let default = self.expression(value)?;
+                        let default = match default == today() || default == local_now() {
+                            true => Expression::Now,
+                            false => default,
+                        };
+                        if self.times > times && default != Expression::Now {
+                            return unsupported("a calculation with the time in DEFAULT");
+                        }
+                        TableChange::SetDefault {
+                            column,
+                            default: Some(default),
+                        }
+                    }
+                    AlterColumnOperation::SetDataType {
+                        data_type,
+                        using: None, // Taken out before, see `take_using`.
+                        had_set: _,
+                    } => {
+                        let (column_type, size) = column_type(&data_type)?;
+                        TableChange::SetType {
+                            column,
+                            column_type,
+                            size,
+                            using,
+                        }
+                    }
+                    op => return unsupported(format!("ALTER COLUMN {op}")),
+                }]
+            }
+            operation => return unsupported(format!("ALTER TABLE {operation}")),
+        };
+        match (using_given, changes.as_slice()) {
+            (true, [TableChange::SetType { .. }]) | (false, _) => Ok(changes),
+            (true, _) => unsupported("USING here"),
+        }
     }
 
     fn insert(&mut self, mut insert: ast::Insert) -> Result<Insert> {
@@ -1948,13 +2156,22 @@ impl Converter {
                 let text = self.expression(*r#in)?;
                 Expression::Text(TextFunction::Position, vec![text, wanted])
             }
-            // An array in a column of the catalog, as a text.
+            // An array in a column of the catalog, or a parameter, as a text.
             Expr::AnyOp {
                 left,
                 compare_op: ast::BinaryOperator::Eq,
                 right,
                 is_some: _,
-            } if matches!(*right, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) => {
+            } if matches!(
+                *right,
+                Expr::Identifier(_)
+                    | Expr::CompoundIdentifier(_)
+                    | Expr::Value(ast::ValueWithSpan {
+                        value: ast::Value::Placeholder(_),
+                        ..
+                    })
+            ) =>
+            {
                 let value = self.expression(*left)?;
                 Expression::Pg(
                     PgFunction::ArrayContains,
@@ -3160,7 +3377,15 @@ fn foreign_key(key: ast::ForeignKeyConstraint) -> Result<ForeignKeyDefinition> {
         on_delete,
         on_update: None | Some(ReferentialAction::NoAction | ReferentialAction::Restrict),
         match_kind: None | Some(Simple),
-        characteristics: None,
+        // A deferred one is checked at the end of each statement, like the others. That is
+        // stricter than PostgreSQL, which waits until COMMIT, but data never breaks it.
+        characteristics:
+            None
+            | Some(ast::ConstraintCharacteristics {
+                deferrable: _,
+                initially: _,
+                enforced: None | Some(true),
+            }),
     } = key
     else {
         return unsupported("this kind of foreign key");
@@ -3195,6 +3420,19 @@ fn index_columns(columns: Vec<ast::IndexColumn>) -> Result<Vec<String>> {
     names.collect()
 }
 
+/// Returns whether an operator class of an index sorts texts byte by byte, as all indexes do
+/// here. PostgreSQL needs them for LIKE when it sorts by language.
+fn is_plain_order(class: &ObjectName) -> bool {
+    let name = class.0.last().map(ToString::to_string).unwrap_or_default();
+    let name = name.to_ascii_lowercase();
+    [
+        "text_pattern_ops",
+        "varchar_pattern_ops",
+        "bpchar_pattern_ops",
+    ]
+    .contains(&name.as_str())
+}
+
 fn ordered_column(column: ast::IndexColumn) -> Result<(Expr, Order)> {
     match column {
         ast::IndexColumn {
@@ -3204,8 +3442,8 @@ fn ordered_column(column: ast::IndexColumn) -> Result<(Expr, Order)> {
                     options: ast::OrderByOptions { sort, nulls_first },
                     with_fill: None,
                 },
-            operator_class: None,
-        } => {
+            operator_class,
+        } if operator_class.as_ref().is_none_or(is_plain_order) => {
             let order = match sort {
                 None | Some(ast::OrderBySort::Asc) => Order::Ascending,
                 Some(ast::OrderBySort::Desc) => Order::Descending,
@@ -3557,7 +3795,6 @@ mod tests {
             "CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES u (a) ON UPDATE CASCADE)",
             "CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES u (a) ON DELETE SET DEFAULT)",
             "CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES u (a) MATCH FULL)",
-            "CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES u (a) DEFERRABLE)",
             "DROP INDEX i CASCADE",
             "CREATE TABLE t (a INT, PRIMARY KEY (a DESC))",
             "CREATE TABLE t (a TEXT COLLATE nocase)",

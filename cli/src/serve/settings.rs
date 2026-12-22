@@ -138,9 +138,13 @@ impl Request {
 
 /// Reads the SELECT with which every file of `pg_dump` begins. Returns `None` for any other.
 fn set_config(sql: &str) -> Option<PgWireResult<Request>> {
-    const CALL: &str = "pg_catalog.set_config(";
+    const CALL: &str = "set_config(";
 
     let call = sql["SELECT".len()..].trim();
+    let call = match call.split_at_checked("pg_catalog.".len()) {
+        Some((schema, rest)) if schema.eq_ignore_ascii_case("pg_catalog.") => rest,
+        _ => call,
+    };
     let (start, arguments) = call.split_at_checked(CALL.len())?;
     if !start.eq_ignore_ascii_case(CALL) {
         return None;
@@ -166,6 +170,12 @@ fn set(words: &[&str]) -> PgWireResult<Request> {
     }
     if let Some(modes) = after(words, "TRANSACTION") {
         return isolation(ISOLATION, modes);
+    }
+    if let Some([.., when]) = after(words, "CONSTRAINTS")
+        && ["IMMEDIATE", "DEFERRED"].contains(&when.to_ascii_uppercase().as_str())
+    {
+        // Every constraint is checked at the end of each statement anyway.
+        return Ok(Request::Set("constraints", when.to_ascii_lowercase()));
     }
     let words = after(words, "SESSION").unwrap_or(words);
     if after(words, "LOCAL").is_some() {
@@ -332,6 +342,9 @@ mod tests {
                 ISOLATION,
                 "serializable",
             ),
+            // Django, which makes deferred foreign keys. All are checked at once anyway.
+            ("SET CONSTRAINTS ALL IMMEDIATE", "constraints", "immediate"),
+            ("SET CONSTRAINTS a, b DEFERRED", "constraints", "deferred"),
         ] {
             let found = Request::parse(sql).unwrap().unwrap();
             assert_eq!(found, Request::Set(name, value.to_owned()), "{sql}");
@@ -345,6 +358,11 @@ mod tests {
         let first = "SELECT pg_catalog.set_config('search_path', '', false);";
         let found = Request::parse(first).unwrap().unwrap();
         assert_eq!(found, Request::SetConfig("search_path", String::new()));
+        let found = Request::parse("SELECT set_config('TimeZone', 'UTC', false)");
+        assert_eq!(
+            found.unwrap().unwrap(),
+            Request::SetConfig("timezone", "UTC".into())
+        );
         for (sql, name) in [
             ("DEALLOCATE ALL", None),
             ("DEALLOCATE PREPARE \"a b\"", Some("a b".to_owned())),

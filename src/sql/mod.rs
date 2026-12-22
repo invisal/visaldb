@@ -17,6 +17,7 @@ mod parse;
 pub mod pg;
 mod plan;
 mod prepared;
+mod rename;
 mod sequence;
 mod size;
 mod split;
@@ -35,6 +36,7 @@ pub(crate) use check::{read_computed, read_condition};
 pub use connection::Connection;
 pub(crate) use expression::Expression;
 pub use prepared::{Description, Prepared};
+pub(crate) use rename::{Renamed, rename};
 pub use split::statement_end;
 use syntax::Statement;
 

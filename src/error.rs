@@ -109,6 +109,7 @@ pub enum Error {
     ColumnExists(String),
     IndexNotFound(String),
     IndexExists(String),
+    ConstraintNotFound(String),
     /// A table or index definition that is not allowed, with the reason.
     InvalidTable(String),
     /// The text is not valid SQL.
@@ -227,6 +228,7 @@ impl fmt::Display for Error {
             Error::ColumnExists(name) => write!(f, "column {name:?} already exists"),
             Error::IndexNotFound(name) => write!(f, "index {name:?} not found"),
             Error::IndexExists(name) => write!(f, "index {name:?} already exists"),
+            Error::ConstraintNotFound(name) => write!(f, "constraint {name:?} not found"),
             Error::InvalidTable(reason) => write!(f, "invalid table: {reason}"),
             Error::TransactionTooLarge => {
                 f.write_str("this changes too much for one transaction, so copy fewer rows at once")

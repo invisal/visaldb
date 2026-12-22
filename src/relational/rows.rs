@@ -54,6 +54,17 @@ pub async fn insert<S: PageStore>(
     Ok(new.row)
 }
 
+/// Stores a row again with the same key, for a table whose columns changed but whose key and
+/// indexes did not. The row must have the new columns.
+pub(super) async fn rewrite<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    table: &Table,
+    row: Vec<Value>,
+) -> Result<()> {
+    let (key, value, _) = encode_record(table, row)?;
+    txn.put(&key, &value).await
+}
+
 /// Returns a new row as `insert` would store it, but does not add it.
 pub(crate) async fn complete<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,

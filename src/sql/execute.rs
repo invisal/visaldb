@@ -968,7 +968,11 @@ async fn alter_table<S: PageStore>(
             result?;
         }
     }
+    let views = working_views(txn, &alter.name).await?;
+    // RENAME TO changes it for the changes after it.
+    let mut name = alter.name.clone();
     for change in &alter.changes {
+        let name = &mut name;
         match change {
             TableChange::AddColumn {
                 column,
@@ -976,29 +980,160 @@ async fn alter_table<S: PageStore>(
                 checks,
             } => {
                 let column = new_column(column, inputs)?;
-                match relational::add_column(txn, &alter.name, column).await {
+                match relational::add_column(txn, name, column).await {
                     Err(Error::ColumnExists(_)) if *if_not_exists => continue,
                     result => result?,
                 };
                 for each in checks {
-                    check::add(txn, &alter.name, each).await?;
+                    check::add(txn, name, each).await?;
                 }
             }
             TableChange::AddConstraint(Constraint::PrimaryKey(columns)) => {
-                relational::add_primary_key(txn, &alter.name, &names(columns)).await?;
+                relational::add_primary_key(txn, name, &names(columns)).await?;
             }
             TableChange::AddConstraint(Constraint::Unique(unique)) => {
-                add_unique(txn, &alter.name, unique).await?;
+                add_unique(txn, name, unique).await?;
             }
             TableChange::AddConstraint(Constraint::Check(new)) => {
-                check::add(txn, &alter.name, new).await?;
+                check::add(txn, name, new).await?;
             }
             TableChange::AddConstraint(Constraint::ForeignKey(foreign_key)) => {
-                add_foreign_key(txn, &alter.name, foreign_key).await?;
+                add_foreign_key(txn, name, foreign_key).await?;
+            }
+            TableChange::DropColumn {
+                name: column,
+                if_exists,
+                cascade,
+            } => match relational::drop_column(txn, name, column, *cascade).await {
+                Err(Error::ColumnNotFound(_)) if *if_exists => {}
+                result => {
+                    result?;
+                }
+            },
+            TableChange::RenameColumn { old, new } => {
+                relational::rename_column(txn, name, old, new).await?;
+            }
+            TableChange::RenameTable(new) => {
+                relational::rename_table(txn, name, new).await?;
+                name.clone_from(new);
+            }
+            TableChange::SetNotNull { column, not_null } => {
+                relational::set_not_null(txn, name, column, *not_null).await?;
+            }
+            TableChange::SetDefault { column, default } => {
+                let table = relational::find_table(txn, name).await?;
+                let position = table.positions(&[column])?[0];
+                let column_type = table.columns[position].column_type;
+                let default = match default {
+                    None => None,
+                    Some(syntax::Expression::Now) => Some(DefaultValue::Now),
+                    Some(syntax::Expression::RandomUuid) => Some(DefaultValue::RandomUuid),
+                    Some(default) => Some(evaluate(default, column_type, inputs)?.into()),
+                };
+                relational::set_default(txn, name, column, default).await?;
+            }
+            TableChange::SetType {
+                column,
+                column_type,
+                size,
+                using,
+            } => {
+                let table = relational::find_table(txn, name).await?;
+                set_type(txn, &table, column, (*column_type, *size), using.as_ref()).await?;
+            }
+            TableChange::DropConstraint {
+                name: constraint,
+                if_exists,
+            } => match relational::drop_constraint(txn, name, constraint).await {
+                Err(Error::ConstraintNotFound(_)) if *if_exists => {}
+                result => {
+                    result?;
+                }
+            },
+            TableChange::RenameConstraint { old, new } => {
+                relational::rename_constraint(txn, name, old, new).await?;
             }
         }
     }
+    for (view, query) in views {
+        if let Err(error) = query.describe(txn, &[]).await {
+            let reason =
+                format!("view {view:?} would not work any more ({error}), so drop it first");
+            return Err(Error::InvalidTable(reason));
+        }
+    }
     Ok(QueryResult::default())
+}
+
+/// Returns the views that may use a table, and work now. Their queries are only texts, so a
+/// change of the table could make them fail.
+async fn working_views<S: PageStore>(
+    txn: &WriteTxn<'_, S>,
+    table: &str,
+) -> Result<Vec<(String, Prepared)>> {
+    let mut found = Vec::new();
+    let table = table.to_ascii_lowercase();
+    for view in relational::list_views(txn).await? {
+        if !view.query.to_ascii_lowercase().contains(&table) {
+            continue;
+        }
+        let Ok(query) = Prepared::new(&view.query) else {
+            continue;
+        };
+        if query.describe(txn, &[]).await.is_ok() {
+            found.push((view.name, query));
+        }
+    }
+    Ok(found)
+}
+
+/// Gives a column another type. Each row gets the old value, or what `using` calculates from
+/// the old row, as the new type.
+async fn set_type<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    table: &relational::Table,
+    column: &str,
+    (column_type, size): (Type, relational::Size),
+    using: Option<&syntax::Expression>,
+) -> Result<()> {
+    let position = table.positions(&[column])?[0];
+    let old = &table.columns[position];
+    // A text that is too long is an error when it is stored, and not cut off as by a cast.
+    let cast_size = match column_type {
+        Type::Decimal => size,
+        _ => relational::Size::Any,
+    };
+    let cast = |value: syntax::Expression| {
+        syntax::Expression::Cast(Box::new(value), column_type, cast_size)
+    };
+    let old_value = syntax::Expression::Column {
+        table: None,
+        name: old.name.clone(),
+    };
+    let now = txn.started().into();
+    let convert = check::read_value(now, table, &cast(using.cloned().unwrap_or(old_value)))?;
+    let default = match &old.default {
+        DefaultValue::Constant(value) => {
+            let value = cast(syntax::Expression::Constant(value.clone()));
+            DefaultValue::Constant(
+                check::read_value(now, table, &value)?
+                    .evaluate(&[])?
+                    .into_owned(),
+            )
+        }
+        other => other.clone(),
+    };
+    let new = Column {
+        name: old.name.clone(),
+        column_type,
+        size,
+        not_null: old.not_null,
+        default,
+        numbering: old.numbering,
+    };
+    let convert = |row: &[Value]| convert.evaluate(row).map(std::borrow::Cow::into_owned);
+    let table = relational::change_column(txn, &table.name, column, new, convert).await?;
+    check::check_all(txn, &table).await
 }
 
 async fn create_index<S: PageStore>(

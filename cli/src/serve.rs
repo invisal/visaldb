@@ -331,6 +331,8 @@ impl StartupHandler for Session {
     {
         let mut parameters = DefaultServerParameterProvider::default();
         parameters.server_version = visaldb::sql::pg::SERVER_VERSION.to_owned();
+        // As SHOW says. Django calls set_config at each connection if this is another name.
+        parameters.time_zone = "UTC".to_owned();
         let driver: AuthDriver<_> = AuthDriver::new(parameters);
         let last = match message {
             PgWireFrontendMessage::Startup(startup) => {
@@ -1010,7 +1012,7 @@ fn error_code(error: &Error) -> &'static str {
         Error::TableNotFound(_) | Error::ViewNotFound(_) | Error::SequenceNotFound(_) => "42P01",
         Error::ColumnNotFound(_) => "42703",
         Error::ColumnExists(_) => "42701",
-        Error::IndexNotFound(_) => "42704",
+        Error::IndexNotFound(_) | Error::ConstraintNotFound(_) => "42704",
         Error::TableExists(_) | Error::IndexExists(_) => "42P07",
         Error::InvalidTable(_) => "42P16",
         Error::WrongType(_) => "42804",

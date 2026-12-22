@@ -423,6 +423,21 @@ async fn set_owner<S: PageStore>(
 
 /// Returns whether this is COMMENT ON, which is read and then forgotten, as it has no
 /// influence on anything.
+/// Returns whether this is CREATE SCHEMA IF NOT EXISTS public, which changes nothing, as
+/// everything is in that schema. Tools that create their tables write it first.
+pub fn is_public_schema(tokens: &[TokenWithSpan]) -> Result<bool> {
+    let Some(mut words) = Words::after(tokens, &["CREATE", "SCHEMA"]) else {
+        return Ok(false);
+    };
+    let if_not_exists = words.take_all(&["IF", "NOT", "EXISTS"]);
+    let name = words.name("schema")?;
+    if !(if_not_exists && name.eq_ignore_ascii_case("public")) {
+        return Err(Error::Unsupported("CREATE SCHEMA".into()));
+    }
+    words.end()?;
+    Ok(true)
+}
+
 pub fn is_comment(tokens: &[TokenWithSpan]) -> Result<bool> {
     let Some(mut words) = Words::after(tokens, &["COMMENT", "ON"]) else {
         return Ok(false);

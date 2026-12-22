@@ -88,6 +88,36 @@ pub(crate) fn read_computed(table: &Table, text: &str) -> Result<(Expression, Ty
     }
 }
 
+/// Reads an expression over a row of the table, such as USING of ALTER COLUMN TYPE.
+pub(crate) fn read_value(
+    now: Timestamp,
+    table: &Table,
+    expression: &syntax::Expression,
+) -> Result<Expression> {
+    with_scope(now, table, |scope| scope.typed(expression)).map(|(expression, _)| expression)
+}
+
+/// Fails if a row of the table breaks one of its checks.
+pub async fn check_all<S: PageStore>(txn: &WriteTxn<'_, S>, table: &Table) -> Result<()> {
+    if table.checks.is_empty() {
+        return Ok(());
+    }
+    let checks = Checks::new(txn, table, &Known::default())?;
+    let mut cursor = rows::scan(
+        txn,
+        table,
+        None,
+        Bound::Unbounded,
+        Bound::Unbounded,
+        Order::Ascending,
+    )
+    .await?;
+    while let Some(row) = cursor.next().await? {
+        checks.row(&row)?;
+    }
+    Ok(())
+}
+
 /// Conditions can use the columns of the table. `now` is the current time.
 fn bind(now: Timestamp, table: &Table, condition: &syntax::Expression) -> Result<Expression> {
     with_scope(now, table, |scope| scope.condition(condition))
@@ -135,20 +165,7 @@ pub async fn add<S: PageStore>(
         condition: new.text.clone(),
     };
     let table = relational::add_check(txn, table_name, check).await?;
-    let checks = Checks::new(txn, &table, &Known::default())?;
-    let mut cursor = rows::scan(
-        txn,
-        &table,
-        None,
-        Bound::Unbounded,
-        Bound::Unbounded,
-        Order::Ascending,
-    )
-    .await?;
-    while let Some(row) = cursor.next().await? {
-        checks.row(&row)?;
-    }
-    Ok(())
+    check_all(txn, &table).await
 }
 
 /// Returns the name that PostgreSQL would choose. It has the column if there is only one.

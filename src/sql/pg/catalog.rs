@@ -1180,6 +1180,13 @@ pub fn catalog_oid(name: &str) -> Option<i32> {
     })
 }
 
+/// Returns the value of a setting, as `current_setting` does without SET.
+pub(super) fn setting(name: &str) -> Option<&'static str> {
+    let mut settings = SETTINGS.iter();
+    let found = settings.find(|(each, _)| each.eq_ignore_ascii_case(name));
+    found.map(|(_, value)| *value)
+}
+
 /// What `pg_settings` shows. Changes with SET are not in it.
 const SETTINGS: &[(&str, &str)] = &[
     ("client_encoding", "UTF8"),

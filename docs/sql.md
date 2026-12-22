@@ -92,7 +92,7 @@ array is a text, as PostgreSQL writes it: `{1,2}`.
 |---|---|
 | `x = ANY (ARRAY[1, 2])`, `x <> ALL (ARRAY[...])` | The same as `IN` and `NOT IN` |
 | `t LIKE ANY (ARRAY[...])`, `LIKE ALL`, `ILIKE ANY`, `ILIKE ALL` | |
-| `x = ANY (column)` | For an array in a table of the catalog |
+| `x = ANY (column)`, `x = ANY ($1)` | For an array in a table of the catalog, or a parameter with an array as a text, such as `{a,b}` |
 | `array_to_string(a, separator)`, `array_length(a, 1)`, `array_upper(a, 1)` | |
 | `a[i]` | |
 | `array(SELECT ...)` | |
@@ -144,6 +144,8 @@ Casts to `regclass`, `regtype`, `regnamespace`, `regproc`, `oid`, `name`, `int2v
 with the same columns.
 
 ### Server settings
+
+`current_setting(name [, missing_ok])` returns what `pg_settings` shows.
 
 `set_config(name, value, is_local)` and `SET`, `SHOW`, `DEALLOCATE` are answered by the
 server (`cli/src/serve/settings.rs`), not by the database. It knows the settings that clients
@@ -198,6 +200,14 @@ CREATE TABLE [IF NOT EXISTS] t (
 );
 ALTER TABLE t ADD [COLUMN] [IF NOT EXISTS] c INT DEFAULT 1;
 ALTER TABLE t ADD CONSTRAINT ... ;           -- PRIMARY KEY, UNIQUE, FOREIGN KEY or CHECK
+ALTER TABLE t DROP [COLUMN] [IF EXISTS] c [CASCADE];
+ALTER TABLE t RENAME [COLUMN] c TO d;
+ALTER TABLE t RENAME TO u;
+ALTER TABLE t ALTER [COLUMN] c [SET DATA] TYPE BIGINT [USING c::bigint];
+ALTER TABLE t ALTER [COLUMN] c SET NOT NULL;  -- or DROP NOT NULL
+ALTER TABLE t ALTER [COLUMN] c SET DEFAULT 0; -- or DROP DEFAULT
+ALTER TABLE t DROP CONSTRAINT [IF EXISTS] name;
+ALTER TABLE t RENAME CONSTRAINT name TO other;
 ALTER TABLE t OWNER TO someone;              -- does nothing, as tables have no owner
 DROP TABLE [IF EXISTS] t [, u] [CASCADE];
 ```
@@ -207,11 +217,31 @@ DROP TABLE [IF EXISTS] t [, u] [CASCADE];
   can only be `NO ACTION` or `RESTRICT`.
 - `DEFAULT` is a constant, `now()`, `current_date`, `localtimestamp` or `gen_random_uuid()`.
 - A table without a primary key gets a hidden one.
+- A foreign key can be `DEFERRABLE INITIALLY DEFERRED`, as Django makes them. It is still
+  checked at the end of each statement, which is stricter than PostgreSQL, which waits until
+  `COMMIT`. So a transaction must add a row before the rows that need it.
+
+Changes of a table (`src/relational/alter.rs`):
+
+- `DROP COLUMN` also drops the indexes, checks and foreign keys that use the column. If a
+  foreign key of another table needs it, that is an error, or with `CASCADE` that foreign key
+  is dropped too. A column of the primary key cannot be dropped. Each row is written again.
+- `RENAME COLUMN` also renames the column in checks, and in the expressions and conditions of
+  indexes.
+- `TYPE` writes the whole table again. Each row gets the old value as the new type, or what
+  `USING` calculates from the old row. A text that is too long for the new type is an error,
+  and is not cut off. A column in a foreign key can only change from one kind of integer to
+  another.
+- `SET NOT NULL` fails if a row has NULL in the column. `DROP DEFAULT` of a `SERIAL` column
+  stops its numbers, as in PostgreSQL.
+- `DROP CONSTRAINT` drops a check, a foreign key or a unique constraint, but not a primary key.
+- Views are only texts, so a change that would make one fail is an error. Drop the view first,
+  and create it again after the change.
 
 Not supported: `CREATE TABLE ... AS`, temporary tables, generated columns
-(`GENERATED ALWAYS AS (...) STORED`), `DEFERRABLE`, `MATCH FULL`, `ON DELETE SET DEFAULT`,
-`NOT VALID`, `COLLATE`, and the other forms of `ALTER TABLE`, such as `DROP COLUMN` and
-`RENAME`. `ADD COLUMN` cannot add a key, a foreign key or a column with numbers.
+(`GENERATED ALWAYS AS (...) STORED`), `MATCH FULL`, `ON DELETE SET DEFAULT`, `NOT VALID`,
+`COLLATE`, dropping a primary key, and the other forms of `ALTER TABLE`. `ADD COLUMN` cannot
+add a key, a foreign key or a column with numbers.
 
 ### Indexes
 
@@ -220,6 +250,9 @@ CREATE [UNIQUE] INDEX [IF NOT EXISTS] [name] ON t [USING btree] (a, b DESC, (low
   [WHERE condition];
 DROP INDEX [IF EXISTS] name;
 ```
+
+`text_pattern_ops`, `varchar_pattern_ops` and `bpchar_pattern_ops` after a column are
+accepted and change nothing, as every index sorts texts byte by byte anyway.
 
 An index can have expressions, in their own parentheses as in PostgreSQL, and a condition
 (a partial index). Neither can use the time, a random value, a parameter or a query. NULL is
@@ -318,12 +351,17 @@ DROP BRANCH fix;
 ### Databases
 
 `CREATE DATABASE name` and `DROP DATABASE [IF EXISTS] name` are answered by the server
-(`cli/src/serve/admin.rs`), and take no options.
+(`cli/src/serve/admin.rs`), and take no options, but `WITH (FORCE)` after DROP. It is the same,
+as it cannot end the sessions of others: a database that someone uses cannot be dropped.
 
 ### Others
 
 - `EXPLAIN` of `SELECT`, `UPDATE` and `DELETE`. Not `EXPLAIN ANALYZE`.
 - `COMMENT ON ... IS ...` is accepted and changes nothing.
+- `CREATE SCHEMA IF NOT EXISTS public` changes nothing, as everything is in that schema. Other
+  schemas are not supported.
+- `SET CONSTRAINTS ... IMMEDIATE` or `DEFERRED` changes nothing, as every constraint is checked
+  at the end of each statement.
 
 ## Compatibility with PostgreSQL
 

@@ -77,8 +77,17 @@ impl Statement {
             Statement::AlterTable(alter) => {
                 let mut changes = alter.changes.iter();
                 changes.any(|change| match change {
-                    TableChange::AddConstraint(_) => true,
+                    TableChange::AddConstraint(_)
+                    | TableChange::DropColumn { .. }
+                    | TableChange::SetType { .. }
+                    | TableChange::SetNotNull { not_null: true, .. }
+                    | TableChange::DropConstraint { .. } => true,
                     TableChange::AddColumn { checks, .. } => !checks.is_empty(),
+                    TableChange::RenameColumn { .. }
+                    | TableChange::RenameTable(_)
+                    | TableChange::SetNotNull { .. }
+                    | TableChange::SetDefault { .. }
+                    | TableChange::RenameConstraint { .. } => false,
                 })
             }
             _ => false,
@@ -155,6 +164,40 @@ pub enum TableChange {
         checks: Vec<CheckDefinition>,
     },
     AddConstraint(Constraint),
+    DropColumn {
+        name: String,
+        if_exists: bool,
+        cascade: bool,
+    },
+    RenameColumn {
+        old: String,
+        new: String,
+    },
+    RenameTable(String),
+    SetNotNull {
+        column: String,
+        not_null: bool,
+    },
+    /// Without a default, it is NULL.
+    SetDefault {
+        column: String,
+        default: Option<Expression>,
+    },
+    SetType {
+        column: String,
+        column_type: Type,
+        size: Size,
+        /// What each row gets, from its old values. Without it, the old value as the new type.
+        using: Option<Expression>,
+    },
+    DropConstraint {
+        name: String,
+        if_exists: bool,
+    },
+    RenameConstraint {
+        old: String,
+        new: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -1,5 +1,6 @@
 //! Tables, rows and indexes, stored as keys and values in the B-tree.
 
+mod alter;
 pub(crate) mod catalog;
 mod check;
 mod condition;
@@ -14,6 +15,10 @@ mod timestamp;
 mod uuid;
 mod value;
 
+pub use alter::{
+    change_column, drop_column, drop_constraint, rename_column, rename_constraint, rename_table,
+    set_default, set_not_null,
+};
 pub use catalog::{
     NewForeignKey, View, add_check, add_column, add_foreign_key, add_primary_key, create_index,
     create_partial_index, create_table, create_view, drop_index, drop_table, drop_tables,

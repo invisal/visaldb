@@ -144,6 +144,33 @@ pub(super) async fn drop_sequences_of<S: PageStore>(
     Ok(())
 }
 
+/// Must be called when a table or one of its columns gets another name.
+pub(super) async fn rename_owner<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    table: &str,
+    new_table: &str,
+    column: Option<(&str, &str)>,
+) -> Result<()> {
+    for mut sequence in list_sequences(txn).await? {
+        let Some((owner, owner_column)) = &mut sequence.owner else {
+            continue;
+        };
+        if !owner.eq_ignore_ascii_case(table) {
+            continue;
+        }
+        match column {
+            None => *owner = new_table.to_owned(),
+            Some((old, new)) if owner_column.eq_ignore_ascii_case(old) => {
+                *owner_column = new.to_owned();
+            }
+            Some(_) => continue,
+        }
+        txn.put(&sequence_key(&sequence.name), &sequence.encode())
+            .await?;
+    }
+    Ok(())
+}
+
 pub struct NewNumbers<'a> {
     pub numbering: Numbering,
     /// The name that the numbers get. It must exist.

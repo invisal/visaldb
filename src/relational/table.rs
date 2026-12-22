@@ -398,6 +398,30 @@ impl Table {
         names.any(|each| each.eq_ignore_ascii_case(name))
     }
 
+    /// Returns the table as it is read from its stored form, which binds the expressions and
+    /// conditions of indexes to its columns again. Needed after columns changed.
+    pub(super) fn rebind(&self) -> Result<Table> {
+        Table::decode(&self.encode())
+    }
+
+    /// Changes the SQL texts of checks, and of the expressions and conditions of indexes.
+    pub(super) fn change_texts(&mut self, change: impl Fn(&str) -> Result<String>) -> Result<()> {
+        for check in &mut self.checks {
+            check.condition = change(&check.condition)?;
+        }
+        let texts = self.computed.iter().map(|each| change(each.text()));
+        let texts: Vec<_> = texts.collect::<Result<_>>()?;
+        let computed = texts.into_iter().map(|text| Computed::new(text, self));
+        self.computed = computed.collect::<Result<_>>()?;
+        for position in 0..self.indexes.len() {
+            if let Some(condition) = &self.indexes[position].condition {
+                let condition = Condition::new(change(condition.text())?, self)?;
+                self.indexes[position].condition = Some(condition);
+            }
+        }
+        Ok(())
+    }
+
     /// Returns the column at a position in an index, or what a computed value would be as a
     /// column.
     #[inline]

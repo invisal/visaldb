@@ -54,6 +54,8 @@ pub enum PgFunction {
     Database,
     /// `session_user` and `pg_get_userbyid`: there is one role, whoever is connected.
     User,
+    /// `current_setting(name [, missing_ok])`, as `pg_settings` has it.
+    Setting,
 }
 
 /// What a name of a function in PostgreSQL is here.
@@ -95,6 +97,7 @@ pub fn find(name: &str) -> Option<Found> {
         "pg_partition_ancestors" | "pg_partition_root" => Function(PgFunction::RelationOid),
         "pg_get_expr" => Found::First,
         "current_database" => Function(PgFunction::Database),
+        "current_setting" => Function(PgFunction::Setting),
         "current_user" | "session_user" | "user" | "pg_get_userbyid" => Function(PgFunction::User),
         "current_schema" => Constant(Value::Text("public".into())),
         "current_schemas" => Constant(Value::Text("{pg_catalog,public}".into())),
@@ -144,6 +147,7 @@ impl PgFunction {
             // pg_get_indexdef(oid, column, pretty), and the others with `pretty`.
             PgFunction::Definition => (1, 3),
             PgFunction::Database | PgFunction::User => (0, 1),
+            PgFunction::Setting => (1, 2),
             _ => (1, 1),
         }
     }
@@ -288,6 +292,19 @@ impl PgFunction {
             }
             // The binder makes these constants.
             PgFunction::Database | PgFunction::User => Value::Null,
+            PgFunction::Setting => {
+                let Value::Text(name) = first else {
+                    return Ok(Value::Null);
+                };
+                match super::catalog::setting(name) {
+                    Some(value) => Value::Text(value.to_owned()),
+                    None if arguments.get(1) == Some(&Value::Boolean(true)) => Value::Null,
+                    None => {
+                        let reason = format!("unrecognized configuration parameter \"{name}\"");
+                        return Err(Error::InvalidQuery(reason));
+                    }
+                }
+            }
             PgFunction::Match {
                 negated,
                 ignores_case,

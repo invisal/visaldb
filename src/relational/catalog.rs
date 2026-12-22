@@ -357,7 +357,10 @@ pub(super) async fn store<S: PageStore>(txn: &mut WriteTxn<'_, S>, table: &Table
 /// Makes sure that the rows for each foreign key can be found quickly. Otherwise, deleting
 /// one parent would have to read all rows of the table. Removes automatic indexes that are
 /// not needed any more, for example since the user created a better one.
-async fn adjust_indexes<S: PageStore>(txn: &mut WriteTxn<'_, S>, table: &mut Table) -> Result<()> {
+pub(super) async fn adjust_indexes<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    table: &mut Table,
+) -> Result<()> {
     let mut position = 0;
     while position < table.indexes.len() {
         if table.indexes[position].is_automatic {
@@ -519,7 +522,7 @@ pub async fn add_check<S: PageStore>(
 
 /// Reads some rows after `last_key`, and sets it to the key of the last of them. Returns none
 /// at the end.
-async fn next_rows<S: PageStore>(
+pub(super) async fn next_rows<S: PageStore>(
     txn: &WriteTxn<'_, S>,
     table: &Table,
     last_key: &mut Option<Vec<Value>>,
@@ -589,7 +592,7 @@ async fn find_index(reader: &impl Reader, name: &str) -> Result<Option<(Table, u
 }
 
 /// Deletes every key of a table or index.
-async fn delete_all<S: PageStore>(txn: &mut WriteTxn<'_, S>, id: u32) -> Result<()> {
+pub(super) async fn delete_all<S: PageStore>(txn: &mut WriteTxn<'_, S>, id: u32) -> Result<()> {
     loop {
         let mut keys = Vec::new();
         let mut cursor = txn.scan(prefix_range(encode_key(id, &[]))).await?;
@@ -613,13 +616,13 @@ pub(super) fn numbers_key(table: u32) -> Vec<u8> {
     encode_key(NUMBERS_ID, &[Value::Integer(table.into())])
 }
 
-fn table_key(name: &str) -> Vec<u8> {
+pub(super) fn table_key(name: &str) -> Vec<u8> {
     encode_key(CATALOG_ID, &[Value::Text(name.to_ascii_lowercase())])
 }
 
 /// Returns a new table or index ID. IDs are never used again, even after the
 /// table is dropped.
-async fn next_id<S: PageStore>(txn: &mut WriteTxn<'_, S>) -> Result<u32> {
+pub(super) async fn next_id<S: PageStore>(txn: &mut WriteTxn<'_, S>) -> Result<u32> {
     let id = next_free_id(txn).await?;
     let next = encode_row(&[Value::Integer(i64::from(id) + 1)]);
     txn.put(&next_id_key(), &next).await?;
@@ -697,7 +700,7 @@ fn check_definition(
 
 /// Checks a column of a new table, or a new column, and adjusts its default to how it is
 /// stored.
-fn check_column(column: &mut Column) -> Result<()> {
+pub(super) fn check_column(column: &mut Column) -> Result<()> {
     let invalid = |reason: String| Err(Error::InvalidTable(reason));
     if column.name.is_empty() {
         return invalid("a column name is empty".into());
@@ -825,6 +828,25 @@ pub async fn add_primary_key<S: PageStore>(
     for column in &new.primary_key {
         new.columns[*column].not_null = true;
     }
+    rebuild(txn, &old, new, |mut row| {
+        row.pop();
+        Ok(row)
+    })
+    .await
+}
+
+/// Writes all rows and indexes of a table again, with a new ID, as `new` says, after `change`
+/// has changed each row. Returns the new definition, which is stored. Foreign keys and the
+/// tables that refer to it use its name, so they need no change.
+///
+/// If this fails, for example because two rows have the same key now, the transaction must
+/// not be committed.
+pub(super) async fn rebuild<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    old: &Table,
+    mut new: Table,
+    mut change: impl FnMut(Vec<Value>) -> Result<Vec<Value>>,
+) -> Result<Table> {
     new.id = next_id(txn).await?;
     for index in &mut new.indexes {
         index.id = next_id(txn).await?;
@@ -832,13 +854,12 @@ pub async fn add_primary_key<S: PageStore>(
     txn.reset_numbers(new.id);
     let mut last_key = None;
     loop {
-        let batch = next_rows(txn, &old, &mut last_key).await?;
+        let batch = next_rows(txn, old, &mut last_key).await?;
         if batch.is_empty() {
             break;
         }
-        for mut row in batch {
-            row.pop();
-            rows::insert(txn, &new, row).await?;
+        for row in batch {
+            rows::insert(txn, &new, change(row)?).await?;
         }
     }
     delete_all(txn, old.id).await?;
@@ -849,7 +870,7 @@ pub async fn add_primary_key<S: PageStore>(
         txn.delete(&numbers_key(old.id)).await?;
         txn.put_highest(&numbers_key(new.id), &highest).await?;
     }
-    // The key can make an automatic index unnecessary.
+    // A new key can make an automatic index unnecessary.
     adjust_indexes(txn, &mut new).await?;
     store(txn, &new).await?;
     Ok(new)

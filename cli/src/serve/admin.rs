@@ -50,6 +50,21 @@ impl Admin {
                 return Some(Err(failure("42601", reason)));
             }
         };
+        // FORCE would also end the sessions of others. Without them, which it still needs, it
+        // is the same.
+        let force: &[Token] = &[
+            Token::Other('('),
+            Token::Word("force".into()),
+            Token::Other(')'),
+        ];
+        let after_name = match &rest[1..] {
+            [Token::Word(with), others @ ..] if with == "with" && others == force => &[][..],
+            others if others == force => &[][..],
+            others => others,
+        };
+        if command == "DROP" && after_name.is_empty() {
+            rest = &rest[..1];
+        }
         if rest.len() > 1 {
             // Such as WITH OWNER, or IF NOT EXISTS, which PostgreSQL does not have either.
             let reason = format!(
@@ -134,6 +149,11 @@ mod tests {
             ("DROP DATABASE shop", "drop shop false"),
             ("DROP DATABASE IF EXISTS shop ;", "drop shop true"),
             ("drop  database  if  exists  \"if\"", "drop if true"),
+            (
+                "DROP DATABASE IF EXISTS \"a-b\" WITH (FORCE)",
+                "drop a-b true",
+            ),
+            ("DROP DATABASE shop (force)", "drop shop false"),
         ] {
             assert_eq!(parsed(sql), Some(Ok(expected.to_owned())), "{sql}");
         }
@@ -165,7 +185,14 @@ mod tests {
                 "anything after the name",
             ),
             ("CREATE DATABASE my-shop", "double quotes"),
-            ("DROP DATABASE shop WITH (FORCE)", "anything after the name"),
+            (
+                "DROP DATABASE shop WITH (FORCE, OTHER)",
+                "anything after the name",
+            ),
+            (
+                "CREATE DATABASE shop WITH (FORCE)",
+                "anything after the name",
+            ),
             ("DROP DATABASE IF EXISTS", "needs a name"),
             ("CREATE DATABASE \"shop", "a quote has no end"),
         ] {

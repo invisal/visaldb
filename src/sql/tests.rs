@@ -6,6 +6,8 @@ use crate::{
     test_util::run as wait,
 };
 
+mod alter;
+
 type Db = Database<MemoryStore>;
 
 fn run(db: &Db, sql: &str) -> Result<QueryResult> {
@@ -3772,7 +3774,7 @@ fn added_columns_must_fit_the_rows() {
             "ALTER TABLE users ADD x INTEGER AUTOINCREMENT",
             "not supported",
         ),
-        ("ALTER TABLE users DROP COLUMN age", "not supported"),
+        ("ALTER TABLE users DISABLE TRIGGER ALL", "not supported"),
         ("ALTER TABLE users ADD x INT FIRST", "FIRST"),
     ] {
         let found = error(&db, sql);
@@ -4257,10 +4259,6 @@ fn sequences_of_pg_dump_give_numbers() {
         (
             "ALTER TABLE posts ALTER id SET DEFAULT nextval('nope')",
             "only one",
-        ),
-        (
-            "ALTER TABLE users ALTER name SET DEFAULT 'x'",
-            "not supported",
         ),
         ("COMMENT ON TABLE users", "expected IS"),
     ] {
