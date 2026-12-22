@@ -7,7 +7,6 @@ import { LayerDialog } from "@cloudflare/kumo/components/layer-dialog";
 import { Loader } from "@cloudflare/kumo/components/loader";
 import { Select } from "@cloudflare/kumo/components/select";
 import { Text } from "@cloudflare/kumo/components/text";
-import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import {
   ArrowCounterClockwiseIcon,
   GitBranchIcon,
@@ -20,6 +19,7 @@ import { type FormEvent, type ReactNode, useId, useState } from "react";
 import { Link, useParams } from "react-router";
 import { ApiError, getBranches, getDatabases, runQuery } from "../api";
 import { ident, literal } from "../catalog";
+import { Disabled } from "../components/Disabled";
 
 const ONLY_S3 = "Only databases in S3 keep their history, so only they can go back in time.";
 
@@ -90,7 +90,7 @@ export function Branches() {
                 >
                   Branch from here
                 </Button>
-                <OnlyWithHistory hasHistory={hasHistory}>
+                <Disabled reason={hasHistory ? null : ONLY_S3}>
                   <Button
                     size="sm"
                     variant="ghost"
@@ -100,7 +100,7 @@ export function Branches() {
                   >
                     Restore
                   </Button>
-                </OnlyWithHistory>
+                </Disabled>
                 <Button
                   size="sm"
                   variant="ghost"
@@ -131,24 +131,6 @@ export function Branches() {
         <DropBranch database={name} branch={dialog.branch} onDone={close} />
       )}
     </div>
-  );
-}
-
-/** Disabled with the reason, without S3. A disabled button gets no pointer, so a span does. */
-function OnlyWithHistory({ hasHistory, children }: { hasHistory: boolean; children: ReactNode }) {
-  if (hasHistory) {
-    return children;
-  }
-  return (
-    <Tooltip
-      content={ONLY_S3}
-      render={
-        // biome-ignore lint/a11y/noNoninteractiveTabindex: so that the reason can be read with a keyboard too
-        <span tabIndex={0} className="inline-flex w-fit">
-          {children}
-        </span>
-      }
-    />
   );
 }
 
@@ -258,14 +240,14 @@ function CreateBranch({
             items={Object.fromEntries(branches.map((branch) => [branch, branch]))}
             onValueChange={(value) => setSource(String(value ?? "main"))}
           />
-          <OnlyWithHistory hasHistory={hasHistory}>
+          <Disabled reason={hasHistory ? null : ONLY_S3}>
             <Checkbox
               label="As it was at a point in time"
               checked={inThePast}
               disabled={!hasHistory}
               onCheckedChange={(checked) => setInThePast(checked === true)}
             />
-          </OnlyWithHistory>
+          </Disabled>
           {inThePast && <PointInTime value={at} onChange={setAt} retention={retention} />}
           {create.isError && <ErrorBanner message={create.error.message} />}
         </form>

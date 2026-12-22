@@ -65,6 +65,20 @@ export type Databases = {
 
 export const getDatabases = () => api<Databases>("/databases");
 
+/** The same as CREATE DATABASE. */
+export const createDatabase = (name: string) =>
+  api<void>("/databases", { method: "POST", body: JSON.stringify({ name }) });
+
+/** The same as DROP DATABASE. Refused while sessions use it. */
+export const dropDatabase = (name: string) =>
+  api<void>(`/databases/${encodeURIComponent(name)}`, { method: "DELETE" });
+
+/** How large a database is, as pg_database_size says. */
+export const getDatabaseSize = async (database: string) => {
+  const result = await select(database, "SELECT pg_database_size(current_database())");
+  return Number(result.rows[0]?.[0] ?? 0);
+};
+
 export type Column = { name: string; type: string | null };
 
 /** A cell: numbers that JavaScript holds exactly, and everything else as PostgreSQL shows it. */
