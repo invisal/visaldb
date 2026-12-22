@@ -1,0 +1,5 @@
+@import "@cloudflare/kumo/styles/tailwind";
+@import "tailwindcss";
+
+/* Tailwind does not look in node_modules by itself. */
+@source "../node_modules/@cloudflare/kumo/dist/**/*.{js,jsx,ts,tsx}";
