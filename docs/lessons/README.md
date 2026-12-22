@@ -3,8 +3,10 @@
 Traps that we fell into, or nearly did. Each note says what went wrong, why, which rule
 follows from it, and which test guards it.
 
-**Read the notes on storage before you change `src/store/file.rs`.** The code there has steps
-that look unnecessary, and the damage only shows after a disk error or a power failure.
+**Read the notes on storage before you change `src/store/dir.rs` or `src/store/s3/`.** Some
+steps there look unnecessary, and the damage only shows after a disk error, a lost answer or a
+crash. Some notes are about the store of one file, which was removed in December 2026; their rules
+still hold.
 
 | Note | Rule in one line |
 |---|---|
@@ -28,7 +30,10 @@ that look unnecessary, and the damage only shows after a disk error or a power f
 | [A wake that was left over](a-wake-left-over.md) | Parking is shared by everything on the thread, `block_on` too |
 | [A part of a statement that is written and read again](text-read-twice.md) | What the parser returned is never written as text to be read again |
 | [Leftovers known by their name](leftovers-by-name.md) | Delete only what you can prove is not in use, and the proof must come first |
-| [The first line of the output](first-line-of-output.md) | `listening on` comes first, and later lines must not fail |
+| [The first line of the output](first-line-of-output.md) | Nothing after `listening on` may fail |
+| [A seed that ran two ways](a-seed-that-ran-two-ways.md) | What a seeded test depends on must not come in the order of a `HashMap` |
+| [A tool that opened the database without its log](a-tool-without-the-log.md) | Every program that opens a database must use the same log |
+| [A sync that also saves the size](a-sync-that-saves-the-size.md) | A file that is synced on every write should not grow on every write |
 
 ## Adding a note
 

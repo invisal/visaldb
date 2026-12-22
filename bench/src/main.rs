@@ -16,7 +16,7 @@ use rusqlite::{Connection, params};
 use visaldb::{
     btree::{Order, Snapshot, WriteTxn, collect_garbage},
     relational::{Column, Numbering, Size, Table, Type, Value, create_index, create_table, rows},
-    store::{Cache, FileStore, MAIN_BRANCH},
+    store::{Cache, DirObjects, Durability, LocalLog, MAIN_BRANCH, PageStore, S3Options, S3Store},
 };
 
 const COMMITS: usize = 3_000;
@@ -31,7 +31,7 @@ fn main() {
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).unwrap();
 
-    let ours = run(&mut Ours::new(directory.join("ours.db")), rows);
+    let ours = run(&mut Ours::new(directory.join("ours")), rows);
     let sqlite = run(
         &mut Sqlite::new(directory.join("sqlite.db"), "DELETE"),
         rows,
@@ -80,7 +80,7 @@ fn run(database: &mut dyn Database, rows: usize) -> Vec<Measured> {
     let mut results = Vec::new();
     let path = database.path().to_owned();
     let print_size = |when| {
-        let size = std::fs::metadata(&path).unwrap().len() as f64 / 1e6;
+        let size = size_of(&path) as f64 / 1e6;
         let name = path.file_name().unwrap().to_string_lossy();
         println!("{name:<10} {when:<16}{size:>6.1} MB");
     };
@@ -121,6 +121,15 @@ fn run(database: &mut dyn Database, rows: usize) -> Vec<Measured> {
     results
 }
 
+/// Of a file, or of all files in a directory.
+fn size_of(path: &Path) -> u64 {
+    if !path.is_dir() {
+        return std::fs::metadata(path).unwrap().len();
+    }
+    let entries = std::fs::read_dir(path).unwrap();
+    entries.map(|entry| size_of(&entry.unwrap().path())).sum()
+}
+
 fn name(id: i64) -> String {
     format!("Person number {id}")
 }
@@ -148,15 +157,16 @@ fn shuffle(ids: &[i64]) -> Vec<i64> {
 
 struct Ours {
     path: PathBuf,
-    store: Cache<FileStore>,
+    store: Cache<S3Store<DirObjects>>,
     table: Table,
-    /// Collect garbage once the file is larger than this.
+    /// Collect garbage once more pages than this are used.
     gc_above: u64,
     gc_count: usize,
     gc_time: Duration,
 }
 
-/// The file store never waits, so its futures finish on the first poll.
+/// A store on a local disk with one thread never waits, so its futures finish on the first
+/// poll.
 fn wait<T>(future: impl Future<Output = visaldb::Result<T>>) -> T {
     match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(result) => result.unwrap(),
@@ -166,7 +176,13 @@ fn wait<T>(future: impl Future<Output = visaldb::Result<T>>) -> T {
 
 impl Ours {
     fn new(path: PathBuf) -> Self {
-        let store = Cache::new(FileStore::open(&path).unwrap(), CACHE_BYTES);
+        let objects = DirObjects::open(&path).unwrap();
+        // As the server has it: a commit is safe once it is in the log.
+        let options = S3Options {
+            durability: Durability::Local(LocalLog::new(path.with_extension("log"))),
+            ..S3Options::default()
+        };
+        let store = Cache::new(wait(S3Store::open_with(objects, options)), CACHE_BYTES);
         let columns = [
             ("id", Type::Integer),
             ("name", Type::Text),
@@ -208,17 +224,16 @@ impl Ours {
     /// Collects garbage from time to time, as a real application has to. This is
     /// called after every commit, and is part of the measured time.
     ///
-    /// The file only grows when no free pages are left. If it is then at least a
-    /// quarter larger than its live data was after the last GC, it is time for
+    /// Once a quarter more pages are used than were live after the last GC, it is time for
     /// another one.
     fn collect_garbage_if_needed(&mut self) {
-        let size = std::fs::metadata(&self.path).unwrap().len();
-        if size <= self.gc_above {
+        let used = wait(self.store.used_pages());
+        if used <= self.gc_above {
             return;
         }
         let start = Instant::now();
-        let freed = wait(collect_garbage(&self.store)) * 4096;
-        self.gc_above = size.max((size - freed) / 4 * 5);
+        let freed = wait(collect_garbage(&self.store));
+        self.gc_above = (used - freed) / 4 * 5;
         self.gc_count += 1;
         self.gc_time += start.elapsed();
     }
@@ -318,7 +333,7 @@ impl Database for Ours {
 
     fn print_details(&self) {
         println!(
-            "ours.db    GC ran {} times, {:?}",
+            "ours       GC ran {} times, {:?}",
             self.gc_count, self.gc_time
         );
     }

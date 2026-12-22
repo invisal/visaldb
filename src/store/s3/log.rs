@@ -14,6 +14,16 @@
 //! can be torn by a crash, and is cut off there. Damage anywhere else stops opening, as it
 //! would lose changes that were reported as saved.
 //!
+//! A file is filled with zeros ahead of its records, and synced: first [`FIRST_ZEROS`], and
+//! each time after twice as much as before, up to [`ALLOCATE`]. Every flush begins a new file,
+//! so a database that changes rarely only writes a little, and a busy one soon writes 4 MB at a
+//! time.
+//! Then a record overwrites blocks that the file has already, and the sync after it saves only
+//! data: if the file grew, the sync would also have to save its new size, which on ext4 is a
+//! second write to the journal and makes a commit about twice as slow. `fallocate` would not do,
+//! as writing to the space it reserves still changes metadata. A record has at least one byte
+//! of content, so a length of zero is where the records end.
+//!
 //! On the next start, the branches in the objects are one of the states that the log went
 //! through: the base of its first file, or the state after one of its records. What comes
 //! after that state is not in a segment yet. That is only true if no other writer wrote after
@@ -35,6 +45,12 @@ const MAGIC: &[u8; 8] = b"vdblog\0\0";
 const FORMAT_VERSION: u32 = 1;
 const BASE: u8 = 0;
 const CHANGE: u8 = 1;
+
+/// The most that a file is filled with zeros ahead of its records at once.
+pub(super) const ALLOCATE: u64 = 4 << 20;
+
+/// What a new file is filled with first.
+const FIRST_ZEROS: u64 = 64 << 10;
 
 /// One file of the log. Pages that are not in a segment yet are read from it.
 pub(super) struct LogFile {
@@ -78,6 +94,10 @@ pub(super) struct Log {
     files: BTreeMap<u64, Arc<LogFile>>,
     /// Where the next record goes in the last file.
     end: u64,
+    /// How long the last file is, with the zeros after its records.
+    allocated: u64,
+    /// How many zeros to write next time.
+    zeros: u64,
     _lock: File,
     /// Makes the next append fail, for tests.
     #[cfg(test)]
@@ -119,6 +139,8 @@ impl Log {
             directory,
             files: BTreeMap::new(),
             end: 0,
+            allocated: 0,
+            zeros: FIRST_ZEROS,
             _lock: lock,
             #[cfg(test)]
             fail_next: false,
@@ -129,8 +151,9 @@ impl Log {
             let path = log.path(*number);
             let file = File::options().read(true).write(true).open(&path)?;
             let file = Arc::new(LogFile { file });
-            let (read, end) = read_file(&file, database)?;
-            if end < file.file.metadata()?.len() {
+            let (read, end, only_zeros_after) = read_file(&file, database)?;
+            let mut length = file.file.metadata()?.len();
+            if !only_zeros_after {
                 if !is_last {
                     let reason = "the local log is damaged before its end";
                     return Err(Error::CorruptObject(reason));
@@ -138,6 +161,7 @@ impl Log {
                 // A record that a crash interrupted, which was never reported as saved.
                 file.file.set_len(end)?;
                 file.file.sync_all()?;
+                length = end;
             }
             if read.is_empty() {
                 // Its base was interrupted.
@@ -148,6 +172,7 @@ impl Log {
             states.extend(read);
             log.files.insert(*number, file);
             log.end = end;
+            log.allocated = length;
         }
         Ok((log, Recovered { id, states }))
     }
@@ -180,11 +205,14 @@ impl Log {
             .truncate(true)
             .open(&path)?;
         file.write_all_at(&record, 0)?;
+        let allocated = fill_with_zeros(&file, record.len() as u64, FIRST_ZEROS)?;
         file.sync_all()?;
         // So that the file is there after a crash.
         File::open(&self.directory)?.sync_all()?;
         self.files.insert(number, Arc::new(LogFile { file }));
         self.end = record.len() as u64;
+        self.allocated = allocated;
+        self.zeros = (FIRST_ZEROS * 2).min(ALLOCATE);
         Ok(number)
     }
 
@@ -214,6 +242,13 @@ impl Log {
             writer.bytes(page.bytes());
         }
         let record = frame(writer.0)?;
+        let end = self.end + record.len() as u64;
+        if end > self.allocated {
+            let size = self.zeros.max(end - self.allocated);
+            self.allocated = fill_with_zeros(&file.file, self.allocated, size)?;
+            file.file.sync_data()?;
+            self.zeros = (self.zeros * 2).min(ALLOCATE);
+        }
         #[cfg(test)]
         if std::mem::take(&mut self.fail_next) {
             // Half of it, like a disk that fails while writing.
@@ -282,6 +317,18 @@ pub(super) fn log_id(root: &Path) -> Result<u64> {
     }
 }
 
+/// Writes `size` bytes of zeros from `start` on, and returns where they end.
+fn fill_with_zeros(file: &File, start: u64, size: u64) -> Result<u64> {
+    let zeros = vec![0; 1 << 20];
+    let mut at = start;
+    while at < start + size {
+        let length = (start + size - at).min(zeros.len() as u64);
+        file.write_all_at(&zeros[..length as usize], at)?;
+        at += length;
+    }
+    Ok(at)
+}
+
 /// Length, content, and CRC.
 fn frame(content: Vec<u8>) -> Result<Vec<u8>> {
     let length = u32::try_from(content.len())
@@ -295,16 +342,17 @@ fn frame(content: Vec<u8>) -> Result<Vec<u8>> {
 
 type States = Vec<(BTreeMap<String, Root>, Option<Logged>)>;
 
-/// Reads the records of a file, until the first that is not whole. Returns them, and where
-/// they end.
-fn read_file(file: &Arc<LogFile>, database: DatabaseId) -> Result<(States, u64)> {
+/// Reads the records of a file, until the first that is not whole. Returns them, where they
+/// end, and whether only zeros come after them.
+fn read_file(file: &Arc<LogFile>, database: DatabaseId) -> Result<(States, u64, bool)> {
     let mut bytes = Vec::new();
     (&file.file).read_to_end(&mut bytes)?;
     let mut states = Vec::new();
     let mut at = 0;
     loop {
         let Some(content) = record_at(&bytes, at) else {
-            return Ok((states, at as u64));
+            let only_zeros = bytes[at..].iter().all(|byte| *byte == 0);
+            return Ok((states, at as u64, only_zeros));
         };
         let content_at = at + 4;
         at += content.len() + 8;
@@ -349,9 +397,13 @@ fn read_file(file: &Arc<LogFile>, database: DatabaseId) -> Result<(States, u64)>
     }
 }
 
-/// The content of the record at `at`, if it is whole and its CRC is right.
+/// The content of the record at `at`, if it is whole and its CRC is right. The zeros after the
+/// records are none, although the CRC of nothing is zero too.
 fn record_at(bytes: &[u8], at: usize) -> Option<&[u8]> {
     let length = u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize;
+    if length == 0 {
+        return None;
+    }
     let content = bytes.get(at + 4..at + 4 + length)?;
     let checksum = bytes.get(at + 4 + length..at + 8 + length)?;
     (crc32fast::hash(content).to_le_bytes() == checksum).then_some(content)

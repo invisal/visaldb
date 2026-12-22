@@ -18,25 +18,25 @@ use std::{
 };
 
 use visaldb::{
-    Database, Error,
+    Database,
     relational::check_integrity,
-    store::{Cache, FileStore, MAIN_BRANCH},
+    store::{Cache, Durability, LocalLog, MAIN_BRANCH, S3Options, S3Store},
 };
 
-const HELP: &str = r#"Usage: visaldb query [--csv] FILE [SQL]
-       visaldb serve [--port PORT] FILE
+use storage::{Objects, Storage};
+
+const HELP: &str = r#"Usage: visaldb query [--csv] DATABASE [SQL]
        visaldb serve CONFIG
-       visaldb check FILE
+       visaldb check DATABASE
        visaldb password
 
-query runs SQL statements on a database file. Without SQL, it reads statements from
-the input, or from you if that is a terminal.
+A DATABASE is a directory.
 
-serve lets PostgreSQL clients use the file, such as psql. Only programs on this
-computer can connect, and they need no password.
+query runs SQL statements on a database. Without SQL, it reads statements from the
+input, or from you if that is a terminal.
 
-With a config, serve has any number of databases: a file each in a directory, or all
-in S3. The config is JSON, and `visaldb CONFIG` does the same:
+serve lets PostgreSQL clients use the databases of a config, such as psql: in a
+directory, or in S3. The config is JSON, and `visaldb CONFIG` does the same:
 
   {
     "listen": "127.0.0.1:5432",
@@ -44,6 +44,10 @@ in S3. The config is JSON, and `visaldb CONFIG` does the same:
     "files": "/var/lib/visaldb",
     "users": [{ "user": "...", "password": "..." }]
   }
+
+"files" can also say how far back the databases can go:
+
+    "files": { "path": "/var/lib/visaldb", "retention": "7d" }
 
 or, instead of "files":
 
@@ -70,21 +74,23 @@ Where other computers can reach them, they need what the server needs: TLS and u
 check reads everything, and looks for mistakes such as an index that does not match
 its table. It prints them, or nothing if there are none.
 
-A database in S3 can go back to an earlier time, in UTC, as long ago as "retention"
-says:
+A database can go back to an earlier time, in UTC, as long ago as "retention" says
+(an hour, unless the config says more):
 
   CREATE BRANCH look FROM main AT '2026-12-20 14:03';
   RESTORE main TO '2026-12-20 14:03' KEEPING main_before;
 
 password asks for a password, and prints what a config can have instead of it.
 
-query and serve create the file if it does not exist.
+query creates the database if it does not exist.
 
   --csv         Print rows as CSV
-  --port PORT   Listen on this port instead of 5432
 "#;
 
-/// Memory for pages of the file.
+/// In the directory of a database, the log of the commits that are not in a segment yet.
+const LOG: &str = ".log";
+
+/// Memory for pages of the database.
 const CACHE_BYTES: usize = 256 << 20;
 
 /// Why the program stops early. Is shown to the user.
@@ -140,30 +146,46 @@ fn check(arguments: &[String]) -> Result<(), Failure> {
     Err(format!("{path} has {} problems", problems.len()).into())
 }
 
-fn open(path: &str) -> Result<Database<Cache<FileStore>>, Failure> {
+fn open(path: &str) -> Result<Database<Cache<Storage>>, Failure> {
     let path = Path::new(path);
+    let show = path.display();
     if config::is_config(path) {
-        let show = path.display();
         let reason = "is a config. Start it with `visaldb serve`, and use a PostgreSQL client";
         return Err(format!("{show} {reason}").into());
     }
-    Ok(Database::new(Cache::new(open_file(path)?, CACHE_BYTES)))
-}
-
-/// Creates the file if there is none.
-fn open_file(path: &Path) -> Result<FileStore, Failure> {
-    let show = path.display();
-    if !path.exists() {
-        eprintln!("creating {show}");
+    if path.is_file() {
+        return Err(format!(
+            "{show} is a file, but a database is a directory. A database of one file, from an \
+             older version, cannot be opened any more"
+        )
+        .into());
     }
-    let store = FileStore::open(path).map_err(|error| match error {
-        Error::Io(error) if error.kind() == io::ErrorKind::WouldBlock => {
-            format!("{show} is in use by another program")
+    // Not a directory that has something else, such as the home directory.
+    let is_ours = |name: &str| matches!(name, "segment" | "checkpoint" | ".lock" | LOG);
+    match std::fs::read_dir(path) {
+        Ok(entries) => {
+            let mut names = entries.filter_map(|entry| entry.ok()?.file_name().into_string().ok());
+            let has_other = names.any(|name| !is_ours(&name));
+            if has_other && !path.join("segment").is_dir() {
+                return Err(format!("{show} is a directory, but not a database").into());
+            }
         }
-        Error::CorruptPage(_) => format!("{show} is damaged, or not a database: {error}"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => eprintln!("creating {show}"),
+        Err(error) => return Err(format!("cannot open {show}: {error}").into()),
+    }
+    let objects = Objects::open_directory(path)?;
+    // The same log as the server's, which can have commits that no segment has yet.
+    let options = S3Options {
+        durability: Durability::Local(LocalLog::new(path.join(LOG))),
+        ..S3Options::default()
+    };
+    let store = block_on(S3Store::open_with(objects, options)).map_err(|error| match error {
+        error @ (visaldb::Error::CorruptObject(_) | visaldb::Error::CorruptPage(_)) => {
+            format!("{show} is damaged, or not a database: {error}")
+        }
         error => format!("cannot open {show}: {error}"),
     })?;
-    Ok(store)
+    Ok(Database::new(Cache::new(store, CACHE_BYTES)))
 }
 
 /// Returns whether there are only spaces, comments and the semicolon.

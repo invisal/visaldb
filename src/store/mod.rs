@@ -1,17 +1,16 @@
-//! The boundary between compute (B-tree, SQL) and storage (memory, file, S3).
+//! The boundary between compute (B-tree, SQL) and storage (memory, or segments in a directory
+//! or in S3).
 
 mod cache;
-mod file;
+mod dir;
 mod memory;
 mod object;
 mod page;
 pub(crate) mod s3;
-#[cfg(test)]
-pub(crate) mod sim;
 mod space;
 
 pub use cache::{Cache, Pool};
-pub use file::FileStore;
+pub use dir::DirObjects;
 pub use memory::MemoryStore;
 pub use object::{MemoryObjects, ObjectStore, Put, Requests};
 pub use page::{PAGE_SIZE, Page, PageId};

@@ -2,6 +2,9 @@
 
 Not a bug we had, but one that is easy to add. Our first simulation did not notice it.
 
+> The store of one file (`src/store/file.rs`) was removed in December 2026, with the tests named
+> below. The rule still holds for every store.
+
 ## The trap
 
 A commit fails, so it seems right to give its pages back for others to use. That is only safe

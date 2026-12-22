@@ -26,20 +26,26 @@ struct Server {
 }
 
 impl Server {
+    /// A server of a new directory, which has a config and the databases.
     fn start(name: &str) -> Self {
-        let name = format!("visaldb-serve-{}-{name}.db", std::process::id());
+        let name = format!("visaldb-serve-{}-{name}", std::process::id());
         let path = std::env::temp_dir().join(name);
-        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        let config = r#"{ "listen": "127.0.0.1:0", "files": "data", "admin": false }"#;
+        fs::write(path.join("config.json"), config).unwrap();
         Self::open(path)
     }
 
     fn open(path: PathBuf) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_visaldb"));
-        command.args(["serve", "--port", "0"]).arg(&path);
+        command.arg("serve").arg(path.join("config.json"));
         let mut process = command.stdout(Stdio::piped()).spawn().unwrap();
-        let mut line = String::new();
-        let mut output = BufReader::new(process.stdout.take().unwrap());
-        output.read_line(&mut line).unwrap();
+        // The databases come first.
+        let output = BufReader::new(process.stdout.take().unwrap());
+        let mut lines = output.lines().map_while(Result::ok);
+        let line = lines.find(|line| line.starts_with("listening on"));
+        let line = line.unwrap_or_default();
         let port = line.trim().rsplit(':').next().unwrap().parse().unwrap();
         Self {
             process,
@@ -49,7 +55,10 @@ impl Server {
     }
 
     fn connect(&self) -> Client {
-        let parameters = format!("host=127.0.0.1 port={} user=anyone", self.port);
+        let parameters = format!(
+            "host=127.0.0.1 port={} user=anyone dbname=postgres",
+            self.port
+        );
         Client::connect(&parameters, NoTls).unwrap()
     }
 
@@ -63,7 +72,7 @@ impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.process.kill();
         let _ = self.process.wait();
-        let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_dir_all(&self.path);
     }
 }
 
@@ -443,7 +452,10 @@ fn statements_without_a_result_say_so() {
         "CREATE TABLE t (id BIGINT PRIMARY KEY, n REAL)",
     );
     let mut socket = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
-    exchange(&mut socket, &message(b"", b"\0\x03\0\0user\0me\0\0"));
+    exchange(
+        &mut socket,
+        &message(b"", b"\0\x03\0\0user\0me\0database\0postgres\0\0"),
+    );
     for (sql, answer) in [
         ("UPDATE t SET n = $1 WHERE id = $2", 'n'),
         ("DELETE FROM t", 'n'),

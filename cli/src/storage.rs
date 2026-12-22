@@ -1,88 +1,68 @@
-//! Where a database is: in a file, or in S3.
+//! Where the objects of the databases are: in a directory, or in S3. Both keep a database the
+//! same way, as segments, so both can go back in time.
 
-use std::collections::HashSet;
+use std::path::Path;
 
 use visaldb::{
-    Result,
-    store::{Commit, FileStore, Gc, Page, PageId, PageStore, PinnedRoot, Restore, Root, S3Store},
+    Error, Result,
+    store::{DirObjects, ObjectStore, Put, S3Store},
 };
 use visaldb_s3::S3Objects;
 
-pub enum Storage {
-    File(FileStore),
-    S3(Box<S3Store<S3Objects>>),
+pub type Storage = S3Store<Objects>;
+
+pub enum Objects {
+    Dir(DirObjects),
+    S3(S3Objects),
 }
 
-impl Storage {
-    pub fn s3(&self) -> Option<&S3Store<S3Objects>> {
+impl Objects {
+    /// Opens a directory, or creates it. Only one program can have it open.
+    pub fn open_directory(path: &Path) -> std::result::Result<Self, String> {
+        let show = path.display();
+        DirObjects::open(path)
+            .map(Self::Dir)
+            .map_err(|error| match error {
+                Error::Io(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    format!("{show} is in use by another program")
+                }
+                error => format!("cannot use {show}: {error}"),
+            })
+    }
+
+    /// The objects whose keys start with `prefix`, with keys that leave it out.
+    pub fn within(&self, prefix: &str) -> Self {
         match self {
-            Self::File(_) => None,
-            Self::S3(store) => Some(store),
+            Self::Dir(objects) => Self::Dir(objects.within(prefix)),
+            Self::S3(objects) => Self::S3(objects.within(prefix)),
         }
     }
-
-    /// Whether another server has the database now, so that this one must not use it.
-    pub fn is_taken_over(&self) -> bool {
-        self.s3().is_some_and(S3Store::is_taken_over)
-    }
 }
 
-/// Calls the same function of the store that it is.
+/// Calls the same function of the objects that they are.
 macro_rules! forward {
     ($self:ident.$function:ident($($argument:expr),*)) => {
         match $self {
-            Self::File(store) => store.$function($($argument),*).await,
-            Self::S3(store) => store.$function($($argument),*).await,
+            Self::Dir(objects) => objects.$function($($argument),*).await,
+            Self::S3(objects) => objects.$function($($argument),*).await,
         }
     };
 }
 
-impl PageStore for Storage {
-    async fn branches(&self) -> Result<Vec<String>> {
-        forward!(self.branches())
+impl ObjectStore for Objects {
+    async fn put_new(&self, key: &str, bytes: Vec<u8>) -> Result<Put> {
+        forward!(self.put_new(key, bytes))
     }
 
-    async fn restore(&self, restore: Restore<'_>) -> Result<u64> {
-        forward!(self.restore(restore))
+    async fn get_range(&self, key: &str, start: u64, length: u64) -> Result<Option<Vec<u8>>> {
+        forward!(self.get_range(key, start, length))
     }
 
-    async fn root(&self, branch: &str) -> Result<PinnedRoot> {
-        forward!(self.root(branch))
+    async fn list(&self, prefix: &str, after: Option<&str>) -> Result<Vec<String>> {
+        forward!(self.list(prefix, after))
     }
 
-    async fn create_branch(&self, name: &str, from: &str) -> Result<Root> {
-        forward!(self.create_branch(name, from))
-    }
-
-    async fn delete_branch(&self, name: &str) -> Result<()> {
-        forward!(self.delete_branch(name))
-    }
-
-    async fn allocate(&self, runs: &[u64]) -> Result<Vec<PageId>> {
-        forward!(self.allocate(runs))
-    }
-
-    async fn read(&self, ids: &[PageId]) -> Result<Vec<Page>> {
-        forward!(self.read(ids))
-    }
-
-    async fn read_one(&self, id: PageId) -> Result<Page> {
-        forward!(self.read_one(id))
-    }
-
-    async fn commit(&self, branch: &str, commit: Commit) -> Result<Root> {
-        forward!(self.commit(branch, commit))
-    }
-
-    async fn used_pages(&self) -> Result<u64> {
-        forward!(self.used_pages())
-    }
-
-    async fn begin_gc(&self) -> Result<Gc> {
-        forward!(self.begin_gc())
-    }
-
-    async fn finish_gc(&self, gc: Gc, live: &HashSet<PageId>) -> Result<u64> {
-        forward!(self.finish_gc(gc, live))
+    async fn delete(&self, keys: &[String]) -> Result<()> {
+        forward!(self.delete(keys))
     }
 }

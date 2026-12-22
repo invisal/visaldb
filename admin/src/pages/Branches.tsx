@@ -19,22 +19,17 @@ import { type FormEvent, type ReactNode, useId, useState } from "react";
 import { Link, useParams } from "react-router";
 import { ApiError, getBranches, getDatabases, runQuery } from "../api";
 import { ident, literal } from "../catalog";
-import { Disabled } from "../components/Disabled";
 
-const ONLY_S3 = "Only databases in S3 keep their history, so only they can go back in time.";
-
-/** How far back the server keeps history, or `null` without S3. */
-function useHistory() {
+/** How far back the server keeps history, or `null` until it is known. */
+function useRetention() {
   const databases = useQuery({ queryKey: ["databases"], queryFn: getDatabases });
-  const retention = databases.data?.retention_seconds ?? null;
-  return { hasHistory: databases.data?.storage === "s3" && retention !== null, retention };
+  return databases.data?.retention_seconds ?? null;
 }
 
 /** The branches of a database, and what can be done with them. */
 export function Branches() {
   const { name = "" } = useParams();
   const branches = useQuery({ queryKey: ["branches", name], queryFn: () => getBranches(name) });
-  const { hasHistory } = useHistory();
   const [dialog, setDialog] = useState<
     | { kind: "create"; from: string }
     | { kind: "restore"; branch: string }
@@ -49,7 +44,6 @@ export function Branches() {
         <Text variant="secondary" size="sm" as="span">
           A branch is a copy of the database that changes on its own, made at once whatever the
           size.
-          {!hasHistory && " Going back in time needs a database in S3."}
         </Text>
         <Button
           className="ml-auto"
@@ -90,17 +84,14 @@ export function Branches() {
                 >
                   Branch from here
                 </Button>
-                <Disabled reason={hasHistory ? null : ONLY_S3}>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    icon={<ArrowCounterClockwiseIcon />}
-                    disabled={!hasHistory}
-                    onClick={() => setDialog({ kind: "restore", branch: branch.name })}
-                  >
-                    Restore
-                  </Button>
-                </Disabled>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  icon={<ArrowCounterClockwiseIcon />}
+                  onClick={() => setDialog({ kind: "restore", branch: branch.name })}
+                >
+                  Restore
+                </Button>
                 <Button
                   size="sm"
                   variant="ghost"
@@ -206,7 +197,7 @@ function CreateBranch({
   branches: string[];
   onDone: () => void;
 }) {
-  const { hasHistory, retention } = useHistory();
+  const retention = useRetention();
   const [name, setName] = useState("");
   const [source, setSource] = useState(from);
   const [inThePast, setInThePast] = useState(false);
@@ -240,14 +231,11 @@ function CreateBranch({
             items={Object.fromEntries(branches.map((branch) => [branch, branch]))}
             onValueChange={(value) => setSource(String(value ?? "main"))}
           />
-          <Disabled reason={hasHistory ? null : ONLY_S3}>
-            <Checkbox
-              label="As it was at a point in time"
-              checked={inThePast}
-              disabled={!hasHistory}
-              onCheckedChange={(checked) => setInThePast(checked === true)}
-            />
-          </Disabled>
+          <Checkbox
+            label="As it was at a point in time"
+            checked={inThePast}
+            onCheckedChange={(checked) => setInThePast(checked === true)}
+          />
           {inThePast && <PointInTime value={at} onChange={setAt} retention={retention} />}
           {create.isError && <ErrorBanner message={create.error.message} />}
         </form>
@@ -275,7 +263,7 @@ function RestoreBranch({
   branch: string;
   onDone: () => void;
 }) {
-  const { retention } = useHistory();
+  const retention = useRetention();
   const [at, setAt] = useState("");
   const [keep, setKeep] = useState(true);
   const stamp = new Date().toISOString().slice(0, 16).replace(/[-:]/g, "").replace("T", "_");

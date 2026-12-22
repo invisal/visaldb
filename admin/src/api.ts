@@ -54,12 +54,12 @@ export const login = (user: string, password: string) =>
 
 export const logout = () => api<void>("/logout", { method: "POST" });
 
-export type Storage = "file" | "files" | "s3";
+export type Storage = "files" | "s3";
 
 export type Databases = {
   storage: Storage;
-  /** How far back a branch can start, or main be restored to. `null` unless in S3. */
-  retention_seconds: number | null;
+  /** How far back a branch can start, or main be restored to. */
+  retention_seconds: number;
   databases: Database[];
 };
 

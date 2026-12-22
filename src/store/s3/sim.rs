@@ -1,7 +1,7 @@
 //! Objects that fail like a network does, and a test that runs a store on them.
 //!
 //! A request can fail before it arrives, or arrive and lose its answer. Another server can
-//! open the database. Everything is decided by one seed, like in `store/sim.rs`:
+//! open the database. Everything is decided by one seed:
 //!
 //! ```text
 //! VISALDB_SIM_MINUTES=60 cargo test --release simulate_s3_for_long -- --ignored --nocapture
@@ -19,16 +19,15 @@ use std::time::Duration;
 
 use super::{
     Durability, LocalLog, S3Options, S3Store,
-    disk_cache::{DiskCache, PIECE, TemporaryDirectory},
+    disk_cache::{DiskCache, PIECE},
 };
 use crate::{
     btree::{Snapshot, WriteTxn, collect_garbage},
     store::{
         Error, MAIN_BRANCH, MemoryObjects, ObjectStore, PAGE_SIZE, PageStore, Put, Restore,
         RestoreTo, Result,
-        sim::{for_long, with_seed},
     },
-    test_util::{Random, read_all, run},
+    test_util::{Random, TemporaryDirectory, for_long, read_all, run, with_seed},
 };
 
 /// All clones are the same objects.
@@ -67,8 +66,15 @@ enum Fault {
     After,
 }
 
+const SIMULATED: &str = "simulated network failure";
+
 fn error() -> Error {
-    Error::Io(io::Error::other("simulated network failure"))
+    Error::Io(io::Error::other(SIMULATED))
+}
+
+/// Whether the error is one of those that these objects make up.
+pub fn is_simulated(error: &Error) -> bool {
+    matches!(error, Error::Io(error) if error.to_string() == SIMULATED)
 }
 
 impl SimObjects {

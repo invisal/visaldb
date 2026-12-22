@@ -442,11 +442,10 @@ mod tests {
     use crate::{
         btree::{Order, collect_garbage},
         store::{
-            FileStore, MAIN_BRANCH, MemoryStore, S3Store,
+            DirObjects, MAIN_BRANCH, MemoryStore, S3Store,
             s3::sim::{Hold, SimObjects},
-            sim::SimDisk,
         },
-        test_util::{Random, block_on, read_all, run},
+        test_util::{CountingStore, Random, TemporaryDirectory, block_on, read_all, run},
     };
 
     fn poll<F: Future>(future: &mut Pin<Box<F>>) -> Poll<F::Output> {
@@ -1009,8 +1008,7 @@ mod tests {
 
     #[test]
     fn disk_error_only_fails_the_one_that_saves_the_group() {
-        let disk = SimDisk::default();
-        let database = Database::new(FileStore::open_on(disk.clone()).unwrap());
+        let database = Database::new(CountingStore::default());
         let first = database.branches.join(MAIN_BRANCH);
         let mut commits: Vec<_> = [b"a", b"b", b"c"]
             .into_iter()
@@ -1022,7 +1020,7 @@ mod tests {
             .collect();
         assert!(commits.iter_mut().all(|commit| poll(commit).is_pending()));
         drop(first);
-        disk.fail_next_write();
+        database.store().fail_next_commit();
         let results: Vec<_> = commits.iter_mut().map(poll).collect();
         assert!(matches!(
             results[..],
@@ -1169,16 +1167,19 @@ mod tests {
 
     #[test]
     fn threads_that_commit_together_lose_nothing() {
-        let path = std::env::temp_dir().join(format!("visaldb-{}-group", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let database = Database::new(FileStore::open(&path).unwrap());
+        let directory = TemporaryDirectory::new("group");
+        let open = || {
+            let objects = DirObjects::open(directory.path()).unwrap();
+            Database::new(run(S3Store::open(objects)).unwrap())
+        };
+        let database = open();
         thread::scope(|scope| {
             for writer in 0..8_u8 {
                 let database = &database;
                 scope.spawn(move || {
                     for number in 0..100_u8 {
                         // One key for all, and one for each.
-                        let change = async |txn: &mut Writer<'_, FileStore>| {
+                        let change = async |txn: &mut Writer<'_, S3Store<DirObjects>>| {
                             let sum = txn
                                 .get(b"sum")
                                 .await?
@@ -1195,14 +1196,11 @@ mod tests {
         });
         assert!(database.branches.is_empty());
         drop(database);
-        let database = Database::new(FileStore::open(&path).unwrap());
+        let database = open();
         let snapshot = run(database.read(MAIN_BRANCH)).unwrap();
         let records = run(read_all(&snapshot)).unwrap();
         assert_eq!(records.len(), 801);
         assert_eq!(records[&b"sum"[..]], 80_u32.to_be_bytes());
-        drop(snapshot);
-        drop(database);
-        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -1256,21 +1254,20 @@ mod tests {
 
     #[test]
     fn garbage_is_collected_by_itself() {
-        let path = std::env::temp_dir().join(format!("visaldb-{}-gc", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let objects = SimObjects::default();
         let value = vec![1; 20_000];
-        let write = |database: &Database<FileStore>, count| {
+        let write = |database: &Database<S3Store<SimObjects>>, count| {
             for _ in 0..count {
                 run(database.transaction(MAIN_BRANCH, async |txn| txn.put(b"key", &value).await))
                     .unwrap();
             }
-            std::fs::metadata(&path).unwrap().len() / 4096
+            run(database.store().used_pages()).unwrap()
         };
-        let database = Database::new(FileStore::open(&path).unwrap());
+        let database = Database::new(run(S3Store::open(objects.clone())).unwrap());
         // Each commit writes 6 pages, so this would be 60,000 without GC.
         let limit = MIN_GC_PAGES + 5 * 6;
         let size = write(&database, 1_000);
-        assert_eq!(write(&database, 10_000), size, "must not keep growing");
+        assert!(write(&database, 10_000) <= limit, "must not keep growing");
         assert!(size < limit, "{size} pages");
 
         // An old snapshot keeps its pages, and nothing else.
@@ -1280,14 +1277,12 @@ mod tests {
         assert!(run(snapshot.get(b"key")).unwrap().unwrap() == value);
         drop(snapshot);
 
-        // Opening it again loses the free pages, and GC finds them.
+        // Opening it again can bring back pages that GC had freed, and GC finds them again.
         drop(database);
-        let database = Database::new(FileStore::open(&path).unwrap());
+        let database = Database::new(run(S3Store::open(objects)).unwrap());
         let size = write(&database, 1_000);
-        assert_eq!(write(&database, 1_000), size);
+        assert!(write(&database, 1_000) <= limit);
         assert!(size < limit, "{size} pages");
-        drop(database);
-        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

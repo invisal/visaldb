@@ -1,7 +1,13 @@
-# A database in S3
+# A database in segments
 
-How a database is stored in S3: what the objects look like, when a commit is safe, and how
-space is freed. The code is in `src/store/object.rs`, and later in `src/store/s3/`.
+How a database is stored: what the objects look like, when a commit is safe, and how space is
+freed. The objects are in S3, or in a directory on a local disk (see
+[In a directory](#in-a-directory)). Both are the same format, so both keep history and can go
+back in time. The code is in `src/store/object.rs`, `src/store/dir.rs` and `src/store/s3/`.
+
+There used to be a store of one file, which overwrote pages in place. It was removed in
+December 2026: two formats were twice the code, and only this one could go back in time. Its
+files can no longer be opened.
 
 ## Words
 
@@ -48,7 +54,7 @@ page slots, 4096 bytes each
 - Slot `i` is at `header length + i × 4096`, so a ranged GET needs no lookup.
 - Pages have a checksum over their ID and content already, so slots have none of their own.
 - The header has the state after the flush, with the root of every branch. So a segment
-  stands alone, like a root slot of the file store.
+  stands alone.
 - The database id is in every segment, checkpoint and cache path. Page IDs start from the same
   numbers in every database, so a page of a database that was created again would otherwise
   pass its checksum.
@@ -70,7 +76,7 @@ One is written every 100 segments.
 
 ## Page IDs are never used again
 
-The file store uses the ID of a freed page again. Here, IDs only grow. Space comes back by
+The memory store uses the ID of a freed page again. Here, IDs only grow. Space comes back by
 deleting segments instead. This is what makes history safe: an ID always means the same bytes,
 so an old page map is right forever.
 
@@ -160,8 +166,8 @@ changes can be lost, and a change of machine is like losing the disk.
 }
 ```
 
-Instead of `"s3"`, `"files": "/var/lib/visaldb"` keeps each database in a file of its own,
-`<name>.db`.
+Instead of `"s3"`, `"files": "/var/lib/visaldb"` keeps the databases in a directory on this
+computer, the same way: see [In a directory](#in-a-directory).
 
 - **Which databases there are is not in the config.** The server finds them in the bucket:
   `<prefix>.databases/<name>` is a marker for each, so that finding them is one short list. A
@@ -222,6 +228,46 @@ Instead of `"s3"`, `"files": "/var/lib/visaldb"` keeps each database in a file o
 
 - Opening writes a segment that changes nothing, so that an older writer cannot write any
   more: whoever opens a database last has it.
+
+## In a directory
+
+`DirObjects` (`src/store/dir.rs`) is an `ObjectStore` on a local disk: the key
+`segment/00000000000000000042` is the file `<root>/segment/00000000000000000042`. Everything
+above it is the same as in S3: the same segments, checkpoints, log, compaction, reclaim and
+restore.
+
+- **Creating an object** writes a temporary file next to it (`.<name>.<random>.tmp`), syncs it,
+  and gives it its name with a hard link. A link fails if the name exists, which is
+  `If-None-Match: *`, and the object is complete before it has a name, so it is never torn. Then
+  the directory is synced. If that sync fails, the link is removed and the put fails: the name
+  may be on the disk or not, and a later sync would not tell (see
+  `docs/lessons/failed-sync.md`). The store sends the same bytes again, as after a lost answer
+  from S3.
+- **Deleting** syncs the directories before it returns, as reclaim counts on checkpoints being
+  gone before it deletes the segments that they need. Directories that become empty are
+  removed, such as those of a dropped database.
+- **Names that start with a dot are not objects**: temporary files, which opening deletes, and
+  `.lock`, which only one process can hold.
+- **The server** has `<path>/.databases/<name>` and `<path>/<name>/<id>/`, as in a bucket. Each
+  database has its local log in its own folder, `<name>/<id>/.log/`, so a folder has everything
+  of its database and can be copied while the server is stopped.
+- `visaldb query` and `visaldb check` open such a folder, with the same log. A tool that opened
+  it without the log would write a segment, and the server would then set its log aside, with
+  the commits that are only there (see `docs/lessons/a-tool-without-the-log.md`).
+- **A commit is safe once it is in the log**, as in S3. One segment for each commit would need
+  no log, but it is a new file and two syncs for each commit, and makes very many small files.
+  Measured with `bench` on ext4 and NVMe, single-row commits per second: about 4,000 with the
+  old store of one file, 4,300 with the log, 1,000 with a segment for each commit. Reads are
+  about as fast as before.
+- **The log is filled with zeros ahead of its records**, so that the sync of a commit saves
+  only data: 64 KB in a new file, and twice as much each time after, up to 4 MB. Every flush
+  begins a new file, so 4 MB at once would be 4 MB for each flush of a database that changed
+  once. While each record made the file longer, the sync also had to save
+  the new size, and a commit was half as fast: 1,900 a second (see
+  `docs/lessons/a-sync-that-saves-the-size.md`).
+- `"files"` can have the same `retention`, `flush_interval` and `flush_size` as `"s3"`:
+  `"files": { "path": "/var/lib/visaldb", "retention": "7d" }`. There is no disk cache, as the
+  system keeps what was read in memory already.
 
 ## Costs
 
@@ -365,4 +411,3 @@ size does not grow with their number; the random database ID keeps their pieces 
 - Pages that a later commit of the same flush replaced could be left out of it. This needs
   `Commit` to list the pages it replaced.
 - Restore points with a name, and a list of the times that a restore can go back to.
-- PITR for the file store. Branches made on a timer would be the simple way.

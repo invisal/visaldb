@@ -17,12 +17,14 @@ without anything saying so. A closed pipe makes `println!` panic, not return an 
 
 ## The rule
 
-**`listening on` comes first, and what is printed later must not fail.** Write later lines
-with `writeln!` and ignore the error, as `say` does for databases created while the server
-runs. Bind every port before printing, so that a wrong address still stops the server before
-it says that it listens.
+**Nothing after `listening on` may fail.** Write later lines with `writeln!` and ignore the
+error, as `say` does for databases created while the server runs. Bind every port before
+printing, so that a wrong address still stops the server before it says that it listens.
+
+Since December 2026 there is no server of one file. A server of a config prints its databases
+first, so whoever starts it reads up to the line that starts with `listening on`, and may stop
+reading there.
 
 ## Guarded by
 
-`tests/serve.rs` and `tests/clients.rs`, which read only the first line of a server of one
-file, with the admin pages on by default.
+`tests/serve.rs`, `tests/clients.rs` and `tests/crash.rs`, which stop reading after that line.

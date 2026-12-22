@@ -9,7 +9,7 @@ use std::{
 
 use super::{
     CHECKPOINT_EVERY, CLOCK, Durability, LocalLog, MIN_RETENTION, S3Options, S3Store,
-    disk_cache::{DiskCache, PIECE, TemporaryDirectory},
+    disk_cache::{DiskCache, PIECE},
     headers::AT_ONCE,
     now, segment_key,
     sim::{Hold, SimObjects, read_branches},
@@ -20,10 +20,10 @@ use crate::{
     btree::{Snapshot, WriteTxn, collect_garbage},
     relational::Value,
     store::{
-        Error, MAIN_BRANCH, MemoryObjects, ObjectStore, PAGE_SIZE, PageId, PageStore, Put, Restore,
-        RestoreTo, Root,
+        DirObjects, Error, MAIN_BRANCH, MemoryObjects, ObjectStore, PAGE_SIZE, PageId, PageStore,
+        Put, Restore, RestoreTo, Root,
     },
-    test_util::{block_on, read_all, run},
+    test_util::{TemporaryDirectory, block_on, read_all, run},
 };
 
 fn put<O: ObjectStore>(
@@ -717,6 +717,35 @@ fn what_the_log_has_is_uploaded_after_a_crash() {
     assert_eq!(get(&store, "dev", b"large"), Some(vec![3; 10 * PAGE_SIZE]));
 }
 
+/// Every flush begins a new file of the log, so a database that changes rarely must not write
+/// much of the zeros that go ahead of the records. A busy one writes more at once.
+#[test]
+fn a_new_log_file_starts_with_few_zeros() {
+    let directory = TemporaryDirectory::new("log-zeros");
+    let store = run(S3Store::open_with(MemoryObjects::new(), local(&directory))).unwrap();
+    let size = || {
+        let database = store.state().database;
+        let hex: String = database
+            .0
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let name = log_files(&directory).pop().unwrap();
+        std::fs::metadata(directory.path().join(hex).join(name))
+            .unwrap()
+            .len()
+    };
+    put(&store, MAIN_BRANCH, b"a", b"1").unwrap();
+    assert!(size() <= 256 << 10, "{} bytes", size());
+    for number in 0..300_u32 {
+        put(&store, MAIN_BRANCH, &number.to_be_bytes(), &[1; 3000]).unwrap();
+    }
+    assert!(size() >= 2 << 20, "{} bytes", size());
+    run(store.flush()).unwrap();
+    put(&store, MAIN_BRANCH, b"b", b"2").unwrap();
+    assert!(size() <= 256 << 10, "{} bytes after a flush", size());
+}
+
 #[test]
 fn a_record_that_a_crash_cut_off_is_dropped() {
     let directory = TemporaryDirectory::new("log-torn");
@@ -734,14 +763,13 @@ fn a_record_that_a_crash_cut_off_is_dropped() {
         let name = log_files(&directory).pop().unwrap();
         directory.path().join(hex).join(name)
     };
-    // A few bytes of the end of the last record are missing.
-    let length = std::fs::metadata(&path).unwrap().len();
-    std::fs::File::options()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_len(length - 5)
-        .unwrap();
+    // A few bytes of the end of the last record are missing. The zeros after the records are
+    // still there.
+    let mut bytes = std::fs::read(&path).unwrap();
+    assert!(bytes.ends_with(&[0; 1000]));
+    let end = bytes.iter().rposition(|byte| *byte != 0).unwrap() + 1;
+    bytes[end - 5..end].fill(0);
+    std::fs::write(&path, &bytes).unwrap();
     let store = run(S3Store::open_with(objects, local(&directory))).unwrap();
     assert_eq!(get(&store, MAIN_BRANCH, b"a"), Some(b"saved".to_vec()));
     assert_eq!(get(&store, MAIN_BRANCH, b"b"), None);
@@ -989,6 +1017,34 @@ fn a_restore_brings_back_what_gc_forgot_and_it_stays_after_opening() {
             assert_eq!(get(&store, "fix", b"a"), Some(b"1".to_vec()));
         }
     }
+}
+
+/// A database on a local disk is kept like one in S3, so it can go back in time too, and what
+/// reclaim deletes leaves the disk.
+#[test]
+fn a_database_in_a_directory_goes_back_in_time() {
+    let directory = TemporaryDirectory::new("store-dir");
+    let objects = DirObjects::open(directory.path()).unwrap();
+    drop(changed_at_ten(objects.clone(), S3Options::default()));
+    let store = run(S3Store::open(objects.clone())).unwrap();
+    assert_eq!(run(store.restore(to_new("fix", 5))).unwrap(), at_minute(0));
+    assert_eq!(get(&store, "fix", b"a"), Some(b"1".to_vec()));
+    assert_eq!(get(&store, MAIN_BRANCH, b"a"), Some(b"2".to_vec()));
+
+    let files = || {
+        std::fs::read_dir(directory.path().join("segment"))
+            .unwrap()
+            .count()
+    };
+    run(store.delete_branch("fix")).unwrap();
+    run(collect_garbage(&store)).unwrap();
+    let before = files();
+    set_minute(24 * 60);
+    run(store.reclaim()).unwrap();
+    assert!(files() < before, "{} of {before} files", files());
+    drop(store);
+    let store = run(S3Store::open(objects)).unwrap();
+    assert_eq!(get(&store, MAIN_BRANCH, b"a"), Some(b"2".to_vec()));
 }
 
 #[test]

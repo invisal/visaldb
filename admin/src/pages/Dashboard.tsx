@@ -21,9 +21,6 @@ import {
 import { formatBytes } from "../catalog";
 import { Disabled } from "../components/Disabled";
 
-const ONE_FILE =
-  'This server serves one file. A config with "files" or "s3" can have several databases.';
-
 /** The overview after login: where the databases are, and each of them. */
 export function Dashboard() {
   // The whole answer, as the other pages read the same key.
@@ -36,7 +33,6 @@ export function Dashboard() {
     null,
   );
   const close = () => setDialog(null);
-  const isOneFile = databases.data?.storage === "file";
 
   return (
     <div className="flex flex-col gap-4">
@@ -46,16 +42,14 @@ export function Dashboard() {
         </Text>
         {databases.data && <StorageBadge databases={databases.data} />}
         <div className="ml-auto">
-          <Disabled reason={isOneFile ? ONE_FILE : null}>
-            <Button
-              variant="primary"
-              icon={<PlusIcon />}
-              disabled={!databases.data || isOneFile}
-              onClick={() => setDialog({ kind: "create" })}
-            >
-              New database
-            </Button>
-          </Disabled>
+          <Button
+            variant="primary"
+            icon={<PlusIcon />}
+            disabled={!databases.data}
+            onClick={() => setDialog({ kind: "create" })}
+          >
+            New database
+          </Button>
         </div>
       </div>
       <LayerCard className="p-0">
@@ -113,11 +107,9 @@ export function Dashboard() {
                   <td className="border-b border-kumo-hairline px-2 py-1 text-right">
                     <Disabled
                       reason={
-                        isOneFile
-                          ? ONE_FILE
-                          : database.sessions > 0
-                            ? "Sessions use it. It can be dropped once they end."
-                            : null
+                        database.sessions > 0
+                          ? "Sessions use it. It can be dropped once they end."
+                          : null
                       }
                     >
                       <Button
@@ -126,7 +118,7 @@ export function Dashboard() {
                         shape="square"
                         aria-label={`Drop ${database.name}`}
                         icon={<TrashIcon />}
-                        disabled={isOneFile || database.sessions > 0}
+                        disabled={database.sessions > 0}
                         onClick={() => setDialog({ kind: "drop", name: database.name })}
                       />
                     </Disabled>
@@ -146,17 +138,15 @@ export function Dashboard() {
 
 function StorageBadge({ databases }: { databases: Databases }) {
   switch (databases.storage) {
-    case "file":
-      return <Badge variant="neutral">one file</Badge>;
     case "files":
-      return <Badge variant="neutral">files</Badge>;
+      return (
+        <Badge variant="neutral">
+          files · history {formatDuration(databases.retention_seconds)}
+        </Badge>
+      );
     case "s3":
       return (
-        <Badge variant="blue">
-          S3
-          {databases.retention_seconds !== null &&
-            ` · history ${formatDuration(databases.retention_seconds)}`}
-        </Badge>
+        <Badge variant="blue">S3 · history {formatDuration(databases.retention_seconds)}</Badge>
       );
   }
 }

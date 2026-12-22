@@ -183,8 +183,12 @@ impl Space {
             return Err(Error::GcRunning);
         }
         state.committed_during_gc = Some(HashSet::new());
+        // Sorted, so that GC reads pages in the same order every time, and a simulation with
+        // the same seed runs the same way.
+        let mut roots: Vec<_> = state.pins.keys().copied().collect();
+        roots.sort_unstable();
         Ok(Gc {
-            roots: state.pins.keys().copied().collect(),
+            roots,
             space: self.clone(),
         })
     }

@@ -1,6 +1,6 @@
 //! Speaks the protocol of PostgreSQL, so that its clients can use the database.
 //!
-//! Each client has a thread of its own. Reading and writing the file blocks the thread,
+//! Each client has a thread of its own. Reading and writing the disk blocks the thread,
 //! and this way only the client that needs it has to wait.
 
 mod admin;
@@ -16,7 +16,7 @@ use std::{
     collections::HashSet,
     fmt::Debug,
     io::Write as _,
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream},
     ops::{Deref, DerefMut},
     path::Path,
     sync::Arc,
@@ -80,49 +80,37 @@ pub const DEFAULT_PORT: u16 = 5432;
 const STACK_BYTES: usize = 8 << 20;
 
 pub fn run(arguments: &[String]) -> Result<(), Failure> {
-    let (mut port, mut path) = (None, None);
-    let mut arguments = arguments.iter();
-    while let Some(argument) = arguments.next() {
-        match argument.as_str() {
-            "--port" => {
-                let value = arguments.next().and_then(|value| value.parse().ok());
-                port = Some(value.ok_or_else(|| format!("--port needs a number\n\n{HELP}"))?);
-            }
-            "--help" | "-h" => {
-                print!("{HELP}");
-                return Ok(());
-            }
-            option if option.starts_with("--") => {
-                return Err(format!("unknown option {option}\n\n{HELP}").into());
-            }
-            file if path.is_none() => path = Some(file),
-            _ => return Err(HELP.into()),
+    let path = match arguments {
+        [help] if help == "--help" || help == "-h" => {
+            print!("{HELP}");
+            return Ok(());
         }
-    }
-    let path = Path::new(path.ok_or(HELP)?);
-    if path.extension().is_some_and(|end| end == "json") && !path.exists() {
-        // Not a new database with this name.
+        [option] if option.starts_with("--") => {
+            return Err(format!("unknown option {option}\n\n{HELP}").into());
+        }
+        [path] => Path::new(path),
+        _ => return Err(HELP.into()),
+    };
+    if !path.exists() {
         return Err(format!("{} does not exist", path.display()).into());
     }
+    if !config::is_config(path) {
+        return Err(format!(
+            "{} is not a config. serve needs one, with \"files\": a directory for the \
+             databases, or \"s3\"\n\n{HELP}",
+            path.display()
+        )
+        .into());
+    }
 
-    // First the port, so that a wrong one does not create a file.
-    let (listener, server, admin) = if config::is_config(path) {
-        let mut config = config::read(path)?;
-        if port.is_some() {
-            return Err("with a config, the port is in its \"listen\", not in --port".into());
-        }
-        let tls = config.tls.clone();
-        let tls = tls.map(|files| Tls::load(files, config.allow_no_tls));
-        let tls = tls.transpose().map_err(|error| format!("tls: {error}"))?;
-        let listener = listen(config.listen)?;
-        let admin = config.admin.take().map(|admin| web::listen(&admin));
-        (listener, Server::of_config(config, tls)?, admin)
-    } else {
-        let address = (Ipv4Addr::LOCALHOST, port.unwrap_or(DEFAULT_PORT));
-        let listener = listen(address.into())?;
-        let admin = web::listen(&config::Admin::default());
-        (listener, Server::of_file(path)?, Some(admin))
-    };
+    // First the port, so that a wrong one creates nothing.
+    let mut config = config::read(path)?;
+    let tls = config.tls.clone();
+    let tls = tls.map(|files| Tls::load(files, config.allow_no_tls));
+    let tls = tls.transpose().map_err(|error| format!("tls: {error}"))?;
+    let listener = listen(config.listen)?;
+    let admin = config.admin.take().map(|admin| web::listen(&admin));
+    let server = Server::of_config(config, tls)?;
     let admin = admin.transpose()?.flatten();
     // It is used until the program ends. To end it is safe at any time, as after a crash.
     let server: &'static _ = Box::leak(Box::new(server));

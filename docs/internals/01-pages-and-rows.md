@@ -3,7 +3,8 @@
 How a database is laid out in bytes, from the outside in:
 
 1. A **store** keeps pages of 4096 bytes and the root page of each branch: in
-   [one file](02-file.md), in memory, or in [S3](03-s3.md). This page is the same for all.
+   [segments](02-segments.md), in S3 or in a directory, or in memory. This page is the same
+   for all.
 2. The pages form one **B-tree** per branch, of keys and values that are bytes.
 3. **Tables, rows and indexes** are keys and values in that tree.
 
@@ -221,5 +222,4 @@ Each layer has its own number, and refuses a number it does not know:
 | Where | Number now |
 |---|---|
 | header of a tree node | 2 |
-| root slot of the file, see [02](02-file.md) | 1 |
-| segment, checkpoint and local log in S3, see [03](03-s3.md) | 1 each |
+| segment, checkpoint and local log, see [02](02-segments.md) | 1 each |

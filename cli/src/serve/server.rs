@@ -6,9 +6,8 @@
 
 use std::{
     collections::BTreeMap,
-    fs,
     io::Write as _,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -26,22 +25,21 @@ use visaldb_s3::S3Objects;
 
 use super::tls::Tls;
 use crate::{
-    CACHE_BYTES, Failure, block_on,
-    config::{Config, NAME_RULE, Place, S3, is_name},
-    open_file,
+    Failure, block_on,
+    config::{Config, Flush, NAME_RULE, Place, S3, is_name},
     password::Users,
-    storage::Storage,
+    storage::{Objects, Storage},
 };
 
 /// The database that a server makes when its storage has none, so that clients have one to
 /// connect to, as in PostgreSQL.
 pub const FIRST_DATABASE: &str = "postgres";
 
-/// In S3, an empty object here for each database, so that finding them is one short list.
-/// A database name has no dot, so this is never where a database is.
+/// An object here for each database, so that finding them is one short list. A database name
+/// has no dot, so this is never where a database is.
 const MARKERS: &str = ".databases/";
 
-/// How often a database in S3 is looked after.
+/// How often a database is looked after.
 const TICK: Duration = Duration::from_secs(1);
 
 /// How long a database without writes can be read here after another server took it. Each
@@ -50,7 +48,7 @@ const OWNER_CHECK: Duration = Duration::from_secs(10);
 
 const RECLAIM_EVERY: Duration = Duration::from_secs(5 * 60);
 
-/// After an error, such as when S3 does not answer.
+/// After an error, such as when S3 does not answer, or the disk is full.
 const RETRY_AFTER: Duration = Duration::from_secs(10);
 
 /// How long the end of the server waits for statements that run.
@@ -61,8 +59,8 @@ pub type Store = Cache<Storage>;
 /// A database that clients can use.
 ///
 /// It lives until the server ends, also after DROP DATABASE: sessions hold on to it without
-/// counting references. What it keeps open of a dropped database is small, such as a file
-/// that is deleted already.
+/// counting references. What it keeps open of a dropped database is small, such as files
+/// that are deleted already.
 pub struct Served {
     pub name: String,
     pub database: Database<Store>,
@@ -83,14 +81,6 @@ impl Drop for Attached {
 
 /// Why CREATE DATABASE or DROP DATABASE did not work: the code of PostgreSQL, and the reason.
 pub struct Refusal(pub &'static str, pub String);
-
-/// Where the databases are.
-enum Home {
-    /// One file, which clients get whatever name they ask for.
-    File,
-    Files(PathBuf),
-    S3(Box<SharedS3>),
-}
 
 pub struct Server {
     databases: RwLock<BTreeMap<String, &'static Served>>,
@@ -129,26 +119,10 @@ impl Server {
         }
     }
 
-    /// Serves one file, without passwords.
-    pub fn of_file(path: &Path) -> Result<Self, Failure> {
-        let pool = Arc::new(Pool::new(CACHE_BYTES));
-        let store = Storage::File(open_file(path)?);
-        let server = Self::new(Home::File, pool, None, None);
-        server.add(path.display().to_string(), store);
-        Ok(server)
-    }
-
     /// Opens all databases, and prints where each is. Makes the first if there are none.
     pub fn of_config(config: Config, tls: Option<Tls>) -> Result<Self, Failure> {
         let pool = Arc::new(Pool::new(config.memory_cache));
-        let home = match config.place {
-            Place::Files(directory) => {
-                fs::create_dir_all(&directory)
-                    .map_err(|error| format!("cannot use {}: {error}", directory.display()))?;
-                Home::Files(directory)
-            }
-            Place::S3(s3) => Home::S3(Box::new(SharedS3::connect(s3)?)),
-        };
+        let home = Home::connect(config.place)?;
         let users = config.users.map(|users| Arc::new(Users::new(users)));
         let server = Self::new(home, pool, users, tls);
         let names = server.find_all()?;
@@ -174,44 +148,15 @@ impl Server {
 
     /// The names of the databases in storage.
     fn find_all(&self) -> Result<Vec<String>, Failure> {
-        let mut names = match &self.home {
-            Home::File => Vec::new(),
-            Home::Files(directory) => {
-                let show = directory.display();
-                let entries = fs::read_dir(directory);
-                let entries = entries.map_err(|error| format!("cannot read {show}: {error}"))?;
-                let mut names = Vec::new();
-                for entry in entries {
-                    let entry = entry.map_err(|error| format!("cannot read {show}: {error}"))?;
-                    let file = entry.file_name().to_string_lossy().into_owned();
-                    if let Some(name) = file.strip_suffix(".db").filter(|name| is_name(name)) {
-                        names.push(name.to_owned());
-                    }
-                }
-                names
-            }
-            Home::S3(s3) => s3.find_all()?,
-        };
+        let mut names = self.home.find_all()?;
         names.sort();
         Ok(names)
     }
 
     /// Opens a database that is in storage, or creates it there.
     fn open(&self, name: &str) -> Result<&'static Served, Failure> {
-        let store = match &self.home {
-            Home::File => unreachable!("a server of one file opens no other"),
-            Home::Files(directory) => {
-                let path = directory.join(format!("{name}.db"));
-                let store = open_file(&path)?;
-                say(&format!("database {name:?}: {}", path.display()));
-                Storage::File(store)
-            }
-            Home::S3(s3) => {
-                let store = s3.open(name)?;
-                say(&format!("database {name:?}: {}", s3.address(name)));
-                Storage::S3(Box::new(store))
-            }
-        };
+        let store = self.home.open(name)?;
+        say(&format!("database {name:?}: {}", self.home.address(name)));
         Ok(self.add(name.to_owned(), store))
     }
 
@@ -227,22 +172,17 @@ impl Server {
         served
     }
 
-    /// Where the databases are: `file` for a server of one file, `files` or `s3`. Only those in
-    /// S3 can go back in time.
+    /// Where the databases are: `files` or `s3`.
     pub fn storage(&self) -> &'static str {
-        match self.home {
-            Home::File => "file",
-            Home::Files(_) => "files",
-            Home::S3(_) => "s3",
+        match self.home.place {
+            Where::Files { .. } => "files",
+            Where::S3 { .. } => "s3",
         }
     }
 
-    /// How far back a database can go, for those in S3.
-    pub fn retention(&self) -> Option<Duration> {
-        match &self.home {
-            Home::S3(s3) => Some(s3.config.retention),
-            _ => None,
-        }
+    /// How far back a database can go.
+    pub fn retention(&self) -> Duration {
+        self.home.retention
     }
 
     /// The names of the databases, in order, and how many sessions use each.
@@ -259,10 +199,7 @@ impl Server {
     pub fn attach(&self, name: &str) -> Option<Attached> {
         // Counted while the lock keeps others from dropping it.
         let databases = read(&self.databases);
-        let served = match self.home {
-            Home::File => databases.values().next().copied(),
-            _ => databases.get(name).copied(),
-        }?;
+        let served = databases.get(name).copied()?;
         served.sessions.fetch_add(1, Ordering::SeqCst);
         Some(Attached(served))
     }
@@ -280,20 +217,9 @@ impl Server {
         let failed = |error: &dyn std::fmt::Display| {
             Refusal("58030", format!("cannot create database {name:?}: {error}"))
         };
-        match &self.home {
-            Home::File => unreachable!("was checked above"),
-            Home::Files(directory) => {
-                // A file that was not there when the server started.
-                if directory.join(format!("{name}.db")).exists() {
-                    return Err(exists());
-                }
-            }
-            Home::S3(s3) => {
-                // Another server can have created it since this one looked.
-                if !s3.make_room(name).map_err(|error| failed(&error))? {
-                    return Err(exists());
-                }
-            }
+        // Another server can have created it since this one looked.
+        if !self.home.make_room(name).map_err(|error| failed(&error))? {
+            return Err(exists());
         }
         self.open(name).map_err(|error| failed(&error))?;
         Ok(())
@@ -326,14 +252,7 @@ impl Server {
             drop(end);
             let _ = care.join();
         }
-        let removed = match &self.home {
-            Home::File => unreachable!("was checked above"),
-            Home::Files(directory) => {
-                fs::remove_file(directory.join(format!("{name}.db"))).map_err(Error::Io)
-            }
-            Home::S3(s3) => s3.remove(name),
-        };
-        if let Err(error) = removed {
+        if let Err(error) = self.home.remove(name) {
             // Still there, so it can still be used, and dropped again.
             start_care(served);
             write(&self.databases).insert(name.to_owned(), served);
@@ -345,11 +264,6 @@ impl Server {
 
     /// Fails if databases cannot be created or dropped here.
     fn check_changeable(&self) -> Result<(), Refusal> {
-        if matches!(self.home, Home::File) {
-            let reason = "this server has one file, and no others: use a config with \"files\" \
-                          or \"s3\" for several databases";
-            return Err(Refusal("0A000", reason.to_owned()));
-        }
         let databases = read(&self.databases);
         let is_taken = |served: &&Served| served.database.store().store().is_taken_over();
         if databases.values().any(is_taken) {
@@ -368,8 +282,8 @@ impl Server {
         (!self.stopping.load(Ordering::SeqCst)).then_some(running)
     }
 
-    /// Refuses statements from now on, waits for those that run, and uploads what is only on
-    /// the local disk, so that another machine can go on without losing anything.
+    /// Refuses statements from now on, waits for those that run, and uploads what is only in
+    /// the local log, so that another machine can go on without losing anything.
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
         let start = Instant::now();
@@ -379,14 +293,12 @@ impl Server {
         let databases: Vec<_> = read(&self.databases).values().copied().collect();
         thread::scope(|scope| {
             for served in databases {
-                let Some(store) = served.database.store().store().s3() else {
-                    continue;
-                };
+                let store = served.database.store().store();
                 scope.spawn(move || match block_on(store.flush()) {
                     Ok(_) | Err(Error::TakenOver) => {}
                     Err(error) => eprintln!(
-                        "database {:?}: the newest commits are not in S3, only in the log on this \
-                         computer: {error}",
+                        "database {:?}: the newest commits are not in a segment, only in the log \
+                         on this computer, which has them when the server starts again: {error}",
                         served.name
                     ),
                 });
@@ -413,46 +325,68 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Starts the thread that looks after a database in S3.
+/// Starts the thread that looks after a database.
 fn start_care(served: &'static Served) {
-    if served.database.store().store().s3().is_none() {
-        return;
-    }
     let thread = thread::Builder::new().name(format!("care of {}", served.name));
     let (end, ended) = mpsc::channel();
     match thread.spawn(move || look_after(served, &ended)) {
         Ok(care) => *lock(&served.care) = Some((care, end)),
         Err(error) => eprintln!(
-            "database {:?}: cannot start what uploads the local log and deletes old segments: \
-             {error}",
+            "database {:?}: cannot start what deletes old segments: {error}",
             served.name
         ),
     }
 }
 
-/// What the databases in S3 share.
-struct SharedS3 {
-    config: S3,
-    objects: S3Objects,
-    cache: DiskCache,
+/// Where the databases are, and what they share.
+struct Home {
+    place: Where,
+    objects: Objects,
+    /// How far back a database can go.
+    retention: Duration,
 }
 
-impl SharedS3 {
-    fn connect(config: S3) -> Result<Self, Failure> {
-        let cache = config.local_path.join("cache");
-        let cache = DiskCache::open(&cache, config.disk_cache)
-            .map_err(|error| format!("cannot use {}: {error}", cache.display()))?;
-        let objects = block_on(S3Objects::connect(config.options.clone()))?;
-        Ok(Self {
-            config,
-            objects,
-            cache,
-        })
+enum Where {
+    Files { directory: PathBuf, flush: Flush },
+    S3 { config: Box<S3>, cache: DiskCache },
+}
+
+impl Home {
+    fn connect(place: Place) -> Result<Self, Failure> {
+        match place {
+            Place::Files(files) => Ok(Self {
+                objects: Objects::open_directory(&files.path)?,
+                place: Where::Files {
+                    directory: files.path,
+                    flush: files.flush,
+                },
+                retention: files.retention,
+            }),
+            Place::S3(config) => {
+                let cache = config.local_path.join("cache");
+                let cache = DiskCache::open(&cache, config.disk_cache)
+                    .map_err(|error| format!("cannot use {}: {error}", cache.display()))?;
+                let objects = block_on(S3Objects::connect(config.options.clone()))?;
+                Ok(Self {
+                    objects: Objects::S3(objects),
+                    retention: config.retention,
+                    place: Where::S3 {
+                        config: Box::new(config),
+                        cache,
+                    },
+                })
+            }
+        }
     }
 
     fn address(&self, name: &str) -> String {
-        let options = &self.config.options;
-        format!("s3://{}/{}{name}", options.bucket, options.prefix)
+        match &self.place {
+            Where::Files { directory, .. } => directory.join(name).display().to_string(),
+            Where::S3 { config, .. } => {
+                let options = &config.options;
+                format!("s3://{}/{}{name}", options.bucket, options.prefix)
+            }
+        }
     }
 
     fn find_all(&self) -> visaldb::Result<Vec<String>> {
@@ -465,21 +399,35 @@ impl SharedS3 {
     }
 
     /// Opens a database, or creates it if there is none.
-    fn open(&self, name: &str) -> visaldb::Result<S3Store<S3Objects>> {
-        let durability = Durability::Local(LocalLog {
-            directory: self.config.local_path.join("log"),
-            flush_interval: self.config.flush.interval,
-            flush_size: self.config.flush.size,
-        });
-        let options = S3Options {
-            retention: self.config.retention,
-            disk_cache: Some(self.cache.clone()),
-            durability,
-            ..S3Options::default()
-        };
+    fn open(&self, name: &str) -> visaldb::Result<Storage> {
         let id = self.id(name)?.ok_or_else(|| {
             visaldb::Error::InvalidSetting(format!("database {name:?} was dropped meanwhile"))
         })?;
+        let options = match &self.place {
+            // A commit is safe once it is in the log, after one sync, and the log becomes a
+            // segment every few seconds. A segment for each commit would be a file and two
+            // syncs for each, which is several times slower, and makes many small files.
+            Where::Files { directory, flush } => S3Options {
+                retention: self.retention,
+                durability: Durability::Local(LocalLog {
+                    // In its folder, so that `visaldb query` and `check` find it too.
+                    directory: directory.join(folder(name, &id)).join(crate::LOG),
+                    flush_interval: flush.interval,
+                    flush_size: flush.size,
+                }),
+                ..S3Options::default()
+            },
+            Where::S3 { config, cache } => S3Options {
+                retention: self.retention,
+                disk_cache: Some(cache.clone()),
+                durability: Durability::Local(LocalLog {
+                    directory: config.local_path.join("log"),
+                    flush_interval: config.flush.interval,
+                    flush_size: config.flush.size,
+                }),
+                ..S3Options::default()
+            },
+        };
         block_on(S3Store::open_with(self.of(name, &id), options))
     }
 
@@ -500,7 +448,7 @@ impl SharedS3 {
     /// The objects of a database: `<name>/<id>/`, with the ID in its marker. Each database
     /// that is created gets a new one, so one with the same name never sees its objects, nor
     /// deletes them. An empty marker is from before there were IDs: `<name>/`.
-    fn of(&self, name: &str, id: &str) -> S3Objects {
+    fn of(&self, name: &str, id: &str) -> Objects {
         self.objects.within(&folder(name, id))
     }
 
@@ -533,7 +481,7 @@ impl SharedS3 {
             // They are never read, and the next database with this name tries again.
             eprintln!(
                 "database {name:?}: created, but objects of a dropped one with the same name are \
-                 still in S3: {error}"
+                 still there: {error}"
             );
         }
         Ok(true)
@@ -555,7 +503,7 @@ impl SharedS3 {
         });
         if let Err(error) = deleted {
             eprintln!(
-                "database {name:?}: dropped, but some of its objects are still in S3 until a \
+                "database {name:?}: dropped, but some of its objects are still there until a \
                  database with this name is created: {error}"
             );
         }
@@ -580,12 +528,7 @@ fn is_id(text: &str) -> bool {
 /// database, or it is dropped: then `ended` has no sender any more.
 fn look_after(served: &Served, ended: &Receiver<()>) {
     let name = &served.name;
-    let store = served
-        .database
-        .store()
-        .store()
-        .s3()
-        .expect("a database in S3");
+    let store = served.database.store().store();
     let mut reclaimed = Instant::now();
     let mut is_failing = false;
     loop {
@@ -612,7 +555,7 @@ fn look_after(served: &Served, ended: &Receiver<()>) {
             return;
         }
         match &result {
-            Ok(()) if is_failing => eprintln!("database {name:?}: S3 works again"),
+            Ok(()) if is_failing => eprintln!("database {name:?}: storage works again"),
             Err(error) if !is_failing => eprintln!("database {name:?}: {error}"),
             _ => {}
         }

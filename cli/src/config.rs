@@ -68,9 +68,20 @@ impl Default for Admin {
 /// server finds them there, and CREATE DATABASE adds one.
 #[derive(Debug)]
 pub enum Place {
-    /// A directory with a file for each database, named after it.
-    Files(PathBuf),
+    /// A directory on this computer.
+    Files(Files),
     S3(S3),
+}
+
+/// A directory, with the databases kept as in S3.
+#[derive(Debug)]
+pub struct Files {
+    pub path: PathBuf,
+    /// When to write the log of a database into a segment. A commit is safe once it is in the
+    /// log, and a restore finds what is in segments.
+    pub flush: Flush,
+    /// How far back a database can go.
+    pub retention: Duration,
 }
 
 /// A bucket, and how the databases in it are kept.
@@ -92,7 +103,7 @@ pub struct Flush {
     pub size: u64,
 }
 
-/// Whether a database can have this name. It is part of a file name, or of the keys in S3.
+/// Whether a database can have this name. It is part of a path, or of the keys in S3.
 pub fn is_name(name: &str) -> bool {
     let is_plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
     !name.is_empty() && name.len() <= MAX_NAME && name.chars().all(is_plain)
@@ -271,15 +282,15 @@ fn read_config(json: &Value, directory: &Path, errors: &Errors) -> Option<Config
         ));
     }
     let memory_cache = object.parsed("memory_cache", "\"256MB\"", size);
-    let place = match (object.text("files"), object.object("s3")) {
-        (Some(files), None) => Some(Place::Files(directory.join(files))),
-        (None, Some(s3)) => read_s3(&s3, directory).map(Place::S3),
-        (Some(_), Some(_)) => {
+    let place = match (object.has("files"), object.object("s3")) {
+        (true, None) => read_files(&object, directory).map(Place::Files),
+        (false, Some(s3)) => read_s3(&s3, directory).map(Place::S3),
+        (true, Some(_)) => {
             object.fail("it can have \"files\" or \"s3\", not both");
             None
         }
-        (None, None) => {
-            if !object.has("files") && !object.has("s3") {
+        (false, None) => {
+            if !object.has("s3") {
                 object.fail("it needs \"files\": a directory for the databases, or \"s3\"");
             }
             None
@@ -346,6 +357,54 @@ fn read_tls(object: &Object, directory: &Path) -> Option<TlsFiles> {
     })
 }
 
+/// A path, or `{ "path": ..., "retention": "7d", "flush_interval": "10s", ... }`.
+fn read_files(object: &Object, directory: &Path) -> Option<Files> {
+    let defaults = LocalLog::new("");
+    let mut flush = Flush {
+        interval: defaults.flush_interval,
+        size: defaults.flush_size,
+    };
+    let (path, retention) = match object.get("files") {
+        Some(Value::Object(_)) => {
+            let files = object.object("files")?;
+            let path = files.needed_text("path");
+            let retention = read_retention(&files);
+            flush = read_flush(&files);
+            files.finish();
+            (path, retention)
+        }
+        _ => (object.text("files"), Some(S3Options::default().retention)),
+    };
+    Some(Files {
+        path: directory.join(path?),
+        flush,
+        retention: retention?,
+    })
+}
+
+fn read_flush(object: &Object) -> Flush {
+    let defaults = LocalLog::new("");
+    let interval = object.parsed("flush_interval", "\"10s\"", duration);
+    let size = object.parsed("flush_size", "\"16MB\"", size);
+    Flush {
+        interval: interval.unwrap_or(defaults.flush_interval),
+        size: size.unwrap_or(defaults.flush_size),
+    }
+}
+
+/// How long the history of a database is kept, or `None` after a mistake.
+fn read_retention(object: &Object) -> Option<Duration> {
+    match object.parsed("retention", "\"7d\"", duration) {
+        Some(chosen) if chosen < MIN_RETENTION => {
+            object.fail("\"retention\" must be at least 5m");
+            None
+        }
+        Some(chosen) => Some(chosen),
+        None if object.has("retention") => None,
+        None => Some(S3Options::default().retention),
+    }
+}
+
 fn read_s3(object: &Object, directory: &Path) -> Option<S3> {
     let bucket = object.needed_text("bucket");
     let local_path = object.needed_text("local_path");
@@ -377,16 +436,9 @@ fn read_s3(object: &Object, directory: &Path) -> Option<S3> {
              \"local_path\", and \"flush_interval\" and \"flush_size\" say when it goes to S3",
         );
     }
-    let interval = object.parsed("flush_interval", "\"10s\"", duration);
-    let flush_size = object.parsed("flush_size", "\"16MB\"", size);
-    let mut retention = S3Options::default().retention;
-    match object.parsed("retention", "\"7d\"", duration) {
-        Some(chosen) if chosen < MIN_RETENTION => object.fail("\"retention\" must be at least 5m"),
-        Some(chosen) => retention = chosen,
-        None => {}
-    }
+    let flush = read_flush(object);
+    let retention = read_retention(object);
     object.finish();
-    let defaults = LocalLog::new("");
     Some(S3 {
         options: visaldb_s3::Options {
             bucket: bucket?.to_owned(),
@@ -397,11 +449,8 @@ fn read_s3(object: &Object, directory: &Path) -> Option<S3> {
         },
         local_path: directory.join(local_path?),
         disk_cache: disk_cache.unwrap_or(DISK_CACHE),
-        flush: Flush {
-            interval: interval.unwrap_or(defaults.flush_interval),
-            size: flush_size.unwrap_or(defaults.flush_size),
-        },
-        retention,
+        flush,
+        retention: retention?,
     })
 }
 
@@ -548,7 +597,37 @@ mod tests {
     #[test]
     fn a_config_has_the_databases_in_a_directory() {
         let config = parse(r#"{"files": "data"}"#, Path::new("/etc")).unwrap();
-        assert!(matches!(&config.place, Place::Files(path) if path == Path::new("/etc/data")));
+        let Place::Files(files) = &config.place else {
+            panic!("{:?}", config.place);
+        };
+        assert_eq!(files.path, Path::new("/etc/data"));
+        assert_eq!(files.retention, Duration::from_secs(3600));
+        assert_eq!(files.flush.interval, Duration::from_secs(10));
+
+        let text = r#"{"files": {"path": "data", "retention": "7d", "flush_interval": "1m"}}"#;
+        let Place::Files(files) = parse(text, Path::new("/etc")).unwrap().place else {
+            panic!("not in files");
+        };
+        assert_eq!(files.path, Path::new("/etc/data"));
+        assert_eq!(files.retention, Duration::from_secs(7 * 24 * 3600));
+        assert_eq!(files.flush.interval, Duration::from_secs(60));
+        for (text, error) in [
+            (r#"{"files": {"retention": "7d"}}"#, "\"path\" is missing"),
+            (
+                r#"{"files": {"path": "d", "retention": "1m"}}"#,
+                "at least 5m",
+            ),
+            (
+                r#"{"files": {"path": "d", "bucket": "b"}}"#,
+                "unknown key \"bucket\"",
+            ),
+        ] {
+            let found = errors(text);
+            assert!(
+                found.iter().any(|found| found.contains(error)),
+                "{text}: {found:?}"
+            );
+        }
         // Only this computer can connect, so it needs no passwords.
         assert_eq!(config.listen, "127.0.0.1:5432".parse().unwrap());
         assert!(config.users.is_none());

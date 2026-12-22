@@ -7,13 +7,14 @@ use std::{
     process::{Command, Stdio},
 };
 
-/// A database file that is deleted at the end.
+/// A database that is deleted at the end.
 struct File(PathBuf);
 
 impl File {
     fn new(name: &str) -> Self {
-        let name = format!("visaldb-cli-{}-{name}.db", std::process::id());
+        let name = format!("visaldb-cli-{}-{name}", std::process::id());
         let path = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&path);
         let _ = fs::remove_file(&path);
         Self(path)
     }
@@ -42,6 +43,7 @@ impl File {
 
 impl Drop for File {
     fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
         let _ = fs::remove_file(&self.0);
     }
 }
@@ -101,14 +103,22 @@ fn reads_a_script_from_the_input() {
 
 #[test]
 fn refuses_files_that_it_cannot_use() {
+    // Such as a database of one file, from an older version.
     let file = File::new("other");
     let content = vec![b'x'; 10_000];
     fs::write(&file.0, &content).unwrap();
-    assert!(file.fail("SELECT 1").contains("not a database"));
+    assert!(file.fail("SELECT 1").contains("is a file"));
     assert_eq!(fs::read(&file.0).unwrap(), content);
 
+    // Nothing is added to a directory that has something else.
+    let file = File::new("directory");
+    fs::create_dir(&file.0).unwrap();
+    fs::write(file.0.join("notes.txt"), "mine").unwrap();
+    assert!(file.fail("SELECT 1").contains("not a database"));
+    assert_eq!(fs::read_dir(&file.0).unwrap().count(), 1);
+
     let file = File::new("locked");
-    let _open = visaldb::store::FileStore::open(&file.0).unwrap();
+    let _open = visaldb::store::DirObjects::open(&file.0).unwrap();
     assert!(file.fail("SELECT 1").contains("in use by another program"));
 }
 

@@ -136,7 +136,7 @@ fn databases_are_created_and_dropped_with_sql() {
     let data = directory.0.join("data");
     // Clients and tools expect one with this name to connect to.
     let mut first = server.connect("postgres");
-    assert!(data.join("postgres.db").exists());
+    assert!(exists(&data, "postgres"));
     first.batch_execute("CREATE DATABASE shop").unwrap();
     // Also as a prepared statement, and with a name in quotes.
     first.execute("CREATE DATABASE \"Bank-2\"", &[]).unwrap();
@@ -167,7 +167,7 @@ fn databases_are_created_and_dropped_with_sql() {
         assert_eq!(error(&mut first, sql), expected, "{sql}");
         let _ = first.batch_execute("ROLLBACK");
     }
-    assert!(!data.join("x.db").exists());
+    assert!(!exists(&data, "x"));
     first
         .batch_execute("DROP DATABASE IF EXISTS missing")
         .unwrap();
@@ -186,7 +186,9 @@ fn databases_are_created_and_dropped_with_sql() {
         assert!(start.elapsed() < Duration::from_secs(10), "still in use");
         thread::sleep(Duration::from_millis(20));
     }
-    assert!(!data.join("shop.db").exists());
+    assert!(!exists(&data, "shop"));
+    // Nothing is left of it.
+    assert!(!data.join("shop").exists());
     let gone = server.try_connect("shop", "user=anyone");
     assert_eq!(code(gone), SqlState::UNDEFINED_DATABASE);
     // A new one with the same name has nothing of the old one.
@@ -223,7 +225,7 @@ fn users_are_the_same_for_every_database() {
         assert_eq!(value(&mut first, COUNT).unwrap(), "0");
         assert_eq!(value(&mut admin, COUNT).unwrap(), "2");
     }
-    assert!(directory.0.join("shop.db").exists());
+    assert!(exists(&directory.0, "shop"));
 
     let wrong = SqlState::INVALID_PASSWORD;
     for login in [
@@ -237,29 +239,59 @@ fn users_are_the_same_for_every_database() {
     assert_eq!(code(unknown), SqlState::UNDEFINED_DATABASE);
 }
 
+/// Whether the directory of a server has the database: its marker, with the ID of its folder.
+fn exists(data: &Path, name: &str) -> bool {
+    let Ok(id) = fs::read_to_string(data.join(".databases").join(name)) else {
+        return false;
+    };
+    data.join(name).join(id).join("segment").is_dir()
+}
+
 #[test]
-fn a_server_of_one_file_has_no_others() {
+fn serve_needs_a_config() {
     let directory = Directory::new("one");
-    let path = directory.0.join("one.db");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_visaldb"));
-    command.args(["serve", "--port", "0", path.to_str().unwrap()]);
-    let mut process = command.stdout(Stdio::piped()).spawn().unwrap();
-    let output = BufReader::new(process.stdout.take().unwrap());
-    let line = output
-        .lines()
-        .map(Result::unwrap)
-        .find(|line| line.starts_with("listening on"));
-    let port = line.unwrap().rsplit(':').next().unwrap().parse().unwrap();
-    let server = Server { process, port };
-    let mut client = server.connect("whatever");
-    assert_eq!(
-        error(&mut client, "CREATE DATABASE shop"),
-        SqlState::FEATURE_NOT_SUPPORTED
+    let path = directory.0.join("one");
+    fs::create_dir(&path).unwrap();
+    let output = visaldb(&["serve", path.to_str().unwrap()], "");
+    assert!(!output.status.success());
+    assert!(
+        text(&output.stderr).contains("not a config"),
+        "{}",
+        text(&output.stderr)
     );
-    assert_eq!(
-        error(&mut client, "DROP DATABASE shop"),
-        SqlState::FEATURE_NOT_SUPPORTED
+    let output = visaldb(&["serve", "--port", "0", path.to_str().unwrap()], "");
+    assert!(text(&output.stderr).contains("Usage"));
+}
+
+#[test]
+fn a_database_in_files_goes_back_in_time() {
+    let directory = Directory::new("files-restore");
+    let config = directory.write(
+        r#"{ "listen": "127.0.0.1:0",
+             "files": { "path": "data", "retention": "7d", "flush_interval": "1s" } }"#,
     );
+    let server = Server::start(&config);
+    let mut client = server.connect("postgres");
+    client.batch_execute(CREATE).unwrap();
+    // A restore finds the state of a flush, and the server looks every second whether one is
+    // due.
+    thread::sleep(Duration::from_millis(2500));
+    let before = value(&mut client, "SELECT now()").unwrap();
+    thread::sleep(Duration::from_millis(50));
+    client.batch_execute("DELETE FROM t").unwrap();
+    assert_eq!(value(&mut client, COUNT).unwrap(), "0");
+
+    client
+        .batch_execute(&format!("RESTORE main TO '{before}' KEEPING mistake"))
+        .unwrap();
+    assert_eq!(value(&mut client, COUNT).unwrap(), "2");
+    // Also after the server starts again.
+    server.terminate();
+    let server = Server::start(&config);
+    let mut client = server.connect("postgres");
+    assert_eq!(value(&mut client, COUNT).unwrap(), "2");
+    client.batch_execute("USE BRANCH mistake").unwrap();
+    assert_eq!(value(&mut client, COUNT).unwrap(), "0");
 }
 
 #[test]

@@ -64,13 +64,16 @@ struct Server {
 }
 
 impl Server {
+    /// Serves the databases in `path`, which has their config.
     fn start(path: &Path) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_visaldb"));
-        command.args(["serve", "--port", "0"]).arg(path);
+        command.arg("serve").arg(path.join("config.json"));
         let mut process = command.stdout(Stdio::piped()).spawn().unwrap();
-        let mut line = String::new();
-        let mut output = BufReader::new(process.stdout.take().unwrap());
-        output.read_line(&mut line).unwrap();
+        // The databases come first.
+        let output = BufReader::new(process.stdout.take().unwrap());
+        let mut lines = output.lines().map_while(Result::ok);
+        let line = lines.find(|line| line.starts_with("listening on"));
+        let line = line.unwrap_or_default();
         let port = line.trim().rsplit(':').next();
         let port = port.and_then(|port| port.parse().ok());
         let port = port.unwrap_or_else(|| panic!("the server did not start: {line:?}"));
@@ -96,7 +99,7 @@ impl Drop for Server {
 }
 
 fn connect(port: u16) -> Result<Client, postgres::Error> {
-    let parameters = format!("host=127.0.0.1 port={port} user=anyone");
+    let parameters = format!("host=127.0.0.1 port={port} user=anyone dbname=postgres");
     Client::connect(&parameters, NoTls)
 }
 
@@ -287,10 +290,13 @@ fn compare(client: &mut Client, model: &mut Model) {
     }
 }
 
-fn check_file(path: &Path) {
+/// Checks the database that the server makes, in `<path>/data/postgres/<its ID>`.
+fn check_database(path: &Path) {
+    let data = path.join("data");
+    let id = fs::read_to_string(data.join(".databases/postgres")).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_visaldb"))
         .arg("check")
-        .arg(path)
+        .arg(data.join("postgres").join(id))
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&output.stdout);
@@ -301,9 +307,12 @@ fn check_file(path: &Path) {
 /// Kills the server again and again for this long. Returns the number of kills and of commits
 /// that were confirmed.
 fn crash(name: &str, time: Duration) -> (usize, usize) {
-    let path = std::env::temp_dir().join(format!("visaldb-crash-{}-{name}.db", std::process::id()));
-    let _ = fs::remove_file(&path);
-    let _file = Delete(path.clone());
+    let path = std::env::temp_dir().join(format!("visaldb-crash-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&path);
+    fs::create_dir_all(&path).unwrap();
+    let config = r#"{ "listen": "127.0.0.1:0", "files": "data", "admin": false }"#;
+    fs::write(path.join("config.json"), config).unwrap();
+    let _directory = Delete(path.clone());
     let mut random = Random(now_seed());
     let model = Mutex::new(Model::new());
     let mut next = vec![0; CLIENTS as usize];
@@ -331,7 +340,7 @@ fn crash(name: &str, time: Duration) -> (usize, usize) {
             running.kill();
         });
         kills += 1;
-        check_file(&path);
+        check_database(&path);
         let restarted = Server::start(&path);
         compare(
             &mut restarted.connect().unwrap(),
@@ -351,7 +360,7 @@ struct Delete(PathBuf);
 
 impl Drop for Delete {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 

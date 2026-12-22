@@ -26,9 +26,13 @@ PostgreSQL had the same problem, known as "fsyncgate" (2018).
 **Only trust an `fsync` for data that was written since the last failed one.** If we need
 something that another process wrote, we write the same bytes again, and then sync.
 
-`FileStore::load` does this with the slot and the pages listed in it. That looks useless, but it
-must not be removed. Pages of large commits are not listed, and need no second write: the slot is
-only written after their sync succeeded.
+The store of one file did this with the slot and the pages listed in it, when it opened the
+file. That store was removed in December 2026.
+
+`DirObjects` follows the same rule. An object is synced before it gets its name, so its content
+never depends on an old sync. If syncing the directory after the link fails, the name may be on
+the disk or not, and syncing it again would prove nothing. So the link is removed, the put fails,
+and the store sends the same bytes again, which are then written and synced anew.
 
 ## While the program keeps running
 
@@ -40,5 +44,6 @@ which earlier changes were lost. We can, as everything we build on was safe befo
 
 ## Guarded by
 
-`simulate_random_faults`, which fails if `load` does not write the pages or the slot again, and
-`writes_continue_after_a_failed_sync`.
+For the store of one file, `simulate_random_faults` and `writes_continue_after_a_failed_sync`,
+removed with it. For `DirObjects`, only reading the code: the simulated objects of the tests do
+not fail like a disk.

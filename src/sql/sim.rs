@@ -1,6 +1,7 @@
-//! Runs a whole database on a disk that fails and loses power, with several clients at once.
+//! Runs a whole database on objects that fail like a network does, with several clients at once,
+//! and opens it again from time to time, as after a crash.
 //!
-//! See `store::sim` for the disk. Here too, everything is decided by one seed. All clients
+//! See `store::s3::sim` for the objects. Here too, everything is decided by one seed. All clients
 //! run in one thread, and the seed decides who continues next. To look for new failures:
 //!
 //! ```text
@@ -27,10 +28,11 @@ use crate::{
     btree::collect_garbage,
     relational::{Decimal, Value, check_integrity},
     store::{
-        Cache, Commit, FileStore, Gc, MAIN_BRANCH, PAGE_SIZE, Page, PageId, PageStore, PinnedRoot,
-        Restore, Root, sim, sim::SimDisk,
+        Cache, Commit, Gc, MAIN_BRANCH, PAGE_SIZE, Page, PageId, PageStore, PinnedRoot, Restore,
+        Root, S3Store,
+        s3::sim::{self, SimObjects},
     },
-    test_util::{Random, run},
+    test_util::{Random, for_long, run, with_seed},
 };
 
 const CLIENTS: u32 = 6;
@@ -89,15 +91,61 @@ const OTHERS: [&str; 22] = [
 type Store = Cache<Pausing>;
 type Db = Database<Store>;
 
-/// Lets others continue at random moments, as a store far away would. A local one never does.
+/// One in this many requests fails.
+const FAULTS_ONE_IN: usize = 150;
+
+/// The objects, and what decides when the store lets others continue.
+#[derive(Clone)]
+struct Sim {
+    objects: SimObjects,
+    pausing: Arc<std::sync::Mutex<Pauses>>,
+}
+
+struct Pauses {
+    random: Random,
+    paused: bool,
+}
+
+impl Sim {
+    fn new(seed: u64) -> Self {
+        Self {
+            objects: SimObjects::with_faults(seed, FAULTS_ONE_IN),
+            pausing: Arc::new(std::sync::Mutex::new(Pauses {
+                random: Random::from_seed(seed.rotate_left(17)),
+                paused: false,
+            })),
+        }
+    }
+
+    /// Without faults, and without pauses, so that `run` can be used.
+    fn without_faults<T>(&self, action: impl FnOnce() -> T) -> T {
+        let was = std::mem::replace(&mut self.pausing.lock().unwrap().paused, true);
+        let result = self.objects.without_faults(action);
+        self.pausing.lock().unwrap().paused = was;
+        result
+    }
+
+    /// Returns whether a store that uses this should let others continue first.
+    fn should_pause(&self) -> bool {
+        let pauses = &mut *self.pausing.lock().unwrap();
+        !pauses.paused && pauses.random.below(3) == 0
+    }
+
+    fn request_count(&self) -> usize {
+        let requests = self.objects.objects.requests();
+        (requests.puts + requests.gets + requests.lists + requests.deletes) as usize
+    }
+}
+
+/// Lets others continue at random moments, as a store far away would.
 struct Pausing {
-    store: FileStore<SimDisk>,
-    disk: SimDisk,
+    store: S3Store<SimObjects>,
+    sim: Sim,
 }
 
 impl Pausing {
     async fn pause(&self) {
-        if self.disk.should_pause() {
+        if self.sim.should_pause() {
             let_others_continue().await;
         }
     }
@@ -191,7 +239,7 @@ enum Known {
         before: State,
         after: State,
     },
-    /// The disk failed. Nobody can see the change, but it may appear after opening the
+    /// Storage failed. Nobody can see the change, but it may appear after opening the
     /// database again.
     Failed {
         before: State,
@@ -278,7 +326,7 @@ fn at_commit(error: Error) -> Failure {
 }
 
 fn is_simulated(error: &Error) -> bool {
-    matches!(error, Error::Io(error) if sim::is_simulated(error))
+    sim::is_simulated(error)
 }
 
 struct Client<'a> {
@@ -611,8 +659,8 @@ async fn read_items(db: &Db) -> Result<BTreeMap<Key, u32>> {
     Ok(items)
 }
 
-fn check(db: &Db, disk: &SimDisk, model: &RefCell<Model>, is_new: bool) {
-    disk.without_faults(|| {
+fn check(db: &Db, sim: &Sim, model: &RefCell<Model>, is_new: bool) {
+    sim.without_faults(|| {
         let snapshot = run(db.read(MAIN_BRANCH)).unwrap();
         assert_eq!(run(check_integrity(&snapshot)).unwrap(), [""; 0]);
         drop(snapshot);
@@ -658,91 +706,72 @@ fn continue_one(clients: &mut [Task<'_>], random: &mut Random) -> usize {
     index
 }
 
-/// Opens the database, and lets the clients work until it ends in one way or another.
-fn session(
-    disk: &SimDisk,
-    model: &RefCell<Model>,
-    random: &mut Random,
-    steps: usize,
-) -> Result<()> {
-    let store = FileStore::open_on(disk.clone())?;
+/// Opens the database, and lets the clients work until it ends.
+fn session(sim: &Sim, model: &RefCell<Model>, random: &mut Random, steps: usize) -> Result<()> {
+    let store = run(S3Store::open(sim.objects.clone()))?;
     let pausing = Pausing {
         store,
-        disk: disk.clone(),
+        sim: sim.clone(),
     };
     let db = Database::new(Cache::new(pausing, 64 * PAGE_SIZE));
     if model.borrow().next == 0 {
-        disk.without_faults(|| {
+        sim.without_faults(|| {
             let has_tables = run(db.execute(MAIN_BRANCH, "SELECT 1 FROM accounts", &[])).is_ok();
             for sql in SCHEMA.iter().filter(|_| !has_tables) {
                 run(db.execute(MAIN_BRANCH, sql, &[])).unwrap();
             }
         });
     }
-    check(&db, disk, model, true);
+    check(&db, sim, model, true);
     let version = || run(db.store().root(MAIN_BRANCH)).unwrap().version.0;
-    let first_version = disk.without_faults(version);
+    let first_version = sim.without_faults(version);
 
     let mut clients: Vec<_> = (0..CLIENTS)
         .map(|id| start(&db, id, model, random))
         .collect();
     for _ in 0..steps {
-        if random.below(60) == 0 {
-            disk.fail_soon(random.below(12));
-        }
         continue_one(&mut clients, random);
-        if disk.is_off() {
-            break;
-        }
         if random.below(150) == 0 {
             // The connection breaks.
             let index = random.below(clients.len());
             clients[index] = start(&db, index as u32, model, random);
         }
         if random.below(60) == 0 {
-            check(&db, disk, model, false);
+            check(&db, sim, model, false);
         }
     }
-    if !disk.is_off() && steps > 0 {
+    if steps > 0 {
         // Everyone must get their turn at some time.
         let mut waiting: HashSet<_> = (0..clients.len()).collect();
         for _ in 0..20_000 {
             waiting.remove(&continue_one(&mut clients, random));
-            if waiting.is_empty() || disk.is_off() {
+            if waiting.is_empty() {
                 break;
             }
         }
-        assert!(
-            waiting.is_empty() || disk.is_off(),
-            "{waiting:?} wait forever"
-        );
+        assert!(waiting.is_empty(), "{waiting:?} wait forever");
     }
-    if !disk.is_off() {
-        check(&db, disk, model, false);
-    }
-    model.borrow_mut().counts.versions += disk.without_faults(version) - first_version;
+    check(&db, sim, model, false);
+    model.borrow_mut().counts.versions += sim.without_faults(version) - first_version;
     Ok(())
 }
 
 fn simulate(seed: u64) -> Counts {
     let mut random = Random::from_seed(seed);
-    let disk = SimDisk::with_random_faults(!seed);
+    let sim = Sim::new(!seed);
     let model = RefCell::new(Model::default());
     for _ in 0..5 {
         let steps = random.below(2_500);
-        match session(&disk, &model, &mut random, steps) {
+        // When it ends, everything that is not in the objects is gone, as after a crash.
+        match session(&sim, &model, &mut random, steps) {
             Err(error) if !is_simulated(&error) => panic!("cannot open: {error}"),
             _ => {}
         }
-        // Otherwise only the program ends, and the system still has all writes.
-        if disk.is_off() || random.below(2) == 0 {
-            disk.lose_power();
-        }
     }
-    disk.without_faults(|| session(&disk, &model, &mut random, 0))
+    sim.without_faults(|| session(&sim, &model, &mut random, 0))
         .unwrap();
     Counts {
-        operations: disk.operation_count(),
+        operations: sim.request_count(),
         ..model.into_inner().counts
     }
 }
@@ -758,7 +787,7 @@ fn a_seed_always_gives_the_same_run() {
 fn simulate_sql() {
     let mut all = Counts::default();
     for seed in 0..80 {
-        let counts = sim::with_seed(seed, || simulate(seed));
+        let counts = with_seed(seed, || simulate(seed));
         all.commits += counts.commits;
         all.conflicts += counts.conflicts;
         all.failures += counts.failures;
@@ -773,7 +802,7 @@ fn simulate_sql() {
 #[test]
 #[ignore = "runs for as long as VISALDB_SIM_MINUTES says"]
 fn simulate_sql_for_long() {
-    sim::for_long(|seed| {
+    for_long(|seed| {
         simulate(seed);
     });
 }

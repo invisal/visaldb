@@ -19,7 +19,7 @@ use visaldb::{
     Database, Error,
     btree::Order,
     relational::{Column, Numbering, Size, Table, Type, Value, create_index, create_table, rows},
-    store::{Cache, FileStore, MAIN_BRANCH},
+    store::{Cache, DirObjects, Durability, LocalLog, MAIN_BRANCH, S3Options, S3Store},
 };
 
 /// Rows in the table before anything is measured.
@@ -117,7 +117,16 @@ fn block_on<T>(future: impl Future<Output = T>) -> T {
 }
 
 fn ours(path: PathBuf, work: &Work, exclusive: bool) -> (f64, usize) {
-    let store = Cache::new(FileStore::open(&path).unwrap(), CACHE_BYTES);
+    // As the server has it: a commit is safe once it is in the log.
+    let objects = DirObjects::open(&path).unwrap();
+    let options = S3Options {
+        durability: Durability::Local(LocalLog::new(path.with_extension("log"))),
+        ..S3Options::default()
+    };
+    let store = Cache::new(
+        block_on(S3Store::open_with(objects, options)).unwrap(),
+        CACHE_BYTES,
+    );
     let database = Database::new(store);
     let table = block_on(create(&database)).unwrap();
     let retries = AtomicUsize::new(0);
@@ -143,7 +152,7 @@ fn ours(path: PathBuf, work: &Work, exclusive: bool) -> (f64, usize) {
     (rate, retries.into_inner())
 }
 
-type Store = Cache<FileStore>;
+type Store = Cache<S3Store<DirObjects>>;
 
 async fn create(database: &Database<Store>) -> visaldb::Result<Table> {
     let columns = [

@@ -3,7 +3,7 @@ use std::{
     pin::pin,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll, Wake, Waker},
     thread::{self, Thread},
@@ -84,14 +84,20 @@ pub async fn read_all<S: PageStore>(
     Ok(records)
 }
 
-/// Counts the pages read from a `MemoryStore`.
+/// Counts the pages read from a `MemoryStore`, and can fail a commit.
 #[derive(Default)]
 pub struct CountingStore {
     pub inner: MemoryStore,
     reads: AtomicUsize,
+    fail_next_commit: AtomicBool,
 }
 
 impl CountingStore {
+    /// The next commit fails with an I/O error, and changes nothing.
+    pub fn fail_next_commit(&self) {
+        self.fail_next_commit.store(true, Ordering::Relaxed);
+    }
+
     /// Returns the number of pages read since the last call.
     pub fn take_reads(&self) -> usize {
         self.reads.swap(0, Ordering::Relaxed)
@@ -124,6 +130,9 @@ impl PageStore for CountingStore {
         self.inner.read(ids).await
     }
     async fn commit(&self, branch: &str, commit: Commit) -> Result<Root> {
+        if self.fail_next_commit.swap(false, Ordering::Relaxed) {
+            return Err(std::io::Error::other("simulated").into());
+        }
         self.inner.commit(branch, commit).await
     }
     async fn used_pages(&self) -> Result<u64> {
@@ -136,4 +145,78 @@ impl PageStore for CountingStore {
     async fn finish_gc(&self, gc: Gc, live: &HashSet<PageId>) -> Result<u64> {
         self.inner.finish_gc(gc, live).await
     }
+}
+
+/// A directory that is deleted after the test.
+pub struct TemporaryDirectory(pub std::path::PathBuf);
+
+impl TemporaryDirectory {
+    pub fn new(name: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("visaldb-{}-{name}-{number}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&path);
+        Self(path)
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TemporaryDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Prints the seed if the test fails.
+struct Seed(u64);
+
+impl Drop for Seed {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("failed with VISALDB_SIM_SEED={}", self.0);
+        }
+    }
+}
+
+/// Runs a simulation, and prints its seed if it fails.
+pub fn with_seed<T>(seed: u64, simulate: impl FnOnce() -> T) -> T {
+    let _seed = Seed(seed);
+    simulate()
+}
+
+/// Runs a simulation with new seeds, for as long as `VISALDB_SIM_MINUTES` says. Or only with
+/// `VISALDB_SIM_SEED`, if that is set.
+pub fn for_long(simulate: fn(u64)) {
+    use std::{
+        sync::atomic::{AtomicBool, AtomicU64, Ordering},
+        thread,
+        time::{Duration, Instant, SystemTime},
+    };
+    let number = |name| -> Option<u64> { std::env::var(name).ok()?.parse().ok() };
+    if let Some(seed) = number("VISALDB_SIM_SEED") {
+        return with_seed(seed, || simulate(seed));
+    }
+    let minutes = number("VISALDB_SIM_MINUTES").unwrap_or(1);
+    let end = Instant::now() + Duration::from_secs(60 * minutes);
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let next = AtomicU64::new(now.unwrap().as_nanos() as u64);
+    let (count, has_failed) = (AtomicU64::new(0), AtomicBool::new(false));
+    thread::scope(|scope| {
+        for _ in 0..thread::available_parallelism().map_or(1, usize::from) {
+            scope.spawn(|| {
+                while Instant::now() < end && !has_failed.load(Ordering::Relaxed) {
+                    let seed = next.fetch_add(1, Ordering::Relaxed);
+                    let run = std::panic::catch_unwind(|| with_seed(seed, || simulate(seed)));
+                    has_failed.fetch_or(run.is_err(), Ordering::Relaxed);
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    println!("{} simulations", count.into_inner());
+    assert!(!has_failed.into_inner());
 }

@@ -332,10 +332,10 @@ async fn databases(State(web): State<Arc<Web>>) -> Json<Value> {
         .into_iter()
         .map(|(name, sessions)| json!({ "name": name, "sessions": sessions }));
     let databases: Vec<_> = databases.collect();
-    let retention = web.server.retention().map(|retention| retention.as_secs());
+    let retention = web.server.retention().as_secs();
     Json(json!({
         "storage": web.server.storage(),
-        // How far back CREATE BRANCH ... AT and RESTORE can go. Only in S3.
+        // How far back CREATE BRANCH ... AT and RESTORE can go.
         "retention_seconds": retention,
         "databases": databases,
     }))

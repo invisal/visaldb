@@ -2,6 +2,9 @@
 
 Found in December 2026 by reading the code, and confirmed by the simulation.
 
+> The store of one file (`src/store/file.rs`) was removed in December 2026, with the tests named
+> below. The rule still holds for every store.
+
 ## What went wrong
 
 If the power failed while a new file was created, we refused to open it later: "no valid root

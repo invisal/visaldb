@@ -10,7 +10,7 @@ use visaldb::{
     Database,
     relational::{Table, View},
     sql::{Connection, statement_end},
-    store::{Cache, FileStore, MAIN_BRANCH},
+    store::{Cache, MAIN_BRANCH},
 };
 
 use crate::{
@@ -27,7 +27,7 @@ End each statement with a semicolon. It can have several lines.
   .quit            Leave, also with Ctrl-D
 ";
 
-type Store = Cache<FileStore>;
+type Store = Cache<crate::Storage>;
 
 struct Session<'a> {
     database: &'a Database<Store>,
@@ -75,10 +75,17 @@ pub fn run(arguments: &[String]) -> Result<(), Failure> {
         as_csv,
         is_chatty: is_shell,
     };
-    match is_shell {
+    let result = match is_shell {
         true => session.shell(),
         false => session.script(&sql),
-    }
+    };
+    drop(session);
+    // The commits are safe in the log already, and the next open would do this too. Done now,
+    // the folder has them in segments, where a restore finds them.
+    let flushed = block_on(database.store().store().flush());
+    result?;
+    flushed.map_err(|error| format!("the commits are only in the log: {error}"))?;
+    Ok(())
 }
 
 impl Session<'_> {

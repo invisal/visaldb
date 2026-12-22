@@ -2,6 +2,9 @@
 
 Found in December 2026 by the simulation in `src/sql/sim.rs`, in one of about 10,000 runs.
 
+> The store of one file (`src/store/file.rs`) was removed in December 2026, with the tests named
+> below. The rule still holds for every store.
+
 ## What went wrong
 
 The power failed during commit 21. Its slot was on the disk, but one of its pages was not, so

@@ -15,7 +15,7 @@ With group commit, one client saves the changes of others together with its own.
 3. B and C are still in the queue, so they think that nobody saved their changes.
 4. They try again, and make them twice.
 
-This cannot happen with a local file, because `FileStore` never waits between saving and telling the
+This could not happen with the store of one file, which never waited between saving and telling the
 others. A store far away, such as S3, always does.
 
 ## The rule

@@ -411,36 +411,10 @@ fn parse_piece(name: &str) -> Option<(u64, u64)> {
     Some((segment.parse().ok()?, piece.parse().ok()?))
 }
 
-/// A directory that is deleted after the test.
-#[cfg(test)]
-pub(super) struct TemporaryDirectory(pub PathBuf);
-
-#[cfg(test)]
-impl TemporaryDirectory {
-    pub fn new(name: &str) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let number = NEXT.fetch_add(1, Ordering::Relaxed);
-        let name = format!("visaldb-{}-{name}-{number}", std::process::id());
-        let path = std::env::temp_dir().join(name);
-        let _ = fs::remove_dir_all(&path);
-        Self(path)
-    }
-
-    pub fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-#[cfg(test)]
-impl Drop for TemporaryDirectory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::TemporaryDirectory;
     use crate::{
         store::MemoryObjects,
         test_util::{Random, run},
