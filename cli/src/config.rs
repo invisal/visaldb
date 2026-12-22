@@ -292,6 +292,19 @@ fn read_s3(object: &Object, directory: &Path) -> Option<S3> {
         prefix.push('/');
     }
     let (region, endpoint) = (text("region"), text("endpoint"));
+    let keys = match (text("access_key_id"), text("secret_access_key")) {
+        (Some(access_key_id), Some(secret_access_key)) => Some(visaldb_s3::Keys {
+            access_key_id,
+            secret_access_key,
+        }),
+        _ => {
+            if object.has("access_key_id") != object.has("secret_access_key") {
+                object
+                    .fail("it needs both \"access_key_id\" and \"secret_access_key\", or neither");
+            }
+            None
+        }
+    };
     let disk_cache = object.parsed("local_disk_cache", "\"128MB\"", size);
     // There was a choice to wait for S3 on every commit. A PUT for each commit costs too
     // much, so a commit is always safe once it is in the local log.
@@ -317,6 +330,7 @@ fn read_s3(object: &Object, directory: &Path) -> Option<S3> {
             prefix,
             region,
             endpoint,
+            keys,
         },
         local_path: directory.join(local_path?),
         disk_cache: disk_cache.unwrap_or(DISK_CACHE),
@@ -446,6 +460,25 @@ mod tests {
             size: 16 << 20,
         };
         assert_eq!((s3.flush, s3.retention), (flush, Duration::from_secs(3600)));
+        assert!(s3.options.keys.is_none());
+    }
+
+    #[test]
+    fn a_config_can_have_the_keys_of_s3() {
+        let text = r#"{"s3": {"bucket": "b", "local_path": "d", "endpoint": "http://localhost:9000",
+                       "access_key_id": "id", "secret_access_key": "hidden"}}"#;
+        let Place::S3(s3) = parse(text, Path::new("")).unwrap().place else {
+            panic!("not in S3");
+        };
+        let keys = s3.options.keys.as_ref().unwrap();
+        let pair = (keys.access_key_id.as_str(), keys.secret_access_key.as_str());
+        assert_eq!(pair, ("id", "hidden"));
+        // A log that shows the config does not show the secret.
+        let shown = format!("{s3:?}");
+        assert!(
+            shown.contains("\"id\"") && !shown.contains("hidden"),
+            "{shown}"
+        );
     }
 
     #[test]
@@ -537,6 +570,12 @@ mod tests {
             (r#""durability": "local""#, "no longer a setting"),
             (r#""flush_interval": "0s""#, "must look like \"10s\""),
             (r#""pitr": {"retention": "7d"}"#, "unknown key \"pitr\""),
+            (r#""access_key_id": "id""#, "both"),
+            (r#""secret_access_key": "s""#, "both"),
+            (
+                r#""access_key_id": "id", "secret_access_key": """#,
+                "not empty",
+            ),
         ] {
             let found = with(s3);
             assert!(found[0].contains(reason), "{s3}: {found:?}");

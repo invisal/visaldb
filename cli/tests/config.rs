@@ -71,8 +71,11 @@ struct Server {
 
 impl Server {
     fn start(config: &Path) -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_visaldb"));
-        let mut process = command.arg(config).stdout(Stdio::piped()).spawn().unwrap();
+        Self::start_from(Command::new(env!("CARGO_BIN_EXE_visaldb")).arg(config))
+    }
+
+    fn start_from(command: &mut Command) -> Self {
+        let mut process = command.stdout(Stdio::piped()).spawn().unwrap();
         let output = BufReader::new(process.stdout.take().unwrap());
         let mut lines = output.lines().map(Result::unwrap);
         let line = lines.find(|line| line.starts_with("listening on"));
@@ -302,6 +305,7 @@ impl Bucket {
             prefix: format!("cli-{time}-{name}/"),
             region: env::var("VISALDB_TEST_S3_REGION").ok(),
             endpoint: env::var("VISALDB_TEST_S3_ENDPOINT").ok(),
+            keys: None,
         }))
     }
 
@@ -312,23 +316,28 @@ impl Bucket {
 
     /// Like `start`, with more settings for S3, such as `, "flush_interval": "1s"`.
     fn start_with(&self, directory: &Directory, settings: &str) -> Server {
+        Server::start(&self.write_config(directory, settings))
+    }
+
+    /// The config of `start_with`.
+    fn write_config(&self, directory: &Directory, settings: &str) -> PathBuf {
         let Options {
             bucket,
             prefix,
             region,
             endpoint,
+            keys: _,
         } = &self.0;
         let optional = |key, value: &Option<String>| {
             let value = value.as_ref();
             value.map_or(String::new(), |value| format!(r#", "{key}": "{value}""#))
         };
         let (region, endpoint) = (optional("region", region), optional("endpoint", endpoint));
-        let config = directory.write(&format!(
+        directory.write(&format!(
             r#"{{ "listen": "127.0.0.1:0",
                 "s3": {{ "bucket": "{bucket}", "prefix": "{prefix}", "local_path": "data"
                     {region}{endpoint}{settings} }} }}"#
-        ));
-        Server::start(&config)
+        ))
     }
 
     /// A server that has the databases `shop` and `bank`.
@@ -356,6 +365,61 @@ impl Drop for Bucket {
 
 const CREATE: &str = "CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1), (2)";
 const COUNT: &str = "SELECT count(*) FROM t";
+
+/// A server that has no credentials of S3 but those in its config: none from the environment,
+/// from `~/.aws`, or from the machine.
+fn only_config_keys(config: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_visaldb"));
+    let nowhere = config.with_file_name("no-aws-file");
+    command.arg(config);
+    command.env("AWS_SHARED_CREDENTIALS_FILE", &nowhere);
+    command.env("AWS_CONFIG_FILE", &nowhere);
+    command.env("AWS_EC2_METADATA_DISABLED", "true");
+    for key in [
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_PROFILE",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    ] {
+        command.env_remove(key);
+    }
+    command
+}
+
+#[test]
+fn the_keys_of_s3_can_be_in_the_config() {
+    let Some(bucket) = Bucket::new("keys") else {
+        return;
+    };
+    let (Ok(id), Ok(secret)) = (
+        env::var("AWS_ACCESS_KEY_ID"),
+        env::var("AWS_SECRET_ACCESS_KEY"),
+    ) else {
+        eprintln!("skipped: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are not set");
+        return;
+    };
+    let directory = Directory::new("keys");
+    // Without them, the server cannot reach the bucket, so the test shows that it uses them.
+    let config = bucket.write_config(&directory, "");
+    let output = only_config_keys(&config).output().unwrap();
+    let error = text(&output.stderr);
+    assert!(
+        !output.status.success() && error.contains("no credentials"),
+        "{error}"
+    );
+
+    let keys = format!(r#", "access_key_id": "{id}", "secret_access_key": "{secret}""#);
+    let config = bucket.write_config(&directory, &keys);
+    let server = Server::start_from(&mut only_config_keys(&config));
+    let mut client = server.connect("postgres");
+    client.batch_execute(CREATE).unwrap();
+    assert_eq!(value(&mut client, COUNT).unwrap(), "2");
+    drop(client);
+    server.terminate();
+}
 
 #[test]
 fn a_server_that_ends_in_order_leaves_everything_in_s3() {

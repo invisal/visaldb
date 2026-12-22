@@ -80,6 +80,7 @@ fn options() -> Option<Options> {
         prefix: format!("visaldb-test/{}-{}/", time.as_nanos(), std::process::id()),
         region: std::env::var("VISALDB_TEST_S3_REGION").ok(),
         endpoint: std::env::var("VISALDB_TEST_S3_ENDPOINT").ok(),
+        keys: None,
     })
 }
 

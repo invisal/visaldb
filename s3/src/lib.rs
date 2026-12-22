@@ -14,8 +14,8 @@ use std::{future::Future, io, sync::Arc, time::Duration};
 use aws_sdk_s3::{
     Client,
     config::{
-        BehaviorVersion, Region, RequestChecksumCalculation, ResponseChecksumValidation,
-        timeout::TimeoutConfig,
+        BehaviorVersion, Credentials, Region, RequestChecksumCalculation,
+        ResponseChecksumValidation, timeout::TimeoutConfig,
     },
     error::{DisplayErrorContext, SdkError},
     types::{Delete, ObjectIdentifier},
@@ -46,12 +46,29 @@ pub struct Options {
     pub region: Option<String>,
     /// For a store other than Amazon S3, such as `http://localhost:9000` for MinIO.
     pub endpoint: Option<String>,
+    /// Without them, they are found the usual way of AWS.
+    pub keys: Option<Keys>,
+}
+
+/// An access key, for a store that has no other way to log in, such as MinIO.
+#[derive(Clone)]
+pub struct Keys {
+    pub access_key_id: String,
+    pub secret_access_key: String,
+}
+
+/// Without the secret, so that a log does not have it.
+impl std::fmt::Debug for Keys {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let id = &self.access_key_id;
+        f.write_fmt(format_args!("Keys {{ access_key_id: {id:?}, .. }}"))
+    }
 }
 
 /// The objects under a prefix of a bucket.
 ///
-/// Credentials are found the usual way of AWS: from the environment, from `~/.aws`, or from
-/// the role of the machine.
+/// Unless the options have keys, credentials are found the usual way of AWS: from the
+/// environment, from `~/.aws`, or from the role of the machine.
 pub struct S3Objects {
     client: Client,
     bucket: String,
@@ -108,6 +125,10 @@ async fn load_config(options: &Options) -> (aws_sdk_s3::Config, Options) {
     );
     if let Some(region) = &options.region {
         loader = loader.region(Region::new(region.clone()));
+    }
+    if let Some(keys) = &options.keys {
+        let (id, secret) = (keys.access_key_id.clone(), keys.secret_access_key.clone());
+        loader = loader.credentials_provider(Credentials::new(id, secret, None, None, "config"));
     }
     let shared = loader.load().await;
     let mut config = aws_sdk_s3::config::Builder::from(&shared);
