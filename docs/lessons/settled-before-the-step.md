@@ -37,3 +37,15 @@ test.
 ## Guarded by
 
 `simulate_s3_with_seeds_that_failed`, which runs the seed and fails without the fix.
+
+## Again: a check for one mode in the other
+
+The next nightly failed in the model too: after a network error, the store had an unsure
+segment that the model did not know. The seed was one with a local log. A flush failed, which
+leaves an unsure segment, and the model rightly ignores it there, as it changes no content.
+Two steps later a commit failed to read a page. The check for that error compared the store
+with the model's unsure change, which only the mode without a log keeps.
+
+The store was right again. **A simulation with modes needs each check to say which mode it is
+for.** With a local log, the check is now that the failed step left the unsure segment as it
+was. The seed is in `SEEDS_THAT_FAILED` too.

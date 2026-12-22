@@ -444,6 +444,9 @@ fn simulate(seed: u64) -> Counts {
             assert!(expected, "step {step}: {result:?}");
         }
         objects.take_happened();
+        // With a local log, a flush that failed leaves an unsure segment that the model does
+        // not know, as it changes no content.
+        let unsure_before = open.unsure_sequence();
         let names: Vec<_> = model.done.keys().cloned().collect();
         let name = names[random.below(names.len())].clone();
         let (step_does, result) = match random.below(18) {
@@ -652,7 +655,12 @@ fn simulate(seed: u64) -> Counts {
                     model.unsure_time = clock;
                     model.unsure_restore = None;
                 }
-                let known = model.unsure.as_ref().map(|(sequence, _)| *sequence);
+                let known = match local {
+                    // A change of content only goes to the log, so it failed to read, which
+                    // changes nothing.
+                    true => unsure_before,
+                    false => model.unsure.as_ref().map(|(sequence, _)| *sequence),
+                };
                 assert_eq!(open.unsure_sequence(), known, "step {step}");
             }
             Err(error) => panic!("unexpected error in step {step}: {error}"),
@@ -769,6 +777,8 @@ fn simulate_s3_with_random_faults() {
 const SEEDS_THAT_FAILED: &[u64] = &[
     // A restore into a branch that the delete just before deleted, after all.
     1797895366999416510,
+    // With a local log: a flush failed, and then a commit failed to read.
+    1797939547076445441,
 ];
 
 #[test]
