@@ -1822,6 +1822,7 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "getrandom 0.4.4",
+ "regex-lite",
  "sqlparser",
 ]
 

@@ -20,7 +20,7 @@ use std::{
 
 use visaldb::{
     Database, Error,
-    store::{Cache, DiskCache, Durability, LocalLog, ObjectStore, Pool, S3Options, S3Store},
+    store::{Cache, DiskCache, Durability, LocalLog, ObjectStore, Pool, Put, S3Options, S3Store},
 };
 use visaldb_s3::S3Objects;
 
@@ -158,9 +158,16 @@ impl Server {
                 .map_err(|error| format!("database {name:?}: {error}"))?;
         }
         if names.is_empty() {
-            server
-                .create(FIRST_DATABASE)
-                .map_err(|Refusal(_, reason)| reason)?;
+            match server.create(FIRST_DATABASE) {
+                Ok(()) => {}
+                // Another server that started at the same time created it.
+                Err(Refusal("42P04", _)) => {
+                    server
+                        .open(FIRST_DATABASE)
+                        .map_err(|error| format!("database {FIRST_DATABASE:?}: {error}"))?;
+                }
+                Err(Refusal(_, reason)) => return Err(reason.into()),
+            };
         }
         Ok(server)
     }
@@ -253,7 +260,12 @@ impl Server {
                     return Err(exists());
                 }
             }
-            Home::S3(s3) => s3.make_room(name).map_err(|error| failed(&error))?,
+            Home::S3(s3) => {
+                // Another server can have created it since this one looked.
+                if !s3.make_room(name).map_err(|error| failed(&error))? {
+                    return Err(exists());
+                }
+            }
         }
         self.open(name).map_err(|error| failed(&error))?;
         Ok(())
@@ -426,51 +438,91 @@ impl SharedS3 {
 
     /// Opens a database, or creates it if there is none.
     fn open(&self, name: &str) -> visaldb::Result<S3Store<S3Objects>> {
-        let durability = match &self.config.local {
-            None => Durability::S3,
-            Some(flush) => Durability::Local(LocalLog {
-                directory: self.config.local_path.join("log"),
-                flush_interval: flush.interval,
-                flush_size: flush.size,
-            }),
-        };
+        let durability = Durability::Local(LocalLog {
+            directory: self.config.local_path.join("log"),
+            flush_interval: self.config.flush.interval,
+            flush_size: self.config.flush.size,
+        });
         let options = S3Options {
             retention: self.config.retention,
             disk_cache: Some(self.cache.clone()),
             durability,
             ..S3Options::default()
         };
-        block_on(S3Store::open_with(self.of(name), options))
+        let id = self.id(name)?.ok_or_else(|| {
+            visaldb::Error::InvalidSetting(format!("database {name:?} was dropped meanwhile"))
+        })?;
+        block_on(S3Store::open_with(self.of(name, &id), options))
     }
 
-    /// The objects of a database.
-    fn of(&self, name: &str) -> S3Objects {
-        self.objects.within(&format!("{name}/"))
-    }
-
-    /// Before a database is created: deletes what a drop that failed left of one with the same
-    /// name, so that it does not come back, and adds the marker.
-    fn make_room(&self, name: &str) -> visaldb::Result<()> {
-        let objects = self.of(name);
-        let left = block_on(objects.list("", None))?;
-        if !left.is_empty() {
-            block_on(objects.delete(&left))?;
+    /// The ID in the marker of a database, or `None` if it has none.
+    fn id(&self, name: &str) -> visaldb::Result<Option<String>> {
+        let found = block_on(self.objects.get(&format!("{MARKERS}{name}")))?;
+        let Some(bytes) = found else {
+            return Ok(None);
+        };
+        match String::from_utf8(bytes.to_vec()) {
+            Ok(id) if id.is_empty() || is_id(&id) => Ok(Some(id)),
+            _ => Err(visaldb::Error::CorruptObject(
+                "the marker of a database has no ID",
+            )),
         }
-        // If it is there already, an earlier try of this created it.
-        block_on(
-            self.objects
-                .put_new(&format!("{MARKERS}{name}"), Vec::new()),
-        )?;
-        Ok(())
+    }
+
+    /// The objects of a database: `<name>/<id>/`, with the ID in its marker. Each database
+    /// that is created gets a new one, so one with the same name never sees its objects, nor
+    /// deletes them. An empty marker is from before there were IDs: `<name>/`.
+    fn of(&self, name: &str, id: &str) -> S3Objects {
+        self.objects.within(&folder(name, id))
+    }
+
+    /// Adds the marker of a new database, or returns false if there is one. Only then, it
+    /// deletes what is left of dropped databases with the same name: only the one that created
+    /// the marker writes into its own folder, so everything else under the name is left over.
+    fn make_room(&self, name: &str) -> visaldb::Result<bool> {
+        let id = format!("{:016x}", rand::random::<u64>());
+        let marker = format!("{MARKERS}{name}");
+        if block_on(self.objects.put_new(&marker, id.clone().into_bytes()))? == Put::Exists {
+            // It can be ours, from a try whose answer was lost: S3 clients try again by
+            // themselves. The ID is random, so no one else has it.
+            if self.id(name)?.as_deref() != Some(id.as_str()) {
+                return Ok(false);
+            }
+        }
+        let ours = folder(name, &id);
+        let left = block_on(async {
+            let all = self.objects.list(&format!("{name}/"), None).await?;
+            let left: Vec<_> = all
+                .into_iter()
+                .filter(|key| !key.starts_with(&ours))
+                .collect();
+            if !left.is_empty() {
+                self.objects.delete(&left).await?;
+            }
+            visaldb::Result::Ok(())
+        });
+        if let Err(error) = left {
+            // They are never read, and the next database with this name tries again.
+            eprintln!(
+                "database {name:?}: created, but objects of a dropped one with the same name are \
+                 still in S3: {error}"
+            );
+        }
+        Ok(true)
     }
 
     /// The marker first: without it, the database is gone, even if deleting its objects fails.
-    /// Then `make_room` deletes them before one with the same name is created.
+    /// Then only its own objects: one with the same name can be created meanwhile.
     fn remove(&self, name: &str) -> visaldb::Result<()> {
+        let id = self.id(name)?.unwrap_or_default();
         block_on(self.objects.delete(&[format!("{MARKERS}{name}")]))?;
-        let objects = self.of(name);
+        let objects = self.of(name, &id);
         let deleted = block_on(async {
-            let keys = objects.list("", None).await?;
+            let mut keys = objects.list("", None).await?;
+            if id.is_empty() {
+                // Under `<name>/`, which also has the folders of newer databases.
+                keys.retain(|key| key.starts_with("segment/") || key.starts_with("checkpoint/"));
+            }
             objects.delete(&keys).await
         });
         if let Err(error) = deleted {
@@ -481,6 +533,19 @@ impl SharedS3 {
         }
         Ok(())
     }
+}
+
+/// Where the objects of a database are, by the ID in its marker.
+fn folder(name: &str, id: &str) -> String {
+    match id.is_empty() {
+        true => format!("{name}/"),
+        false => format!("{name}/{id}/"),
+    }
+}
+
+/// An ID of a database: 16 hexadecimal digits, which no folder of the store has as its name.
+fn is_id(text: &str) -> bool {
+    text.len() == 16 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Uploads the local log, and deletes what is no longer needed, until another server has the

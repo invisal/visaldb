@@ -57,8 +57,8 @@ pub struct S3 {
     /// Has the log of commits that are not in S3 yet, and the disk cache.
     pub local_path: PathBuf,
     pub disk_cache: u64,
-    /// When to flush, or `None` if every commit waits for S3.
-    pub local: Option<Flush>,
+    /// When to flush the log into S3. A commit is safe once it is in the log.
+    pub flush: Flush,
     /// How far back a database can go.
     pub retention: Duration,
 }
@@ -293,20 +293,16 @@ fn read_s3(object: &Object, directory: &Path) -> Option<S3> {
     }
     let (region, endpoint) = (text("region"), text("endpoint"));
     let disk_cache = object.parsed("local_disk_cache", "\"128MB\"", size);
-    let is_local = match object.text("durability") {
-        None | Some("local") => true,
-        Some("s3") => false,
-        Some(other) => {
-            let reason = format!("\"durability\" can be \"local\" or \"s3\", not {other:?}");
-            object.fail(reason);
-            true
-        }
-    };
+    // There was a choice to wait for S3 on every commit. A PUT for each commit costs too
+    // much, so a commit is always safe once it is in the local log.
+    if object.has("durability") {
+        object.fail(
+            "\"durability\" is no longer a setting: a commit is safe once it is in the log in \
+             \"local_path\", and \"flush_interval\" and \"flush_size\" say when it goes to S3",
+        );
+    }
     let interval = object.parsed("flush_interval", "\"10s\"", duration);
     let flush_size = object.parsed("flush_size", "\"16MB\"", size);
-    if !is_local && (object.has("flush_interval") || object.has("flush_size")) {
-        object.fail("with durability \"s3\", every commit is flushed, so it has no flush settings");
-    }
     let mut retention = S3Options::default().retention;
     match object.parsed("retention", "\"7d\"", duration) {
         Some(chosen) if chosen < MIN_RETENTION => object.fail("\"retention\" must be at least 5m"),
@@ -324,10 +320,10 @@ fn read_s3(object: &Object, directory: &Path) -> Option<S3> {
         },
         local_path: directory.join(local_path?),
         disk_cache: disk_cache.unwrap_or(DISK_CACHE),
-        local: is_local.then(|| Flush {
+        flush: Flush {
             interval: interval.unwrap_or(defaults.flush_interval),
             size: flush_size.unwrap_or(defaults.flush_size),
-        }),
+        },
         retention,
     })
 }
@@ -437,15 +433,19 @@ mod tests {
             interval: Duration::from_secs(60),
             size: 16 << 20,
         };
-        assert_eq!(s3.local, Some(flush));
+        assert_eq!(s3.flush, flush);
         assert_eq!(s3.retention, Duration::from_secs(7 * 24 * 3600));
         assert!(config.users.unwrap().contains_key("app"));
 
-        let text = r#"{"s3": {"bucket": "b", "local_path": "d", "durability": "s3"}}"#;
+        let text = r#"{"s3": {"bucket": "b", "local_path": "d"}}"#;
         let Place::S3(s3) = parse(text, Path::new("")).unwrap().place else {
             panic!("not in S3");
         };
-        assert_eq!((s3.local, s3.retention), (None, Duration::from_secs(3600)));
+        let flush = Flush {
+            interval: Duration::from_secs(10),
+            size: 16 << 20,
+        };
+        assert_eq!((s3.flush, s3.retention), (flush, Duration::from_secs(3600)));
     }
 
     #[test]
@@ -534,12 +534,8 @@ mod tests {
         };
         for (s3, reason) in [
             (r#""retention": "299s""#, "at least 5m"),
-            (
-                r#""durability": "s3", "flush_size": "1MB""#,
-                "no flush settings",
-            ),
+            (r#""durability": "local""#, "no longer a setting"),
             (r#""flush_interval": "0s""#, "must look like \"10s\""),
-            (r#""durability": "none""#, "can be \"local\" or \"s3\""),
             (r#""pitr": {"retention": "7d"}"#, "unknown key \"pitr\""),
         ] {
             let found = with(s3);

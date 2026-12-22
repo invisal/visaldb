@@ -306,7 +306,12 @@ impl Bucket {
     }
 
     /// A server on a machine whose disk is `directory`.
-    fn start(&self, directory: &Directory, durability: &str) -> Server {
+    fn start(&self, directory: &Directory) -> Server {
+        self.start_with(directory, "")
+    }
+
+    /// Like `start`, with more settings for S3, such as `, "flush_interval": "1s"`.
+    fn start_with(&self, directory: &Directory, settings: &str) -> Server {
         let Options {
             bucket,
             prefix,
@@ -320,15 +325,15 @@ impl Bucket {
         let (region, endpoint) = (optional("region", region), optional("endpoint", endpoint));
         let config = directory.write(&format!(
             r#"{{ "listen": "127.0.0.1:0",
-                "s3": {{ "bucket": "{bucket}", "prefix": "{prefix}", "local_path": "data",
-                    "durability": "{durability}" {region}{endpoint} }} }}"#
+                "s3": {{ "bucket": "{bucket}", "prefix": "{prefix}", "local_path": "data"
+                    {region}{endpoint}{settings} }} }}"#
         ));
         Server::start(&config)
     }
 
     /// A server that has the databases `shop` and `bank`.
-    fn start_with_databases(&self, directory: &Directory, durability: &str) -> Server {
-        let server = self.start(directory, durability);
+    fn start_with_databases(&self, directory: &Directory) -> Server {
+        let server = self.start(directory);
         let mut first = server.connect("postgres");
         first.batch_execute("CREATE DATABASE shop").unwrap();
         first.batch_execute("CREATE DATABASE bank").unwrap();
@@ -354,25 +359,16 @@ const COUNT: &str = "SELECT count(*) FROM t";
 
 #[test]
 fn a_server_that_ends_in_order_leaves_everything_in_s3() {
-    move_to_another_machine("local");
-}
-
-#[test]
-fn a_server_that_ends_in_order_leaves_everything_in_s3_with_durability_s3() {
-    move_to_another_machine("s3");
-}
-
-fn move_to_another_machine(durability: &str) {
-    let Some(bucket) = Bucket::new(&format!("moves-{durability}")) else {
+    let Some(bucket) = Bucket::new("moves") else {
         return;
     };
-    let first = Directory::new(&format!("moves-first-{durability}"));
-    let server = bucket.start_with_databases(&first, durability);
+    let first = Directory::new("moves-first");
+    let server = bucket.start_with_databases(&first);
     server.connect("shop").batch_execute(CREATE).unwrap();
     server.terminate();
     // Another machine has nothing of the disk.
-    let second = Directory::new(&format!("moves-second-{durability}"));
-    let server = bucket.start(&second, durability);
+    let second = Directory::new("moves-second");
+    let server = bucket.start(&second);
     assert_eq!(value(&mut server.connect("shop"), COUNT).unwrap(), "2");
     // The other database is not the same one.
     assert!(value(&mut server.connect("bank"), COUNT).is_err());
@@ -384,12 +380,18 @@ fn a_mistake_can_be_undone_with_restore() {
         return;
     };
     let directory = Directory::new("restore");
-    let server = bucket.start_with_databases(&directory, "s3");
+    // A restore finds the state of a flush, so the table must be flushed before the mistake.
+    let server = bucket.start_with(&directory, r#", "flush_interval": "1s""#);
+    server
+        .connect("postgres")
+        .batch_execute("CREATE DATABASE shop")
+        .unwrap();
     let mut client = server.connect("shop");
     client.batch_execute(CREATE).unwrap();
     // As someone would read it from a clock, in another time zone.
     let time = "SELECT now()";
-    thread::sleep(Duration::from_millis(50));
+    // The server looks every second whether a flush is due.
+    thread::sleep(Duration::from_millis(2500));
     let before = value(&mut client, time).unwrap();
     thread::sleep(Duration::from_millis(50));
     client.batch_execute("DELETE FROM t").unwrap();
@@ -420,10 +422,10 @@ fn a_killed_server_finds_its_commits_in_the_local_log() {
         return;
     };
     let directory = Directory::new("killed");
-    let server = bucket.start_with_databases(&directory, "local");
+    let server = bucket.start_with_databases(&directory);
     server.connect("shop").batch_execute(CREATE).unwrap();
     drop(server);
-    let server = bucket.start(&directory, "local");
+    let server = bucket.start(&directory);
     assert_eq!(value(&mut server.connect("shop"), COUNT).unwrap(), "2");
 }
 
@@ -433,7 +435,7 @@ fn a_dropped_database_in_s3_stays_dropped() {
         return;
     };
     let directory = Directory::new("dropped");
-    let server = bucket.start_with_databases(&directory, "local");
+    let server = bucket.start_with_databases(&directory);
     server.connect("bank").batch_execute(CREATE).unwrap();
     server.connect("shop").batch_execute(CREATE).unwrap();
     let mut first = server.connect("postgres");
@@ -446,7 +448,7 @@ fn a_dropped_database_in_s3_stays_dropped() {
     server.terminate();
     // Another machine does not find it either.
     let other = Directory::new("dropped-other");
-    let server = bucket.start(&other, "local");
+    let server = bucket.start(&other);
     let gone = server.try_connect("bank", "user=anyone");
     assert_eq!(code(gone), SqlState::UNDEFINED_DATABASE);
     assert_eq!(value(&mut server.connect("shop"), COUNT).unwrap(), "2");
@@ -459,26 +461,45 @@ fn a_dropped_database_in_s3_stays_dropped() {
 }
 
 #[test]
-fn a_server_whose_databases_were_taken_stops_serving_them() {
-    take_a_database("local");
+fn a_database_that_another_server_created_is_never_deleted() {
+    let Some(bucket) = Bucket::new("created-elsewhere") else {
+        return;
+    };
+    let first = Directory::new("created-elsewhere-first");
+    let old = bucket.start(&first);
+    let mut late = old.connect("postgres");
+    // It takes `postgres`, and creates a database that the first one does not know.
+    let second = Directory::new("created-elsewhere-second");
+    let new = bucket.start(&second);
+    let mut client = new.connect("postgres");
+    client.batch_execute("CREATE DATABASE shop").unwrap();
+    new.connect("shop").batch_execute(CREATE).unwrap();
+    // This one used to delete what the other wrote, and to create it again.
+    let found = late.batch_execute("CREATE DATABASE shop").unwrap_err();
+    assert_eq!(
+        found.code(),
+        Some(&SqlState::DUPLICATE_DATABASE),
+        "{found:?}"
+    );
+    new.terminate();
+    old.terminate();
+    let third = Directory::new("created-elsewhere-third");
+    let server = bucket.start(&third);
+    assert_eq!(value(&mut server.connect("shop"), COUNT).unwrap(), "2");
 }
 
 #[test]
-fn a_server_whose_databases_were_taken_stops_serving_them_with_durability_s3() {
-    take_a_database("s3");
-}
-
-fn take_a_database(durability: &str) {
-    let Some(bucket) = Bucket::new(&format!("taken-{durability}")) else {
+fn a_server_whose_databases_were_taken_stops_serving_them() {
+    let Some(bucket) = Bucket::new("taken") else {
         return;
     };
-    let first = Directory::new(&format!("taken-first-{durability}"));
-    let old = bucket.start_with_databases(&first, durability);
+    let first = Directory::new("taken-first");
+    let old = bucket.start_with_databases(&first);
     let mut client = old.connect("shop");
     client.batch_execute(CREATE).unwrap();
-    let second = Directory::new(&format!("taken-second-{durability}"));
+    let second = Directory::new("taken-second");
     // It opens every database in the bucket.
-    let new = bucket.start(&second, durability);
+    let new = bucket.start(&second);
 
     // It only reads, and still finds out.
     let start = Instant::now();
