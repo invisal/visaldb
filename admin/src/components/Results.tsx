@@ -76,32 +76,41 @@ function ResultView({
             : `${result.row_count} ${result.row_count === 1 ? "row" : "rows"}`}
         </Text>
       </div>
-      <div className="max-h-[28rem] overflow-auto rounded-lg border border-kumo-hairline bg-kumo-base">
-        <table className="min-w-full border-collapse font-mono text-[13px]">
-          <thead className="sticky top-0 bg-kumo-elevated">
-            <tr>
-              {result.columns.map((column, i) => (
-                // biome-ignore lint/suspicious/noArrayIndexKey: names can repeat, as in SELECT 1, 1
-                <th key={i} className="border-b border-kumo-hairline px-3 py-1.5 text-left">
-                  <div className="font-semibold">{column.name}</div>
-                  <div className="font-normal text-kumo-subtle text-xs">{column.type ?? ""}</div>
-                </th>
+      <Grid result={result} className="max-h-[28rem]" />
+    </div>
+  );
+}
+
+/** The rows of a result, with the names and types of the columns above them. */
+export function Grid({ result, className = "" }: { result: QueryResult; className?: string }) {
+  return (
+    <div
+      className={`overflow-auto rounded-lg border border-kumo-hairline bg-kumo-base ${className}`}
+    >
+      <table className="min-w-full border-collapse font-mono text-[13px]">
+        <thead className="sticky top-0 bg-kumo-elevated">
+          <tr>
+            {result.columns.map((column, i) => (
+              // biome-ignore lint/suspicious/noArrayIndexKey: names can repeat, as in SELECT 1, 1
+              <th key={i} className="border-b border-kumo-hairline px-3 py-1.5 text-left">
+                <div className="font-semibold">{column.name}</div>
+                <div className="font-normal text-kumo-subtle text-xs">{column.type ?? ""}</div>
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {result.rows.map((row, r) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: rows of a result have no key
+            <tr key={r} className="hover:bg-kumo-tint">
+              {row.map((cell, c) => (
+                // biome-ignore lint/suspicious/noArrayIndexKey: see above
+                <CellView key={c} cell={cell} isNumber={isNumeric(result.columns[c]?.type)} />
               ))}
             </tr>
-          </thead>
-          <tbody>
-            {result.rows.map((row, r) => (
-              // biome-ignore lint/suspicious/noArrayIndexKey: rows of a result have no key
-              <tr key={r} className="hover:bg-kumo-tint">
-                {row.map((cell, c) => (
-                  // biome-ignore lint/suspicious/noArrayIndexKey: see above
-                  <CellView key={c} cell={cell} isNumber={isNumeric(result.columns[c]?.type)} />
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }

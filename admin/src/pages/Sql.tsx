@@ -51,6 +51,10 @@ export function Sql() {
       setAnswer(result);
       // It may have changed tables, branches or databases.
       queryClient.invalidateQueries({ queryKey: ["schema", name] });
+      queryClient.invalidateQueries({ queryKey: ["tables", name] });
+      queryClient.invalidateQueries({ queryKey: ["table", name] });
+      queryClient.invalidateQueries({ queryKey: ["rows", name] });
+      queryClient.invalidateQueries({ queryKey: ["size", name] });
       queryClient.invalidateQueries({ queryKey: ["branches", name] });
       queryClient.invalidateQueries({ queryKey: ["databases"] });
     },

@@ -95,7 +95,7 @@ export const runQuery = (database: string, sql: string, branch?: string) =>
   });
 
 /** Runs SQL that is expected to work, and returns its first result. */
-async function select(database: string, sql: string, branch?: string) {
+export async function select(database: string, sql: string, branch?: string) {
   const response = await runQuery(database, sql, branch);
   const result = response.results[0];
   if (response.error || !result) {

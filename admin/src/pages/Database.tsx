@@ -21,7 +21,7 @@ export function Database() {
   const branches = useQuery({ queryKey: ["branches", name], queryFn: () => getBranches(name) });
   const items = Object.fromEntries((branches.data ?? []).map((each) => [each.name, each.name]));
   items[branch] = branch;
-  const tab = location.pathname.split("/")[3] ?? "sql";
+  const tab = location.pathname.split("/")[3] ?? "tables";
 
   return (
     <div className="flex flex-col gap-4">
@@ -57,8 +57,19 @@ export function Database() {
       <Tabs
         variant="underline"
         value={tab}
-        tabs={[{ value: "sql", label: "SQL" }]}
-        onValueChange={(value) => navigate({ pathname: value, search: location.search })}
+        tabs={[
+          { value: "tables", label: "Explorer" },
+          { value: "sql", label: "SQL" },
+        ]}
+        onValueChange={(value) => {
+          // Only the branch is kept: a page or a view of one table means nothing on another tab.
+          const kept = new URLSearchParams();
+          const chosen = search.get("branch");
+          if (chosen) {
+            kept.set("branch", chosen);
+          }
+          navigate({ pathname: value, search: kept.toString() });
+        }}
       />
       <Outlet />
     </div>

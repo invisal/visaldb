@@ -7,7 +7,10 @@ import { isUnauthorized } from "./api";
 import { Layout } from "./Layout";
 import { Dashboard } from "./pages/Dashboard";
 import { Database } from "./pages/Database";
+import { Explorer } from "./pages/Explorer";
 import { Login } from "./pages/Login";
+import { Overview } from "./pages/Overview";
+import { Table } from "./pages/Table";
 import "./index.css";
 
 const queryClient: QueryClient = new QueryClient({
@@ -36,9 +39,9 @@ function Waiting() {
 }
 
 /** The first page of a database, with the branch that was chosen. */
-function ToSql() {
+function ToTables() {
   const { search } = useLocation();
-  return <Navigate to={{ pathname: "sql", search }} replace />;
+  return <Navigate to={{ pathname: "tables", search }} replace />;
 }
 
 const router = createBrowserRouter([
@@ -53,7 +56,15 @@ const router = createBrowserRouter([
         path: "databases/:name",
         element: <Database />,
         children: [
-          { index: true, element: <ToSql /> },
+          { index: true, element: <ToTables /> },
+          {
+            path: "tables",
+            element: <Explorer />,
+            children: [
+              { index: true, element: <Overview /> },
+              { path: ":table", element: <Table /> },
+            ],
+          },
           // CodeMirror is most of the code, so it comes only with the page that has it.
           {
             path: "sql",
