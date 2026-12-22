@@ -1,0 +1,359 @@
+# SQL
+
+visaldb reads the SQL of PostgreSQL. It does not know every part of it. A statement with a
+part that it does not know is an error that starts with `not supported:`, and never runs
+without that part. The parser (`src/sql/parse.rs`) takes out each part that it knows, and
+refuses the statement if anything is left.
+
+This page lists what works. When a result differs from PostgreSQL, that is a bug, unless
+this page says otherwise.
+
+## Functions
+
+### Aggregates
+
+| Function | Notes |
+|---|---|
+| `count(*)`, `count(x)` | `count(DISTINCT x)` too |
+| `sum(x)` | |
+| `avg(x)` | |
+| `min(x)`, `max(x)` | |
+| `string_agg(x, ', ')` | The separator must be a text in quotes |
+
+Each takes one argument, and `DISTINCT` works with all of them. `FILTER`, `WITHIN GROUP` and
+`ORDER BY` inside the parentheses are not supported. There are no window functions (`OVER`).
+
+### Text
+
+Positions and lengths count characters, not bytes.
+
+| Function | Notes |
+|---|---|
+| `a \|\| b` | Also joins blobs. NULL if one is NULL |
+| `concat(a, b, ...)` | Leaves out those that are NULL |
+| `concat_ws(separator, a, b, ...)` | |
+| `lower(t)`, `upper(t)` | |
+| `length(t)`, `char_length(t)`, `character_length(t)` | Also for blobs, in bytes |
+| `octet_length(t)` | Bytes |
+| `substr(t, start [, count])`, `substring(t, start [, count])` | Also `substring(t FROM start FOR count)` |
+| `btrim(t [, characters])`, `ltrim`, `rtrim` | Also `trim([LEADING \| TRAILING \| BOTH] [characters] FROM t)` |
+| `replace(t, from, to)` | |
+| `left(t, n)`, `right(t, n)` | |
+| `strpos(t, wanted)` | Also `position(wanted IN t)`. 0 if it is not there |
+| `starts_with(t, start)` | |
+
+A text that a function makes can have at most 256 MB.
+
+### Numbers
+
+| Function | Notes |
+|---|---|
+| `+`, `-`, `*`, `/`, `%` | Integers divide as integers. Too large a result is an error, and so is dividing by 0 |
+| `abs(x)` | |
+
+### Conditions and NULL
+
+| Function | Notes |
+|---|---|
+| `coalesce(a, b, ...)` | |
+| `nullif(a, b)` | |
+| `CASE WHEN ... THEN ... ELSE ... END` | Also `CASE x WHEN ...` |
+
+### Time
+
+| Function | Notes |
+|---|---|
+| `now()`, `current_timestamp` | `TIMESTAMPTZ` |
+| `localtimestamp` | `TIMESTAMP`. The local time is UTC |
+| `current_date` | `DATE` |
+
+They cannot have an argument, such as `current_timestamp(3)`.
+
+### UUID
+
+| Function | Notes |
+|---|---|
+| `gen_random_uuid()` | Version 4 |
+| `uuid_generate_v4()` | The same. It is from the extension uuid-ossp, which does not have to be created |
+
+### JSON
+
+| Operator | Notes |
+|---|---|
+| `j -> 'name'`, `j -> 0` | A member of an object, or an element of an array, as JSON |
+| `j ->> 'name'`, `j ->> 0` | The same as a text. JSON `null` becomes NULL |
+
+### Arrays
+
+Arrays are only for the catalog, and for lists of values. A column cannot be an array. An
+array is a text, as PostgreSQL writes it: `{1,2}`.
+
+| Function | Notes |
+|---|---|
+| `x = ANY (ARRAY[1, 2])`, `x <> ALL (ARRAY[...])` | The same as `IN` and `NOT IN` |
+| `t LIKE ANY (ARRAY[...])`, `LIKE ALL`, `ILIKE ANY`, `ILIKE ALL` | |
+| `x = ANY (column)` | For an array in a table of the catalog |
+| `array_to_string(a, separator)`, `array_length(a, 1)`, `array_upper(a, 1)` | |
+| `a[i]` | |
+| `array(SELECT ...)` | |
+| `unnest(a)` | In FROM |
+
+### Rows from a function
+
+These can be in FROM, also `WITH ORDINALITY`:
+
+| Function | Notes |
+|---|---|
+| `generate_series(first, last [, step])` | With numbers in the statement, up to a million of them. With a column as a bound, only from 0 to 1600 |
+| `unnest(array)` | |
+| `pg_partition_ancestors(oid)` | Only the table itself, as no table has partitions |
+
+### Sizes
+
+`pg_database_size`, `pg_table_size`, `pg_indexes_size`, `pg_relation_size`,
+`pg_total_relation_size`. The argument must be a name, such as `'users'::regclass`, that is
+known before the statement runs. Otherwise they are NULL.
+
+### PostgreSQL catalog
+
+Tools such as psql and DBeaver call these. [clients.md](clients.md) says more about them.
+
+| Function | What it returns |
+|---|---|
+| `format_type(type, modifier)` | The name of the type, such as `character varying(20)` |
+| `pg_get_constraintdef`, `pg_get_indexdef`, `pg_get_viewdef` | The definition as SQL |
+| `pg_get_expr(text, ...)` | Its first argument |
+| `quote_ident(name)` | |
+| `pg_size_pretty(bytes)` | Such as `16 kB` |
+| `current_database()` | The name that the client connected with |
+| `current_user`, `session_user`, `current_role`, `user`, `pg_get_userbyid(oid)` | The user who connected |
+| `current_schema()` | `public` |
+| `current_schemas(...)` | `{pg_catalog,public}` |
+| `version()` | `PostgreSQL 17.6 (visaldb <version>)` |
+| `pg_encoding_to_char(...)` | `UTF8` |
+| `pg_backend_pid()` | 1 |
+| `pg_has_role`, `has_*_privilege`, `*_is_visible` | Always true. There is one role, which may do everything |
+| `pg_is_in_recovery()`, `pg_relation_is_publishable(...)` | False |
+| `pg_stat_get_numscans(...)` | 0 |
+| `pg_tablespace_location(...)` | An empty text |
+| `obj_description`, `col_description`, `shobj_description`, `pg_get_function_*`, `pg_get_partkeydef`, `pg_get_serial_sequence`, `pg_get_statisticsobjdef_columns`, `pg_get_ruledef`, `pg_get_triggerdef` | NULL, or the same as for nothing |
+| `nextval`, `setval` | Only in the forms that `pg_dump` writes. See [Sequences](#sequences) |
+
+Casts to `regclass`, `regtype`, `regnamespace`, `regproc`, `oid`, `name`, `int2vector` and
+`oidvector` work as in PostgreSQL. The tables of `pg_catalog` are those of PostgreSQL 17,
+with the same columns.
+
+### Server settings
+
+`set_config(name, value, is_local)` and `SET`, `SHOW`, `DEALLOCATE` are answered by the
+server (`cli/src/serve/settings.rs`), not by the database. It knows the settings that clients
+change when they connect, such as `client_encoding`, `datestyle`, `search_path`,
+`timezone` and `extra_float_digits`. A value that would ask for something we do not do, such
+as `statement_timeout` other than 0, is an error.
+
+## Data types
+
+| Type | Also called | Values |
+|---|---|---|
+| `BOOLEAN` | `BOOL` | true, false. As a text: `t`, `true`, `on`, `yes`, `y`, `1` and the opposites |
+| `SMALLINT` | `INT2`, `SMALLSERIAL` | 16 bits |
+| `INTEGER` | `INT`, `INT4`, `SERIAL` | 32 bits |
+| `BIGINT` | `INT8`, `BIGSERIAL` | 64 bits. What integers are calculated with |
+| `REAL` | `DOUBLE PRECISION`, `FLOAT`, `FLOAT4`, `FLOAT8` | Always 64 bits, also `REAL` and `FLOAT4` |
+| `DECIMAL(p, s)` | `NUMERIC`, `DEC` | Exact. At most 36 digits, before and after the point together. Without `(p, s)`, each number keeps its own digits after the point, as in PostgreSQL |
+| `TEXT` | `VARCHAR`, `CHARACTER VARYING` | UTF-8. `VARCHAR(n)` has at most n characters, n up to 10,485,760 |
+| `CHAR(n)` | `CHARACTER(n)`, `bpchar` | Spaces at the end are removed. `CHAR` alone is `CHAR(1)` |
+| `BYTEA` | `BLOB` | Bytes. Written as `X'00ff'` |
+| `UUID` | | 16 bytes |
+| `JSON` | | The text as it was written, if it is valid JSON |
+| `JSONB` | | The same form as PostgreSQL gives it, so both return the same text |
+| `TIMESTAMP` | `TIMESTAMP WITHOUT TIME ZONE` | Microseconds. Years 1 to 9999 |
+| `TIMESTAMPTZ` | `TIMESTAMP WITH TIME ZONE` | The same, in UTC. The zone of the text only finds the time in UTC, and is then forgotten, as in PostgreSQL |
+| `DATE` | | Years 1 to 9999 |
+
+Times always have 6 digits after the second, so `TIMESTAMP(3)` is not supported. There is
+no `TIME`, `INTERVAL`, array or user-defined type.
+
+`SERIAL`, `BIGSERIAL`, `SMALLSERIAL`, `GENERATED BY DEFAULT AS IDENTITY` and
+`AUTOINCREMENT` give a column the numbers 1, 2, 3 and so on, when a row has none.
+`GENERATED ALWAYS AS IDENTITY` does that for every row. Only the first column of the primary
+key can get numbers.
+
+A number with a point in the statement, such as `1.5`, is a `DECIMAL` unless it is used with
+a `REAL`. Values of different number types can be compared and calculated with each other.
+A `DATE` is compared with a time as the time at which the day starts.
+
+## Statements
+
+### Tables
+
+```sql
+CREATE TABLE [IF NOT EXISTS] t (
+  id BIGSERIAL PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  parent BIGINT REFERENCES t (id) ON DELETE CASCADE,
+  price DECIMAL(10, 2) DEFAULT 0 CHECK (price >= 0),
+  created TIMESTAMPTZ DEFAULT now(),
+  CONSTRAINT one UNIQUE (name, parent)
+);
+ALTER TABLE t ADD [COLUMN] [IF NOT EXISTS] c INT DEFAULT 1;
+ALTER TABLE t ADD CONSTRAINT ... ;           -- PRIMARY KEY, UNIQUE, FOREIGN KEY or CHECK
+ALTER TABLE t OWNER TO someone;              -- does nothing, as tables have no owner
+DROP TABLE [IF EXISTS] t [, u] [CASCADE];
+```
+
+- Constraints: `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `CHECK`, `REFERENCES` / `FOREIGN KEY`.
+- `ON DELETE` of a foreign key: `NO ACTION`, `RESTRICT`, `CASCADE`, `SET NULL`. `ON UPDATE`
+  can only be `NO ACTION` or `RESTRICT`.
+- `DEFAULT` is a constant, `now()`, `current_date`, `localtimestamp` or `gen_random_uuid()`.
+- A table without a primary key gets a hidden one.
+
+Not supported: `CREATE TABLE ... AS`, temporary tables, generated columns
+(`GENERATED ALWAYS AS (...) STORED`), `DEFERRABLE`, `MATCH FULL`, `ON DELETE SET DEFAULT`,
+`NOT VALID`, `COLLATE`, and the other forms of `ALTER TABLE`, such as `DROP COLUMN` and
+`RENAME`. `ADD COLUMN` cannot add a key, a foreign key or a column with numbers.
+
+### Indexes
+
+```sql
+CREATE [UNIQUE] INDEX [IF NOT EXISTS] [name] ON t [USING btree] (a, b DESC, (lower(c)))
+  [WHERE condition];
+DROP INDEX [IF EXISTS] name;
+```
+
+An index can have expressions, in their own parentheses as in PostgreSQL, and a condition
+(a partial index). Neither can use the time, a random value, a parameter or a query. NULL is
+always the smallest value, so `NULLS LAST` on an ascending column is not supported.
+
+### Views
+
+```sql
+CREATE [OR REPLACE] VIEW [IF NOT EXISTS] v [(a, b)] AS SELECT ...;
+DROP VIEW [IF EXISTS] v;
+```
+
+No parameters, materialized views or temporary views.
+
+### Sequences
+
+A sequence is only a name for the numbers that a column gets. It always counts by one, and
+cannot be used for anything else. These are the forms that `pg_dump` writes:
+
+```sql
+CREATE SEQUENCE [IF NOT EXISTS] users_id_seq START WITH 1 INCREMENT BY 1 ...;
+ALTER SEQUENCE users_id_seq OWNED BY users.id;
+ALTER TABLE users ALTER COLUMN id SET DEFAULT nextval('users_id_seq'::regclass);
+ALTER TABLE posts ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (...);
+SELECT setval('users_id_seq', 41, true);
+DROP SEQUENCE [IF EXISTS] s [, ...];
+```
+
+### Changing rows
+
+```sql
+INSERT INTO t [(a, b)] VALUES (1, DEFAULT), (2, 'x')
+  [ON CONFLICT [(a) [WHERE ...] | ON CONSTRAINT name] DO NOTHING | DO UPDATE SET b = excluded.b [WHERE ...]]
+  [RETURNING ...];
+INSERT INTO t SELECT ...;
+UPDATE t SET a = 1, b = b + 1 [WHERE ...];
+DELETE FROM t [WHERE ...];
+COPY t [(a, b)] FROM STDIN [WITH (FORMAT csv, HEADER, DELIMITER ',', NULL '', QUOTE '"', ESCAPE '"')];
+```
+
+Not supported: `RETURNING` on `UPDATE` and `DELETE`, `UPDATE ... FROM`, `DELETE ... USING`,
+`SET (a, b) = (...)`, and `COPY` with anything else than `FROM STDIN`.
+
+### Queries
+
+```sql
+SELECT [DISTINCT] *, t.*, a AS x, (SELECT ...) AS y
+FROM t [AS x]
+  [[INNER | CROSS] JOIN u ON ... | LEFT [OUTER] JOIN u ON ...]
+  , (SELECT ...) AS sub (c1, c2)
+WHERE ...
+GROUP BY ... HAVING ...
+ORDER BY a DESC NULLS LAST, 2
+LIMIT n OFFSET m;
+
+SELECT ... UNION [ALL] SELECT ...;           -- also EXCEPT and INTERSECT
+```
+
+Conditions: `=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, `NOT`, `IS [NOT] NULL`,
+`[NOT] BETWEEN`, `[NOT] IN (list)`, `[NOT] IN (SELECT ...)`, `[NOT] EXISTS (SELECT ...)`,
+`[NOT] LIKE`, `[NOT] ILIKE`, `LIKE ... ESCAPE`, and the regular expressions `~`, `~*`, `!~`,
+`!~*`.
+
+A query in an expression can use the columns of the query around it.
+
+`SELECT ... FOR UPDATE` works, as every transaction is serializable anyway.
+
+Not supported: `WITH` (common table expressions), `RIGHT JOIN`, `FULL JOIN`, `NATURAL JOIN`,
+`JOIN ... USING`, `LATERAL`, `DISTINCT ON`, `GROUPING SETS`, `ROLLUP`, `CUBE`, window
+functions, `IS DISTINCT FROM` and `COLLATE`.
+
+### Transactions
+
+```sql
+BEGIN;  -- or START TRANSACTION
+COMMIT;
+ROLLBACK;
+```
+
+Every transaction is serializable. `COMMIT` fails if another transaction has changed what
+this one read, and a statement outside a transaction is then tried again on its own. Not
+supported: `SAVEPOINT`, `ROLLBACK TO`, `READ ONLY` and `COMMIT AND CHAIN`.
+
+### Branches
+
+These are our own, not PostgreSQL's (`src/sql/branch.rs`). They cannot be in a transaction.
+
+```sql
+SHOW BRANCHES;
+USE BRANCH fix;
+CREATE BRANCH fix [FROM main] [AT '2026-12-20 14:03'];
+RESTORE main TO '2026-12-20 14:03' [KEEPING main_before];
+DROP BRANCH fix;
+```
+
+### Databases
+
+`CREATE DATABASE name` and `DROP DATABASE [IF EXISTS] name` are answered by the server
+(`cli/src/serve/admin.rs`), and take no options.
+
+### Others
+
+- `EXPLAIN` of `SELECT`, `UPDATE` and `DELETE`. Not `EXPLAIN ANALYZE`.
+- `COMMENT ON ... IS ...` is accepted and changes nothing.
+
+## Compatibility with PostgreSQL
+
+The server speaks the protocol of PostgreSQL 3.0, and says that it is PostgreSQL 17.6. Where
+visaldb knows a statement, it should return what PostgreSQL 17 returns: the same values, the
+same types, the same text for each value, and an error where PostgreSQL has one.
+
+How we check that:
+
+- `slt/` runs the sqllogictest suite of SQLite. Where PostgreSQL returns something else
+  than SQLite, we return what PostgreSQL does. `slt/like-postgres.txt` lists those queries,
+  each compared with PostgreSQL 17.
+- `cli/tests/clients.rs` sends the queries that DBeaver and psql sent to a real PostgreSQL,
+  and fails for any that visaldb refuses.
+- `pg_dump` output loads: `CREATE SEQUENCE`, `ALTER TABLE ... OWNER TO`, `COPY ... FROM
+  STDIN`, `SET` of its settings, `COMMENT ON`, `USING btree` and `bpchar` are there for that.
+
+Where we are different on purpose:
+
+| | PostgreSQL | visaldb |
+|---|---|---|
+| `REAL`, `FLOAT4` | 32 bits | 64 bits |
+| `DECIMAL` | Up to 131,072 digits before the point | Up to 36 digits in all |
+| Time | Up to microseconds, any precision | Always microseconds. Years 1 to 9999 |
+| Time zone | The setting `timezone` | Always UTC |
+| Isolation | `READ COMMITTED` unless asked | Always `SERIALIZABLE`, whatever is asked |
+| Schemas | Any | Only `public`, and `pg_catalog` for reading |
+| Roles and privileges | Any | One role, which may do everything |
+| Sequences | Objects of their own | Only the numbers of one column, counting by one |
+| Arrays | A type of column | Only texts such as `{1,2}`, for the catalog and for `ANY` |
+| Collations | Many | Texts are compared by their bytes |
+| `NULL` in an index | Can be the largest value | Always the smallest |
+| Parameters | `$1` | `$1`, `?1` or `?`, but not mixed in one statement |

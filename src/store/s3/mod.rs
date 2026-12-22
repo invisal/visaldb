@@ -1,4 +1,4 @@
-//! A store in S3, or in anything else with an [`ObjectStore`]. The design is in `docs/s3.md`.
+//! A store in S3, or in anything else with an [`ObjectStore`]. The design is in `docs/internals/03-s3.md`.
 //!
 //! Every change is a segment, which is created with `If-None-Match`, so that one request is
 //! its commit point. Changes take turns, and only one request to create a segment is on its

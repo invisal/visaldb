@@ -308,7 +308,7 @@ mod tests {
         );
     }
 
-    /// The estimate in docs/s3.md: about 1–1.5 MB for the page map of 1 GB.
+    /// The estimate in docs/internals/03-s3.md: about 1–1.5 MB for the page map of 1 GB.
     #[test]
     fn a_gigabyte_of_scattered_pages_takes_about_a_megabyte() {
         let mut random = Random::from_seed(4);
