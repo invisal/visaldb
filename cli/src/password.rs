@@ -85,6 +85,19 @@ impl Verifier {
         }
     }
 
+    /// Whether this is the password. Takes as long as a login, on purpose.
+    pub fn check(&self, password: &str) -> bool {
+        let Ok(salted) = gen_salted_password(password, &self.salt, self.iterations) else {
+            return false;
+        };
+        let secret =
+            ScramSecret::verifier_from_salted_password(self.salt.clone(), salted, self.iterations);
+        match secret {
+            ScramSecret::Verifier { stored_key, .. } => same_bytes(&stored_key, &self.stored_key),
+            ScramSecret::SaltedPassword { .. } => false,
+        }
+    }
+
     fn secret(&self) -> ScramSecret {
         ScramSecret::Verifier {
             salt: self.salt.clone(),
@@ -93,6 +106,11 @@ impl Verifier {
             server_key: self.server_key.clone(),
         }
     }
+}
+
+/// In the same time whichever byte differs, so that the time does not tell how much was right.
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0, |differ, (a, b)| differ | (a ^ b)) == 0
 }
 
 impl fmt::Display for Verifier {
@@ -186,6 +204,18 @@ mod tests {
         assert_eq!(Verifier::new(&text).unwrap().to_string(), text);
         // Another salt each time.
         assert_ne!(Verifier::new("secret").unwrap().to_string(), text);
+    }
+
+    #[test]
+    fn a_verifier_checks_a_password() {
+        let verifier = Verifier::new("secret").unwrap();
+        assert!(verifier.check("secret"));
+        for wrong in ["", "Secret", "secret ", "secre"] {
+            assert!(!verifier.check(wrong), "{wrong:?}");
+        }
+        // Also when it was read from what `visaldb password` printed.
+        let read = Verifier::new(&verifier.to_string()).unwrap();
+        assert!(read.check("secret") && !read.check("other"));
     }
 
     #[test]

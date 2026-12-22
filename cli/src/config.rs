@@ -26,6 +26,9 @@ use crate::{
 const MEMORY_CACHE: u64 = 256 << 20;
 const DISK_CACHE: u64 = 128 << 20;
 
+/// Where the admin pages are when the config does not say.
+pub const ADMIN_PORT: u16 = 5480;
+
 /// Longest name of a database, as in PostgreSQL.
 const MAX_NAME: usize = 63;
 
@@ -39,6 +42,26 @@ pub struct Config {
     pub place: Place,
     /// Without any, everyone who can connect may use every database.
     pub users: Option<HashMap<String, Verifier>>,
+    /// The admin pages, in a browser. `None` with `"admin": false`.
+    pub admin: Option<Admin>,
+}
+
+/// The admin pages. They have the users and the TLS of the server.
+#[derive(Debug, PartialEq)]
+pub struct Admin {
+    pub listen: SocketAddr,
+    /// Not in the config. Another program may have the port, and then the server starts
+    /// without the pages rather than not at all.
+    pub is_default: bool,
+}
+
+impl Default for Admin {
+    fn default() -> Self {
+        Self {
+            listen: SocketAddr::from((Ipv4Addr::LOCALHOST, ADMIN_PORT)),
+            is_default: true,
+        }
+    }
 }
 
 /// Where all databases of the server are. Which ones there are is not in the config: the
@@ -229,13 +252,19 @@ impl<'a> Object<'a> {
 
 fn read_config(json: &Value, directory: &Path, errors: &Errors) -> Option<Config> {
     let object = Object::new(json, "", errors)?;
-    let listen = object.parsed("listen", "\"127.0.0.1:5432\"", |text| {
-        text.replace("localhost:", "127.0.0.1:").parse().ok()
-    });
+    let listen = object.parsed("listen", "\"127.0.0.1:5432\"", address);
     let listen = listen.unwrap_or(SocketAddr::from((Ipv4Addr::LOCALHOST, DEFAULT_PORT)));
+    let admin = read_admin(&object, listen);
+    // What other computers can connect to, if anything. The pages ask for the same users and
+    // send the same data, so they need what the server needs.
+    let others = [Some(listen), admin.as_ref().map(|admin| admin.listen)];
+    let exposed = others
+        .into_iter()
+        .flatten()
+        .find(|at| !at.ip().is_loopback());
     let tls = object.object("tls").map(|tls| read_tls(&tls, directory));
     let allow_no_tls = object.flag("dangerous_allow_no_tls");
-    if !object.has("tls") && !allow_no_tls && !listen.ip().is_loopback() {
+    if let Some(listen) = exposed.filter(|_| !object.has("tls") && !allow_no_tls) {
         object.fail(format!(
             "other computers can connect to {listen}, so it needs \"tls\" with a certificate, or \
              \"dangerous_allow_no_tls\": true to let everyone on the way read the data"
@@ -262,7 +291,7 @@ fn read_config(json: &Value, directory: &Path, errors: &Errors) -> Option<Config
              \"s3\", and CREATE DATABASE adds one",
         );
     }
-    let users = read_users(&object, listen);
+    let users = read_users(&object, exposed);
     object.finish();
     Some(Config {
         listen,
@@ -271,7 +300,41 @@ fn read_config(json: &Value, directory: &Path, errors: &Errors) -> Option<Config
         memory_cache: memory_cache.unwrap_or(MEMORY_CACHE) as usize,
         place: place?,
         users,
+        admin,
     })
+}
+
+fn address(text: &str) -> Option<SocketAddr> {
+    text.replace("localhost:", "127.0.0.1:").parse().ok()
+}
+
+/// On by default, only for this computer.
+fn read_admin(object: &Object, listen: SocketAddr) -> Option<Admin> {
+    let admin = match object.get("admin") {
+        None | Some(Value::Bool(true)) => Admin::default(),
+        Some(Value::Bool(false)) => return None,
+        Some(Value::Object(_)) => {
+            let settings = object.object("admin")?;
+            let chosen = settings.parsed("listen", "\"127.0.0.1:5480\"", address);
+            settings.finish();
+            Admin {
+                listen: chosen.unwrap_or(Admin::default().listen),
+                is_default: false,
+            }
+        }
+        Some(other) => {
+            object.fail(format!(
+                "\"admin\" must be true, false or {{ \"listen\": \"127.0.0.1:5480\" }}, not {other}"
+            ));
+            return None;
+        }
+    };
+    if admin.listen == listen && listen.port() != 0 {
+        object.fail(format!(
+            "\"admin\" cannot listen on {listen} too, as the server does"
+        ));
+    }
+    Some(admin)
 }
 
 fn read_tls(object: &Object, directory: &Path) -> Option<TlsFiles> {
@@ -342,10 +405,11 @@ fn read_s3(object: &Object, directory: &Path) -> Option<S3> {
     })
 }
 
-fn read_users(object: &Object, listen: SocketAddr) -> Option<HashMap<String, Verifier>> {
+/// `exposed` is what other computers can connect to.
+fn read_users(object: &Object, exposed: Option<SocketAddr>) -> Option<HashMap<String, Verifier>> {
     let is_open = object.flag("dangerous_allow_no_password");
     if !object.has("users") {
-        if !is_open && !listen.ip().is_loopback() {
+        if let Some(listen) = exposed.filter(|_| !is_open) {
             object.fail(format!(
                 "other computers can connect to {listen}, so it needs \"users\", or \
                  \"dangerous_allow_no_password\": true to let everyone in"
@@ -610,6 +674,64 @@ mod tests {
             let found = errors(config);
             assert!(found[0].contains(reason), "{config}: {found:?}");
         }
+    }
+
+    #[test]
+    fn the_admin_pages_are_on_for_this_computer_unless_turned_off() {
+        let admin = |settings: &str| {
+            let text = format!(r#"{{"files": "data"{settings}}}"#);
+            parse(&text, Path::new("")).map(|config| config.admin)
+        };
+        assert_eq!(admin(""), Ok(Some(Admin::default())));
+        assert_eq!(admin(r#", "admin": true"#), Ok(Some(Admin::default())));
+        assert_eq!(admin(r#", "admin": false"#), Ok(None));
+        let chosen = Admin {
+            listen: "127.0.0.1:9000".parse().unwrap(),
+            is_default: false,
+        };
+        assert_eq!(
+            admin(r#", "admin": {"listen": "localhost:9000"}"#),
+            Ok(Some(chosen))
+        );
+        let chosen = admin(r#", "admin": {}"#).unwrap().unwrap();
+        assert!(!chosen.is_default && chosen.listen.port() == ADMIN_PORT);
+        for (settings, reason) in [
+            (r#", "admin": "on""#, "must be true, false or"),
+            (
+                r#", "admin": {"listen": "nowhere"}"#,
+                "admin: \"listen\" must look like",
+            ),
+            (r#", "admin": {"port": 1}"#, "admin: unknown key \"port\""),
+            (
+                r#", "listen": "127.0.0.1:5480""#,
+                "cannot listen on 127.0.0.1:5480 too",
+            ),
+        ] {
+            let found = admin(settings).unwrap_err();
+            assert!(
+                found.len() == 1 && found[0].contains(reason),
+                "{settings}: {found:?}"
+            );
+        }
+        // Both on port 0 get a port each.
+        assert!(admin(r#", "listen": "127.0.0.1:0", "admin": {"listen": "127.0.0.1:0"}"#).is_ok());
+    }
+
+    #[test]
+    fn admin_pages_for_other_computers_need_what_the_server_needs() {
+        let start = |settings: &str| {
+            let text =
+                format!(r#"{{"files": "data", "admin": {{"listen": "0.0.0.0:5480"}}{settings}}}"#);
+            parse(&text, Path::new(""))
+        };
+        let found = start("").unwrap_err();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].contains("0.0.0.0:5480") && found[0].contains("\"tls\""));
+        assert!(found[1].contains("0.0.0.0:5480") && found[1].contains("\"users\""));
+        let users = r#", "users": [{"user": "u", "password": "p"}]"#;
+        assert!(start(&format!(r#"{users}, "tls": {{"cert": "c", "key": "k"}}"#)).is_ok());
+        let open = r#", "dangerous_allow_no_tls": true, "dangerous_allow_no_password": true"#;
+        assert!(start(open).is_ok());
     }
 
     #[test]
