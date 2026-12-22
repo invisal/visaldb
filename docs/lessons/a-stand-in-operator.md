@@ -23,8 +23,10 @@ its edges.** For an operator, that is something that should come before it and s
 should come after it. Read the number in the dialect's `prec_value`, not the name of the
 operator.
 
-`||` is now `Token::CustomBinaryOperator("||")`, which is one of PostgreSQL's "other"
-operators: after `+` and `-`, before `=`, `LIKE` and `BETWEEN`.
+`||` was then `Token::CustomBinaryOperator("||")`, which is one of PostgreSQL's "other"
+operators: after `+` and `-`, before `=`, `LIKE` and `BETWEEN`. Since the parser reads in the
+PostgreSQL dialect, `||` is its own `StringConcat` again, which that dialect puts at the same
+level, and nothing stands in for it.
 
 ## Tests
 

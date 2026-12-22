@@ -19,6 +19,9 @@ writes `~*`, and reading that again makes it a real `~*`, which is now `<=>` bef
 parsed. Nothing fails where the text is written: the error comes later, from a type, or not at
 all.
 
+The parser now reads in the PostgreSQL dialect, and `||` stays `||`. The rule stays too: other
+rewrites of tokens, such as `?` into a parameter, would come back wrong the same way.
+
 ## The rule
 
 **What the parser returned is never written as text to be read again.** A query that the

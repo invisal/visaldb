@@ -3,7 +3,7 @@
 //! not a function is a column, or the table before a column.
 
 use sqlparser::{
-    dialect::SQLiteDialect,
+    dialect::PostgreSqlDialect,
     tokenizer::{Token, Tokenizer, Word},
 };
 
@@ -18,7 +18,7 @@ pub(crate) enum Renamed<'a> {
 
 /// Returns the text with the new name in place of the old one.
 pub(crate) fn rename(text: &str, renamed: Renamed<'_>) -> Result<String> {
-    let tokens = Tokenizer::new(&SQLiteDialect {}, text).tokenize();
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, text).tokenize();
     let mut tokens = tokens.map_err(|error| Error::Syntax(error.to_string()))?;
     let (old, new) = match renamed {
         Renamed::Column { old, new } | Renamed::Table { old, new } => (old, new),

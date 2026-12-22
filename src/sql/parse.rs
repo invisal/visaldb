@@ -5,11 +5,11 @@
 //! know would give wrong results, so it must be an error. To not miss anything, we
 //! take out the parts we know, and compare the rest with an empty statement.
 
-use std::{any::TypeId, collections::HashMap, ops::Range, sync::LazyLock};
+use std::{collections::HashMap, ops::Range, sync::LazyLock};
 
 use sqlparser::{
     ast::{self, Expr, Ident, ObjectName, ObjectNamePart, Spanned},
-    dialect::{Dialect, SQLiteDialect},
+    dialect::PostgreSqlDialect,
     keywords::Keyword,
     parser::Parser,
     tokenizer::{Token, TokenWithSpan, Tokenizer},
@@ -20,7 +20,6 @@ use super::copy::{Copy, Format};
 use super::like::Like;
 use super::pg::{self, functions::PgFunction};
 use super::sequence;
-use super::split::is_array;
 use super::syntax::{
     AlterTable, Arithmetic, CheckDefinition, ColumnDefinition, Combined, Comparison,
     ConflictTarget, ConflictUpdate, Constraint, CreateIndex, CreateTable, CreateView, Delete,
@@ -58,8 +57,6 @@ pub fn parse(sql: &str) -> Result<Parsed> {
     let view_query = view_query(sql, &tokens);
     let conditions = conditions(sql, &tokens);
     name_conflict_expressions(sql, &mut tokens);
-    let if_not_exists = take_if_not_exists(&mut tokens);
-    let usings = take_using(&mut tokens)?;
     let identities = take_identity_options(&mut tokens)?;
     let mut converter = Converter {
         item_names: returned_names(&tokens).into_iter(),
@@ -67,8 +64,6 @@ pub fn parse(sql: &str) -> Result<Parsed> {
         start: start(&tokens),
         view_query,
         conditions,
-        if_not_exists: if_not_exists.into_iter(),
-        usings,
         identities: identities.into_iter(),
         ..Converter::default()
     };
@@ -114,28 +109,6 @@ pub fn parse_condition(text: &str) -> Result<Expression> {
 /// stack when it needs it.
 const MAX_PARSER_DEPTH: usize = 3 * MAX_DEPTH;
 
-/// Reads words like SQLite, but `[` does not start a name. The parser never sees this.
-#[derive(Debug)]
-struct WithArrays;
-
-impl Dialect for WithArrays {
-    fn dialect(&self) -> TypeId {
-        TypeId::of::<SQLiteDialect>()
-    }
-
-    fn is_delimited_identifier_start(&self, character: char) -> bool {
-        matches!(character, '`' | '"')
-    }
-
-    fn is_identifier_start(&self, character: char) -> bool {
-        SQLiteDialect {}.is_identifier_start(character)
-    }
-
-    fn is_identifier_part(&self, character: char) -> bool {
-        SQLiteDialect {}.is_identifier_part(character)
-    }
-}
-
 /// Returns whether an argument of `unnest` is a column of the catalog with an array of
 /// numbers, such as `conkey`, whose elements are numbers then.
 fn is_number_array(argument: &Expr) -> bool {
@@ -160,28 +133,65 @@ fn is_number_array(argument: &Expr) -> bool {
     NUMBERS.contains(&name.value.to_ascii_lowercase().as_str())
 }
 
-/// Returns whether there can be an `ARRAY[1, 2]`, a type like `text[]`, or a subscript like
-/// `indkey[0]`. In SQLite, `[a]` is a name, but not right after another name.
-fn has_array(sql: &str) -> bool {
-    let mut starts = sql.match_indices('[');
-    let is_subscript = |position: usize| {
-        let before = sql[..position].chars().next_back();
-        before.is_some_and(|before| before.is_alphanumeric() || before == '_' || before == ')')
-    };
-    starts.any(|(position, _)| is_array(&sql[..position]) || is_subscript(position))
-        || sql.contains("[]")
-}
-
 fn tokenize(sql: &str) -> Result<Vec<TokenWithSpan>> {
-    let dialect: &dyn Dialect = match has_array(sql) {
-        true => &WithArrays,
-        false => &SQLiteDialect {},
-    };
-    let tokens = Tokenizer::new(dialect, sql).tokenize_with_location();
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location();
     let tokens = tokens.map_err(|error| Error::Syntax(error.to_string()))?;
     check_length(&tokens)?;
-    let tokens = join_like_operators(rename_array_types(tokens));
-    Ok(postgresql_tokens(rename_auto_increment(tokens)))
+    let tokens = rename_array_types(question_parameters(tokens)?);
+    let tokens = postgresql_tokens(auto_increment_as_identity(tokens));
+    refuse_forgotten_options(&tokens)?;
+    Ok(tokens)
+}
+
+/// Reads `?` and `?1` as parameters, as SQLite does. In PostgreSQL, `?` is a part of operators
+/// of JSONB and of geometry, which visaldb does not have, so `?||'a'` or `-?` are read as one
+/// operator. Those are split, and each `?` in them is a parameter.
+fn question_parameters(tokens: Vec<TokenWithSpan>) -> Result<Vec<TokenWithSpan>> {
+    let mut rewritten: Vec<TokenWithSpan> = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        if let Token::Number(digits, false) = &token.token
+            && let Some(last) = rewritten.last_mut()
+            && last.token == Token::Placeholder("?".into())
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            last.token = Token::Placeholder(format!("?{digits}"));
+            continue;
+        }
+        let is_operator = !matches!(
+            token.token,
+            Token::Word(_)
+                | Token::Number(..)
+                | Token::Whitespace(_)
+                | Token::Placeholder(_)
+                | Token::SingleQuotedString(_)
+                | Token::DoubleQuotedString(_)
+                | Token::DollarQuotedString(_)
+                | Token::EscapedStringLiteral(_)
+                | Token::NationalStringLiteral(_)
+                | Token::HexStringLiteral(_)
+        );
+        let text = token.token.to_string();
+        if !is_operator || !text.contains('?') {
+            rewritten.push(token);
+            continue;
+        }
+        for (position, part) in text.split('?').enumerate() {
+            if position > 0 {
+                rewritten.push(TokenWithSpan::new(
+                    Token::Placeholder("?".into()),
+                    token.span,
+                ));
+            }
+            if part.is_empty() {
+                continue;
+            }
+            let parts = Tokenizer::new(&PostgreSqlDialect {}, part).tokenize();
+            let parts = parts.map_err(|error| Error::Syntax(error.to_string()))?;
+            let parts = parts.into_iter().filter(|each| *each != Token::EOF);
+            rewritten.extend(parts.map(|each| TokenWithSpan::new(each, token.span)));
+        }
+    }
+    Ok(rewritten)
 }
 
 /// Rewrites what only PostgreSQL has, and tools that read its catalog write:
@@ -189,7 +199,6 @@ fn tokenize(sql: &str) -> Result<Vec<TokenWithSpan>> {
 /// - `a OPERATOR(pg_catalog.=) b` is `a = b`.
 /// - `COLLATE pg_catalog.default` is what a text has anyway.
 /// - `E'a\nb'` is a text with escapes.
-/// - `EXISTS (SELECT FROM t)` is `EXISTS (SELECT 1 FROM t)`.
 fn postgresql_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let mut rewritten: Vec<TokenWithSpan> = Vec::with_capacity(tokens.len());
     let mut position = 0;
@@ -222,67 +231,19 @@ fn postgresql_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
             position = name + 1;
             continue;
         }
-        // `EXISTS (SELECT FROM t)`: rows without columns, which are there or not, as with
-        // `SELECT 1`.
-        let before = rewritten.iter().rev().map(|each| &each.token);
-        let mut before = before.filter(|each| !matches!(each, Token::Whitespace(_)));
-        if is_keyword(&token.token, Keyword::SELECT)
-            && let [from] = next(1)[..]
-            && is_keyword(&tokens[from].token, Keyword::FROM)
-            && before.next() == Some(&Token::LParen)
-            && before
-                .next()
-                .is_some_and(|each| is_keyword(each, Keyword::EXISTS))
-        {
-            rewritten.push(token.clone());
-            rewritten.push(TokenWithSpan {
-                token: Token::Number("1".into(), false),
-                span: token.span,
-            });
-            rewritten.push(TokenWithSpan {
-                token: Token::Whitespace(sqlparser::tokenizer::Whitespace::Space),
-                span: token.span,
-            });
+        // The tokenizer has already turned the escapes of `E'a\nb'` into what they mean.
+        if let Token::EscapedStringLiteral(text) = &token.token {
+            rewritten.push(TokenWithSpan::new(
+                Token::SingleQuotedString(text.clone()),
+                token.span,
+            ));
             position += 1;
-            continue;
-        }
-        if let Token::Word(word) = &token.token
-            && word.quote_style.is_none()
-            && word.value.eq_ignore_ascii_case("e")
-            && let Some(Token::SingleQuotedString(text)) =
-                tokens.get(position + 1).map(|next| &next.token)
-        {
-            rewritten.push(TokenWithSpan {
-                token: Token::SingleQuotedString(unescape(text)),
-                span: token.span,
-            });
-            position += 2;
             continue;
         }
         rewritten.push(token.clone());
         position += 1;
     }
     rewritten
-}
-
-/// The escapes of `E'...'` in PostgreSQL that tools use.
-fn unescape(text: &str) -> String {
-    let mut result = String::with_capacity(text.len());
-    let mut characters = text.chars();
-    while let Some(character) = characters.next() {
-        if character != '\\' {
-            result.push(character);
-            continue;
-        }
-        match characters.next() {
-            Some('n') => result.push('\n'),
-            Some('t') => result.push('\t'),
-            Some('r') => result.push('\r'),
-            Some(other) => result.push(other),
-            None => result.push('\\'),
-        }
-    }
-    result
 }
 
 /// Writes the type `text[]` as `text ARRAY`, which means the same in standard SQL, and which
@@ -303,90 +264,98 @@ fn rename_array_types(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     renamed
 }
 
-/// Puts together the operators of PostgreSQL for LIKE, such as `!~~*`, which are in every dump
-/// that uses LIKE. In this dialect, they are read as two.
-fn join_like_operators(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
-    let mut joined: Vec<TokenWithSpan> = Vec::with_capacity(tokens.len());
-    for token in tokens {
-        if let Some(last) = joined.last_mut() {
-            let both = match (&last.token, &token.token) {
-                (Token::Tilde, Token::Tilde) => Some(Token::DoubleTilde),
-                (Token::Tilde, Token::TildeAsterisk) => Some(Token::DoubleTildeAsterisk),
-                (Token::ExclamationMarkTilde, Token::Tilde) => {
-                    Some(Token::ExclamationMarkDoubleTilde)
-                }
-                (Token::ExclamationMarkTilde, Token::TildeAsterisk) => {
-                    Some(Token::ExclamationMarkDoubleTildeAsterisk)
-                }
-                _ => None,
-            };
-            if let Some(both) = both {
-                last.token = both;
-                continue;
-            }
-        }
-        joined.push(token);
-    }
-    joined
-}
-
-/// Writes AUTO_INCREMENT of MySQL like SQLite does, which is all that the parser knows in
-/// this dialect.
-fn rename_auto_increment(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
-    if !start(&tokens).starts_with("CREATE") {
+/// Writes AUTOINCREMENT of SQLite and AUTO_INCREMENT of MySQL as `GENERATED BY DEFAULT AS
+/// IDENTITY`, which numbers rows the same way. The parser would read them and then forget
+/// them in this dialect.
+fn auto_increment_as_identity(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    if !start(&tokens).starts_with("CREATE") && start(&tokens) != "ALTER TABLE" {
         return tokens;
     }
+    let mut rewritten = Vec::with_capacity(tokens.len());
     let mut can_be_name = true;
-    for token in &mut tokens {
+    for token in tokens {
+        let is_option = !can_be_name
+            && (is_keyword(&token.token, Keyword::AUTO_INCREMENT)
+                || is_keyword(&token.token, Keyword::AUTOINCREMENT));
         match &token.token {
-            Token::Whitespace(_) => continue,
-            token if is_keyword(token, Keyword::AUTO_INCREMENT) && !can_be_name => {}
-            other => {
-                can_be_name = matches!(other, Token::LParen | Token::Comma);
+            Token::Whitespace(_) => {}
+            _ if is_option => {
+                for (position, word) in ["GENERATED", "BY", "DEFAULT", "AS", "IDENTITY"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if position > 0 {
+                        rewritten.push(TokenWithSpan::new(
+                            Token::Whitespace(sqlparser::tokenizer::Whitespace::Space),
+                            token.span,
+                        ));
+                    }
+                    rewritten.push(TokenWithSpan::new(Token::make_keyword(word), token.span));
+                }
+                can_be_name = false;
                 continue;
             }
+            other => {
+                can_be_name = matches!(other, Token::LParen | Token::Comma)
+                    || is_keyword(other, Keyword::ADD)
+                    || is_keyword(other, Keyword::COLUMN);
+            }
         }
-        token.token = Token::make_keyword("AUTOINCREMENT");
+        rewritten.push(token);
     }
-    tokens
+    rewritten
 }
 
-/// Removes USING from the changes of ALTER TABLE, which the parser does not know in this
-/// dialect, and returns it for each change, in the order of the changes.
-fn take_using(tokens: &mut Vec<TokenWithSpan>) -> Result<Vec<Option<Expression>>> {
-    if start(tokens) != "ALTER TABLE" {
-        return Ok(Vec::new());
-    }
-    let mut found = vec![None];
-    let mut kept = Vec::with_capacity(tokens.len());
-    let (mut depth, mut using) = (0_usize, None::<String>);
-    for token in std::mem::take(tokens) {
-        match &token.token {
+/// Refuses options of a column that the parser reads and then forgets in this dialect:
+/// `ASC` and `DESC` of SQLite, `IDENTITY` of SQL Server and `SRID` of MySQL. They are options
+/// where they follow something other than the start of a column, and are not in parentheses
+/// inside its definition.
+fn refuse_forgotten_options(tokens: &[TokenWithSpan]) -> Result<()> {
+    let depth_of_columns = match start(tokens).as_str() {
+        "CREATE TABLE" => 1,
+        "ALTER TABLE" => 0,
+        _ => return Ok(()),
+    };
+    let starts_name = [
+        Keyword::ADD,
+        Keyword::COLUMN,
+        Keyword::TO,
+        Keyword::DROP,
+        Keyword::RENAME,
+        Keyword::EXISTS,
+        Keyword::TABLE,
+        Keyword::ONLY,
+    ];
+    let mut depth = 0_usize;
+    let mut before: Option<&Token> = None;
+    for token in tokens.iter().map(|token| &token.token) {
+        match token {
+            Token::Whitespace(_) => continue,
             Token::LParen => depth += 1,
             Token::RParen => depth = depth.saturating_sub(1),
+            Token::Word(word) if word.quote_style.is_none() && depth == depth_of_columns => {
+                let forgotten = match word.keyword {
+                    Keyword::ASC | Keyword::DESC | Keyword::SRID => true,
+                    Keyword::IDENTITY => {
+                        !before.is_some_and(|before| is_keyword(before, Keyword::AS))
+                    }
+                    _ => false,
+                };
+                let is_name = before.is_none_or(|before| {
+                    matches!(before, Token::LParen | Token::Comma | Token::Period)
+                        || starts_name
+                            .iter()
+                            .any(|keyword| is_keyword(before, *keyword))
+                });
+                if forgotten && !is_name {
+                    return unsupported(format!("{} in the definition of a column", word.value));
+                }
+            }
             _ => {}
         }
-        let ends =
-            depth == 0 && matches!(token.token, Token::Comma | Token::SemiColon | Token::EOF);
-        if ends && let Some(text) = using.take() {
-            *found.last_mut().expect("there is one") = Some(parse_condition(&text)?);
-        }
-        if depth == 0 && token.token == Token::Comma {
-            found.push(None);
-        }
-        match &mut using {
-            Some(text) if !ends => text.push_str(&token.token.to_string()),
-            _ if depth == 0 && is_keyword(&token.token, Keyword::USING) => {
-                using = Some(String::new());
-            }
-            _ => kept.push(token),
-        }
+        before = Some(token);
     }
-    if let Some(text) = using {
-        *found.last_mut().expect("there is one") = Some(parse_condition(&text)?);
-    }
-    *tokens = kept;
-    Ok(found)
+    Ok(())
 }
 
 /// Fails for options of an identity column of CREATE TABLE that it cannot have: only those
@@ -454,52 +423,6 @@ fn take_identity_options(tokens: &mut Vec<TokenWithSpan>) -> Result<Vec<sequence
     Ok(found)
 }
 
-/// Removes IF NOT EXISTS after ADD and ADD COLUMN in ALTER TABLE, and returns for each
-/// ADD whether it had them. The parser ignores them in this dialect.
-fn take_if_not_exists(tokens: &mut Vec<TokenWithSpan>) -> Vec<bool> {
-    if start(tokens) != "ALTER TABLE" {
-        return Vec::new();
-    }
-    let mut found = Vec::new();
-    let mut words = Vec::new();
-    let mut depth = 0_usize;
-    for (index, token) in tokens.iter().enumerate() {
-        match &token.token {
-            Token::LParen => depth += 1,
-            Token::RParen => depth = depth.saturating_sub(1),
-            Token::Word(_) => words.push(index),
-            _ => {}
-        }
-        if depth == 0 && is_keyword(&token.token, Keyword::ADD) {
-            found.push((words.len(), false));
-        }
-    }
-    let mut removed = Vec::new();
-    for (next, has) in &mut found {
-        let mut rest = words[*next..].iter();
-        let mut word = rest.next();
-        if word.is_some_and(|index| is_keyword(&tokens[*index].token, Keyword::COLUMN)) {
-            word = rest.next();
-        }
-        let keywords = [Keyword::IF, Keyword::NOT, Keyword::EXISTS];
-        let following = word.into_iter().chain(rest.take(2));
-        let following: Vec<_> = following.copied().collect();
-        if following.len() == 3
-            && (following.iter().zip(keywords))
-                .all(|(index, keyword)| is_keyword(&tokens[*index].token, keyword))
-        {
-            *has = true;
-            removed.extend(following);
-        }
-    }
-    let mut index = 0;
-    tokens.retain(|_| {
-        index += 1;
-        !removed.contains(&(index - 1))
-    });
-    found.into_iter().map(|(_, has)| has).collect()
-}
-
 /// Reads the statements that the parser does not know.
 fn other_statement(tokens: &[TokenWithSpan]) -> Result<Option<Statement>> {
     if let Some(statement) = branch::parse(tokens)? {
@@ -511,61 +434,7 @@ fn other_statement(tokens: &[TokenWithSpan]) -> Result<Option<Statement>> {
     if sequence::is_comment(tokens)? || sequence::is_public_schema(tokens)? {
         return Ok(Some(Statement::Comment));
     }
-    Ok(new_owner(tokens).or_else(|| renamed_constraint(tokens)))
-}
-
-/// Reads ALTER TABLE ... RENAME CONSTRAINT, which the parser only knows for PostgreSQL.
-fn renamed_constraint(tokens: &[TokenWithSpan]) -> Option<Statement> {
-    if start(tokens) != "ALTER TABLE" {
-        return None;
-    }
-    let tokens = tokens.iter().map(|token| &token.token);
-    let is_empty = |token: &&Token| matches!(token, Token::Whitespace(_) | Token::EOF);
-    let mut tokens: Vec<_> = tokens.filter(|token| !is_empty(token)).collect();
-    tokens.pop_if(|last| **last == Token::SemiColon);
-    let (head, tail) = tokens.split_at(tokens.len().checked_sub(5)?);
-    let [rename, constraint, Token::Word(old), to, Token::Word(new)] = tail else {
-        return None;
-    };
-    let keywords = [
-        (rename, Keyword::RENAME),
-        (constraint, Keyword::CONSTRAINT),
-        (to, Keyword::TO),
-    ];
-    if !keywords
-        .iter()
-        .all(|(token, keyword)| is_keyword(token, *keyword))
-    {
-        return None;
-    }
-    let mut rest = head.get(2..)?;
-    let if_exists =
-        matches!(rest, [a, b, ..] if is_keyword(a, Keyword::IF) && is_keyword(b, Keyword::EXISTS));
-    if if_exists {
-        rest = &rest[2..];
-    }
-    if let [only, name @ ..] = rest
-        && is_keyword(only, Keyword::ONLY)
-    {
-        rest = name;
-    }
-    let name = match rest {
-        [Token::Word(name)] => name,
-        [Token::Word(schema), Token::Period, Token::Word(name)]
-            if schema.value.eq_ignore_ascii_case("public") =>
-        {
-            name
-        }
-        _ => return None,
-    };
-    Some(Statement::AlterTable(AlterTable {
-        name: name.value.clone(),
-        if_exists,
-        changes: vec![TableChange::RenameConstraint {
-            old: old.value.clone(),
-            new: new.value.clone(),
-        }],
-    }))
+    Ok(new_owner(tokens))
 }
 
 /// Reads ALTER TABLE or VIEW ... OWNER TO, which the parser does not know. It changes nothing,
@@ -616,50 +485,68 @@ fn new_owner(tokens: &[TokenWithSpan]) -> Option<Statement> {
     }))
 }
 
-fn parse_tokens(mut tokens: Vec<TokenWithSpan>) -> Result<Vec<ast::Statement>> {
-    // In this dialect, || comes before + and *. In PostgreSQL, it is one of the "other"
-    // operators: after + and -, but before = and LIKE. Custom operators have that place here.
-    for token in &mut tokens {
-        match token.token {
-            Token::StringConcat => token.token = Token::CustomBinaryOperator("||".into()),
-            Token::Spaceship => return unsupported("operator <=>"),
-            _ => {}
-        }
+fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<Vec<ast::Statement>> {
+    if tokens.iter().any(|token| token.token == Token::Spaceship) {
+        return unsupported("operator <=>");
     }
-    enclose_query(&mut tokens);
-    let parser = Parser::new(&SQLiteDialect {}).with_recursion_limit(MAX_PARSER_DEPTH);
+    let parser = Parser::new(&PostgreSqlDialect {}).with_recursion_limit(MAX_PARSER_DEPTH);
     let mut parser = parser.with_tokens_with_locations(tokens);
     let statements = parser.parse_statements();
-    statements.map_err(|error| Error::Syntax(error.to_string()))
+    let mut statements = statements.map_err(|error| Error::Syntax(error.to_string()))?;
+    for statement in &mut statements {
+        unnest_as_function(statement);
+    }
+    Ok(statements)
 }
 
-/// Puts parentheses around the query in `INSERT INTO t SELECT ... ON CONFLICT`. In this dialect,
-/// there can be ON after `FROM a, b`, so the parser would take it for a part of the query.
-fn enclose_query(tokens: &mut Vec<TokenWithSpan>) {
-    let mut depth = 0;
-    let mut query = None;
-    for (position, token) in tokens.iter().enumerate() {
-        match &token.token {
-            Token::LParen => depth += 1,
-            Token::RParen => depth -= 1,
-            token if depth == 0 && query.is_none() && is_keyword(token, Keyword::SELECT) => {
-                query = Some(position);
-            }
-            token if depth == 0 && is_keyword(token, Keyword::ON) => {
-                let mut next = tokens[position + 1..].iter().map(|next| &next.token);
-                let next = next.find(|next| !matches!(next, Token::Whitespace(_)));
-                let Some(query) = query else { continue };
-                if next.is_some_and(|next| is_keyword(next, Keyword::CONFLICT)) {
-                    let parenthesis = |token| TokenWithSpan::new(token, tokens[position].span);
-                    let (open, close) = (parenthesis(Token::LParen), parenthesis(Token::RParen));
-                    tokens.insert(position, close);
-                    tokens.insert(query, open);
-                    return;
-                }
-            }
-            _ => {}
+/// Writes `unnest(...)` in FROM, which the parser reads as a kind of its own, as the function
+/// in FROM that it is, like `generate_series(...)`.
+fn unnest_as_function(statement: &mut ast::Statement) {
+    use ast::{FunctionArg, FunctionArgExpr, TableFunctionArgs, VisitMut, VisitorMut};
+    use std::ops::ControlFlow;
+
+    struct Unnest;
+
+    impl VisitorMut for Unnest {
+        type Break = ();
+
+        fn post_visit_table_factor(
+            &mut self,
+            factor: &mut ast::TableFactor,
+        ) -> ControlFlow<Self::Break> {
+            let ast::TableFactor::UNNEST {
+                alias,
+                array_exprs,
+                with_offset: false,
+                with_offset_alias: None,
+                with_ordinality,
+            } = factor
+            else {
+                return ControlFlow::Continue(());
+            };
+            let args = std::mem::take(array_exprs).into_iter();
+            let args = args.map(|each| FunctionArg::Unnamed(FunctionArgExpr::Expr(each)));
+            *factor = ast::TableFactor::Table {
+                name: ObjectName::from(vec![Ident::new("unnest")]),
+                alias: alias.take(),
+                args: Some(TableFunctionArgs {
+                    args: args.collect(),
+                    settings: None,
+                }),
+                with_hints: Vec::new(),
+                version: None,
+                with_ordinality: *with_ordinality,
+                partitions: Vec::new(),
+                json_path: None,
+                sample: None,
+                index_directives: Vec::new(),
+                inheritance: None,
+            };
+            ControlFlow::Continue(())
         }
     }
+
+    let _ = statement.visit(&mut Unnest);
 }
 
 /// Returns the position of the parenthesis that belongs to the one at `open`.
@@ -1126,10 +1013,6 @@ struct Converter {
     uses_catalog: bool,
     /// The parameters that are arrays, with the type of their elements if it is known.
     arrays: Vec<(usize, Option<Type>)>,
-    /// For each ADD in ALTER TABLE, whether it had IF NOT EXISTS.
-    if_not_exists: std::vec::IntoIter<bool>,
-    /// USING of each change of ALTER TABLE, if it has one.
-    usings: Vec<Option<Expression>>,
     /// For each column of CREATE TABLE with `AS IDENTITY (...)`, what is in the parentheses.
     identities: std::vec::IntoIter<sequence::Options>,
     /// Set by the first parameter: whether they have numbers.
@@ -1362,10 +1245,6 @@ impl Converter {
                     }
                     definition.default = Some(default);
                 }
-                ast::ColumnOption::DialectSpecific(tokens) if matches!(&tokens[..], [token] if is_keyword(token, Keyword::AUTOINCREMENT)) =>
-                {
-                    definition.numbering = Numbering::IfMissing;
-                }
                 ast::ColumnOption::Generated {
                     generated_as,
                     sequence_options,
@@ -1492,34 +1371,24 @@ impl Converter {
             return unsupported("this ALTER TABLE");
         };
         let mut changes = Vec::new();
-        for (position, operation) in operations.into_iter().enumerate() {
-            let is_add = matches!(
-                operation,
-                ast::AlterTableOperation::AddConstraint { .. }
-                    | ast::AlterTableOperation::AddColumn { .. }
-            );
-            let if_not_exists = is_add && self.if_not_exists.next().unwrap_or(false);
-            let using = self.usings.get_mut(position).and_then(Option::take);
+        for operation in operations {
             if let ast::AlterTableOperation::AddConstraint {
                 constraint: added,
                 not_valid: false,
             } = operation
             {
-                if if_not_exists {
-                    return unsupported("IF NOT EXISTS for a constraint");
-                }
                 changes.push(TableChange::AddConstraint(self.constraint(added)?));
                 continue;
             }
-            let (column_def, column_position) = match operation {
+            let (column_def, column_position, if_not_exists) = match operation {
                 ast::AlterTableOperation::AddColumn {
                     column_keyword: _,
-                    if_not_exists: _, // Never set in this dialect.
+                    if_not_exists,
                     column_def,
                     column_position,
-                } => (column_def, column_position),
+                } => (column_def, column_position, if_not_exists),
                 operation => {
-                    changes.extend(self.table_change(operation, using)?);
+                    changes.extend(self.table_change(operation)?);
                     continue;
                 }
             };
@@ -1548,14 +1417,9 @@ impl Converter {
     }
 
     /// The changes of ALTER TABLE besides ADD.
-    fn table_change(
-        &mut self,
-        operation: ast::AlterTableOperation,
-        using: Option<Expression>,
-    ) -> Result<Vec<TableChange>> {
+    fn table_change(&mut self, operation: ast::AlterTableOperation) -> Result<Vec<TableChange>> {
         use ast::{AlterColumnOperation, AlterTableOperation};
         let is_cascade = |behavior| matches!(behavior, Some(ast::DropBehavior::Cascade));
-        let using_given = using.is_some();
         let changes = match operation {
             AlterTableOperation::DropColumn {
                 has_column_keyword: _,
@@ -1625,10 +1489,11 @@ impl Converter {
                     }
                     AlterColumnOperation::SetDataType {
                         data_type,
-                        using: None, // Taken out before, see `take_using`.
+                        using,
                         had_set: _,
                     } => {
                         let (column_type, size) = column_type(&data_type)?;
+                        let using = using.map(|using| self.using(using)).transpose()?;
                         TableChange::SetType {
                             column,
                             column_type,
@@ -1641,10 +1506,17 @@ impl Converter {
             }
             operation => return unsupported(format!("ALTER TABLE {operation}")),
         };
-        match (using_given, changes.as_slice()) {
-            (true, [TableChange::SetType { .. }]) | (false, _) => Ok(changes),
-            (true, _) => unsupported("USING here"),
+        Ok(changes)
+    }
+
+    /// Reads the USING of ALTER COLUMN ... TYPE, which can only use the row.
+    fn using(&mut self, using: Expr) -> Result<Expression> {
+        let (subqueries, parameters) = (self.subqueries.len(), self.parameters);
+        let using = self.expression(using)?;
+        if self.subqueries.len() != subqueries || self.parameters != parameters {
+            return unsupported("a query or a parameter in USING");
         }
+        Ok(using)
     }
 
     fn insert(&mut self, mut insert: ast::Insert) -> Result<Insert> {
@@ -3116,8 +2988,7 @@ fn combine(left: Expression, op: ast::BinaryOperator, right: Expression) -> Resu
         Op::Modulo => arithmetic(Arithmetic::Remainder, left, right),
         Op::BitwiseAnd => arithmetic(Arithmetic::BitAnd, left, right),
         Op::BitwiseOr => arithmetic(Arithmetic::BitOr, left, right),
-        // This is ||, see `parse_tokens`.
-        Op::Custom(ref name) if name == "||" => match left {
+        Op::StringConcat => match left {
             Expression::Text(TextFunction::Join, mut all) => {
                 all.push(right);
                 Expression::Text(TextFunction::Join, all)
@@ -4248,6 +4119,9 @@ fn column_type(data_type: &ast::DataType) -> Result<(Type, Size)> {
                 ExactNumberInfo::Precision(precision) => (precision, 0),
                 ExactNumberInfo::PrecisionAndScale(precision, scale) => (precision, scale),
             };
+            if scale < 0 {
+                return unsupported(format!("{data_type}, with a negative scale"));
+            }
             if !(1..=MAX_DIGITS.into()).contains(&precision)
                 || !(0..=precision as i64).contains(&scale)
             {
@@ -4489,8 +4363,8 @@ mod tests {
     fn invalid_text_is_an_error() {
         for sql in [
             "",
-            "SELECT",
             "SELEC 1",
+            "SELECT id FROM t LIMIT 1, 2",
             "SELECT 1; SELECT 2",
             "SELECT 'a",
             "SELECT X'1'",
@@ -4553,8 +4427,6 @@ mod tests {
         for (sql, expected) in [
             ("SELECT 1 LIMIT ? OFFSET ?", parameters(0, 1)),
             ("SELECT 1 FROM t OFFSET ? LIMIT ?", parameters(1, 0)),
-            // This is what it means in SQLite and MySQL.
-            ("SELECT 1 LIMIT ?, ?", parameters(1, 0)),
         ] {
             assert_eq!(limits(sql), expected, "{sql}");
         }
