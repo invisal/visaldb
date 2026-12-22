@@ -1,10 +1,12 @@
 import { Loader } from "@cloudflare/kumo/components/loader";
+import { TooltipProvider } from "@cloudflare/kumo/components/tooltip";
 import { QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { createBrowserRouter, Navigate, RouterProvider, useLocation } from "react-router";
 import { isUnauthorized } from "./api";
 import { Layout } from "./Layout";
+import { Branches } from "./pages/Branches";
 import { Dashboard } from "./pages/Dashboard";
 import { Database } from "./pages/Database";
 import { Explorer } from "./pages/Explorer";
@@ -65,6 +67,7 @@ const router = createBrowserRouter([
               { path: ":table", element: <Table /> },
             ],
           },
+          { path: "branches", element: <Branches /> },
           // CodeMirror is most of the code, so it comes only with the page that has it.
           {
             path: "sql",
@@ -91,7 +94,9 @@ if (!root) {
 createRoot(root).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
-      <RouterProvider router={router} />
+      <TooltipProvider>
+        <RouterProvider router={router} />
+      </TooltipProvider>
     </QueryClientProvider>
   </StrictMode>,
 );

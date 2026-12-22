@@ -178,7 +178,7 @@ fn without_users_the_pages_are_open_on_this_computer() {
     assert_eq!(databases.status, 200, "{}", databases.body);
     assert_eq!(
         databases.body,
-        r#"{"databases":[{"name":"postgres","sessions":0}],"storage":"files"}"#
+        r#"{"databases":[{"name":"postgres","sessions":0}],"retention_seconds":null,"storage":"files"}"#
     );
     let login = r#"{"user": "app", "password": "secret"}"#;
     assert_eq!(

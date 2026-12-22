@@ -237,6 +237,14 @@ impl Server {
         }
     }
 
+    /// How far back a database can go, for those in S3.
+    pub fn retention(&self) -> Option<Duration> {
+        match &self.home {
+            Home::S3(s3) => Some(s3.config.retention),
+            _ => None,
+        }
+    }
+
     /// The names of the databases, in order, and how many sessions use each.
     pub fn databases(&self) -> Vec<(String, usize)> {
         let databases = read(&self.databases);

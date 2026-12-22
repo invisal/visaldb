@@ -56,7 +56,14 @@ export const logout = () => api<void>("/logout", { method: "POST" });
 
 export type Storage = "file" | "files" | "s3";
 
-export const getDatabases = () => api<{ storage: Storage; databases: Database[] }>("/databases");
+export type Databases = {
+  storage: Storage;
+  /** How far back a branch can start, or main be restored to. `null` unless in S3. */
+  retention_seconds: number | null;
+  databases: Database[];
+};
+
+export const getDatabases = () => api<Databases>("/databases");
 
 export type Column = { name: string; type: string | null };
 

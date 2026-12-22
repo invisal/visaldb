@@ -60,6 +60,7 @@ export function Database() {
         tabs={[
           { value: "tables", label: "Explorer" },
           { value: "sql", label: "SQL" },
+          { value: "branches", label: "Branches" },
         ]}
         onValueChange={(value) => {
           // Only the branch is kept: a page or a view of one table means nothing on another tab.
