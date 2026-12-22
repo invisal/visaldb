@@ -5,6 +5,7 @@
 
 mod admin;
 mod pages;
+mod query;
 mod server;
 mod settings;
 mod tls;

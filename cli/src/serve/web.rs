@@ -17,24 +17,32 @@ use std::{
 
 use axum::{
     Json, Router,
+    extract::Path,
     extract::{Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hyper::server::conn::http1;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use serde_json::{Value, json};
 
-use super::{pages, server::Server};
+use super::{
+    pages,
+    query::{self, Query},
+    server::{Refusal, Server},
+};
 use crate::{Failure, config::Admin};
 
 /// The header that every request to `/api` needs.
 pub const HEADER: &str = "x-visaldb";
 
 const COOKIE: &str = "visaldb_session";
+
+/// The most SQL in one request, such as a script that creates the tables.
+const MAX_SQL: usize = 16 << 20;
 
 /// How long a login lasts.
 const LOGIN_LASTS: Duration = Duration::from_secs(12 * 3600);
@@ -144,7 +152,9 @@ fn router(web: Arc<Web>) -> Router {
         .route("/login", post(login))
         .route("/logout", post(logout))
         .route("/me", get(me))
-        .route("/databases", get(databases))
+        .route("/databases", get(databases).post(create_database))
+        .route("/databases/{name}", delete(drop_database))
+        .route("/databases/{name}/query", post(run_query))
         .fallback(|| async { failure(StatusCode::NOT_FOUND, "no such API") })
         .layer(middleware::from_fn_with_state(web.clone(), guard));
     Router::new()
@@ -321,7 +331,86 @@ async fn databases(State(web): State<Arc<Web>>) -> Json<Value> {
         .databases()
         .into_iter()
         .map(|(name, sessions)| json!({ "name": name, "sessions": sessions }));
-    Json(json!({ "databases": databases.collect::<Vec<_>>() }))
+    let databases: Vec<_> = databases.collect();
+    Json(json!({ "storage": web.server.storage(), "databases": databases }))
+}
+
+/// The same as CREATE DATABASE.
+async fn create_database(State(web): State<Arc<Web>>, body: Option<Json<Value>>) -> Response {
+    let name = body.as_ref().and_then(|body| body.get("name")?.as_str());
+    let Some(name) = name else {
+        return failure(StatusCode::BAD_REQUEST, "send JSON: { \"name\": \"...\" }");
+    };
+    // It opens files, or asks S3, which may take a while.
+    let name = name.to_owned();
+    let server = web.server;
+    let created = tokio::task::spawn_blocking(move || server.create(&name)).await;
+    match created {
+        Ok(Ok(())) => StatusCode::CREATED.into_response(),
+        Ok(Err(refusal)) => refused(refusal),
+        Err(_) => failure(StatusCode::INTERNAL_SERVER_ERROR, "creating it failed"),
+    }
+}
+
+/// The same as DROP DATABASE.
+async fn drop_database(State(web): State<Arc<Web>>, Path(name): Path<String>) -> Response {
+    let server = web.server;
+    let dropped = tokio::task::spawn_blocking(move || server.drop(&name, "")).await;
+    match dropped {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(refusal)) => refused(refusal),
+        Err(_) => failure(StatusCode::INTERNAL_SERVER_ERROR, "dropping it failed"),
+    }
+}
+
+/// The status for what PostgreSQL would answer with this code.
+fn refused(Refusal(code, reason): Refusal) -> Response {
+    let status = match code {
+        "3D000" => StatusCode::NOT_FOUND,
+        "42P04" | "55006" | "55000" => StatusCode::CONFLICT,
+        "42602" | "0A000" => StatusCode::BAD_REQUEST,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    let body = json!({ "error": reason, "code": code });
+    (status, Json(body)).into_response()
+}
+
+/// `{ "sql": "...", "branch": "..." }`, where the branch is `main` if it is missing.
+async fn run_query(
+    State(web): State<Arc<Web>>,
+    Path(database): Path<String>,
+    request: Request,
+) -> Response {
+    let Who(user) = request
+        .extensions()
+        .get::<Who>()
+        .cloned()
+        .unwrap_or(Who(None));
+    let body = axum::body::to_bytes(request.into_body(), MAX_SQL).await;
+    let body: Option<Value> = body
+        .ok()
+        .and_then(|body| serde_json::from_slice(&body).ok());
+    let text = |key| Some(body.as_ref()?.get(key)?.as_str()?.to_owned());
+    let Some(sql) = text("sql") else {
+        let reason = "send JSON: { \"sql\": \"...\", \"branch\": \"main\" }";
+        return failure(StatusCode::BAD_REQUEST, reason);
+    };
+    let query = Query {
+        database,
+        branch: text("branch"),
+        sql,
+        user: user.unwrap_or_default(),
+    };
+    match query::run(web.server, query).await {
+        Ok(answer) => Json(answer).into_response(),
+        Err(refused) => {
+            let status = StatusCode::from_u16(refused.status);
+            failure(
+                status.unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                &refused.reason,
+            )
+        }
+    }
 }
 
 #[cfg(test)]

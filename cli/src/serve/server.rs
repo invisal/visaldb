@@ -227,6 +227,16 @@ impl Server {
         served
     }
 
+    /// Where the databases are: `file` for a server of one file, `files` or `s3`. Only those in
+    /// S3 can go back in time.
+    pub fn storage(&self) -> &'static str {
+        match self.home {
+            Home::File => "file",
+            Home::Files(_) => "files",
+            Home::S3(_) => "s3",
+        }
+    }
+
     /// The names of the databases, in order, and how many sessions use each.
     pub fn databases(&self) -> Vec<(String, usize)> {
         let databases = read(&self.databases);

@@ -178,7 +178,7 @@ fn without_users_the_pages_are_open_on_this_computer() {
     assert_eq!(databases.status, 200, "{}", databases.body);
     assert_eq!(
         databases.body,
-        r#"{"databases":[{"name":"postgres","sessions":0}]}"#
+        r#"{"databases":[{"name":"postgres","sessions":0}],"storage":"files"}"#
     );
     let login = r#"{"user": "app", "password": "secret"}"#;
     assert_eq!(
@@ -368,4 +368,213 @@ fn the_pages_can_be_turned_off() {
     let directory = Directory::new("off");
     let server = Server::start(&directory.config(r#""admin": false"#), false);
     assert!(server.admin.is_none());
+}
+
+/// A server without users, whose pages are at a port of their own.
+fn open_server(directory: &Directory) -> Server {
+    Server::start(
+        &directory.config(r#""admin": { "listen": "127.0.0.1:0" }"#),
+        true,
+    )
+}
+
+impl Server {
+    /// Runs SQL on a database, and returns the answer.
+    fn sql(&self, database: &str, branch: Option<&str>, sql: &str) -> serde_json::Value {
+        let body = serde_json::json!({ "sql": sql, "branch": branch }).to_string();
+        let path = format!("/api/databases/{database}/query");
+        let answer = self.request("POST", &path, &[API], &body);
+        assert_eq!(answer.status, 200, "{sql}: {}", answer.body);
+        serde_json::from_str(&answer.body).unwrap()
+    }
+}
+
+#[test]
+fn sql_runs_as_in_a_session_and_the_rows_come_back_as_json() {
+    let directory = Directory::new("sql");
+    let server = open_server(&directory);
+    let answer = server.sql(
+        "postgres",
+        None,
+        "CREATE TABLE t (id INT PRIMARY KEY, name TEXT, big BIGINT, price DECIMAL(10, 2));
+         INSERT INTO t VALUES (1, 'a', 9007199254740993, 1.50), (2, NULL, 2, 0.10);
+         SELECT * FROM t ORDER BY id",
+    );
+    assert_eq!(answer["error"], serde_json::Value::Null);
+    let results = answer["results"].as_array().unwrap();
+    let commands: Vec<_> = results
+        .iter()
+        .map(|result| result["command"].as_str().unwrap())
+        .collect();
+    assert_eq!(commands, ["CREATE TABLE", "INSERT", "SELECT"]);
+    assert_eq!(results[1]["changes"], 2);
+    let select = &results[2];
+    let names: Vec<_> = select["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|column| column["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["id", "name", "big", "price"]);
+    // Too large for a number of JavaScript, and a decimal that must not be rounded.
+    assert_eq!(
+        select["rows"],
+        serde_json::json!([[1, "a", "9007199254740993", "1.50"], [2, null, 2, "0.10"]])
+    );
+    assert_eq!(
+        (select["row_count"].as_u64(), select["truncated"].as_bool()),
+        (Some(2), Some(false))
+    );
+
+    // Who runs it, and where.
+    let answer = server.sql("postgres", None, "SELECT current_database()");
+    assert_eq!(
+        answer["results"][0]["rows"],
+        serde_json::json!([["postgres"]])
+    );
+}
+
+#[test]
+fn the_first_error_stops_and_an_open_transaction_is_rolled_back() {
+    let directory = Directory::new("sql-errors");
+    let server = open_server(&directory);
+    let answer = server.sql(
+        "postgres",
+        None,
+        "CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1); INSERT INTO t VALUES (1); \
+         INSERT INTO t VALUES (2)",
+    );
+    assert_eq!(answer["results"].as_array().unwrap().len(), 2);
+    assert_eq!(answer["error"]["code"], "23505", "{answer}");
+    assert_eq!(answer["error"]["statement"], 2);
+    let answer = server.sql("postgres", None, "SELEC 1");
+    assert_eq!(answer["error"]["code"], "42601", "{answer}");
+
+    // The request is the session: what it leaves open is rolled back.
+    let answer = server.sql("postgres", None, "BEGIN; INSERT INTO t VALUES (3)");
+    assert_eq!(answer["rolled_back"], true);
+    let answer = server.sql("postgres", None, "SELECT count(*) FROM t");
+    assert_eq!(answer["results"][0]["rows"], serde_json::json!([[1]]));
+    // Settings would be gone at once.
+    let answer = server.sql("postgres", None, "SET search_path TO other");
+    assert_eq!(answer["error"]["code"], "0A000");
+}
+
+#[test]
+fn only_so_many_rows_are_sent() {
+    let directory = Directory::new("sql-rows");
+    let server = open_server(&directory);
+    let values: Vec<_> = (0..1500).map(|id| format!("({id})")).collect();
+    let sql = format!(
+        "CREATE TABLE t (id INT); INSERT INTO t VALUES {}",
+        values.join(", ")
+    );
+    server.sql("postgres", None, &sql);
+    let select = &server.sql("postgres", None, "SELECT id FROM t")["results"][0];
+    assert_eq!(select["rows"].as_array().unwrap().len(), 1000);
+    assert_eq!(
+        (select["row_count"].as_u64(), select["truncated"].as_bool()),
+        (Some(1500), Some(true))
+    );
+}
+
+#[test]
+fn sql_can_use_a_branch() {
+    let directory = Directory::new("sql-branch");
+    let server = open_server(&directory);
+    server.sql(
+        "postgres",
+        None,
+        "CREATE TABLE t (id INT); CREATE BRANCH fix FROM main",
+    );
+    let answer = server.sql("postgres", Some("fix"), "INSERT INTO t VALUES (1)");
+    assert_eq!(answer["error"], serde_json::Value::Null, "{answer}");
+    let count = |branch| {
+        server.sql("postgres", branch, "SELECT count(*) FROM t")["results"][0]["rows"][0][0].clone()
+    };
+    assert_eq!(
+        (count(Some("fix")), count(None)),
+        (serde_json::json!(1), serde_json::json!(0))
+    );
+    let branches = server.sql("postgres", None, "SHOW BRANCHES");
+    assert!(branches.to_string().contains("\"fix\""), "{branches}");
+}
+
+#[test]
+fn databases_are_created_and_dropped() {
+    let directory = Directory::new("databases");
+    let server = open_server(&directory);
+    let create = |name: &str| {
+        server.request(
+            "POST",
+            "/api/databases",
+            &[API],
+            &format!(r#"{{"name": "{name}"}}"#),
+        )
+    };
+    assert_eq!(create("shop").status, 201);
+    assert_eq!(create("shop").status, 409);
+    assert_eq!(create("no/slash").status, 400);
+    // SQL does the same.
+    let answer = server.sql("postgres", None, "CREATE DATABASE logs");
+    assert_eq!(
+        answer["results"][0]["command"], "CREATE DATABASE",
+        "{answer}"
+    );
+    let list = server.get("/api/databases", &[API]);
+    assert_eq!(list.status, 200);
+    let list: serde_json::Value = serde_json::from_str(&list.body).unwrap();
+    assert_eq!(list["storage"], "files");
+    let names: Vec<_> = list["databases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|database| database["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["logs", "postgres", "shop"]);
+
+    assert_eq!(
+        server
+            .request("DELETE", "/api/databases/shop", &[API], "")
+            .status,
+        204
+    );
+    assert_eq!(
+        server
+            .request("DELETE", "/api/databases/shop", &[API], "")
+            .status,
+        404
+    );
+    let path = "/api/databases/shop/query";
+    let answer = server.request("POST", path, &[API], r#"{"sql": "SELECT 1"}"#);
+    assert_eq!(answer.status, 404);
+    // The database of the request is in use while it runs.
+    let answer = server.sql("logs", None, "DROP DATABASE logs");
+    assert_eq!(answer["error"]["code"], "55006", "{answer}");
+}
+
+#[test]
+fn sql_needs_a_login_when_there_are_users() {
+    let directory = Directory::new("sql-login");
+    let settings = format!(r#""admin": {{ "listen": "127.0.0.1:0" }}, {USERS}"#);
+    let server = Server::start(&directory.config(&settings), true);
+    let path = "/api/databases/postgres/query";
+    assert_eq!(
+        server
+            .request("POST", path, &[API], r#"{"sql": "SELECT 1"}"#)
+            .status,
+        401
+    );
+    let login = r#"{"user": "app", "password": "secret"}"#;
+    let cookie = format!(
+        "Cookie: {}",
+        server.request("POST", "/api/login", &[API], login).cookie()
+    );
+    let answer = server.request(
+        "POST",
+        path,
+        &[API, &cookie],
+        r#"{"sql": "SELECT current_user"}"#,
+    );
+    assert!(answer.body.contains(r#"[["app"]]"#), "{}", answer.body);
 }
