@@ -1,0 +1,177 @@
+//! Objects in memory that fail like a network does. One seed decides which requests fail.
+
+use std::{
+    future::poll_fn,
+    io,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    task::Poll,
+};
+
+use crate::{
+    store::{Error, MemoryObjects, ObjectStore, Put, Result},
+    test_util::Random,
+};
+
+/// All clones are the same objects.
+#[derive(Clone, Default)]
+pub struct SimObjects {
+    pub objects: MemoryObjects,
+    faults: Arc<Mutex<Faults>>,
+}
+
+#[derive(Default)]
+struct Faults {
+    random: Random,
+    /// One in this many requests fails, or none if 0.
+    one_in: usize,
+    paused: bool,
+    /// Something failed since this was last asked.
+    happened: bool,
+    /// The next PUT waits once, before or after it arrives, so that a test can drop it.
+    hold_next_put: Option<Hold>,
+    /// The next PUT fails, after it arrived or not.
+    fail_next_put: Option<Hold>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    BeforeArriving,
+    AfterArriving,
+}
+
+#[derive(PartialEq, Eq)]
+enum Fault {
+    None,
+    /// It fails without arriving.
+    Before,
+    /// It arrives, but its answer is lost.
+    After,
+}
+
+const SIMULATED: &str = "simulated network failure";
+
+fn error() -> Error {
+    Error::Io(io::Error::other(SIMULATED))
+}
+
+/// Whether the error is one of those that these objects make up.
+pub fn is_simulated(error: &Error) -> bool {
+    matches!(error, Error::Io(error) if error.to_string() == SIMULATED)
+}
+
+impl SimObjects {
+    pub fn with_faults(seed: u64, one_in: usize) -> Self {
+        let objects = Self::default();
+        {
+            let mut faults = objects.lock();
+            faults.random = Random::from_seed(seed);
+            faults.one_in = one_in;
+        }
+        objects
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Faults> {
+        self.faults.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn hold_next_put(&self, hold: Hold) {
+        self.lock().hold_next_put = Some(hold);
+    }
+
+    pub fn fail_next_put(&self, when: Hold) {
+        self.lock().fail_next_put = Some(when);
+    }
+
+    /// Runs `work` without faults.
+    pub fn without_faults<T>(&self, work: impl FnOnce() -> T) -> T {
+        self.lock().paused = true;
+        let result = work();
+        self.lock().paused = false;
+        result
+    }
+
+    /// Returns whether something failed since the last time this was asked.
+    pub fn take_happened(&self) -> bool {
+        std::mem::take(&mut self.lock().happened)
+    }
+
+    fn fault(&self, can_arrive: bool) -> Fault {
+        let mut faults = self.lock();
+        let one_in = faults.one_in;
+        if faults.paused || one_in == 0 || faults.random.below(one_in) != 0 {
+            return Fault::None;
+        }
+        faults.happened = true;
+        if can_arrive && faults.random.below(2) == 0 {
+            Fault::After
+        } else {
+            Fault::Before
+        }
+    }
+}
+
+/// Returns `Pending` once, as if waiting for the network.
+async fn wait() {
+    let mut waited = false;
+    poll_fn(|context| {
+        if std::mem::replace(&mut waited, true) {
+            return Poll::Ready(());
+        }
+        context.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
+}
+
+impl ObjectStore for SimObjects {
+    async fn put_new(&self, key: &str, bytes: Vec<u8>) -> Result<Put> {
+        let hold = self.lock().hold_next_put.take();
+        if hold == Some(Hold::BeforeArriving) {
+            wait().await;
+        }
+        // A variable, because in the `match` the lock would be held during `self.fault`.
+        let fail_next = self.lock().fail_next_put.take();
+        let fault = match fail_next {
+            Some(Hold::BeforeArriving) => Fault::Before,
+            Some(Hold::AfterArriving) => Fault::After,
+            None => self.fault(true),
+        };
+        if fault == Fault::Before {
+            return Err(error());
+        }
+        let put = self.objects.put_new(key, bytes).await;
+        if hold == Some(Hold::AfterArriving) {
+            wait().await;
+        }
+        if fault == Fault::After {
+            return Err(error());
+        }
+        put
+    }
+
+    async fn get_range(&self, key: &str, start: u64, length: u64) -> Result<Option<Vec<u8>>> {
+        if self.fault(false) == Fault::Before {
+            return Err(error());
+        }
+        self.objects.get_range(key, start, length).await
+    }
+
+    async fn list(&self, prefix: &str, after: Option<&str>) -> Result<Vec<String>> {
+        if self.fault(false) == Fault::Before {
+            return Err(error());
+        }
+        self.objects.list(prefix, after).await
+    }
+
+    async fn delete(&self, keys: &[String]) -> Result<()> {
+        let fault = self.fault(true);
+        if fault == Fault::Before {
+            return Err(error());
+        }
+        self.objects.delete(keys).await?;
+        if fault == Fault::After {
+            return Err(error());
+        }
+        Ok(())
+    }
+}
