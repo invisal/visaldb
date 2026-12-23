@@ -3,7 +3,7 @@
 use std::{
     error::Error,
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
     net::TcpStream,
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -471,6 +471,72 @@ fn statements_without_a_result_say_so() {
             assert_eq!(answers[1].1, [0, 2, 0, 0, 2, 189, 0, 0, 0, 20], "{sql}");
         }
     }
+}
+
+#[test]
+fn answers_are_sent_together() {
+    let server = Server::start("together");
+    let mut socket = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    exchange(
+        &mut socket,
+        &message(b"", b"\0\x03\0\0user\0me\0database\0postgres\0\0"),
+    );
+    let run = [
+        message(b"P", b"\0SELECT 1\0\0\0"),
+        message(b"B", b"\0\0\0\0\0\0\0\0"),
+        message(b"D", b"P\0"),
+        message(b"E", b"\0\0\0\0\0"),
+    ]
+    .concat();
+    socket.write_all(&run).unwrap();
+    // Nothing yet, as the client did not ask for the answers.
+    socket
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let early = socket.read(&mut [0; 100]).unwrap_err();
+    assert!(matches!(
+        early.kind(),
+        ErrorKind::WouldBlock | ErrorKind::TimedOut
+    ));
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    // Flush sends them, and Sync ends the exchange.
+    socket.write_all(&message(b"H", b"")).unwrap();
+    let mut first = [0; 5];
+    socket.read_exact(&mut first).unwrap();
+    assert_eq!(first, *b"1\0\0\0\x04");
+    let answers = exchange(&mut socket, &message(b"S", b""));
+    let kinds: String = answers.iter().map(|(kind, _)| kind).collect();
+    assert_eq!(kinds, "2TDC");
+}
+
+#[test]
+fn a_prepared_copy_is_answered_before_the_rows() {
+    let server = Server::start("prepared-copy");
+    let mut client = server.connect();
+    query(&mut client, "CREATE TABLE t (id BIGINT PRIMARY KEY)");
+    let mut socket = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    exchange(
+        &mut socket,
+        &message(b"", b"\0\x03\0\0user\0me\0database\0postgres\0\0"),
+    );
+    // As rust-postgres does it: Sync comes before the rows, and is ignored.
+    let begin = [
+        message(b"P", b"\0COPY t FROM STDIN\0\0\0"),
+        message(b"B", b"\0\0\0\0\0\0\0\0"),
+        message(b"E", b"\0\0\0\0\0"),
+        message(b"S", b""),
+    ]
+    .concat();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    socket.write_all(&begin).unwrap();
+    // Parse and Bind are complete, and then the rows may come.
+    let mut answer = [0; 11];
+    socket.read_exact(&mut answer).unwrap();
+    assert_eq!(answer, *b"1\0\0\0\x042\0\0\0\x04G");
 }
 
 #[test]

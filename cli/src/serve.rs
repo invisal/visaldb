@@ -10,6 +10,7 @@ mod query;
 mod server;
 mod settings;
 mod tls;
+mod together;
 mod value;
 mod web;
 
@@ -52,7 +53,7 @@ use pgwire::{
         copy::{CopyData, CopyDone, CopyFail},
         data::{NoData, ParameterDescription},
         extendedquery::{
-            Close, CloseComplete, Describe, Execute, Parse, ParseComplete,
+            Bind, BindComplete, Close, CloseComplete, Describe, Execute, Parse, ParseComplete,
             TARGET_TYPE_BYTE_STATEMENT,
         },
         response::TransactionStatus,
@@ -73,6 +74,7 @@ use server::{Attached, Refusal, Running, Served, Server, Store};
 use settings::{Request, Settings};
 use tls::Tls;
 pub use tls::TlsFiles;
+use together::Together;
 use value::{array_type, chosen_type, decode, encode, formats, pg_type};
 
 use crate::{Failure, HELP, config, is_empty};
@@ -517,7 +519,7 @@ impl ExtendedQueryHandler for Session {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         self.may_go_back(client).await;
-        self._on_execute(client, message).await
+        self._on_execute(&mut Together(client), message).await
     }
 
     async fn on_parse<C>(&self, client: &mut C, message: Parse) -> PgWireResult<()>
@@ -534,6 +536,36 @@ impl ExtendedQueryHandler for Session {
         }
         self.state().await?.prepared.insert(name.to_owned());
         let done = PgWireBackendMessage::ParseComplete(ParseComplete::new());
+        client.feed(done).await?;
+        Ok(())
+    }
+
+    /// Like the default, which cannot be called from here, but does not flush.
+    async fn on_bind<C>(&self, client: &mut C, message: Bind) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let name = message.statement_name.as_deref().unwrap_or(DEFAULT_NAME);
+        match client.portal_store().get_statement(name) {
+            Some(Entry::Value(statement)) => {
+                let portal = Portal::try_new(&message, statement)?;
+                client.portal_store().put_portal(Arc::new(portal));
+            }
+            Some(Entry::Empty) if !message.parameters.is_empty() => {
+                let text = "an empty statement has no parameters".to_owned();
+                let error = ErrorInfo::new("ERROR".to_owned(), "08P01".to_owned(), text);
+                return Err(PgWireError::UserError(Box::new(error)));
+            }
+            Some(Entry::Empty) => {
+                let portal = message.portal_name.as_deref().unwrap_or(DEFAULT_NAME);
+                client.portal_store().put_empty_portal(portal);
+            }
+            None => return Err(PgWireError::StatementNotFound(name.to_owned())),
+        }
+        let done = PgWireBackendMessage::BindComplete(BindComplete::new());
         client.feed(done).await?;
         Ok(())
     }
@@ -562,7 +594,7 @@ impl ExtendedQueryHandler for Session {
                 .await?;
             return Ok(());
         }
-        self._on_describe(client, message).await
+        self._on_describe(&mut Together(client), message).await
     }
 
     async fn on_close<C>(&self, client: &mut C, message: Close) -> PgWireResult<()>
