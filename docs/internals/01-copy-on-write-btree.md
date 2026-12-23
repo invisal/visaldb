@@ -68,5 +68,5 @@ neighboring leaves end up far apart in storage.
 
 ## Next
 
-[Pages and rows](01-pages-and-rows.md) shows what is inside these pages, and
-[Segments](02-segments.md) how they get to object storage.
+[Pages and rows](02-pages-and-rows.md) shows what is inside these pages, and
+[Segments](03-segments.md) how they get to object storage.
