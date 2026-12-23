@@ -43,6 +43,14 @@ pub enum Timing {
     After,
 }
 
+/// What happens to a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    Insert,
+    Update,
+    Delete,
+}
+
 /// The kinds of statements that a trigger runs for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Events {

@@ -92,15 +92,19 @@ fn triggers_are_stored_as_written() {
 #[test]
 fn functions_are_created_replaced_and_dropped() {
     let db = with(&[
-        "CREATE OR REPLACE FUNCTION f() RETURNS trigger AS 'it''s; new' LANGUAGE 'plpgsql'",
+        "CREATE OR REPLACE FUNCTION f() RETURNS trigger AS
+             'BEGIN RAISE ''it''; END' LANGUAGE 'plpgsql'",
         "CREATE OR REPLACE FUNCTION public.\"G\"() RETURNS pg_catalog.trigger
-             LANGUAGE plpgsql VOLATILE SECURITY DEFINER AS $x$ $$;$$ $x$;",
+             LANGUAGE plpgsql VOLATILE SECURITY DEFINER AS $x$ BEGIN RAISE $$;$$; END $x$;",
         "ALTER FUNCTION public.f() OWNER TO someone",
     ]);
     let function = |name: &str, body: &str| (name.to_owned(), body.to_owned());
     assert_eq!(
         functions(&db),
-        [function("f", "it's; new"), function("G", " $$;$$ ")]
+        [
+            function("f", "BEGIN RAISE 'it'; END"),
+            function("G", " BEGIN RAISE $$;$$; END ")
+        ]
     );
     assert!(error(&db, FUNCTION).contains("already exists"));
     run(&db, "DROP FUNCTION f(), \"G\"").unwrap();
@@ -114,7 +118,7 @@ fn functions_are_created_replaced_and_dropped() {
 fn a_function_that_a_trigger_runs_is_only_dropped_with_it() {
     let db = with(&[
         "CREATE TRIGGER one AFTER INSERT ON t EXECUTE FUNCTION f()",
-        "CREATE OR REPLACE FUNCTION g() RETURNS trigger LANGUAGE plpgsql AS ''",
+        "CREATE OR REPLACE FUNCTION g() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN END'",
         "CREATE TRIGGER two AFTER INSERT ON t EXECUTE FUNCTION g()",
     ]);
     let message = error(&db, "DROP FUNCTION f()");

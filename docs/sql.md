@@ -305,7 +305,7 @@ No parameters, materialized views or temporary views.
 
 ### Triggers
 
-**Not finished:** triggers are stored, but cannot run yet. Until then, changing rows of a table
+**Not finished:** triggers and their functions are stored and checked, but cannot run yet. Until then, changing rows of a table
 that has one is an error, unless it is disabled.
 
 ```sql
@@ -329,6 +329,38 @@ DROP TRIGGER [IF EXISTS] name ON t;
 
 Not supported: `INSTEAD OF`, `TRUNCATE`, `REFERENCING`, `CREATE CONSTRAINT TRIGGER`, triggers of
 views, and options of functions such as `STRICT`, `IMMUTABLE` and `SET`.
+
+#### Functions
+
+A function is written in PL/pgSQL:
+
+```sql
+[DECLARE a [CONSTANT] type [NOT NULL] [{:= | DEFAULT} value]; ...]
+BEGIN
+  a := value;  NEW.b := value;
+  IF condition THEN ... [ELSIF condition THEN ...] [ELSE ...] END IF;
+  INSERT ...;  UPDATE ...;  DELETE ...;  PERFORM ...;
+  SELECT ... INTO [STRICT] a, b FROM ...;  UPDATE ... RETURNING a INTO a;
+  RAISE [EXCEPTION | WARNING | NOTICE | INFO | LOG | DEBUG] 'text %', value
+    [USING ERRCODE = 'check_violation', DETAIL = ..., HINT = ..., MESSAGE = ...];
+  RETURN {NEW | OLD | NULL};
+END
+```
+
+- The type of a variable can also be `t.a%TYPE`, `t%ROWTYPE` or `RECORD`.
+- All expressions and statements can use the variables, `NEW`, `OLD`, `FOUND`, `TG_OP`, `TG_NAME`,
+  `TG_WHEN`, `TG_LEVEL`, `TG_TABLE_NAME`, `TG_TABLE_SCHEMA`, `TG_RELID`, `TG_NARGS` and
+  `TG_ARGV[0]`. A row that is not there, such as `OLD` of an `INSERT`, has only NULL.
+- A name that can be a variable or a column is an error, as in PostgreSQL. Write `t.a` for the
+  column.
+- Rows can be compared with `NEW IS DISTINCT FROM OLD`, and inserted with `SELECT NEW.*`. Other
+  uses of a whole row, such as `to_jsonb(NEW)`, are not supported.
+- What is not supported, and mistakes in the text, are an error of `CREATE FUNCTION`. A table or a
+  column that is not there is an error when the function runs, as in PostgreSQL.
+
+Not supported in functions: loops, `CASE` as a statement, `EXCEPTION`, blocks inside of blocks,
+`EXECUTE`, `GET DIAGNOSTICS`, cursors, arrays, statements that change tables, and `RETURN` of
+another row.
 
 ### Sequences
 
@@ -378,7 +410,7 @@ SELECT ... UNION [ALL] SELECT ...;           -- also EXCEPT and INTERSECT
 ```
 
 Conditions: `=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, `NOT`, `IS [NOT] NULL`,
-`[NOT] BETWEEN`, `[NOT] IN (list)`, `[NOT] IN (SELECT ...)`, `[NOT] EXISTS (SELECT ...)`,
+`IS [NOT] DISTINCT FROM`, `[NOT] BETWEEN`, `[NOT] IN (list)`, `[NOT] IN (SELECT ...)`, `[NOT] EXISTS (SELECT ...)`,
 `[NOT] LIKE`, `[NOT] ILIKE`, `LIKE ... ESCAPE`, and the regular expressions `~`, `~*`, `!~`,
 `!~*`.
 
@@ -404,7 +436,7 @@ A query of `WITH` is the same as writing it where its name is used. `WITH RECURS
 `SELECT ... FOR UPDATE` works, as every transaction is serializable anyway.
 
 Not supported: `RIGHT JOIN`, `FULL JOIN`, `NATURAL JOIN`, `USING (...) AS`, `GROUPING SETS`,
-`ROLLUP`, `CUBE`, window functions, `IS DISTINCT FROM` and `COLLATE`.
+`ROLLUP`, `CUBE`, window functions and `COLLATE`.
 
 ### Transactions
 

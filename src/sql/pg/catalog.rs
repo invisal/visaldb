@@ -215,7 +215,7 @@ pub fn oid_of_name(kind: &str, name: &str) -> i32 {
     0x2000_0000 | (hash & 0x1fff_ffff) as i32
 }
 
-fn table_oid(table: &Table) -> i32 {
+pub fn table_oid(table: &Table) -> i32 {
     FIRST_OID + table.id as i32
 }
 

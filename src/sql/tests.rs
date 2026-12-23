@@ -8,6 +8,7 @@ use crate::{
 
 mod alter;
 mod frameworks;
+mod plpgsql;
 mod triggers;
 
 type Db = Database<MemoryStore>;

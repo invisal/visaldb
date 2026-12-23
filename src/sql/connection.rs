@@ -2,7 +2,7 @@ use super::branch::BranchStatement;
 use super::{
     Description, Prepared, QueryResult,
     copy::{self, Copy},
-    execute,
+    execute::{self, Given},
     pg::Session,
     syntax::Statement,
 };
@@ -233,7 +233,12 @@ impl<'a, S: PageStore> Connection<'a, S> {
                 txn.commit().await?;
             }
             (Transaction::Open(mut txn), statement) if *statement != Statement::Rollback => {
-                let result = execute::run(&mut txn, prepared, parameters, &self.session).await;
+                let given = Given {
+                    parameters,
+                    variables: None,
+                    session: &self.session,
+                };
+                let result = execute::run(&mut txn, prepared, given).await;
                 match result {
                     Ok(_) => self.transaction = Transaction::Open(txn),
                     Err(_) => self.keep_failed(Transaction::Open(txn)),

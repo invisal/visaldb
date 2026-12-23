@@ -13,6 +13,7 @@ use super::{
     Expression, QueryResult,
     bind::{Inputs, Parameters, Scope, ScopeColumns, ScopeTable},
     parse::parse_condition,
+    plpgsql,
     syntax::Drop,
     words::{Words, expected},
 };
@@ -409,6 +410,8 @@ pub async fn run<S: PageStore>(
             body,
             or_replace,
         } => {
+            // Fails if something in it could not run.
+            plpgsql::parse(body)?;
             let function = Function {
                 name: name.clone(),
                 body: body.clone(),

@@ -46,7 +46,7 @@ pub use table::{
 };
 pub use timestamp::{Date, Timestamp};
 pub use trigger::{
-    Events, Function, Timing, Trigger, create_function, create_trigger, drop_function,
+    Event, Events, Function, Timing, Trigger, create_function, create_trigger, drop_function,
     drop_trigger, enable_trigger, find_function, list_functions, rename_trigger,
 };
 pub use uuid::Uuid;

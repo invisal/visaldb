@@ -1037,7 +1037,12 @@ fn fatal(code: &str, reason: impl Into<String>) -> PgWireError {
 }
 
 fn sql_failure(error: &Error) -> PgWireError {
-    failure(error_code(error), error.to_string())
+    let mut info = ErrorInfo::new("ERROR".into(), error_code(error).into(), error.to_string());
+    if let Error::Raised(raised) = error {
+        info.detail.clone_from(&raised.detail);
+        info.hint.clone_from(&raised.hint);
+    }
+    PgWireError::UserError(Box::new(info))
 }
 
 /// Returns the statements, without those that are empty.
@@ -1056,8 +1061,9 @@ fn split(mut query: &str) -> Vec<&str> {
 
 /// Returns the code that PostgreSQL has for this error. Programs use it to decide what to
 /// do: for example, after `40001` they run the transaction again.
-fn error_code(error: &Error) -> &'static str {
+fn error_code(error: &Error) -> &str {
     match error {
+        Error::Raised(raised) => &raised.code,
         Error::Conflict { .. } => "40001",
         Error::InCopy { error, .. } => match **error {
             // The data is wrong, not the statement.

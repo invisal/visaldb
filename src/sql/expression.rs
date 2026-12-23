@@ -244,8 +244,15 @@ impl Expression {
             Expression::And(all) => any(all, row, false)?,
             Expression::Or(all) => any(all, row, true)?,
             Expression::Compare(comparison, left, right) => {
-                let order = left.evaluate(row)?.compare(&*right.evaluate(row)?);
-                order.map(|order| comparison.accepts(order))
+                let (left, right) = (left.evaluate(row)?, right.evaluate(row)?);
+                match (left.compare(&right), comparison) {
+                    (Some(order), comparison) => Some(comparison.accepts(order)),
+                    (None, Comparison::Distinct | Comparison::NotDistinct) => {
+                        let is_same = *left == Value::Null && *right == Value::Null;
+                        Some(is_same == (*comparison == Comparison::NotDistinct))
+                    }
+                    (None, _) => None,
+                }
             }
             Expression::Between(value, low, high) => {
                 let value = value.evaluate(row)?;
@@ -512,8 +519,8 @@ impl Comparison {
     #[inline]
     fn accepts(self, order: Ordering) -> bool {
         match self {
-            Comparison::Equal => order.is_eq(),
-            Comparison::NotEqual => order.is_ne(),
+            Comparison::Equal | Comparison::NotDistinct => order.is_eq(),
+            Comparison::NotEqual | Comparison::Distinct => order.is_ne(),
             Comparison::Less => order.is_lt(),
             Comparison::LessOrEqual => order.is_le(),
             Comparison::Greater => order.is_gt(),

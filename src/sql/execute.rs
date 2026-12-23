@@ -17,6 +17,7 @@ use super::{
         insert_positions, plan_all_at_once, plan_delete, plan_select, plan_subquery, plan_update,
         returning,
     },
+    plpgsql::Variables,
     prepared::{Known, Prepared},
     sequence,
     size::Sizes,
@@ -44,22 +45,30 @@ use crate::{
 /// For statements that run without a connection.
 static DEFAULT_SESSION: std::sync::LazyLock<Session> = std::sync::LazyLock::new(Session::default);
 
+/// What a statement gets from the one who runs it.
+#[derive(Clone, Copy)]
+pub struct Given<'a> {
+    pub parameters: &'a [Value],
+    /// If a function runs it.
+    pub variables: Option<&'a Variables<'a>>,
+    pub session: &'a Session,
+}
+
 /// Runs a statement in a transaction. If this fails, it may have changed some rows
 /// already, so the transaction must not be committed.
 pub async fn run<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     prepared: &Prepared,
-    parameters: &[Value],
-    session: &Session,
+    given: Given<'_>,
 ) -> Result<QueryResult> {
     let views = prepared.views(txn).await?;
     let parsed = views.as_ref().map_or(&prepared.parsed, |with| &with.parsed);
-    let result = run_parsed(txn, parsed, &prepared.known, parameters, session).await;
+    let result = run_parsed(txn, parsed, &prepared.known, given).await;
     // A statement finds all its tables before it changes anything.
     if let (None, Err(Error::TableNotFound(_))) = (&views, &result)
         && let Some(expanded) = prepared.expand(txn).await?
     {
-        return run_parsed(txn, &expanded.parsed, &prepared.known, parameters, session).await;
+        return run_parsed(txn, &expanded.parsed, &prepared.known, given).await;
     }
     result
 }
@@ -68,21 +77,21 @@ async fn run_parsed<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     parsed: &Parsed,
     known: &Known,
-    parameters: &[Value],
-    session: &Session,
+    given: Given<'_>,
 ) -> Result<QueryResult> {
     // These are all read before the statement changes anything.
-    let infos = analyze_subqueries(txn, parsed, known, parameters).await?;
+    let infos = analyze_subqueries(txn, parsed, known, given).await?;
     let sizes = measure(txn, parsed).await?;
     let catalog = read_catalog(txn, parsed).await?;
     let context = Context {
         catalog: catalog.as_ref(),
-        session,
+        session: given.session,
         ..context(parsed, known, &infos, sizes.as_ref())
     };
-    let subqueries = run_subqueries(txn, &context, parameters).await?;
+    let subqueries = run_subqueries(txn, &context, given).await?;
     let inputs = Inputs {
-        parameters,
+        parameters: given.parameters,
+        variables: given.variables,
         subqueries: &subqueries,
         context: Some(&context),
         now: txn.started().into(),
@@ -151,23 +160,15 @@ async fn run_parsed<S: PageStore>(
 pub async fn run_read_only(
     reader: &impl Reader,
     prepared: &Prepared,
-    parameters: &[Value],
-    session: &Session,
+    given: Given<'_>,
 ) -> Result<QueryResult> {
     let views = prepared.views(reader).await?;
     let parsed = views.as_ref().map_or(&prepared.parsed, |with| &with.parsed);
-    let result = read_parsed(reader, parsed, &prepared.known, parameters, session).await;
+    let result = read_parsed(reader, parsed, &prepared.known, given).await;
     if let (None, Err(Error::TableNotFound(_))) = (&views, &result)
         && let Some(expanded) = prepared.expand(reader).await?
     {
-        return read_parsed(
-            reader,
-            &expanded.parsed,
-            &prepared.known,
-            parameters,
-            session,
-        )
-        .await;
+        return read_parsed(reader, &expanded.parsed, &prepared.known, given).await;
     }
     result
 }
@@ -176,20 +177,20 @@ async fn read_parsed(
     reader: &impl Reader,
     parsed: &Parsed,
     known: &Known,
-    parameters: &[Value],
-    session: &Session,
+    given: Given<'_>,
 ) -> Result<QueryResult> {
-    let infos = analyze_subqueries(reader, parsed, known, parameters).await?;
+    let infos = analyze_subqueries(reader, parsed, known, given).await?;
     let sizes = measure(reader, parsed).await?;
     let catalog = read_catalog(reader, parsed).await?;
     let context = Context {
         catalog: catalog.as_ref(),
-        session,
+        session: given.session,
         ..context(parsed, known, &infos, sizes.as_ref())
     };
-    let subqueries = run_subqueries(reader, &context, parameters).await?;
+    let subqueries = run_subqueries(reader, &context, given).await?;
     let inputs = Inputs {
-        parameters,
+        parameters: given.parameters,
+        variables: given.variables,
         subqueries: &subqueries,
         context: Some(&context),
         now: reader.started().into(),
@@ -202,11 +203,19 @@ async fn analyze_subqueries(
     reader: &impl Reader,
     parsed: &Parsed,
     known: &Known,
-    parameters: &[Value],
+    given: Given<'_>,
 ) -> Result<Vec<SubqueryInfo>> {
     let from = from_of(&parsed.statement);
-    let mut types: Vec<_> = parameters.iter().map(Value::value_type).collect();
-    analyze(reader, known, &from, &parsed.subqueries, &mut types).await
+    let mut types: Vec<_> = given.parameters.iter().map(Value::value_type).collect();
+    analyze(
+        reader,
+        known,
+        &from,
+        &parsed.subqueries,
+        &mut types,
+        given.variables,
+    )
+    .await
 }
 
 /// Finds the sizes of everything, if the statement has a function for them.

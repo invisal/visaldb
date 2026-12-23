@@ -520,6 +520,10 @@ pub enum Comparison {
     LessOrEqual,
     Greater,
     GreaterOrEqual,
+    /// `IS DISTINCT FROM`: like `NotEqual`, but NULL is a value like any other, so this is never
+    /// NULL.
+    Distinct,
+    NotDistinct,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -13,7 +13,7 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-use super::{combine::combine, join::encode_keys, run_select};
+use super::{Given, combine::combine, join::encode_keys, run_select};
 use crate::{
     Error, Result,
     btree::Reader,
@@ -21,7 +21,7 @@ use crate::{
     sql::{
         bind::{Context, Found, FoundResult, Inputs, ResultColumn},
         expression::{Expression, List},
-        plan::{AllAtOnce, Apply, Relation, plan_all_at_once, plan_subquery},
+        plan::{AllAtOnce, Apply, Relation, is_in_view, plan_all_at_once, plan_subquery},
         syntax::{Subquery, Wanted},
     },
 };
@@ -39,7 +39,7 @@ const MAX_REMEMBERED: usize = 10_000;
 pub async fn run_subqueries(
     reader: &impl Reader,
     context: &Context<'_>,
-    parameters: &[Value],
+    given: Given<'_>,
 ) -> Result<Vec<Found>> {
     let mut found: Vec<Found> = Vec::new();
     for (position, info) in context.infos.iter().enumerate() {
@@ -48,7 +48,8 @@ pub async fn run_subqueries(
             _ if info.is_inline => FoundResult::Inline,
             true => {
                 let inputs = Inputs {
-                    parameters,
+                    parameters: given.parameters,
+                    variables: given.variables,
                     subqueries: &found,
                     context: Some(context),
                     now: reader.started().into(),
@@ -83,6 +84,11 @@ async fn run_with_cost(
     position: usize,
     inputs: Inputs<'_>,
 ) -> Result<(FoundResult, u64)> {
+    let is_in_view = is_in_view(context.subqueries, position);
+    let inputs = Inputs {
+        variables: inputs.variables.filter(|_| !is_in_view),
+        ..inputs
+    };
     // Those that only use columns from further out have one result for this whole run.
     let mut found = Cow::Borrowed(inputs.subqueries);
     for (inner, info) in context.infos[..position].iter().enumerate() {
@@ -214,6 +220,11 @@ impl<'p> ApplyStage<'p> {
     pub fn new(apply: &'p Apply, inputs: Inputs<'p>) -> Result<Self> {
         let Some(context) = inputs.context else {
             return Err(Error::Unsupported("a subquery in this place".into()));
+        };
+        let is_in_view = is_in_view(context.subqueries, apply.subquery);
+        let inputs = Inputs {
+            variables: inputs.variables.filter(|_| !is_in_view),
+            ..inputs
         };
         Ok(Self {
             apply,

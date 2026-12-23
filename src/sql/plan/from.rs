@@ -72,6 +72,7 @@ enum Content<'a> {
         select: &'a Select,
         tables: Tables<'a>,
         columns: &'a [ResultColumn],
+        is_view: bool,
         /// A function in FROM, which can use the tables before it.
         is_lateral: bool,
     },
@@ -189,6 +190,7 @@ pub fn find_tables<'a, R: Reader>(
                         select,
                         tables,
                         columns,
+                        is_view: context.subqueries[query].is_view,
                         is_lateral: context.subqueries[query].is_lateral,
                     };
                     all.add(from, width, content, joined);
@@ -315,6 +317,7 @@ fn bind_after<T>(
                 select,
                 tables: own,
                 columns,
+                is_view,
                 is_lateral,
             } => {
                 // A function in FROM can use the tables before it, and those before the
@@ -335,6 +338,7 @@ fn bind_after<T>(
                     select,
                     tables: own,
                     columns,
+                    is_view: *is_view,
                     before: &before,
                 };
                 bind_inline(inline, scope, conditions, place, named)?
@@ -409,6 +413,7 @@ struct Inline<'a, 'b> {
     select: &'a Select,
     tables: &'a Tables<'a>,
     columns: &'a [ResultColumn],
+    is_view: bool,
     /// The tables before it, if it is a function in FROM.
     before: &'b [ScopeTable<'b>],
 }
@@ -425,11 +430,16 @@ fn bind_inline(
         select,
         tables,
         columns,
+        is_view,
         before,
     } = inline;
     let inner = Scope {
         aggregates: None,
         applied: None,
+        parameters: match is_view {
+            true => scope.parameters.without_variables(),
+            false => scope.parameters,
+        },
         ..*scope
     };
     let first = conditions.filters.len();

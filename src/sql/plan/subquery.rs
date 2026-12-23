@@ -19,6 +19,7 @@ use crate::{
             common_type, expect_sortable,
         },
         expression::Expression,
+        plpgsql::Variables,
         prepared::Known,
         syntax::{
             self, Combined, Comparison, FromTable, Operation, Select, SelectItem, Subquery, Wanted,
@@ -55,6 +56,7 @@ pub async fn analyze(
     from: &[FromTable],
     subqueries: &[Subquery],
     types: &mut Vec<Option<Type>>,
+    variables: Option<&Variables<'_>>,
 ) -> Result<Vec<SubqueryInfo>> {
     if subqueries.is_empty() {
         return Ok(Vec::new());
@@ -132,8 +134,11 @@ pub async fn analyze(
             &described(&select.from, &tables[position], &infos),
             select.filter.as_ref(),
             types,
-            &infos,
-            Some(outside),
+            (
+                &infos,
+                Some(outside),
+                variables.filter(|_| !is_in_view(subqueries, position)),
+            ),
             |scope| {
                 let shape = shape(select, scope)?;
                 is_group.set(shape.group.is_some());
@@ -170,6 +175,14 @@ pub async fn analyze(
         });
     }
     Ok(infos)
+}
+
+/// Returns whether this is the query of a view, or a part of it. It knows no variables of the
+/// function that uses the view.
+pub fn is_in_view(subqueries: &[Subquery], position: usize) -> bool {
+    let first = Some(&subqueries[position]);
+    let mut all = std::iter::successors(first, |each| Some(&subqueries[each.parent?]));
+    all.any(|each| each.is_view)
 }
 
 /// Returns the columns of a UNION, EXCEPT or INTERSECT. The names are those of the first

@@ -143,6 +143,8 @@ pub enum Error {
     Unsupported(String),
     /// The statement makes no sense, for example because types do not match.
     InvalidQuery(String),
+    /// RAISE EXCEPTION in the function of a trigger.
+    Raised(Box<Raised>),
     /// A calculation in a statement has no result.
     Calculation(&'static str),
     WrongParameterCount {
@@ -156,6 +158,40 @@ pub enum Error {
     TakenOver,
     /// A setting that the store cannot work with.
     InvalidSetting(String),
+}
+
+/// What RAISE says in a function.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Raised {
+    pub severity: Severity,
+    /// The SQLSTATE, which has 5 characters.
+    pub code: String,
+    pub message: String,
+    pub detail: Option<String>,
+    pub hint: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    Debug,
+    Log,
+    Info,
+    Notice,
+    Warning,
+    Error,
+}
+
+impl Raised {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn new(code: &str, message: &str) -> Self {
+        Self {
+            severity: Severity::Error,
+            code: code.to_owned(),
+            message: message.to_owned(),
+            detail: None,
+            hint: None,
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -291,6 +327,7 @@ impl fmt::Display for Error {
             Error::Syntax(reason) => write!(f, "invalid SQL: {reason}"),
             Error::Unsupported(what) => write!(f, "not supported: {what}"),
             Error::InvalidQuery(reason) => write!(f, "invalid query: {reason}"),
+            Error::Raised(raised) => f.write_str(&raised.message),
             Error::Calculation(reason) => f.write_str(reason),
             Error::WrongParameterCount { expected, found } => {
                 write!(f, "expected {expected} parameters, found {found}")

@@ -22,6 +22,7 @@ use super::{
     expression::Expression,
     group::Grouping,
     like::{Rest, after_prefix},
+    plpgsql::Variables,
     prepared::Known,
     syntax::{
         self, Comparison, Delete, Direction, FromTable, Function, Insert, InsertSource, Select,
@@ -34,7 +35,9 @@ use from::{Conditions, Tables, bind_from, described, find_tables, read_tables};
 use join::{Input, plan_joins};
 pub use join::{Join, Method};
 use subquery::take_conditions;
-pub use subquery::{AllAtOnce, Applied, Apply, analyze, plan_all_at_once, plan_subquery};
+pub use subquery::{
+    AllAtOnce, Applied, Apply, analyze, is_in_view, plan_all_at_once, plan_subquery,
+};
 
 use crate::{
     Error, Result,
@@ -548,7 +551,7 @@ pub async fn describe(
     subqueries: &[Subquery],
     types: &mut Vec<Option<Type>>,
 ) -> Result<Vec<Output>> {
-    let found = analyze(reader, known, &from_of(statement), subqueries, types).await?;
+    let found = analyze(reader, known, &from_of(statement), subqueries, types, None).await?;
     let table = |table: &TableReference| Cow::Owned(vec![only(table)]);
     let (from, filter) = match statement {
         Statement::Select(select) => (Cow::Borrowed(&select.from), select.filter.as_ref()),
@@ -580,7 +583,14 @@ pub async fn describe(
         let tables = described(&select.from, &tables, &found);
         let outputs = |scope: &Scope<'_>| shape(select, scope);
         let filter = select.filter.as_ref();
-        let outputs = infer_types(&select.from, &tables, filter, types, &found, None, outputs)?;
+        let outputs = infer_types(
+            &select.from,
+            &tables,
+            filter,
+            types,
+            (&found, None, None),
+            outputs,
+        )?;
         let columns: Vec<_> = outputs.iter().map(|output| output.value_type).collect();
         check_inserted(table, &insert_positions(table, insert)?, &columns)?;
     }
@@ -619,7 +629,14 @@ pub async fn describe(
         _ => Ok(Shape::unsorted(Vec::new())),
     };
     let described = described(&from, &tables, &found);
-    infer_types(&from, &described, filter, types, &found, None, outputs)
+    infer_types(
+        &from,
+        &described,
+        filter,
+        types,
+        (&found, None, None),
+        outputs,
+    )
 }
 
 /// Returns the tables that subqueries directly in a statement can refer to.
@@ -644,8 +661,11 @@ fn infer_types(
     tables: &Tables<'_>,
     filter: Option<&syntax::Expression>,
     types: &mut Vec<Option<Type>>,
-    subqueries: &[SubqueryInfo],
-    outside: Option<Outside<'_>>,
+    (subqueries, outside, variables): (
+        &[SubqueryInfo],
+        Option<Outside<'_>>,
+        Option<&Variables<'_>>,
+    ),
     outputs: impl Fn(&Scope<'_>) -> Result<Shape>,
 ) -> Result<Vec<Output>> {
     loop {
@@ -655,6 +675,7 @@ fn infer_types(
             parameters: &found,
             subqueries,
             outside,
+            variables,
         };
         let applied = RefCell::default();
         let bound = bind(from, tables, filter, parameters, &applied, &outputs);
@@ -1500,6 +1521,18 @@ impl<'t> Limits<'t> {
     }
 
     fn compare(&mut self, column: usize, comparison: Comparison, value: &Value) {
+        match comparison {
+            // Also true for NULL.
+            Comparison::Distinct => {
+                self.is_exact = false;
+                return;
+            }
+            Comparison::NotDistinct if *value == Value::Null => {
+                self.set_values(column, vec![Value::Null]);
+                return;
+            }
+            _ => {}
+        }
         if *value == Value::Null {
             self.is_impossible = true;
             return;
@@ -1510,13 +1543,13 @@ impl<'t> Limits<'t> {
             let stored = convert(column_type, size, value, Rounding::Down);
             stored.is_none_or(|stored| stored.compare(value) != Some(Ordering::Equal))
         };
-        if comparison != Comparison::Equal && is_rounded() {
+        if !matches!(comparison, Comparison::Equal | Comparison::NotDistinct) && is_rounded() {
             self.is_exact = false;
         }
         let limit = &mut self.columns[column];
         match comparison {
-            Comparison::Equal => self.one_of(column, vec![value]),
-            Comparison::NotEqual => self.is_exact = false,
+            Comparison::Equal | Comparison::NotDistinct => self.one_of(column, vec![value]),
+            Comparison::NotEqual | Comparison::Distinct => self.is_exact = false,
             Comparison::Greater | Comparison::GreaterOrEqual => {
                 let is_included = comparison == Comparison::GreaterOrEqual;
                 let start = bound(definition, value, is_included, Rounding::Up);
@@ -1895,7 +1928,18 @@ mod tests {
             ("(x / 2)", number as _),
             ("substr(t, 1, 1)", text as _),
         ][random.below(7)];
-        let operator = ["=", "=", "<", "<=", ">", ">=", "<>"][random.below(7)];
+        let operators = [
+            "=",
+            "=",
+            "<",
+            "<=",
+            ">",
+            ">=",
+            "<>",
+            "IS DISTINCT FROM",
+            "IS NOT DISTINCT FROM",
+        ];
+        let operator = operators[random.below(operators.len())];
         let mut value = || value(random);
         let (first, second, third) = (value(), value(), value());
         if random.below(8) == 0 {

@@ -8,7 +8,7 @@ pub mod sql;
 pub mod store;
 
 pub use database::{Database, Writer};
-pub use error::{Error, Result};
+pub use error::{Error, Raised, Result, Severity};
 
 #[cfg(test)]
 mod test_util;

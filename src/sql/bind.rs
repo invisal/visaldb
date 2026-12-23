@@ -11,6 +11,7 @@ use super::{
         functions::{CatalogRef, PgFunction},
     },
     plan::{Applied, Relation},
+    plpgsql::Variables,
     prepared::Known,
     size::Sizes,
     syntax::{self, Comparison, Function, MAX_DEPTH, SelectItem, SizeFunction},
@@ -45,7 +46,26 @@ pub enum Parameters<'a> {
         subqueries: &'a [SubqueryInfo],
         /// For a subquery.
         outside: Option<Outside<'a>>,
+        variables: Option<&'a Variables<'a>>,
     },
+}
+
+impl Parameters<'_> {
+    fn variables(&self) -> Option<&Variables<'_>> {
+        match self {
+            Parameters::Values(inputs) => inputs.variables,
+            Parameters::Types { variables, .. } => *variables,
+        }
+    }
+
+    /// Returns the same for a view, which knows no variables.
+    pub fn without_variables(mut self) -> Self {
+        match &mut self {
+            Parameters::Values(inputs) => inputs.variables = None,
+            Parameters::Types { variables, .. } => *variables = None,
+        }
+        self
+    }
 }
 
 /// The values that a statement gets before it is planned.
@@ -62,6 +82,8 @@ pub struct Inputs<'a> {
     pub values: Option<&'a [Value]>,
     /// The time when the transaction started.
     pub now: Timestamp,
+    /// Those of the function that runs the statement.
+    pub variables: Option<&'a Variables<'a>>,
 }
 
 impl Inputs<'_> {
@@ -368,6 +390,20 @@ impl Scope<'_> {
                 SelectItem::AllOf(name) => {
                     let mut tables = self.tables.iter();
                     let table = tables.find(|table| table.name.eq_ignore_ascii_case(name));
+                    let variables = self.parameters.variables().filter(|_| table.is_none());
+                    if let Some(fields) =
+                        variables.map(|all| all.fields(name)).transpose()?.flatten()
+                    {
+                        outputs.extend(fields.into_iter().map(|(name, value, value_type)| {
+                            Output {
+                                name,
+                                is_alias: false,
+                                expression: Expression::Constant(value),
+                                value_type,
+                            }
+                        }));
+                        continue;
+                    }
                     let table = table.ok_or_else(|| Error::TableNotFound(name.clone()))?;
                     outputs.extend(all_columns(table));
                 }
@@ -1359,20 +1395,39 @@ impl Scope<'_> {
     }
 
     fn column(&self, table: Option<&str>, name: &str) -> Result<Typed> {
-        if let Some((table, column)) = find_column(self.tables, table, name)? {
-            return Ok(self.tables[table].column(column));
+        let found = match find_column(self.tables, table, name)? {
+            Some((table, column)) => Some(self.tables[table].column(column)),
+            None => self.outer_column(table, name)?,
+        };
+        let variable = self.parameters.variables();
+        let variable = variable.map(|all| all.find(table, name)).transpose()?;
+        let full_name = || {
+            let table = table.map(|table| format!("{table}."));
+            format!("{}{name}", table.unwrap_or_default())
+        };
+        match (found, variable.flatten()) {
+            // PostgreSQL does not guess either.
+            (Some(_), Some(_)) => {
+                let name = full_name();
+                invalid(&format!(
+                    "{name} can be a variable of the function or a column"
+                ))
+            }
+            (Some(found), None) => Ok(found),
+            (None, Some((value, value_type))) => Ok((Expression::Constant(value), value_type)),
+            (None, None) => Err(Error::ColumnNotFound(full_name())),
         }
-        let outer = match self.parameters {
+    }
+
+    /// Returns a column of the queries around this one.
+    fn outer_column(&self, table: Option<&str>, name: &str) -> Result<Option<Typed>> {
+        Ok(match self.parameters {
             Parameters::Values(inputs) => inputs.outer_column(table, name),
             Parameters::Types { outside, .. } => {
                 let found = outside.map(|outside| outside.find(table, name));
                 let column_type = found.transpose()?.flatten();
                 column_type.map(|found| (Expression::Constant(Value::Null), found))
             }
-        };
-        outer.ok_or_else(|| {
-            let table = table.map(|table| format!("{table}."));
-            Error::ColumnNotFound(format!("{}{name}", table.unwrap_or_default()))
         })
     }
 }

@@ -6,7 +6,7 @@ use std::{cmp::Ordering, ops::Bound};
 use super::Limits;
 use crate::{
     relational::{Index, Value},
-    sql::expression::Expression,
+    sql::{expression::Expression, syntax::Comparison},
 };
 
 /// Try no more combinations of values than this.
@@ -53,6 +53,7 @@ impl Limits<'_> {
             || has_bound
             || has_values
             || conditions.any(|condition| match condition {
+                Expression::Compare(Comparison::Distinct | Comparison::NotDistinct, ..) => false,
                 Expression::Compare(_, left, right) => is_column(left) || is_column(right),
                 Expression::Like(value, ..) => is_column(value),
                 _ => false,

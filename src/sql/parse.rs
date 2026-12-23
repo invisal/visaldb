@@ -111,6 +111,18 @@ pub fn parse_condition(text: &str) -> Result<Expression> {
     Err(Error::Syntax(format!("{text} is not a condition")))
 }
 
+/// Reads the name of a type, as for a column.
+pub fn parse_type(text: &str) -> Result<(Type, Size)> {
+    let parser = Parser::new(&PostgreSqlDialect {}).with_recursion_limit(MAX_PARSER_DEPTH);
+    let mut parser = parser.with_tokens_with_locations(tokenize(text)?);
+    let data_type = parser.parse_data_type();
+    let data_type = data_type.map_err(|error| Error::Syntax(error.to_string()))?;
+    match parser.peek_token().token {
+        Token::EOF => column_type(&data_type),
+        _ => Err(Error::Syntax(format!("{text} is not a type"))),
+    }
+}
+
 /// The parser counts more than one level for each expression in parentheses. It gets more
 /// stack when it needs it.
 const MAX_PARSER_DEPTH: usize = 3 * MAX_DEPTH;
@@ -2133,6 +2145,14 @@ impl Converter {
             Expr::Value(value) => self.value(value.value, "")?,
             Expr::Nested(inner) => self.expression(*inner)?,
             Expr::IsNull(value) => Expression::IsNull(boxed(self, value)?),
+            Expr::IsDistinctFrom(left, right) => {
+                let (left, right) = (boxed(self, left)?, boxed(self, right)?);
+                Expression::Compare(Comparison::Distinct, left, right)
+            }
+            Expr::IsNotDistinctFrom(left, right) => {
+                let (left, right) = (boxed(self, left)?, boxed(self, right)?);
+                Expression::Compare(Comparison::NotDistinct, left, right)
+            }
             Expr::IsNotNull(value) => not(Expression::IsNull(boxed(self, value)?), true),
             Expr::UnaryOp { op, expr } => match (op, *expr) {
                 (ast::UnaryOperator::Not, expr) => not(self.expression(expr)?, true),
