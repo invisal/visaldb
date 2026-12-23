@@ -12,6 +12,7 @@ use crate::{
     branches::{Branches, Offer, Registration, Turn},
     btree::{Keys, Snapshot, Tracked, WriteTxn, collect_and_count_live},
     numbers::Numbers,
+    relational::catalog::check_format,
     store::{PageStore, Restore, RestoreTo, Root},
 };
 
@@ -91,9 +92,12 @@ impl<S: PageStore> Database<S> {
         self.store.restore(restore).await
     }
 
-    /// Starts reading the latest version of `branch`.
+    /// Starts reading the latest version of `branch`. Like the others that start something,
+    /// this fails with [`Error::NewerFormat`] if a newer version of this program is needed.
     pub async fn read(&self, branch: &str) -> Result<Snapshot<'_, S>> {
-        Snapshot::open(&self.store, branch).await
+        let snapshot = Snapshot::open(&self.store, branch).await?;
+        check_format(&snapshot, false).await?;
+        Ok(snapshot)
     }
 
     /// Starts a transaction from the latest version of `branch`. Any number of
@@ -111,6 +115,7 @@ impl<S: PageStore> Database<S> {
         // First this, so that no commit is missed in between.
         let registration = self.branches.open(branch, deadline);
         let mut txn = WriteTxn::begin_tracked(&self.store, branch, deadline).await?;
+        check_format(&txn, true).await?;
         txn.share_numbers(&self.numbers);
         Ok(Writer {
             database: self,
@@ -201,6 +206,7 @@ impl<S: PageStore> Database<S> {
             }
             None => WriteTxn::begin(&self.store, branch).await?,
         };
+        check_format(&txn, true).await?;
         txn.share_numbers(&self.numbers);
         Ok(Writer {
             database: self,

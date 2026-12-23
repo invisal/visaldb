@@ -33,6 +33,11 @@ pub enum Error {
     CorruptPage(&'static str),
     CorruptRow(&'static str),
     CorruptKey(&'static str),
+    /// A newer version of this program has stored something in the branch that this one does
+    /// not know. If it can still be read, only changing it fails.
+    NewerFormat {
+        can_read: bool,
+    },
     /// An object in S3 is damaged, from another database, or made by a newer version.
     CorruptObject(&'static str),
     /// The key has this many bytes, more than the B-tree allows.
@@ -153,6 +158,13 @@ impl fmt::Display for Error {
             Error::CorruptPage(reason) => write!(f, "corrupt page: {reason}"),
             Error::CorruptRow(reason) => write!(f, "corrupt row: {reason}"),
             Error::CorruptKey(reason) => write!(f, "corrupt key: {reason}"),
+            Error::NewerFormat { can_read: false } => f.write_str(
+                "the branch was changed by a newer version of visaldb, which is needed to read it",
+            ),
+            Error::NewerFormat { can_read: true } => f.write_str(
+                "the branch was changed by a newer version of visaldb, so this one can only \
+                 read it",
+            ),
             Error::CorruptObject(reason) => write!(f, "corrupt object: {reason}"),
             Error::KeyTooLarge(size) => write!(f, "key of {size} bytes is too large"),
             Error::ChangedTwice => {

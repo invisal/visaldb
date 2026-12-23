@@ -16,6 +16,7 @@ B-tree as the rows, under IDs below 100 (`src/relational/catalog.rs`):
 |---|---|---|
 | `[0][table name]` | table definition | `Table::encode` in `table.rs` |
 | `[1]["next_id"]` | the ID for the next table or index | `next_id` in `catalog.rs` |
+| `[1]["format"]` | the format versions needed to read and to write, see [Versions](#versions). Nothing stores it yet | `check_format` in `catalog.rs` |
 | `[2][table ID]` | highest row number used, 8 bytes, if no row has it | `numbers_key` in `catalog.rs` |
 | `[3][view name]` | view | `View` in `catalog.rs` |
 | `[4][sequence name]` | sequence | `Sequence` in `sequence.rs` |
@@ -158,9 +159,10 @@ What protects a database from a version that does not know its format:
 |---|---|
 | Segment, checkpoint | Refused: `made by a newer version of visaldb` |
 | Tree node | Refused: `unknown format version` |
+| Branch with a higher number in `[1]["format"]` | Refused: `changed by a newer version of visaldb`, or only read |
 | Definition with a type, code or kind of value that is not known | Refused: `damaged table definition` |
 | **Definition with more fields than are known** | **Accepted. The fields are ignored** |
-| **A key space that is not known**, such as `[5]` | **Accepted. Nobody looks at it** |
+| **A key space that is not known**, such as `[5]` | **Accepted, unless `[1]["format"]` is raised with it** |
 
 An older program can meet a newer catalog after a downgrade, or when two servers with
 different versions use the same bucket one after the other.
@@ -175,8 +177,20 @@ The two accepted cases lose data without an error:
   `ALTER TABLE` writes the definition again **without the field, so it is gone**, also for the
   newer version. If the field was a trigger or a rule for the rows, they were not followed
   either.
-- `DROP TABLE` in an older version leaves what is in an unknown space behind. A new table with
+- If a new key space comes without a higher format version, `DROP TABLE` in an older version leaves what is in an unknown space behind. A new table with
   the same name would then get the trigger of the old one. `visaldb check` does not report it.
+
+`[1]["format"]` is a row of two numbers: the oldest format version that a program must know to
+**read** the branch, and the oldest to **write** it. If it is missing, both are 1. The program
+knows the versions up to `FORMAT` in `catalog.rs`, and `Database` checks them each time it
+starts to read or write a branch, which costs about 0.15 µs.
+
+- It is for what a definition cannot say itself: new key spaces, and new rules for old data.
+- There are two numbers, as some features are harmless to a reader.
+- It is in the tree, and not in the segment, so that a branch or an earlier time always comes
+  with the version that fits it.
+- Nothing raises it yet. The first feature that needs it adds 1 to `FORMAT`, and stores the
+  numbers in the transaction that first uses the feature.
 
 Partial indexes avoided the first case on purpose. Their condition is in field 4, where older
 versions expect a boolean, so they refuse the table. That trick works only where a field can
@@ -193,18 +207,7 @@ old way, and databases can have what is no longer wanted.
    already. Then an older version refuses exactly the tables that use the new feature, and
    works with all others.
 
-2. **Give the catalog a version** (proposed). Add `[1]["format"]` with two numbers: the oldest
-   format version that a program must know to **read** this branch, and the oldest to **write**
-   it. If it is missing, both are 1. Check them when a transaction starts, and refuse to go on
-   if they are higher than what the program knows.
-   - It is for what point 1 cannot see: new key spaces, and new rules for old data.
-   - Two numbers, as many features are harmless to a reader. A trigger is one.
-   - It is in the tree, and not in the segment, so that a branch or an earlier time always
-     comes with the version that fits it.
-
-   Without this there is still one way out: a new version number of the segments. That also
-   stops older versions, but for every database that the new version has written to, whether
-   it uses the feature or not.
+2. **Give the catalog a version** (done). `[1]["format"]`, see [Versions](#versions).
 
 3. **Make room in views** (proposed). The names of the columns are the last fields, one each, so
    nothing can come after them: one more text would be read as the name of a column, and

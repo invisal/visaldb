@@ -3,6 +3,7 @@
 //! ```text
 //! [0][name in lower case]  -> table definition
 //! [1]["next_id"]           -> ID for the next table or index
+//! [1]["format"]            -> format versions that are needed to read and to write, see `FORMAT`
 //! [3][name in lower case]  -> name, query and columns of a view
 //! [2][table ID]            -> highest row number that was used, if there is no row with it
 //! [4][name in lower case]  -> name, table, column and first number of a sequence
@@ -32,6 +33,14 @@ const VIEWS_ID: u32 = 3;
 pub(super) const SEQUENCES_ID: u32 = 4;
 /// Lower IDs are reserved for the database itself.
 const FIRST_TABLE_ID: u32 = 100;
+
+/// The newest version of the format of the catalog that this program knows.
+///
+/// A branch can say which version is needed to read it, and which to write it, so that older
+/// programs do not damage what they cannot see, such as a new kind of ID below
+/// `FIRST_TABLE_ID`. Without that, both are 1. A transaction that first uses something that
+/// needs a newer version must store that version too.
+const FORMAT: i64 = 1;
 
 /// Rows to read at a time when all rows of a table are changed.
 const BATCH: usize = 1_000;
@@ -659,6 +668,31 @@ pub(super) async fn next_id<S: PageStore>(txn: &mut WriteTxn<'_, S>) -> Result<u
     Ok(id)
 }
 
+/// Fails if a newer version of the format is needed to read the branch, or with `to_write` to
+/// change it.
+pub(crate) async fn check_format(reader: &impl Reader, to_write: bool) -> Result<()> {
+    let check = |bytes: &[u8]| {
+        let row = Row::open(bytes)?;
+        let (Some(Value::Integer(read)), Some(Value::Integer(write))) = (row.get(0)?, row.get(1)?)
+        else {
+            return Err(Error::CorruptRow("damaged format version"));
+        };
+        if read > FORMAT {
+            return Err(Error::NewerFormat { can_read: false });
+        }
+        if to_write && write > FORMAT {
+            return Err(Error::NewerFormat { can_read: true });
+        }
+        Ok(())
+    };
+    reader.read(&format_key(), check).await?;
+    Ok(())
+}
+
+fn format_key() -> Vec<u8> {
+    encode_key(SETTINGS_ID, &[Value::Text("format".to_owned())])
+}
+
 fn next_id_key() -> Vec<u8> {
     encode_key(SETTINGS_ID, &[Value::Text("next_id".to_owned())])
 }
@@ -938,6 +972,7 @@ pub(super) fn find_columns(columns: &[Column], names: &[&str]) -> Result<Vec<usi
 mod tests {
     use super::*;
     use crate::{
+        Database,
         btree::Snapshot,
         relational::Type,
         store::{MAIN_BRANCH, MemoryStore},
@@ -1088,6 +1123,43 @@ mod tests {
         // A new table with the same name must get a new ID.
         assert_eq!(tables.map(|table| table.id), [100, 101, 102]);
         assert_eq!(create(&mut txn, "b").id, 103);
+    }
+
+    #[test]
+    fn a_branch_that_needs_a_newer_version_is_refused() {
+        let database = Database::new(MemoryStore::new());
+        let set = |branch: &str, read, write| {
+            // As a newer version would, so without the check.
+            let mut txn = run(WriteTxn::begin(database.store(), branch)).unwrap();
+            let versions = encode_row(&[Value::Integer(read), Value::Integer(write)]);
+            run(txn.put(&format_key(), &versions)).unwrap();
+            run(txn.commit()).unwrap();
+        };
+        // Returns whether it can be read and written.
+        let works = |branch: &str| {
+            let result = |result: Result<()>| match result {
+                Ok(()) => true,
+                Err(Error::NewerFormat { .. }) => false,
+                Err(error) => panic!("{error}"),
+            };
+            let write = result(run(database.write(branch)).map(drop));
+            let exclusive = result(run(database.write_exclusive(branch)).map(drop));
+            assert_eq!(write, exclusive);
+            (result(run(database.read(branch)).map(drop)), write)
+        };
+        assert_eq!(works(MAIN_BRANCH), (true, true)); // It says nothing.
+        set(MAIN_BRANCH, FORMAT, FORMAT);
+        assert_eq!(works(MAIN_BRANCH), (true, true));
+        run(database.store().create_branch("old", MAIN_BRANCH)).unwrap();
+
+        set(MAIN_BRANCH, FORMAT, FORMAT + 1);
+        assert_eq!(works(MAIN_BRANCH), (true, false));
+        set(MAIN_BRANCH, FORMAT + 1, FORMAT + 1);
+        assert_eq!(works(MAIN_BRANCH), (false, false));
+        // Each branch has its own.
+        assert_eq!(works("old"), (true, true));
+        run(database.store().create_branch("new", MAIN_BRANCH)).unwrap();
+        assert_eq!(works("new"), (false, false));
     }
 
     /// Multi-threaded async runtimes can only run futures that are `Send`.
