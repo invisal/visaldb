@@ -161,8 +161,8 @@ The names and values in a key are written with the [key encoding](#key-encoding)
 - A key larger than 1008 bytes, such as a long text in a primary key or an index, is an
   error.
 
-Definitions are stored as rows too. [The catalog](04-catalog.md#definitions) has every field of
-them.
+Definitions are stored as rows too, with a number in front of each value. [The
+catalog](04-catalog.md#definitions) has every field of them.
 
 ## Row encoding
 

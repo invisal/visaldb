@@ -196,6 +196,7 @@ impl Ours {
             numbering: Numbering::None,
             not_null: true,
             default: Value::Null.into(),
+            unknown: visaldb::relational::UnknownFields::default(),
         });
         let table = wait(async {
             let mut txn = WriteTxn::begin(&store, MAIN_BRANCH).await?;

@@ -80,6 +80,7 @@ impl Computed {
                 not_null: false,
                 default: DefaultValue::default(),
                 numbering: Numbering::None,
+                unknown: super::UnknownFields::default(),
             },
         })
     }

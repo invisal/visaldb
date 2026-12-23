@@ -152,6 +152,7 @@ fn result_table(subquery: &Subquery, columns: &[ResultColumn]) -> Table {
             numbering: Numbering::None,
             not_null: false,
             default: Value::Null.into(),
+            unknown: crate::relational::UnknownFields::default(),
         })
         .collect();
     columns.push(Column::hidden_key());
@@ -168,6 +169,7 @@ fn result_table(subquery: &Subquery, columns: &[ResultColumn]) -> Table {
         foreign_keys: Vec::new(),
         checks: Vec::new(),
         referenced_by: Vec::new(),
+        unknown: crate::relational::UnknownFields::default(),
     }
 }
 

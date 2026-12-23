@@ -893,6 +893,7 @@ async fn create_view<S: PageStore>(
         name: create.name.clone(),
         query: create.query.clone(),
         columns: create.columns.clone(),
+        unknown: relational::UnknownFields::default(),
     };
     if create.if_not_exists && relational::find_view(txn, &view.name).await?.is_some() {
         return Ok(QueryResult::default());
@@ -997,6 +998,7 @@ fn new_column(column: &ColumnDefinition, inputs: Inputs<'_>) -> Result<Column> {
         not_null: column.not_null,
         default,
         numbering: column.numbering,
+        unknown: relational::UnknownFields::default(),
     })
 }
 
@@ -1177,6 +1179,7 @@ async fn set_type<S: PageStore>(
         not_null: old.not_null,
         default,
         numbering: old.numbering,
+        unknown: relational::UnknownFields::default(),
     };
     let convert = |row: &[Value]| convert.evaluate(row).map(std::borrow::Cow::into_owned);
     let table = relational::change_column(txn, &table.name, column, new, convert).await?;

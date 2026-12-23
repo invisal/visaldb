@@ -168,6 +168,7 @@ async fn create(database: &Database<Store>) -> visaldb::Result<Table> {
         numbering: Numbering::None,
         not_null: true,
         default: Value::Null.into(),
+        unknown: visaldb::relational::UnknownFields::default(),
     });
     let mut txn = database.write_exclusive(MAIN_BRANCH).await?;
     create_table(&mut txn, "users", columns.to_vec(), &["id"]).await?;

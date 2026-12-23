@@ -38,6 +38,9 @@ pub enum Error {
     NewerFormat {
         can_read: bool,
     },
+    /// A newer version has stored something in the definition of the table, view or sequence
+    /// with this name that must be known to use it.
+    NewerDefinition(String),
     /// An object in S3 is damaged, from another database, or made by a newer version.
     CorruptObject(&'static str),
     /// The key has this many bytes, more than the B-tree allows.
@@ -158,6 +161,10 @@ impl fmt::Display for Error {
             Error::CorruptPage(reason) => write!(f, "corrupt page: {reason}"),
             Error::CorruptRow(reason) => write!(f, "corrupt row: {reason}"),
             Error::CorruptKey(reason) => write!(f, "corrupt key: {reason}"),
+            Error::NewerDefinition(name) => write!(
+                f,
+                "{name:?} uses a feature of a newer version of visaldb, which is needed to open it"
+            ),
             Error::NewerFormat { can_read: false } => f.write_str(
                 "the branch was changed by a newer version of visaldb, which is needed to read it",
             ),

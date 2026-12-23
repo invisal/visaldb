@@ -318,6 +318,7 @@ pub async fn change_column<S: PageStore>(
     let before = &old.columns[position];
     column.name.clone_from(&before.name);
     column.numbering = before.numbering;
+    column.unknown.clone_from(&before.unknown);
     let is_integer = before.column_type.is_integer() && column.column_type.is_integer();
     if !is_integer && (column.column_type, column.size) != (before.column_type, before.size) {
         let mut keys = old.foreign_keys.iter().map(|key| &key.columns);

@@ -1,6 +1,9 @@
 use std::{borrow::Cow, fmt};
 
-use super::{Computed, Condition, Row, Value, encode_row};
+use super::{
+    Computed, Condition, UnknownFields, Value,
+    fields::{DAMAGED, Fields, Writer, blob},
+};
 use crate::{Error, Result, btree::Order, sql::Expression};
 
 use super::{Date, Decimal, Json, Jsonb, MAX_DIGITS, MAX_SMALL_DIGITS, Rounding, Timestamp, Uuid};
@@ -158,6 +161,8 @@ pub struct Column {
     pub default: DefaultValue,
     /// Only the first column of the primary key can have numbers.
     pub numbering: Numbering,
+    /// What a newer version has stored about it, see `fields`.
+    pub unknown: UnknownFields,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -176,6 +181,8 @@ pub struct Table {
     pub referenced_by: Vec<String>,
     /// Sorted by name, as PostgreSQL checks them in this order.
     pub checks: Vec<Check>,
+    /// What a newer version has stored about it, see `fields`.
+    pub unknown: UnknownFields,
 }
 
 /// What a new index has.
@@ -194,6 +201,8 @@ pub struct Check {
     pub name: String,
     /// As in SQL, without parentheses around it.
     pub condition: String,
+    /// What a newer version has stored about it, see `fields`.
+    pub unknown: UnknownFields,
 }
 
 /// Says that there must be a row in another table, the parent, with the same values.
@@ -212,6 +221,8 @@ pub struct ForeignKey {
     /// What to do with the rows that need a row whose key changes: the same as for one that
     /// is deleted, where cascading changes their columns to its new key.
     pub on_update: OnDelete,
+    /// What a newer version has stored about it, see `fields`.
+    pub unknown: UnknownFields,
 }
 
 /// What to do with the rows that need a deleted row.
@@ -245,6 +256,8 @@ pub struct Index {
     pub is_constraint: bool,
     /// A partial index only has the rows for which this is true.
     pub condition: Option<Condition>,
+    /// What a newer version has stored about it, see `fields`.
+    pub unknown: UnknownFields,
 }
 
 impl fmt::Display for Type {
@@ -372,21 +385,25 @@ impl Type {
     }
 }
 
-/// Table definitions are stored with the same encoding as rows. Lists are rows
-/// inside a blob. More fields can be added at the end of each later.
+/// Definitions are stored as numbered fields, see `fields`. "If" says when a field is there.
+/// A new field gets the next number, or one from 1000 on if older versions can ignore it.
+/// `table/tests.rs` then gets a saved definition that has it.
 ///
 /// ```text
-/// Table:    ID | name | list of columns | list of primary key column numbers
-///           | list of indexes | list of foreign keys | list of referencing tables
-///           | list with the name and then the condition of each check, if there are any
-/// Column:   name | type | not null | default | most characters, or NULL | numbering
-///           | default is the current time
-/// Index:    ID | name | list of column numbers | unique | automatic
-///           | list of the positions in the first list that are descending
-///           A partial index has its condition in the place of "automatic". Older versions
-///           refuse this, and would give wrong results if they did not know about it.
-/// Foreign:  name | list of column numbers | parent | list of its column numbers
-///           | on delete
+/// Table:    0 ID | 1 name | 2 list of columns | 3 list of primary key column numbers
+///           | 4 list of indexes | 5 list of foreign keys | 6 list of referencing tables
+///           | 7 list of checks, each if there are any
+/// Column:   0 name | 1 type | 2 true if not null | 3 default if it is a constant but not NULL
+///           | 4 size, see `Size::code`, if limited | 5 numbering, if it has numbers
+///           | 6 kind of default if it is not a constant: 1 time, 2 random UUID
+/// Index:    0 ID | 1 name | 2 list of column numbers | 3 true if unique
+///           | 4 true if automatic
+///           | 5 list of the positions in the first list that are descending, if any
+///           | 6 list of the texts of expressions, if any | 7 true if a constraint
+///           | 8 condition, if partial
+/// Foreign:  0 name | 1 list of column numbers | 2 parent | 3 list of its column numbers
+///           | 4 on delete | 5 on update, each if there is an action
+/// Check:    0 name | 1 condition
 /// ```
 impl Table {
     /// Returns the positions of columns by name. Each can be used only once.
@@ -507,132 +524,50 @@ impl Table {
     }
 
     pub(super) fn encode(&self) -> Vec<u8> {
-        let columns: Vec<_> = self.columns.iter().map(Column::encode).collect();
-        let indexes = self.indexes.iter().map(|index| index.encode(self));
-        let indexes: Vec<_> = indexes.collect();
-        let foreign_keys = self.foreign_keys.iter().map(ForeignKey::encode);
-        let foreign_keys: Vec<_> = foreign_keys.collect();
-        let referenced_by = self.referenced_by.iter().cloned().map(Value::Text);
-        let referenced_by: Vec<_> = referenced_by.collect();
-        let mut fields = vec![
-            Value::Integer(self.id.into()),
-            Value::Text(self.name.clone()),
-            Value::Blob(encode_row(&columns)),
-            encode_numbers(&self.primary_key),
-            Value::Blob(encode_row(&indexes)),
-            Value::Blob(encode_row(&foreign_keys)),
-            Value::Blob(encode_row(&referenced_by)),
-        ];
-        if !self.checks.is_empty() {
-            let checks = self.checks.iter();
-            let texts = checks.flat_map(|check| [&check.name, &check.condition]);
-            let texts: Vec<_> = texts.cloned().map(Value::Text).collect();
-            fields.push(Value::Blob(encode_row(&texts)));
-        }
-        encode_row(&fields)
+        let mut fields = Writer::new(&self.unknown);
+        fields.add(0, Value::Integer(self.id.into()));
+        fields.add(1, Value::Text(self.name.clone()));
+        fields.add_list(2, self.columns.iter().map(Column::encode));
+        fields.add_numbers(3, self.primary_key.iter().copied());
+        fields.add_list(4, self.indexes.iter().map(|index| index.encode(self)));
+        fields.add_list(5, self.foreign_keys.iter().map(ForeignKey::encode));
+        fields.add_list(6, self.referenced_by.iter().cloned().map(Value::Text));
+        fields.add_list(7, self.checks.iter().map(Check::encode));
+        fields.finish()
     }
 
     pub(super) fn decode(bytes: &[u8]) -> Result<Self> {
-        Self::try_decode(bytes)?.ok_or(Error::CorruptRow("damaged table definition"))
-    }
-
-    /// Returns `None` if a field is missing or has an unexpected value.
-    fn try_decode(bytes: &[u8]) -> Result<Option<Self>> {
-        let row = Row::open(bytes)?;
-        let (
-            Some(Value::Integer(id)),
-            Some(Value::Text(name)),
-            Some(Value::Blob(column_list)),
-            Some(Value::Blob(key_list)),
-            Some(Value::Blob(index_list)),
-        ) = (
-            row.get(0)?,
-            row.get(1)?,
-            row.get(2)?,
-            row.get(3)?,
-            row.get(4)?,
-        )
-        else {
-            return Ok(None);
-        };
-        let Ok(id) = u32::try_from(id) else {
-            return Ok(None);
-        };
-
-        let mut columns = Vec::new();
-        let list = Row::open(&column_list)?;
-        for index in 0..list.len() {
-            let Some(Value::Blob(column)) = list.get(index)? else {
-                return Ok(None);
-            };
-            let Some(column) = Column::try_decode(&column)? else {
-                return Ok(None);
-            };
-            columns.push(column);
+        let mut fields = Fields::open(bytes)?;
+        let id = fields.integer(0)?.ok_or(DAMAGED)?;
+        let name = fields.text(1)?.ok_or(DAMAGED)?;
+        let columns = fields.list(2)?;
+        let primary_key = fields.numbers(3, columns.len())?;
+        let (index_list, foreign_keys) = (fields.list(4)?, fields.list(5)?);
+        let (referenced_by, checks) = (fields.texts(6)?, fields.list(7)?);
+        // Before the parts, as they can have what only makes sense with an unknown field.
+        let unknown = fields.finish(&name)?;
+        if primary_key.is_empty() {
+            return Err(DAMAGED);
         }
 
-        let Some(primary_key) = decode_numbers(&key_list, columns.len())? else {
-            return Ok(None);
-        };
+        let columns = columns.into_iter();
+        let columns = columns.map(|column| Column::decode(&blob(column)?, &name));
+        let columns: Vec<_> = columns.collect::<Result<_>>()?;
         let (mut indexes, mut texts) = (Vec::new(), Vec::new());
-        let list = Row::open(&index_list)?;
-        for index in 0..list.len() {
-            let Some(Value::Blob(index)) = list.get(index)? else {
-                return Ok(None);
-            };
-            let Some((index, own_texts)) = Index::try_decode(&index, columns.len())? else {
-                return Ok(None);
-            };
+        for index in index_list {
+            let (index, own_texts) = Index::decode(&blob(index)?, columns.len(), &name)?;
             indexes.push(index);
             texts.push(own_texts);
         }
-
-        // Tables from before there were foreign keys do not have these fields.
-        let (mut foreign_keys, mut referenced_by) = (Vec::new(), Vec::new());
-        if let Some(list) = row.get(5)? {
-            let Value::Blob(list) = list else {
-                return Ok(None);
-            };
-            let list = Row::open(&list)?;
-            for index in 0..list.len() {
-                let Some(Value::Blob(foreign_key)) = list.get(index)? else {
-                    return Ok(None);
-                };
-                let Some(foreign_key) = ForeignKey::try_decode(&foreign_key, columns.len())? else {
-                    return Ok(None);
-                };
-                foreign_keys.push(foreign_key);
-            }
-        }
-        if let Some(list) = row.get(6)? {
-            let Value::Blob(list) = list else {
-                return Ok(None);
-            };
-            let list = Row::open(&list)?;
-            for index in 0..list.len() {
-                let Some(Value::Text(name)) = list.get(index)? else {
-                    return Ok(None);
-                };
-                referenced_by.push(name);
-            }
-        }
-        let mut checks = Vec::new();
-        if let Some(list) = row.get(7)? {
-            let Value::Blob(list) = list else {
-                return Ok(None);
-            };
-            let list = Row::open(&list)?;
-            for index in (0..list.len()).step_by(2) {
-                let (Some(Value::Text(name)), Some(Value::Text(condition))) =
-                    (list.get(index)?, list.get(index + 1)?)
-                else {
-                    return Ok(None);
-                };
-                checks.push(Check { name, condition });
-            }
-        }
+        let foreign_keys = foreign_keys.into_iter();
+        let foreign_keys =
+            foreign_keys.map(|key| ForeignKey::decode(&blob(key)?, columns.len(), &name));
+        let foreign_keys = foreign_keys.collect::<Result<_>>()?;
+        let checks = checks.into_iter();
+        let checks = checks.map(|check| Check::decode(&blob(check)?, &name));
+        let checks = checks.collect::<Result<_>>()?;
         let mut table = Self {
-            id,
+            id: u32::try_from(id).map_err(|_| DAMAGED)?,
             name,
             columns,
             primary_key,
@@ -641,28 +576,23 @@ impl Table {
             foreign_keys,
             referenced_by,
             checks,
+            unknown,
         };
-        for (
-            position,
-            IndexTexts {
-                condition,
-                computed,
-            },
-        ) in texts.into_iter().enumerate()
-        {
+        for (position, texts) in texts.into_iter().enumerate() {
             let first = table.columns.len();
-            let computed = computed.into_iter().map(|text| table.add_computed(text));
+            let computed = texts.computed.into_iter();
+            let computed = computed.map(|text| table.add_computed(text));
             let computed = computed.collect::<Result<Vec<_>>>()?;
             for column in &mut table.indexes[position].columns {
                 if *column >= first {
                     *column = computed[*column - first];
                 }
             }
-            if let Some(text) = condition {
+            if let Some(text) = texts.condition {
                 table.indexes[position].condition = Some(Condition::new(text, &table)?);
             }
         }
-        Ok(Some(table))
+        Ok(table)
     }
 }
 
@@ -681,6 +611,7 @@ impl Column {
             not_null: true,
             default: DefaultValue::default(),
             numbering: Numbering::Always,
+            unknown: UnknownFields::default(),
         }
     }
 
@@ -867,91 +798,109 @@ impl Column {
     }
 
     fn encode(&self) -> Value {
-        Value::Blob(encode_row(&[
-            Value::Text(self.name.clone()),
-            Value::Integer(self.column_type.code()),
-            Value::Boolean(self.not_null),
-            self.default.constant(),
-            match self.size {
-                Size::Any => Value::Null,
-                Size::Characters(max) => Value::Integer(max.into()),
-                Size::Digits { precision, scale } => {
-                    Value::Integer(i64::from(precision) << 8 | i64::from(scale))
-                }
-                Size::Fraction(digits) => Value::Integer(digits.into()),
-            },
-            Value::Integer(match self.numbering {
-                Numbering::None => 0,
-                Numbering::IfMissing => 1,
-                Numbering::Always => 2,
-                Numbering::Serial => 3,
-            }),
-            match self.default {
-                DefaultValue::Constant(_) => Value::Boolean(false),
-                DefaultValue::Now => Value::Boolean(true),
-                DefaultValue::RandomUuid => Value::Integer(1),
-            },
-        ]))
+        let mut fields = Writer::new(&self.unknown);
+        fields.add(0, Value::Text(self.name.clone()));
+        fields.add(1, Value::Integer(self.column_type.code()));
+        fields.add_flag(2, self.not_null);
+        match &self.default {
+            DefaultValue::Constant(Value::Null) => {}
+            DefaultValue::Constant(value) => fields.add(3, value.clone()),
+            DefaultValue::Now => fields.add(6, Value::Integer(1)),
+            DefaultValue::RandomUuid => fields.add(6, Value::Integer(2)),
+        }
+        if let Some(size) = self.size.code() {
+            fields.add(4, Value::Integer(size));
+        }
+        let numbering = match self.numbering {
+            Numbering::None => None,
+            Numbering::IfMissing => Some(1),
+            Numbering::Always => Some(2),
+            Numbering::Serial => Some(3),
+        };
+        if let Some(numbering) = numbering {
+            fields.add(5, Value::Integer(numbering));
+        }
+        Value::Blob(fields.finish())
     }
 
-    fn try_decode(bytes: &[u8]) -> Result<Option<Self>> {
-        let row = Row::open(bytes)?;
-        let (
-            Some(Value::Text(name)),
-            Some(Value::Integer(code)),
-            Some(Value::Boolean(not_null)),
-            Some(default),
-        ) = (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)
-        else {
-            return Ok(None);
-        };
-        let Some(column_type) = Type::from_code(code) else {
-            return Ok(None);
-        };
-        let size = match (column_type, row.get(4)?) {
-            (Type::Decimal, Some(Value::Integer(size @ 0..0x10000))) => Size::Digits {
-                precision: (size >> 8) as u8,
-                scale: size as u8,
-            },
-            // Tables from before there was a limit do not have this field.
-            (Type::Text | Type::Character, Some(Value::Integer(max))) => match u32::try_from(max) {
-                Ok(max) => Size::Characters(max),
-                Err(_) => return Ok(None),
-            },
-            (Type::Timestamp | Type::Instant, Some(Value::Integer(digits @ 0..=5))) => {
-                Size::Fraction(digits as u8)
-            }
-            (_, None | Some(Value::Null)) => Size::Any,
-            _ => return Ok(None),
-        };
-        if let Size::Digits { precision, scale } = size
-            && (precision > MAX_DIGITS || scale > precision)
-        {
-            return Ok(None);
-        }
-        let numbering = match row.get(5)? {
-            None | Some(Value::Integer(0)) => Numbering::None,
-            Some(Value::Integer(1)) => Numbering::IfMissing,
-            Some(Value::Integer(2)) => Numbering::Always,
-            Some(Value::Integer(3)) => Numbering::Serial,
-            Some(_) => return Ok(None),
-        };
+    fn decode(bytes: &[u8], table: &str) -> Result<Self> {
+        let mut fields = Fields::open(bytes)?;
+        let name = fields.text(0)?.ok_or(DAMAGED)?;
+        let code = fields.integer(1)?.ok_or(DAMAGED)?;
+        let not_null = fields.flag(2)?;
+        let constant = fields.take(3);
+        let (size, numbering) = (fields.integer(4)?, fields.integer(5)?);
+        let default = fields.integer(6)?;
+        let unknown = fields.finish(table)?;
+        let column_type = Type::from_code(code).ok_or(DAMAGED)?;
         let mut column = Self {
             name,
             column_type,
-            size,
+            size: match size {
+                None => Size::Any,
+                Some(size) => Size::from_code(size, column_type).ok_or(DAMAGED)?,
+            },
             not_null,
-            default: DefaultValue::Now,
-            numbering,
+            default: DefaultValue::default(),
+            numbering: match numbering {
+                None => Numbering::None,
+                Some(1) => Numbering::IfMissing,
+                Some(2) => Numbering::Always,
+                Some(3) => Numbering::Serial,
+                Some(_) => return Err(DAMAGED),
+            },
+            unknown,
         };
-        // Tables from before there was this default do not have this field.
-        column.default = match row.get(6)? {
-            Some(Value::Boolean(true)) => DefaultValue::Now,
-            Some(Value::Integer(1)) => DefaultValue::RandomUuid,
-            None | Some(Value::Boolean(false)) => column.read(default).into(),
-            Some(_) => return Ok(None),
+        column.default = match (default, constant) {
+            (None, constant) => column.read(constant.unwrap_or(Value::Null)).into(),
+            (Some(1), None) => DefaultValue::Now,
+            (Some(2), None) => DefaultValue::RandomUuid,
+            _ => return Err(DAMAGED),
         };
-        Ok(Some(column))
+        Ok(column)
+    }
+}
+
+impl Size {
+    /// The most characters, or precision * 256 + scale, or the digits of a second.
+    fn code(self) -> Option<i64> {
+        match self {
+            Size::Any => None,
+            Size::Characters(max) => Some(max.into()),
+            Size::Digits { precision, scale } => Some(i64::from(precision) << 8 | i64::from(scale)),
+            Size::Fraction(digits) => Some(digits.into()),
+        }
+    }
+
+    fn from_code(code: i64, column_type: Type) -> Option<Self> {
+        match (column_type, code) {
+            (Type::Decimal, 0..0x10000) => {
+                let (precision, scale) = ((code >> 8) as u8, code as u8);
+                let is_valid = precision <= MAX_DIGITS && scale <= precision;
+                is_valid.then_some(Size::Digits { precision, scale })
+            }
+            (Type::Text | Type::Character, _) => u32::try_from(code).ok().map(Size::Characters),
+            (Type::Timestamp | Type::Instant, 0..=5) => Some(Size::Fraction(code as u8)),
+            _ => None,
+        }
+    }
+}
+
+impl Check {
+    fn encode(&self) -> Value {
+        let mut fields = Writer::new(&self.unknown);
+        fields.add(0, Value::Text(self.name.clone()));
+        fields.add(1, Value::Text(self.condition.clone()));
+        Value::Blob(fields.finish())
+    }
+
+    fn decode(bytes: &[u8], table: &str) -> Result<Self> {
+        let mut fields = Fields::open(bytes)?;
+        Ok(Self {
+            name: fields.text(0)?.ok_or(DAMAGED)?,
+            condition: fields.text(1)?.ok_or(DAMAGED)?,
+            unknown: fields.finish(table)?,
+        })
     }
 }
 
@@ -1015,102 +964,51 @@ impl Index {
         let columns: Vec<_> = columns.collect();
         let orders = self.orders.iter().enumerate();
         let descending = orders.filter(|(_, order)| **order == Order::Descending);
-        let descending = descending.map(|(position, _)| position);
-        let mut fields = vec![
-            Value::Integer(self.id.into()),
-            Value::Text(self.name.clone()),
-            encode_numbers(&columns),
-            Value::Boolean(self.unique),
-            match &self.condition {
-                Some(condition) => Value::Text(condition.text().to_owned()),
-                None => Value::Boolean(self.is_automatic),
-            },
-            encode_numbers(&descending.collect::<Vec<_>>()),
-        ];
-        match texts.is_empty() {
-            false => fields.push(Value::Blob(encode_row(&texts))),
-            true if self.is_constraint => fields.push(Value::Null),
-            true => {}
+        let mut fields = Writer::new(&self.unknown);
+        fields.add(0, Value::Integer(self.id.into()));
+        fields.add(1, Value::Text(self.name.clone()));
+        fields.add_numbers(2, columns);
+        fields.add_flag(3, self.unique);
+        fields.add_flag(4, self.is_automatic);
+        fields.add_numbers(5, descending.map(|(position, _)| position));
+        fields.add_list(6, texts);
+        fields.add_flag(7, self.is_constraint);
+        if let Some(condition) = &self.condition {
+            fields.add(8, Value::Text(condition.text().to_owned()));
         }
-        // Indexes from before there were constraints do not have this.
-        if self.is_constraint {
-            fields.push(Value::Boolean(true));
-        }
-        Value::Blob(encode_row(&fields))
+        Value::Blob(fields.finish())
     }
 
     /// Also returns its texts, which are only read when the table is known. Until then, its
     /// columns count its own expressions.
-    fn try_decode(bytes: &[u8], column_count: usize) -> Result<Option<(Self, IndexTexts)>> {
-        let row = Row::open(bytes)?;
-        let (
-            Some(Value::Integer(id)),
-            Some(Value::Text(name)),
-            Some(Value::Blob(columns)),
-            Some(Value::Boolean(unique)),
-        ) = (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)
-        else {
-            return Ok(None);
-        };
-        let mut computed = Vec::new();
-        if let Some(list) = row.get(6)?.filter(|list| *list != Value::Null) {
-            let Value::Blob(list) = list else {
-                return Ok(None);
-            };
-            let list = Row::open(&list)?;
-            for index in 0..list.len() {
-                let Some(Value::Text(text)) = list.get(index)? else {
-                    return Ok(None);
-                };
-                computed.push(text);
-            }
+    fn decode(bytes: &[u8], column_count: usize, table: &str) -> Result<(Self, IndexTexts)> {
+        let mut fields = Fields::open(bytes)?;
+        let id = fields.integer(0)?.ok_or(DAMAGED)?;
+        let computed = fields.texts(6)?;
+        let columns = fields.numbers(2, column_count + computed.len())?;
+        if columns.is_empty() {
+            return Err(DAMAGED);
         }
-        let columns = decode_numbers(&columns, column_count + computed.len())?;
-        let (Ok(id), Some(columns)) = (u32::try_from(id), columns) else {
-            return Ok(None);
-        };
-        let (is_automatic, condition) = match row.get(4)? {
-            None => (false, None),
-            Some(Value::Boolean(is_automatic)) => (is_automatic, None),
-            Some(Value::Text(condition)) => (false, Some(condition)),
-            Some(_) => return Ok(None),
-        };
         let mut orders = vec![Order::Ascending; columns.len()];
-        // Indexes from before there were descending ones do not have this.
-        match row.get(5)? {
-            None => {}
-            Some(Value::Blob(descending)) => {
-                let Some(descending) = decode_numbers(&descending, columns.len())? else {
-                    return Ok(None);
-                };
-                for position in descending {
-                    orders[position] = Order::Descending;
-                }
-            }
-            Some(_) => return Ok(None),
+        for position in fields.numbers(5, columns.len())? {
+            orders[position] = Order::Descending;
         }
-        let is_constraint = match row.get(7)? {
-            None => false,
-            Some(Value::Boolean(is_constraint)) => is_constraint,
-            Some(_) => return Ok(None),
+        let texts = IndexTexts {
+            condition: fields.text(8)?,
+            computed,
         };
         let index = Self {
-            id,
-            name,
+            id: u32::try_from(id).map_err(|_| DAMAGED)?,
+            name: fields.text(1)?.ok_or(DAMAGED)?,
             columns,
             orders,
-            unique,
-            is_automatic,
-            is_constraint,
+            unique: fields.flag(3)?,
+            is_automatic: fields.flag(4)?,
+            is_constraint: fields.flag(7)?,
             condition: None,
+            unknown: fields.finish(table)?,
         };
-        Ok(Some((
-            index,
-            IndexTexts {
-                condition,
-                computed,
-            },
-        )))
+        Ok((index, texts))
     }
 }
 
@@ -1140,103 +1038,42 @@ impl ForeignKey {
     }
 
     fn encode(&self) -> Value {
-        Value::Blob(encode_row(&[
-            Value::Text(self.name.clone()),
-            encode_numbers(&self.columns),
-            Value::Text(self.parent.clone()),
-            encode_numbers(&self.parent_columns),
-            Value::Integer(self.on_delete.code()),
-            Value::Integer(self.on_update.code()),
-        ]))
+        let mut fields = Writer::new(&self.unknown);
+        fields.add(0, Value::Text(self.name.clone()));
+        fields.add_numbers(1, self.columns.iter().copied());
+        fields.add(2, Value::Text(self.parent.clone()));
+        fields.add_numbers(3, self.parent_columns.iter().copied());
+        for (number, action) in [(4, self.on_delete), (5, self.on_update)] {
+            if action != OnDelete::NoAction {
+                fields.add(number, Value::Integer(action.code()));
+            }
+        }
+        Value::Blob(fields.finish())
     }
 
-    fn try_decode(bytes: &[u8], column_count: usize) -> Result<Option<Self>> {
-        let row = Row::open(bytes)?;
-        let (
-            Some(Value::Text(name)),
-            Some(Value::Blob(columns)),
-            Some(Value::Text(parent)),
-            Some(Value::Blob(parent_columns)),
-            Some(Value::Integer(on_delete)),
-        ) = (
-            row.get(0)?,
-            row.get(1)?,
-            row.get(2)?,
-            row.get(3)?,
-            row.get(4)?,
-        )
-        else {
-            return Ok(None);
+    fn decode(bytes: &[u8], column_count: usize, table: &str) -> Result<Self> {
+        let mut fields = Fields::open(bytes)?;
+        let mut action = |number| match fields.integer(number)? {
+            None => Ok(OnDelete::NoAction),
+            Some(code) => OnDelete::from_code(code).ok_or(DAMAGED),
         };
-        // Who uses it checks it against the parent.
-        let parent_columns = decode_numbers(&parent_columns, usize::from(u16::MAX))?;
-        let (Some(columns), Some(parent_columns)) =
-            (decode_numbers(&columns, column_count)?, parent_columns)
-        else {
-            return Ok(None);
-        };
-        let Some(on_delete) = OnDelete::from_code(on_delete) else {
-            return Ok(None);
-        };
-        // Tables from before ON UPDATE do not have this field.
-        let on_update = match row.get(5)? {
-            None => Some(OnDelete::NoAction),
-            Some(Value::Integer(code)) => OnDelete::from_code(code),
-            Some(_) => None,
-        };
-        let Some(on_update) = on_update else {
-            return Ok(None);
-        };
-        Ok(Some(Self {
-            name,
-            columns,
-            parent,
-            parent_columns,
+        let (on_delete, on_update) = (action(4)?, action(5)?);
+        let key = Self {
+            name: fields.text(0)?.ok_or(DAMAGED)?,
+            columns: fields.numbers(1, column_count)?,
+            parent: fields.text(2)?.ok_or(DAMAGED)?,
+            // Who uses it checks it against the parent.
+            parent_columns: fields.numbers(3, usize::from(u16::MAX))?,
             on_delete,
             on_update,
-        }))
-    }
-}
-
-fn encode_numbers(numbers: &[usize]) -> Value {
-    let numbers = numbers.iter();
-    let values: Vec<_> = numbers.map(|n| Value::Integer(*n as i64)).collect();
-    Value::Blob(encode_row(&values))
-}
-
-/// Returns `None` if a number is not below `limit`.
-fn decode_numbers(bytes: &[u8], limit: usize) -> Result<Option<Vec<usize>>> {
-    let list = Row::open(bytes)?;
-    let mut numbers = Vec::new();
-    for index in 0..list.len() {
-        match list.get(index)? {
-            Some(Value::Integer(number)) if (0..limit as i64).contains(&number) => {
-                numbers.push(number as usize);
-            }
-            _ => return Ok(None),
+            unknown: fields.finish(table)?,
+        };
+        match key.columns.is_empty() || key.columns.len() != key.parent_columns.len() {
+            true => Err(DAMAGED),
+            false => Ok(key),
         }
     }
-    Ok(Some(numbers))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn columns_from_before_there_was_a_limit_can_be_read() {
-        let old = [
-            Value::Text("name".into()),
-            Value::Integer(Type::Text.code()),
-            Value::Boolean(true),
-            Value::Null,
-        ];
-        let mut column = Column::try_decode(&encode_row(&old)).unwrap().unwrap();
-        assert_eq!((&*column.name, column.size), ("name", Size::Any));
-        column.size = Size::Characters(64);
-        let Value::Blob(new) = column.encode() else {
-            panic!("not a blob");
-        };
-        assert_eq!(Column::try_decode(&new).unwrap(), Some(column));
-    }
-}
+mod tests;

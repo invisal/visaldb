@@ -164,6 +164,7 @@ pub async fn add<S: PageStore>(
             None => default_name(&table, &condition),
         },
         condition: new.text.clone(),
+        unknown: relational::UnknownFields::default(),
     };
     let table = relational::add_check(txn, table_name, check).await?;
     check_all(txn, &table).await

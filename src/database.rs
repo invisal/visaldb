@@ -746,6 +746,7 @@ mod tests {
             numbering: Numbering::None,
             not_null: false,
             default: Value::Null.into(),
+            unknown: crate::relational::UnknownFields::default(),
         };
         let columns = vec![column("id", Type::Integer), column("email", Type::Text)];
         let mut txn = run(database.write(MAIN_BRANCH)).unwrap();

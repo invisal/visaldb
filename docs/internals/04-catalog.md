@@ -40,34 +40,55 @@ each statement that asks. So it can change in any version without touching a dat
 
 ## Definitions
 
-A definition is a row, in the [row encoding](02-pages-and-rows.md#row-encoding). A list is a
-blob that is a row itself. Fields marked "newer" can be missing in older definitions, or if they
-are not used.
+A definition is a row, in the [row encoding](02-pages-and-rows.md#row-encoding), with a number in
+front of each value (`src/relational/fields.rs`):
+
+```text
+number | value | number | value ...
+```
+
+The numbers go up, and say what a value is. A list is a blob that is a row itself, and a
+definition in a list, such as a column, is a blob with numbered fields too.
+
+- **A field with its default is left out.** The tables below say what a missing field means, or
+  that it is always there.
+- **A field that a version does not know is refused if its number is below 1000**, with
+  `uses a feature of a newer version of visaldb`. Examples are triggers and generated columns,
+  where going on without them would damage something.
+- **From 1000 on, it is ignored but kept** when the definition is stored again. This is for what
+  does no harm, such as comments. It must also do no harm after the older version has changed
+  the rest of the definition, for example the type of the column.
+
+For example, `CREATE TABLE t (a TEXT)`, which has a hidden key, is:
+
+```text
+0: ID    1: "t"    2: [ {0: "a", 1: 4},  {0: "", 1: 2, 2: true, 5: 2} ]    3: [1]
+```
 
 **Table**
 
-| Field | Content | |
+| Number | Content | If missing |
 |---|---|---|
-| 0 | ID | |
-| 1 | Name | |
-| 2 | List of columns | |
-| 3 | Primary key: positions of its columns | |
-| 4 | List of indexes | |
-| 5 | List of foreign keys | newer |
-| 6 | Names of the tables with a foreign key to this one | newer |
-| 7 | Checks: name, condition, name, condition ... | newer |
+| 0 | ID | always there |
+| 1 | Name | always there |
+| 2 | List of columns | always there |
+| 3 | Primary key: positions of its columns | always there |
+| 4 | List of indexes | none |
+| 5 | List of foreign keys | none |
+| 6 | Names of the tables with a foreign key to this one | none |
+| 7 | List of checks | none |
 
 **Column**
 
-| Field | Content | |
+| Number | Content | If missing |
 |---|---|---|
-| 0 | Name | |
-| 1 | Type code | |
-| 2 | Not null | |
-| 3 | Default | |
-| 4 | Size: most characters, or precision × 256 + scale, or digits of a second | newer |
-| 5 | Numbering: 0 none, 1 if missing, 2 always, 3 serial | newer |
-| 6 | Kind of default: false constant, true now, 1 random UUID | newer |
+| 0 | Name, empty for a hidden key | always there |
+| 1 | Type code | always there |
+| 2 | Not null | false |
+| 3 | Default, if it is a constant | NULL |
+| 4 | Size: most characters, or precision × 256 + scale, or digits of a second | no limit |
+| 5 | Numbering: 1 if missing, 2 always, 3 serial | none |
+| 6 | Default that is not a constant: 1 the time, 2 a random UUID | field 3 |
 
 Type codes: 1 `BOOLEAN`, 2 `BIGINT`, 3 `REAL`, 4 `TEXT`, 5 `BYTEA`, 6 `DECIMAL`, 7 `CHAR`,
 8 `TIMESTAMP`, 9 `DATE`, 10 `TIMESTAMPTZ`, 11 `INTEGER`, 12 `SMALLINT`, 13 `UUID`, 14 `JSON`,
@@ -75,44 +96,52 @@ Type codes: 1 `BOOLEAN`, 2 `BIGINT`, 3 `REAL`, 4 `TEXT`, 5 `BYTEA`, 6 `DECIMAL`,
 
 **Index**
 
-| Field | Content | |
+| Number | Content | If missing |
 |---|---|---|
-| 0 | ID | |
-| 1 | Name | |
-| 2 | Positions of columns | |
-| 3 | Unique | |
-| 4 | Automatic (a boolean), or the condition of a partial index (a text) | newer |
-| 5 | Which of the positions in field 2 are descending | newer |
-| 6 | Texts of expressions, or NULL | newer |
-| 7 | Is a `UNIQUE` constraint | newer |
+| 0 | ID | always there |
+| 1 | Name | always there |
+| 2 | Positions of columns | always there |
+| 3 | Unique | false |
+| 4 | Automatic, for a foreign key | false |
+| 5 | Which of the positions in field 2 are descending | none |
+| 6 | Texts of expressions | none |
+| 7 | Is a `UNIQUE` constraint | false |
+| 8 | Condition of a partial index | all rows |
 
 **Foreign key**
 
-| Field | Content | |
+| Number | Content | If missing |
 |---|---|---|
-| 0 | Name | |
-| 1 | Positions of columns | |
-| 2 | Name of the parent | |
-| 3 | Positions of columns in the parent | |
-| 4 | On delete: 0 no action, 1 cascade, 2 set null | |
-| 5 | On update, with the same codes | newer |
+| 0 | Name | always there |
+| 1 | Positions of columns | always there |
+| 2 | Name of the parent | always there |
+| 3 | Positions of columns in the parent | always there |
+| 4 | On delete: 1 cascade, 2 set null | no action |
+| 5 | On update, with the same codes | no action |
+
+**Check**
+
+| Number | Content | If missing |
+|---|---|---|
+| 0 | Name | always there |
+| 1 | Condition | always there |
 
 **View**
 
-| Field | Content |
-|---|---|
-| 0 | Name |
-| 1 | Query |
-| 2 and up | Names of its columns, one field for each |
+| Number | Content | If missing |
+|---|---|---|
+| 0 | Name | always there |
+| 1 | Query | always there |
+| 2 | Names of its columns | those of the query |
 
 **Sequence**
 
-| Field | Content |
-|---|---|
-| 0 | Name |
-| 1 | Table, or NULL |
-| 2 | Column, or NULL |
-| 3 | First number |
+| Number | Content | If missing |
+|---|---|---|
+| 0 | Name | always there |
+| 1 | Table | belongs to none |
+| 2 | Column | belongs to none |
+| 3 | First number | always there |
 
 In an index, a position from the number of columns on means an expression in field 6.
 
@@ -160,25 +189,24 @@ What protects a database from a version that does not know its format:
 | Segment, checkpoint | Refused: `made by a newer version of visaldb` |
 | Tree node | Refused: `unknown format version` |
 | Branch with a higher number in `[1]["format"]` | Refused: `changed by a newer version of visaldb`, or only read |
-| Definition with a type, code or kind of value that is not known | Refused: `damaged table definition` |
-| **Definition with more fields than are known** | **Accepted. The fields are ignored** |
+| Definition with an unknown field below 1000 | Refused: `uses a feature of a newer version of visaldb` |
+| Definition with an unknown field from 1000 on | Accepted. The field is kept |
+| Definition with a type, code or kind of value that is not known | Refused: `damaged definition` |
 | **A key space that is not known**, such as `[5]` | **Accepted, unless `[1]["format"]` is raised with it** |
 
 An older program can meet a newer catalog after a downgrade, or when two servers with
 different versions use the same bucket one after the other.
 
-The other direction works by missing fields. A decoder knows what a missing field means, so
-definitions of older versions can be read. This is how checks, `ON UPDATE` and `UNIQUE`
-constraints were added.
+The other direction works by missing fields: the tables above say what they mean, so definitions
+of older versions can be read.
 
-The two accepted cases lose data without an error:
+What refuses a definition refuses more than its own table. `CREATE INDEX`, `DROP INDEX` and
+`pg_catalog` read the definitions of all tables, so they fail too, and the error names the table.
 
-- An older version reads a definition with an unknown field, and ignores it. The next
-  `ALTER TABLE` writes the definition again **without the field, so it is gone**, also for the
-  newer version. If the field was a trigger or a rule for the rows, they were not followed
-  either.
-- If a new key space comes without a higher format version, `DROP TABLE` in an older version leaves what is in an unknown space behind. A new table with
-  the same name would then get the trigger of the old one. `visaldb check` does not report it.
+The accepted case of a new key space loses data without an error. If it comes without a higher
+format version, `DROP TABLE` in an older version leaves what is in the unknown space behind. A
+new table with the same name would then get the trigger of the old one. `visaldb check` does not
+report it.
 
 `[1]["format"]` is a row of two numbers: the oldest format version that a program must know to
 **read** the branch, and the oldest to **write** it. If it is missing, both are 1. The program
@@ -192,27 +220,18 @@ starts to read or write a branch, which costs about 0.15 µs.
 - Nothing raises it yet. The first feature that needs it adds 1 to `FORMAT`, and stores the
   numbers in the transaction that first uses the feature.
 
-Partial indexes avoided the first case on purpose. Their condition is in field 4, where older
-versions expect a boolean, so they refuse the table. That trick works only where a field can
-have another kind of value.
-
 ## Before launch
 
 Each of these is a small change now. After launch, versions that are in use already behave the
 old way, and databases can have what is no longer wanted.
 
-1. **Refuse fields that are not known** (proposed). `Table`, `Column`, `Index`, `ForeignKey` and
-   `Sequence` each fail if the row has more fields than they read, with an error that says
-   that a newer version made it. A new field is written only if it is used, as checks do
-   already. Then an older version refuses exactly the tables that use the new feature, and
-   works with all others.
+1. **Refuse fields that are not known** (done). Fields have numbers, see
+   [Definitions](#definitions). Why: [A new field at the end is not safe for older
+   versions](../lessons/fields-at-the-end.md).
 
 2. **Give the catalog a version** (done). `[1]["format"]`, see [Versions](#versions).
 
-3. **Make room in views** (proposed). The names of the columns are the last fields, one each, so
-   nothing can come after them: one more text would be read as the name of a column, and
-   anything else is `damaged view`. Put them into one list, `name | query | columns`, like all
-   other lists.
+3. **Make room in views** (done). They have numbered fields too.
 
 4. **One name for one relation** (proposed). In PostgreSQL, tables, views, indexes and sequences
    share their names. Here only tables and views do. These all work today, and `pg_class`
@@ -228,10 +247,11 @@ old way, and databases can have what is no longer wanted.
    indexes with the others. One function should check a new name for all of them. Later, it
    would refuse what users have already.
 
-5. **Keep definitions of each release as test data** (proposed). Today one test reads one old
-   column. Save the encoded bytes of a table with every feature, a view and a sequence, and
-   test that they decode to the same thing in every later version. The same for the SQL texts:
-   a list of index expressions and checks that must always parse, with their results.
+5. **Keep definitions of each release as test data** (partly done). `src/relational/table/tests.rs`
+   has the bytes of a table with every feature, a view and a sequence. They must always be read
+   as the same thing, so they never change, and a new feature adds another one. Still
+   **proposed**: the same for the SQL texts, with a list of index expressions and checks that
+   must always parse, with their results.
 
 6. **Let a broken index be dropped** (proposed). If its expression or condition cannot be bound, the
    table should still open, with that index marked as broken: not used, writes refused, and
@@ -245,15 +265,16 @@ Choose the first one that is enough:
 | Change | How | Older versions |
 |---|---|---|
 | Only what tools see | Change `pg_catalog`. Nothing is stored | Not affected |
-| A new property of a table, column, index or key | A new field at the end, written only if used. Missing means the old behaviour | Refuse that table (with point 1) |
-| A new kind of thing | A new key space, and a higher format version | Refuse the branch (with point 2) |
-| Another meaning or encoding of something that exists | Read both, write the new one, and a higher format version | Refuse the branch (with point 2) |
-| Another encoding of keys or rows | `rebuild` the table, with a field that says which encoding it has | Refuse that table (with point 1) |
+| A new property that must be known | A field with the next number, written only if used. Missing means the old behaviour | Refuse that table |
+| A new property that can be ignored | The same, with a number from 1000 on | Ignore and keep it |
+| A new kind of thing | A new key space, and a higher format version | Refuse the branch |
+| Another meaning or encoding of a field | A field with a new number. Read both, write the new one | Refuse that table |
+| Another encoding of keys or rows | `rebuild` the table, with a field that says which encoding it has | Refuse that table |
 
 Rules for all of them:
 
 - **Never change or reuse a number**: type codes, the codes of numbering and actions, key
-  spaces, and field positions. A field that is not needed any more stays, as NULL.
+  spaces, and field numbers. The number of a field that is not needed any more stays unused.
 - **Never drop the code that reads an old format** while a database can still have it. A
   migration that runs once when a database is opened is not enough: other branches have their
   own catalog, and `CREATE BRANCH ... AT` and `RESTORE` bring back an old one later. So
@@ -286,16 +307,16 @@ are not noticed. `Definition::changed` and `Expanded::is_valid` show how.
 | Function, for triggers or calls | New space, by name |
 | Materialized view | A table, with a field for its query |
 | Generated column | Field of the column: text of the expression |
-| Any expression as a default | Another kind of default in field 6 of the column |
+| Any expression as a default | Field of the column: text of the expression |
 | Row-level security policy | Field of the table |
 | Enum or domain type | New space, and a type code that says "look up this name" in a column |
 | Other kinds of indexes | Field of the index |
-| Comment | Field of what it belongs to |
+| Comment | Field of what it belongs to, from 1000 on |
 | Schema | See [below](#schemas) |
 
 ### Example: triggers
 
-A new field 8 of the table: a list with one row for each trigger.
+A new field 8 of the table: a list with one definition for each trigger, with the fields
 
 ```text
 name | when: before, after | events: insert, update, delete | for each row or statement
@@ -303,9 +324,8 @@ name | when: before, after | events: insert, update, delete | for each row or st
 ```
 
 - PostgreSQL has trigger names for each table, so no other place needs them.
-- Fields end in order: a table with triggers and no checks writes field 7 as an empty list.
-- It **must** be refused by older versions, as they would write rows without running it. Point 1
-  does that.
+- It **must** be refused by older versions, as they would write rows without running it. So its
+  number is below 1000.
 - The hard part is not the catalog. The body needs a language, which is the function in its own
   space. It can also use other tables, so `rename.rs`, which believes that every name is a column
   of one table, is not enough for it.
@@ -339,8 +359,8 @@ then needs a schema too, as a new field, where missing means `public`.
 
 For a new kind of thing, or a new part of a table:
 
-1. **Encode and decode**: a new field or space, written only if used, and refused by older
-   versions. Test that a definition from before it can still be read.
+1. **Encode and decode**: a new field or space, written only if used. Must older versions refuse
+   it? Add a saved definition that has it to `table/tests.rs`, and leave the old ones.
 2. **Names**: is the name free? In which namespace, compared with PostgreSQL?
 3. **Every change of a table** in `alter.rs` and `catalog.rs`: what happens to it on drop and
    rename of the table, on drop, rename and another type of a column, and in `rebuild`, which

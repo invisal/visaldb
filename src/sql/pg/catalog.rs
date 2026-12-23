@@ -60,6 +60,7 @@ static DEFINITIONS: LazyLock<HashMap<&'static str, Definition>> = LazyLock::new(
                         not_null: false,
                         default: DefaultValue::default(),
                         numbering: Numbering::None,
+                        unknown: crate::relational::UnknownFields::default(),
                     }
                 })
                 .collect();
@@ -71,6 +72,7 @@ static DEFINITIONS: LazyLock<HashMap<&'static str, Definition>> = LazyLock::new(
                 not_null: false,
                 default: DefaultValue::default(),
                 numbering: Numbering::None,
+                unknown: crate::relational::UnknownFields::default(),
             });
             kinds.push("oid");
             columns.push(Column::hidden_key());
@@ -84,6 +86,7 @@ static DEFINITIONS: LazyLock<HashMap<&'static str, Definition>> = LazyLock::new(
                 foreign_keys: Vec::new(),
                 checks: Vec::new(),
                 referenced_by: Vec::new(),
+                unknown: crate::relational::UnknownFields::default(),
             };
             let table = Arc::new(table);
             (name, Definition { table, kinds })

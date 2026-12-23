@@ -1170,6 +1170,7 @@ mod tests {
             numbering: Numbering::None,
             not_null,
             default: default.into(),
+            unknown: crate::relational::UnknownFields::default(),
         };
         let columns = vec![
             column("name", Type::Text, false, Value::Null),
@@ -1600,6 +1601,7 @@ mod tests {
             numbering: Numbering::None,
             not_null: true,
             default: integer(18).into(),
+            unknown: crate::relational::UnknownFields::default(),
         });
         let row = run(get(&txn, &table, &[text("asia"), integer(1)])).unwrap();
         let mut expected = user("asia", 1, "Alice");
@@ -1706,6 +1708,7 @@ mod tests {
             numbering: Numbering::None,
             not_null: false,
             default: integer(7).into(),
+            unknown: crate::relational::UnknownFields::default(),
         });
         let none = [false; 5];
         let columns = Columns::new(&table, &none, &[false, true, false, false, true]);

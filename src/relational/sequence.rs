@@ -2,9 +2,11 @@
 //! work. The numbers are those of the table, see [`Numbering`], and not in here.
 
 use super::{
-    Column, DefaultValue, Numbering, Row, Table, Value,
+    Column, DefaultValue, Numbering, Table, UnknownFields, Value,
     catalog::{self, SEQUENCES_ID, find_table, find_view, numbers_key, store},
-    encode_key, encode_row, prefix_range,
+    encode_key,
+    fields::{DAMAGED, Fields, Writer},
+    prefix_range,
 };
 use crate::{
     Error, Result,
@@ -19,32 +21,37 @@ pub struct Sequence {
     pub owner: Option<(String, String)>,
     /// The first number.
     pub start: i64,
+    /// What a newer version has stored about it, see `fields`.
+    pub unknown: UnknownFields,
 }
 
 impl Sequence {
-    fn encode(&self) -> Vec<u8> {
-        let owner = self.owner.clone().unzip();
-        let text = |text: Option<String>| text.map_or(Value::Null, Value::Text);
-        encode_row(&[
-            Value::Text(self.name.clone()),
-            text(owner.0),
-            text(owner.1),
-            Value::Integer(self.start),
-        ])
+    /// Numbered fields, see `fields`: 0 name, 1 table and 2 column if it belongs to one,
+    /// 3 first number.
+    pub(super) fn encode(&self) -> Vec<u8> {
+        let mut fields = Writer::new(&self.unknown);
+        fields.add(0, Value::Text(self.name.clone()));
+        if let Some((table, column)) = &self.owner {
+            fields.add(1, Value::Text(table.clone()));
+            fields.add(2, Value::Text(column.clone()));
+        }
+        fields.add(3, Value::Integer(self.start));
+        fields.finish()
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self> {
-        let row = Row::open(bytes)?;
-        let owner = match (row.get(1)?, row.get(2)?) {
-            (Some(Value::Text(table)), Some(Value::Text(column))) => Some((table, column)),
-            _ => None,
-        };
-        match (row.get(0)?, row.get(3)?) {
-            (Some(Value::Text(name)), Some(Value::Integer(start))) => {
-                Ok(Self { name, owner, start })
-            }
-            _ => Err(Error::CorruptRow("damaged sequence")),
-        }
+    pub(super) fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut fields = Fields::open(bytes)?;
+        let name = fields.text(0)?.ok_or(DAMAGED)?;
+        Ok(Self {
+            owner: match (fields.text(1)?, fields.text(2)?) {
+                (Some(table), Some(column)) => Some((table, column)),
+                (None, None) => None,
+                _ => return Err(DAMAGED),
+            },
+            start: fields.integer(3)?.ok_or(DAMAGED)?,
+            unknown: fields.finish(&name)?,
+            name,
+        })
     }
 
     fn is_of(&self, table: &str) -> bool {
@@ -93,6 +100,7 @@ pub async fn create_sequence<S: PageStore>(
         name: name.to_owned(),
         owner: None,
         start,
+        unknown: UnknownFields::default(),
     };
     txn.put(&sequence_key(name), &sequence.encode()).await
 }

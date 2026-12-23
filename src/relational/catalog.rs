@@ -15,7 +15,9 @@ use std::{borrow::Cow, collections::HashSet, ops::Bound};
 
 use super::{
     Check, Column, Condition, DefaultValue, ForeignKey, Index, KeyPart, Numbering, OnDelete, Row,
-    Size, Table, Type, Value, decode_row, encode_key, encode_row, prefix_range, rows,
+    Size, Table, Type, UnknownFields, Value, encode_key, encode_row,
+    fields::{DAMAGED, Fields, Writer},
+    prefix_range, rows,
     sequence::drop_sequences_of,
 };
 use crate::{
@@ -124,6 +126,7 @@ pub async fn create_table<S: PageStore>(
         foreign_keys: Vec::new(),
         referenced_by: Vec::new(),
         checks: Vec::new(),
+        unknown: UnknownFields::default(),
     };
     txn.reset_numbers(table.id);
     txn.put(&key, &table.encode()).await?;
@@ -138,6 +141,8 @@ pub struct View {
     pub query: String,
     /// The names of its columns. If there are none, they are those of the query.
     pub columns: Vec<String>,
+    /// What a newer version has stored about it, see `fields`.
+    pub unknown: UnknownFields,
 }
 
 impl View {
@@ -145,22 +150,23 @@ impl View {
         self.name.eq_ignore_ascii_case(name)
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut texts = Vec::new();
-        decode_row(bytes, |value| texts.push(value))?;
-        let mut texts = texts.into_iter().map(|value| match value {
-            Value::Text(text) => Ok(text),
-            _ => Err(Error::CorruptRow("damaged view")),
-        });
-        let mut next = || {
-            texts
-                .next()
-                .unwrap_or(Err(Error::CorruptRow("damaged view")))
-        };
+    /// Numbered fields, see `fields`: 0 name, 1 query, 2 list of columns if it names them.
+    pub(super) fn encode(&self) -> Vec<u8> {
+        let mut fields = Writer::new(&self.unknown);
+        fields.add(0, Value::Text(self.name.clone()));
+        fields.add(1, Value::Text(self.query.clone()));
+        fields.add_list(2, self.columns.iter().cloned().map(Value::Text));
+        fields.finish()
+    }
+
+    pub(super) fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut fields = Fields::open(bytes)?;
+        let name = fields.text(0)?.ok_or(DAMAGED)?;
         Ok(Self {
-            name: next()?,
-            query: next()?,
-            columns: texts.collect::<Result<_>>()?,
+            query: fields.text(1)?.ok_or(DAMAGED)?,
+            columns: fields.texts(2)?,
+            unknown: fields.finish(&name)?,
+            name,
         })
     }
 }
@@ -193,12 +199,15 @@ pub async fn create_view<S: PageStore>(
         return Err(Error::InvalidTable("the name is empty".into()));
     }
     let has_table = txn.get(&table_key(&view.name)).await?.is_some();
-    if has_table || !replace && find_view(txn, &view.name).await?.is_some() {
+    let old = find_view(txn, &view.name).await?;
+    if has_table || !replace && old.is_some() {
         return Err(Error::TableExists(view.name.clone()));
     }
-    let texts = [&view.name, &view.query].into_iter().chain(&view.columns);
-    let texts: Vec<_> = texts.map(|text| Value::Text(text.clone())).collect();
-    txn.put(&view_key(&view.name), &encode_row(&texts)).await
+    let mut view = view.clone();
+    if let Some(old) = old {
+        view.unknown = old.unknown;
+    }
+    txn.put(&view_key(&view.name), &view.encode()).await
 }
 
 pub async fn drop_view<S: PageStore>(txn: &mut WriteTxn<'_, S>, name: &str) -> Result<()> {
@@ -335,6 +344,7 @@ pub async fn add_foreign_key<S: PageStore>(
         parent_columns,
         on_delete: new.on_delete,
         on_update: new.on_update,
+        unknown: UnknownFields::default(),
     });
     adjust_indexes(txn, &mut table).await?;
     let mut parent = parent;
@@ -409,6 +419,7 @@ pub(super) async fn adjust_indexes<S: PageStore>(
             is_automatic: true,
             is_constraint: false,
             condition: None,
+            unknown: UnknownFields::default(),
         };
         fill_index(txn, table, &index).await?;
         table.indexes.push(index);
@@ -514,6 +525,7 @@ async fn new_index<S: PageStore>(
         unique,
         is_automatic: false,
         is_constraint,
+        unknown: UnknownFields::default(),
     };
     fill_index(txn, &table, &index).await?;
     table.indexes.push(index);
@@ -987,6 +999,7 @@ mod tests {
             numbering: Numbering::None,
             not_null: false,
             default: DefaultValue::default(),
+            unknown: UnknownFields::default(),
         }
     }
 
