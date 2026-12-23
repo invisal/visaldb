@@ -5758,3 +5758,22 @@ fn escapes_in_e_strings_are_read() {
     );
     assert_eq!(rows(&db, r"SELECT e'it\'s'"), "it's");
 }
+
+#[test]
+fn array_types_can_be_written_both_ways() {
+    let db = users();
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT ('{4,5}'::int[])[2], (CAST('{4,5}' AS INT ARRAY))[1]"
+        ),
+        "5|4"
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT 2 = ANY ('{1,2}'::int[]), 3 = ANY (CAST('{1,2}' AS INT ARRAY))"
+        ),
+        "true|false"
+    );
+}
