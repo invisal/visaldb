@@ -98,6 +98,7 @@ impl Prepared {
             Statement::Release(_) => "RELEASE",
             Statement::Branch(statement) => statement.command(),
             Statement::Sequence(statement) => statement.command(),
+            Statement::Trigger(statement) => statement.command(),
             Statement::Comment => "COMMENT",
         }
     }

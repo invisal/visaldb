@@ -2,7 +2,7 @@
 
 use super::{
     branch::BranchStatement, copy::Copy, like::Like, pg::functions::PgFunction,
-    sequence::SequenceStatement, text::TextFunction,
+    sequence::SequenceStatement, text::TextFunction, trigger::TriggerStatement,
 };
 use crate::{
     btree::Order,
@@ -38,6 +38,7 @@ pub enum Statement {
     RollbackTo(String),
     Branch(BranchStatement),
     Sequence(SequenceStatement),
+    Trigger(TriggerStatement),
     /// COMMENT ON, which changes nothing.
     Comment,
 }

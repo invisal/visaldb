@@ -14,6 +14,7 @@ use super::{
         rebuild, store, table_key,
     },
     rows, sequence,
+    trigger::still_needed as needed_by_trigger,
 };
 use crate::{
     Error, Result,
@@ -93,6 +94,11 @@ pub async fn rename_column<S: PageStore>(
         new: new_name,
     };
     table.change_texts(|text| sql::rename(text, renamed))?;
+    // They only have columns, after `new.` or `old.`. Functions are not changed, as in
+    // PostgreSQL.
+    for condition in table.triggers.iter_mut().flat_map(|t| &mut t.condition) {
+        *condition = sql::rename(condition, renamed)?;
+    }
     let column = Some((old.as_str(), new_name));
     sequence::rename_owner(txn, &table.name, &table.name, column).await?;
     store(txn, &table).await?;
@@ -100,7 +106,8 @@ pub async fn rename_column<S: PageStore>(
 }
 
 /// Drops a column, with the indexes, checks and foreign keys that use it. If a foreign key of
-/// another table refers to it, this is an error, or with `cascade` that one is dropped too.
+/// another table refers to it, or a trigger names it, this is an error, or with `cascade` that
+/// one is dropped too.
 ///
 /// If this fails, the transaction must not be committed.
 pub async fn drop_column<S: PageStore>(
@@ -131,6 +138,17 @@ pub async fn drop_column<S: PageStore>(
             *position_in -= 1;
         }
     };
+
+    let mut triggers = Vec::new();
+    for mut trigger in std::mem::take(&mut table.triggers) {
+        if !sql::trigger_uses(&old, &trigger, position)? {
+            trigger.update_columns.iter_mut().for_each(shift);
+            triggers.push(trigger);
+        } else if !cascade {
+            return Err(needed_by_trigger(&column_name, &trigger, &old));
+        }
+    }
+    table.triggers = triggers;
 
     // Foreign keys of other tables to this one.
     for child_name in &old.referenced_by {
@@ -337,6 +355,11 @@ pub async fn change_column<S: PageStore>(
                 before.name
             );
             return Err(Error::Unsupported(reason));
+        }
+    }
+    for trigger in &old.triggers {
+        if sql::trigger_uses(&old, trigger, position)? {
+            return Err(needed_by_trigger(&before.name, trigger, &old));
         }
     }
     check_column(&mut column)?;

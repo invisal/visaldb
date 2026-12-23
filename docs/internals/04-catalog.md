@@ -1,6 +1,7 @@
 # The catalog
 
-The catalog is what a database knows about itself: its tables, indexes, views and sequences.
+The catalog is what a database knows about itself: its tables, indexes, views, sequences and
+functions.
 This page says how it is stored, what happens when an older or newer version of visaldb reads
 it, and how to add to it, with triggers and materialized views as examples.
 
@@ -20,7 +21,8 @@ B-tree as the rows, under IDs below 100 (`src/relational/catalog.rs`):
 | `[2][table ID]` | highest row number used, 8 bytes, if no row has it | `numbers_key` in `catalog.rs` |
 | `[3][view name]` | view | `View` in `catalog.rs` |
 | `[4][sequence name]` | sequence | `Sequence` in `sequence.rs` |
-| `[5]` to `[99]` | free | |
+| `[5][function name]` | function | `Function` in `trigger.rs` |
+| `[6]` to `[99]` | free | |
 
 Names in keys are in lower case (ASCII only). The value has the name as it was written.
 
@@ -53,8 +55,8 @@ definition in a list, such as a column, is a blob with numbered fields too.
 - **A field with its default is left out.** The tables below say what a missing field means, or
   that it is always there.
 - **A field that a version does not know is refused if its number is below 1000**, with
-  `uses a feature of a newer version of visaldb`. Examples are triggers and generated columns,
-  where going on without them would damage something.
+  `uses a feature of a newer version of visaldb`. An example is a generated column, where going
+  on without them would damage something.
 - **From 1000 on, it is ignored but kept** when the definition is stored again. This is for what
   does no harm, such as comments. It must also do no harm after the older version has changed
   the rest of the definition, for example the type of the column.
@@ -77,6 +79,7 @@ For example, `CREATE TABLE t (a TEXT)`, which has a hidden key, is:
 | 5 | List of foreign keys | none |
 | 6 | Names of the tables with a foreign key to this one | none |
 | 7 | List of checks | none |
+| 8 | List of triggers | none |
 
 **Column**
 
@@ -126,6 +129,30 @@ Type codes: 1 `BOOLEAN`, 2 `BIGINT`, 3 `REAL`, 4 `TEXT`, 5 `BYTEA`, 6 `DECIMAL`,
 | 0 | Name | always there |
 | 1 | Condition | always there |
 
+**Trigger**
+
+| Number | Content | If missing |
+|---|---|---|
+| 0 | Name | always there |
+| 1 | Name of the function | always there |
+| 2 | Timing: 1 before | after |
+| 3 | For each row | for each statement |
+| 4 | Events, added up: 1 insert, 2 update, 4 delete | always there |
+| 5 | `UPDATE OF`: positions of columns | any column |
+| 6 | Condition, for the rows `old` and `new` | none |
+| 7 | List of arguments, which are texts | none |
+| 8 | Disabled | false |
+
+**Function**
+
+| Number | Content | If missing |
+|---|---|---|
+| 0 | Name | always there |
+| 1 | Body, in PL/pgSQL | always there |
+
+A function returns `trigger` and has no arguments. When there are others, a new field below 1000
+says so.
+
 **View**
 
 | Number | Content | If missing |
@@ -153,7 +180,9 @@ How the parts refer to each other decides what a change has to update:
 | Keys, indexes and foreign keys to columns | position | Dropping a column shifts all positions after it, also in other tables |
 | Foreign keys to the parent, and back | name | Renaming a table writes its parents and children too |
 | Sequence to its column | name | `rename_owner` must run |
-| Checks, index expressions and conditions | SQL text | Renaming changes the text, word by word (`src/sql/rename.rs`) |
+| Checks, index expressions and conditions, conditions of triggers | SQL text | Renaming changes the text, word by word (`src/sql/rename.rs`) |
+| Trigger to its function | name | `DROP FUNCTION` looks at the triggers of all tables |
+| Functions to tables and columns | text | Nothing updates it, as in PostgreSQL |
 | Views to their tables | SQL text | Nothing updates it, see below |
 
 **An ID belongs to the stored rows, not to the table.** `rebuild` gives a table and its indexes
@@ -163,7 +192,7 @@ in PostgreSQL.
 
 ### SQL text in definitions
 
-Checks, index expressions, index conditions and views are stored as SQL, and parsed when they
+Checks, index expressions, index conditions, triggers, functions and views are stored as SQL, and parsed when they
 are used. This makes **the parser and the functions a part of the format**: what one version
 accepts in a definition, all later ones must accept, with the same meaning.
 
@@ -192,7 +221,7 @@ What protects a database from a version that does not know its format:
 | Definition with an unknown field below 1000 | Refused: `uses a feature of a newer version of visaldb` |
 | Definition with an unknown field from 1000 on | Accepted. The field is kept |
 | Definition with a type, code or kind of value that is not known | Refused: `damaged definition` |
-| **A key space that is not known**, such as `[5]` | **Accepted, unless `[1]["format"]` is raised with it** |
+| **A key space that is not known**, such as `[6]` | **Accepted, unless `[1]["format"]` is raised with it** |
 
 An older program can meet a newer catalog after a downgrade, or when two servers with
 different versions use the same bucket one after the other.
@@ -218,7 +247,8 @@ starts to read or write a branch, which costs about 0.15 µs.
 - It is in the tree, and not in the segment, so that a branch or an earlier time always comes
   with the version that fits it.
 - Nothing raises it yet. The first feature that needs it adds 1 to `FORMAT`, and stores the
-  numbers in the transaction that first uses the feature.
+  numbers in the transaction that first uses the feature. Functions came before the first
+  release, so every version knows their space.
 
 ## Before launch
 
@@ -248,7 +278,8 @@ old way, and databases can have what is no longer wanted.
    would refuse what users have already.
 
 5. **Keep definitions of each release as test data** (partly done). `src/relational/table/tests.rs`
-   has the bytes of a table with every feature, a view and a sequence. They must always be read
+   has the bytes of a table with every feature, a view and a sequence. There is also a
+   table with triggers, and a function. They must always be read
    as the same thing, so they never change, and a new feature adds another one. Still
    **proposed**: the same for the SQL texts, with a list of index expressions and checks that
    must always parse, with their results.
@@ -303,8 +334,8 @@ are not noticed. `Definition::changed` and `Expanded::is_valid` show how.
 
 | Feature | Place |
 |---|---|
-| Trigger | Field of the table |
-| Function, for triggers or calls | New space, by name |
+| Trigger | Field of the table (done) |
+| Function, for triggers or calls | Space `[5]`, by name (done for triggers) |
 | Materialized view | A table, with a field for its query |
 | Generated column | Field of the column: text of the expression |
 | Any expression as a default | Field of the column: text of the expression |
@@ -316,21 +347,16 @@ are not noticed. `Definition::changed` and `Expanded::is_valid` show how.
 
 ### Example: triggers
 
-A new field 8 of the table: a list with one definition for each trigger, with the fields
-
-```text
-name | when: before, after | events: insert, update, delete | for each row or statement
-     | positions of the columns of UPDATE OF | WHEN condition | name of the function | enabled
-```
+A trigger is in the definition of its table, and its function has a space of its own
+(`src/relational/trigger.rs`).
 
 - PostgreSQL has trigger names for each table, so no other place needs them.
-- It **must** be refused by older versions, as they would write rows without running it. So its
-  number is below 1000.
-- The hard part is not the catalog. The body needs a language, which is the function in its own
-  space. It can also use other tables, so `rename.rs`, which believes that every name is a column
-  of one table, is not enough for it.
-- In the code, triggers run in the SQL layer, next to the checks and the actions of foreign
-  keys: `src/sql/check.rs` and `src/sql/execute/foreign.rs`. `rows.rs` does not know them.
+- Field 8 is below 1000, as older versions would write rows without running the trigger.
+- A trigger reads the key of its function, so a change of the function is a conflict for
+  transactions that run it.
+- Its condition can only use `old` and `new`, so `rename.rs` can change it. A function can use any
+  table, so a rename leaves it alone, and it fails when it runs next, as in PostgreSQL.
+- A column that a trigger names cannot be dropped without `CASCADE`, or get another type.
 
 ### Example: materialized views
 

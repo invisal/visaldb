@@ -2,9 +2,9 @@ use super::*;
 use crate::{
     btree::WriteTxn,
     relational::{
-        Sequence, View, add_check, add_column, add_primary_key, catalog, change_column,
-        create_index, create_table, create_view, drop_column, encode_row, find_table, find_view,
-        rename_column, rename_table, set_default, set_not_null,
+        Events, Function, Sequence, Timing, View, add_check, add_column, add_primary_key, catalog,
+        change_column, create_index, create_table, create_view, drop_column, encode_row,
+        find_table, find_view, rename_column, rename_table, set_default, set_not_null,
     },
     store::{MAIN_BRANCH, MemoryStore},
     test_util::run,
@@ -30,6 +30,14 @@ const TABLE: &str = "\
 const VIEW: &str =
     "06031f033f0320004e616d65730153454c45435420746578742046524f4d2066756c6c02011d6e616d65";
 const SEQUENCE: &str = "08032b031d031903030046756c6c5f69645f7365710146756c6c0269640305";
+/// Two columns and three triggers.
+const TRIGGERS: &str = "\
+    0a03050317034a031a03c80100701101017402022632040317030300610104080315030303020303000102020502\
+    03010301080382013232120317031b030303020303031a0331031c03020042014c6f67020103040205010300064e\
+    45572e61203c3e204f4c442e61070217157808060317031b03030061014c6f670401060317031b03030063014c6f\
+    670407";
+const FUNCTION: &str = "\
+    04031b033f004c6f6701424547494e2052455455524e204e45573b20454e44";
 const SMALL_TABLE: &str = "\
     0803050317034a031a0070110101740202263204031703030061010408031503030302030300010202050203\
     010301";
@@ -141,6 +149,7 @@ fn full_table() -> Table {
             condition: "id > 0".into(),
             unknown: UnknownFields::default(),
         }],
+        triggers: Vec::new(),
         unknown: UnknownFields::default(),
     };
     let lower = table.add_computed("lower(text)".into()).unwrap();
@@ -185,6 +194,55 @@ fn small_table() -> Table {
         foreign_keys: Vec::new(),
         referenced_by: Vec::new(),
         checks: Vec::new(),
+        triggers: Vec::new(),
+        unknown: UnknownFields::default(),
+    }
+}
+
+fn trigger_table() -> Table {
+    let events = |insert, update, delete| Events {
+        insert,
+        update,
+        delete,
+    };
+    let simple = Trigger {
+        name: "a".into(),
+        function: "Log".into(),
+        timing: Timing::After,
+        for_each_row: false,
+        events: events(true, false, false),
+        update_columns: Vec::new(),
+        condition: None,
+        arguments: Vec::new(),
+        is_disabled: false,
+        unknown: UnknownFields::default(),
+    };
+    let full = Trigger {
+        name: "B".into(),
+        timing: Timing::Before,
+        for_each_row: true,
+        events: events(false, true, false),
+        update_columns: vec![0],
+        condition: Some("NEW.a <> OLD.a".into()),
+        arguments: vec!["x".into(), String::new()],
+        is_disabled: true,
+        ..simple.clone()
+    };
+    let delete = Trigger {
+        name: "c".into(),
+        events: events(true, true, true),
+        ..simple.clone()
+    };
+    Table {
+        triggers: vec![full, simple, delete],
+        ..small_table()
+    }
+}
+
+fn function() -> Function {
+    Function {
+        name: "Log".into(),
+        body: "BEGIN RETURN NEW; END".into(),
         unknown: UnknownFields::default(),
     }
 }
@@ -222,6 +280,8 @@ fn saved_definitions_can_be_read() {
     let read = |text| Table::decode(&from_hex(text)).unwrap();
     assert_eq!(read(TABLE), full_table());
     assert_eq!(read(SMALL_TABLE), small_table());
+    assert_eq!(read(TRIGGERS), trigger_table());
+    assert_eq!(Function::decode(&from_hex(FUNCTION)).unwrap(), function());
     assert_eq!(View::decode(&from_hex(VIEW)).unwrap(), view());
     assert_eq!(Sequence::decode(&from_hex(SEQUENCE)).unwrap(), sequence());
 }
@@ -232,6 +292,8 @@ fn saved_definitions_can_be_read() {
 fn definitions_are_stored_as_before() {
     assert_eq!(hex(&full_table().encode()), TABLE);
     assert_eq!(hex(&small_table().encode()), SMALL_TABLE);
+    assert_eq!(hex(&trigger_table().encode()), TRIGGERS);
+    assert_eq!(hex(&function().encode()), FUNCTION);
     assert_eq!(hex(&view().encode()), VIEW);
     assert_eq!(hex(&sequence().encode()), SEQUENCE);
 }
@@ -261,6 +323,19 @@ fn features_of_newer_versions_are_refused_or_kept() {
         *places(&mut table)[place] = UnknownFields::one(1000);
         assert_eq!(Table::decode(&table.encode()).unwrap(), table);
     }
+
+    let mut table = trigger_table();
+    table.triggers[0].unknown = UnknownFields::one(999);
+    assert!(is_refused(Table::decode(&table.encode()).unwrap_err(), "t"));
+    table.triggers[0].unknown = UnknownFields::one(1000);
+    assert_eq!(Table::decode(&table.encode()).unwrap(), table);
+
+    let mut function = function();
+    function.unknown = UnknownFields::one(999);
+    let error = Function::decode(&function.encode()).unwrap_err();
+    assert!(is_refused(error, "Log"));
+    function.unknown = UnknownFields::one(1000);
+    assert_eq!(Function::decode(&function.encode()).unwrap(), function);
 
     let (mut view, mut sequence) = (view(), sequence());
     view.unknown = UnknownFields::one(999);

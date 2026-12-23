@@ -85,6 +85,7 @@ static DEFINITIONS: LazyLock<HashMap<&'static str, Definition>> = LazyLock::new(
                 computed: Vec::new(),
                 foreign_keys: Vec::new(),
                 checks: Vec::new(),
+                triggers: Vec::new(),
                 referenced_by: Vec::new(),
                 unknown: crate::relational::UnknownFields::default(),
             };

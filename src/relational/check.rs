@@ -7,7 +7,7 @@ use super::{
     catalog::{self, list_tables},
     encode_key,
     key::split_key,
-    prefix_range, rows,
+    list_functions, prefix_range, rows,
 };
 use crate::{
     Result,
@@ -24,6 +24,7 @@ const MAX_PROBLEMS: usize = 100;
 pub async fn check_integrity(reader: &impl Reader) -> Result<Vec<String>> {
     let tables = list_tables(reader).await?;
     let mut problems = Vec::new();
+    check_functions(reader, &tables, &mut problems).await?;
     check_names(&tables, &mut problems);
     let counts = check_keys(reader, &tables, &mut problems).await?;
     for table in &tables {
@@ -31,6 +32,27 @@ pub async fn check_integrity(reader: &impl Reader) -> Result<Vec<String>> {
     }
     problems.truncate(MAX_PROBLEMS);
     Ok(problems)
+}
+
+/// Checks that every trigger has its function.
+async fn check_functions(
+    reader: &impl Reader,
+    tables: &[Table],
+    problems: &mut Vec<String>,
+) -> Result<()> {
+    let functions = list_functions(reader).await?;
+    for table in tables {
+        for trigger in &table.triggers {
+            let mut names = functions.iter().map(|function| &function.name);
+            if !names.any(|name| name.eq_ignore_ascii_case(&trigger.function)) {
+                let (name, table) = (&trigger.name, &table.name);
+                problems.push(format!(
+                    "trigger {name:?} of table {table:?}: its function does not exist"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Checks that the definitions agree with each other.

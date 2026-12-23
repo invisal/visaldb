@@ -12,7 +12,7 @@ use crate::{
         ForeignKey, OnDelete, Table, Value,
         rows::{self, Change},
     },
-    sql::{check::Checks, prepared::Known},
+    sql::{check::Checks, prepared::Known, trigger},
     store::PageStore,
 };
 
@@ -84,6 +84,7 @@ pub async fn after_delete<S: PageStore>(
             if found.is_empty() {
                 continue;
             }
+            trigger::check_none(&child)?;
             if foreign_key.on_delete == OnDelete::Cascade {
                 rows::delete_all(txn, &child, &found).await?;
                 deleted.push((child, found));
@@ -158,6 +159,7 @@ pub async fn after_update<S: PageStore>(
         if changes.is_empty() {
             continue;
         }
+        trigger::check_none(&child)?;
         let columns = &foreign_key.columns;
         Checks::new(txn, &child, known)?.changes(columns, &mut changes)?;
         // Others can refer to the columns that changed.

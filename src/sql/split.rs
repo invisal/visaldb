@@ -15,6 +15,11 @@ pub fn statement_end(sql: &str) -> Option<usize> {
             // Otherwise it is a name.
             b'[' if is_array(&sql[..position]) => 1,
             b'[' => after(rest, ']')?,
+            b'$' if !follows_name(&sql[..position])
+                && let Some(quote) = dollar_quote(rest) =>
+            {
+                2 * quote.len() + rest[quote.len()..].find(quote)?
+            }
             b'-' if rest.starts_with("--") => after(rest, '\n')?,
             b'/' if rest.starts_with("/*") => rest[2..].find("*/")? + 4,
             // All special characters are ASCII, so others can be skipped whole.
@@ -31,6 +36,23 @@ pub fn is_array(before: &str) -> bool {
     let before = before.trim_end().as_bytes();
     let start = before.len().saturating_sub(5);
     before[start..].eq_ignore_ascii_case(b"array")
+}
+
+/// Returns the `$$` or `$name$` that the text starts with, which starts a text up to the same
+/// one again. `$1` is a parameter.
+fn dollar_quote(text: &str) -> Option<&str> {
+    let end = 1 + text[1..].find('$')?;
+    let name = &text[1..end];
+    let is_name = !name.starts_with(|first: char| first.is_ascii_digit())
+        && name
+            .chars()
+            .all(|each| each.is_alphanumeric() || each == '_');
+    is_name.then_some(&text[..=end])
+}
+
+/// Returns whether a `$` after this text is a part of a name, such as `a$b`.
+fn follows_name(before: &str) -> bool {
+    before.ends_with(|last: char| last.is_alphanumeric() || last == '_' || last == '$')
 }
 
 fn after(text: &str, end: char) -> Option<usize> {
@@ -52,6 +74,10 @@ mod tests {
             "SELECT /* ; ' */ 4 / 2 - 1;",
             "SELECT 'សួស្តី;' AS ភាសា;",
             "SELECT a = ANY (ARRAY['];', 'b']);",
+            "CREATE FUNCTION f() AS $$ BEGIN a; 'b; $x$ END; $$ LANGUAGE x;",
+            "CREATE FUNCTION f() AS $body$ $$;$$ $ ; $body$;",
+            "SELECT $1, $2;",
+            "SELECT a$b, c$ FROM t;",
         ] {
             let both = format!("{first} SELECT ';' ;");
             assert_eq!(statement_end(&both), Some(first.len()), "{first}");
@@ -64,6 +90,7 @@ mod tests {
             "/* ;",
             "[;",
             "''';",
+            "$$ ; $x$",
         ] {
             assert_eq!(statement_end(open), None, "{open}");
         }

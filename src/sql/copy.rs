@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{check::Checks, expression::read_text, prepared::Known};
+use super::{check::Checks, expression::read_text, prepared::Known, trigger};
 use crate::{
     Error, Result,
     btree::WriteTxn,
@@ -66,6 +66,7 @@ async fn run_limited<S: PageStore>(
     max_changed: usize,
 ) -> Result<u64> {
     let table = known.table(txn, &copy.table).await?;
+    trigger::check_none(&table)?;
     let positions = copy.positions(&table)?;
     let now = txn.started().into();
     let defaults = Defaults::new(&table, now);

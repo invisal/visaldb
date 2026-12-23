@@ -89,6 +89,13 @@ pub enum Error {
         name: String,
         foreign_key: String,
     },
+    /// A function cannot be dropped, or a column not be dropped or get another type, as this
+    /// trigger needs it.
+    NeededByTrigger {
+        name: String,
+        trigger: String,
+        table: String,
+    },
     ColumnNotFound(String),
     /// The value does not fit the type of the column with this name.
     WrongType(String),
@@ -118,6 +125,16 @@ pub enum Error {
     IndexNotFound(String),
     IndexExists(String),
     ConstraintNotFound(String),
+    FunctionNotFound(String),
+    FunctionExists(String),
+    TriggerNotFound {
+        trigger: String,
+        table: String,
+    },
+    TriggerExists {
+        trigger: String,
+        table: String,
+    },
     /// A table or index definition that is not allowed, with the reason.
     InvalidTable(String),
     /// The text is not valid SQL.
@@ -248,6 +265,22 @@ impl fmt::Display for Error {
             Error::IndexNotFound(name) => write!(f, "index {name:?} not found"),
             Error::IndexExists(name) => write!(f, "index {name:?} already exists"),
             Error::ConstraintNotFound(name) => write!(f, "constraint {name:?} not found"),
+            Error::NeededByTrigger {
+                name,
+                trigger,
+                table,
+            } => write!(
+                f,
+                "{name:?} is still needed by trigger {trigger:?} of table {table:?}"
+            ),
+            Error::FunctionNotFound(name) => write!(f, "function {name:?} not found"),
+            Error::FunctionExists(name) => write!(f, "function {name:?} already exists"),
+            Error::TriggerNotFound { trigger, table } => {
+                write!(f, "trigger {trigger:?} of table {table:?} not found")
+            }
+            Error::TriggerExists { trigger, table } => {
+                write!(f, "trigger {trigger:?} of table {table:?} already exists")
+            }
             Error::InvalidTable(reason) => write!(f, "invalid table: {reason}"),
             Error::TransactionTooLarge => {
                 f.write_str("this changes too much for one transaction, so copy fewer rows at once")

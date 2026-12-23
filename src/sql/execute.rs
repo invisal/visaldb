@@ -25,6 +25,7 @@ use super::{
         Delete, Direction, ForeignKeyDefinition, Insert, InsertSource, Parsed, Select, Statement,
         TableChange, Unique, Update,
     },
+    trigger,
     upsert::{Progress, Upsert},
 };
 use join::read_joined;
@@ -96,6 +97,7 @@ async fn run_parsed<S: PageStore>(
         Statement::Update(statement) => update(txn, statement, inputs, known).await,
         Statement::Delete(statement) => delete(txn, statement, inputs, known).await,
         Statement::Sequence(statement) => sequence::run(txn, statement).await,
+        Statement::Trigger(statement) => trigger::run(txn, statement).await,
         Statement::Comment => Ok(QueryResult::default()),
         Statement::Copy(_) => Err(Error::Unsupported("COPY without its data".into())),
         Statement::CreateTable(statement) => create_table(txn, statement, inputs).await,
@@ -728,6 +730,7 @@ async fn insert<S: PageStore>(
     known: &Known,
 ) -> Result<QueryResult> {
     let table = known.table(txn, &insert.table).await?;
+    trigger::check_none(&table)?;
     let positions = insert_positions(&table, insert)?;
     let defaults = Defaults::new(&table, inputs.now);
     let outputs = returning(&table, &insert.returning, inputs)?;
@@ -815,6 +818,7 @@ async fn update<S: PageStore>(
     let Some(Source { table, .. }) = &plan.source else {
         return Ok(QueryResult::default());
     };
+    trigger::check_none(table)?;
     let count = found.len() as u64;
     let changes = found.into_iter().map(|mut old| {
         let new = old.split_off(old.len() - table.columns.len());
@@ -871,6 +875,7 @@ async fn delete<S: PageStore>(
         ..QueryResult::default()
     };
     if let Some(Source { table, .. }) = &plan.source {
+        trigger::check_none(table)?;
         let outputs = returning(table, &delete.returning, inputs)?;
         for row in found.iter().filter(|_| !outputs.is_empty()) {
             let values = outputs.iter().map(|output| output.expression.evaluate(row));

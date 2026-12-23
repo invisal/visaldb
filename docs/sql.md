@@ -303,6 +303,33 @@ DROP VIEW [IF EXISTS] v;
 
 No parameters, materialized views or temporary views.
 
+### Triggers
+
+**Not finished:** triggers are stored, but cannot run yet. Until then, changing rows of a table
+that has one is an error, unless it is disabled.
+
+```sql
+CREATE [OR REPLACE] FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ ... $$;
+DROP FUNCTION [IF EXISTS] f[()] [, ...] [CASCADE];
+CREATE [OR REPLACE] TRIGGER name {BEFORE | AFTER} {INSERT | UPDATE [OF a, b] | DELETE} [OR ...]
+  ON t [FOR [EACH] {ROW | STATEMENT}] [WHEN (condition)] EXECUTE FUNCTION f(['text', ...]);
+ALTER TRIGGER name ON t RENAME TO other;
+ALTER TABLE t {ENABLE | DISABLE} TRIGGER {name | USER};
+DROP TRIGGER [IF EXISTS] name ON t;
+```
+
+- A function has no arguments, returns `trigger` and is written in PL/pgSQL.
+- `WHEN` can use the columns of `NEW` and `OLD`, but no query.
+- `DROP FUNCTION` fails if a trigger runs the function, and with `CASCADE` drops the trigger too.
+  So does dropping a column that a trigger names in `UPDATE OF` or `WHEN`. The type of such a
+  column cannot change.
+- `ENABLE` and `DISABLE TRIGGER ALL` are not supported, as they would also be about the checks of
+  foreign keys in PostgreSQL. `USER` means all triggers.
+- `ALTER FUNCTION ... OWNER TO` and `SECURITY DEFINER` change nothing, as there is one role.
+
+Not supported: `INSTEAD OF`, `TRUNCATE`, `REFERENCING`, `CREATE CONSTRAINT TRIGGER`, triggers of
+views, and options of functions such as `STRICT`, `IMMUTABLE` and `SET`.
+
 ### Sequences
 
 A sequence is only a name for the numbers that a column gets. It always counts by one, and

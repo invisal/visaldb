@@ -1,7 +1,7 @@
 use std::{borrow::Cow, fmt};
 
 use super::{
-    Computed, Condition, UnknownFields, Value,
+    Computed, Condition, Trigger, UnknownFields, Value,
     fields::{DAMAGED, Fields, Writer, blob},
 };
 use crate::{Error, Result, btree::Order, sql::Expression};
@@ -181,6 +181,8 @@ pub struct Table {
     pub referenced_by: Vec<String>,
     /// Sorted by name, as PostgreSQL checks them in this order.
     pub checks: Vec<Check>,
+    /// Sorted by name, as PostgreSQL runs them in this order.
+    pub triggers: Vec<Trigger>,
     /// What a newer version has stored about it, see `fields`.
     pub unknown: UnknownFields,
 }
@@ -392,7 +394,7 @@ impl Type {
 /// ```text
 /// Table:    0 ID | 1 name | 2 list of columns | 3 list of primary key column numbers
 ///           | 4 list of indexes | 5 list of foreign keys | 6 list of referencing tables
-///           | 7 list of checks, each if there are any
+///           | 7 list of checks | 8 list of triggers, each if there are any
 /// Column:   0 name | 1 type | 2 true if not null | 3 default if it is a constant but not NULL
 ///           | 4 size, see `Size::code`, if limited | 5 numbering, if it has numbers
 ///           | 6 kind of default if it is not a constant: 1 time, 2 random UUID
@@ -404,6 +406,10 @@ impl Type {
 /// Foreign:  0 name | 1 list of column numbers | 2 parent | 3 list of its column numbers
 ///           | 4 on delete | 5 on update, each if there is an action
 /// Check:    0 name | 1 condition
+/// Trigger:  0 name | 1 function | 2 timing: 1 if before | 3 true if for each row
+///           | 4 events: 1 insert + 2 update + 4 delete
+///           | 5 list of the column numbers of UPDATE OF, if any | 6 condition, if any
+///           | 7 list of arguments, if any | 8 true if disabled
 /// ```
 impl Table {
     /// Returns the positions of columns by name. Each can be used only once.
@@ -533,6 +539,7 @@ impl Table {
         fields.add_list(5, self.foreign_keys.iter().map(ForeignKey::encode));
         fields.add_list(6, self.referenced_by.iter().cloned().map(Value::Text));
         fields.add_list(7, self.checks.iter().map(Check::encode));
+        fields.add_list(8, self.triggers.iter().map(Trigger::encode));
         fields.finish()
     }
 
@@ -544,6 +551,7 @@ impl Table {
         let primary_key = fields.numbers(3, columns.len())?;
         let (index_list, foreign_keys) = (fields.list(4)?, fields.list(5)?);
         let (referenced_by, checks) = (fields.texts(6)?, fields.list(7)?);
+        let triggers = fields.list(8)?;
         // Before the parts, as they can have what only makes sense with an unknown field.
         let unknown = fields.finish(&name)?;
         if primary_key.is_empty() {
@@ -566,6 +574,10 @@ impl Table {
         let checks = checks.into_iter();
         let checks = checks.map(|check| Check::decode(&blob(check)?, &name));
         let checks = checks.collect::<Result<_>>()?;
+        let triggers = triggers.into_iter();
+        let triggers =
+            triggers.map(|trigger| Trigger::decode(&blob(trigger)?, columns.len(), &name));
+        let triggers = triggers.collect::<Result<_>>()?;
         let mut table = Self {
             id: u32::try_from(id).map_err(|_| DAMAGED)?,
             name,
@@ -576,6 +588,7 @@ impl Table {
             foreign_keys,
             referenced_by,
             checks,
+            triggers,
             unknown,
         };
         for (position, texts) in texts.into_iter().enumerate() {

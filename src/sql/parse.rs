@@ -28,6 +28,8 @@ use super::syntax::{
     Statement, Subquery, TableChange, TableReference, Unique, Update, Wanted,
 };
 use super::text::{Side, TextFunction};
+use super::trigger;
+use super::words::Words;
 use crate::{
     Error, Result,
     btree::Order,
@@ -44,7 +46,7 @@ const MAX_TOKENS: usize = 4_000;
 /// This needs so much stack for each level that it can overflow.
 pub fn parse(sql: &str) -> Result<Parsed> {
     let mut tokens = tokenize(sql)?;
-    if let Some(statement) = other_statement(&tokens)? {
+    if let Some(statement) = other_statement(sql, &tokens)? {
         return Ok(Parsed {
             statement,
             subqueries: Vec::new(),
@@ -96,6 +98,10 @@ pub fn parse(sql: &str) -> Result<Parsed> {
 /// Reads the condition of a CHECK or of a partial index.
 pub fn parse_condition(text: &str) -> Result<Expression> {
     let parsed = parse(&format!("SELECT {text}"))?;
+    // Nothing would run the query, or have a value for the parameter.
+    if !parsed.subqueries.is_empty() || parsed.parameters > 0 {
+        return unsupported("a query or a parameter in a condition of a table");
+    }
     if let Statement::Select(mut select) = parsed.statement
         && let Some(SelectItem::Expression { expression, .. }) = select.items.pop()
         && select == Select::default()
@@ -406,12 +412,16 @@ fn take_identity_options(tokens: &mut Vec<TokenWithSpan>) -> Result<Vec<sequence
 }
 
 /// Reads the statements that the parser does not know.
-fn other_statement(tokens: &[TokenWithSpan]) -> Result<Option<Statement>> {
+fn other_statement(sql: &str, tokens: &[TokenWithSpan]) -> Result<Option<Statement>> {
     if let Some(statement) = branch::parse(tokens)? {
         return Ok(Some(Statement::Branch(statement)));
     }
     if let Some(statement) = sequence::parse(tokens)? {
         return Ok(Some(Statement::Sequence(statement)));
+    }
+    let condition = || conditions(sql, tokens).into_iter().next();
+    if let Some(statement) = trigger::parse(tokens, condition)? {
+        return Ok(Some(Statement::Trigger(statement)));
     }
     if sequence::is_comment(tokens)? || sequence::is_public_schema(tokens)? {
         return Ok(Some(Statement::Comment));
@@ -657,8 +667,8 @@ fn offset(sql: &str, token: &TokenWithSpan) -> usize {
     found.map_or(sql.len(), |(offset, _)| offset)
 }
 
-/// Returns the text of each CHECK, or of what comes after WHERE in CREATE INDEX. There can be
-/// others too, as in `check (a)`, where `check` is a name.
+/// Returns the text of each CHECK, or of what comes after WHERE in CREATE INDEX or WHEN in
+/// CREATE TRIGGER. There can be others too, as in `check (a)`, where `check` is a name.
 fn conditions(sql: &str, tokens: &[TokenWithSpan]) -> Vec<String> {
     let is_comment = |token: &Token| {
         use sqlparser::tokenizer::Whitespace::{MultiLineComment, SingleLineComment};
@@ -706,6 +716,8 @@ fn conditions(sql: &str, tokens: &[TokenWithSpan]) -> Vec<String> {
         let start = start(tokens);
         start.starts_with("CREATE") && start.ends_with(" INDEX") || start == "CREATE UNIQUE"
     };
+    let is_trigger = Words::after(tokens, &["CREATE", "TRIGGER"]).is_some()
+        || Words::after(tokens, &["CREATE", "OR", "REPLACE", "TRIGGER"]).is_some();
     let has_checks = ["CREATE TABLE", "ALTER TABLE"].contains(&&*start(tokens));
     let mut texts = Vec::new();
     let is_open = |token: &TokenWithSpan| token.token == Token::LParen;
@@ -718,7 +730,9 @@ fn conditions(sql: &str, tokens: &[TokenWithSpan]) -> Vec<String> {
         }
     }
     for (position, token) in tokens.iter().enumerate() {
-        if has_checks && is_keyword(&token.token, Keyword::CHECK) {
+        if has_checks && is_keyword(&token.token, Keyword::CHECK)
+            || is_trigger && is_keyword(&token.token, Keyword::WHEN)
+        {
             let mut next = tokens[position + 1..].iter();
             let next = next.position(|token| !matches!(token.token, Token::Whitespace(_)));
             if let Some(next) = next.map(|next| position + 1 + next)

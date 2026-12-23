@@ -23,6 +23,7 @@ mod size;
 mod split;
 mod syntax;
 mod text;
+mod trigger;
 mod upsert;
 mod view;
 mod words;
@@ -39,6 +40,7 @@ pub use prepared::{Description, Prepared};
 pub(crate) use rename::{Renamed, rename};
 pub use split::statement_end;
 use syntax::Statement;
+pub(crate) use trigger::trigger_uses;
 
 /// What a statement returned.
 #[derive(Clone, Debug, Default, PartialEq)]

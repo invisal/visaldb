@@ -96,6 +96,30 @@ impl<'a> Words<'a> {
         }
     }
 
+    /// Returns the next one if it is a text, and then goes on.
+    pub fn text_or_none(&mut self) -> Option<&'a str> {
+        let next = self
+            .0
+            .next_if(|token| matches!(token, Token::SingleQuotedString(_)));
+        match next {
+            Some(Token::SingleQuotedString(text)) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Returns the next one if it is a number, as it is written, and then goes on.
+    pub fn number_or_none(&mut self) -> Option<&'a str> {
+        match self.0.next_if(|token| matches!(token, Token::Number(..))) {
+            Some(Token::Number(digits, _)) => Some(digits),
+            _ => None,
+        }
+    }
+
+    /// Returns whether nothing else comes, except semicolons.
+    pub fn is_at_end(&mut self) -> bool {
+        matches!(self.0.peek(), None | Some(Token::SemiColon))
+    }
+
     pub fn integer(&mut self) -> Result<i64> {
         let is_negative = self.take_token(&Token::Minus);
         match self.0.next() {

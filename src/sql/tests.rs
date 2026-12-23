@@ -8,6 +8,7 @@ use crate::{
 
 mod alter;
 mod frameworks;
+mod triggers;
 
 type Db = Database<MemoryStore>;
 
@@ -5218,6 +5219,20 @@ fn insert_can_update_or_skip_rows_that_are_there() {
         run_with(&db, sql, &values).unwrap().rows,
         [[Value::Integer(23)]]
     );
+}
+
+#[test]
+fn a_conflict_target_cannot_have_a_query() {
+    let db = users();
+    for target in ["(id + (SELECT 1))", "(id + $1)"] {
+        let sql = format!("INSERT INTO users (id) VALUES (9) ON CONFLICT ({target}) DO NOTHING");
+        let result = run_with(
+            &db,
+            &sql,
+            &vec![Value::Integer(1); sql.matches('$').count()],
+        );
+        assert!(result.is_err(), "{sql}");
+    }
 }
 
 #[test]

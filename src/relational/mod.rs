@@ -13,6 +13,7 @@ pub mod rows;
 mod sequence;
 mod table;
 mod timestamp;
+mod trigger;
 mod uuid;
 mod value;
 
@@ -44,6 +45,10 @@ pub use table::{
     Table, Type,
 };
 pub use timestamp::{Date, Timestamp};
+pub use trigger::{
+    Events, Function, Timing, Trigger, create_function, create_trigger, drop_function,
+    drop_trigger, enable_trigger, find_function, list_functions, rename_trigger,
+};
 pub use uuid::Uuid;
 pub use value::{Value, read_blob, show_real};
 pub(crate) use value::{cut_text, show_blob};

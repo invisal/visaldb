@@ -7,6 +7,7 @@
 //! [3][name in lower case]  -> name, query and columns of a view
 //! [2][table ID]            -> highest row number that was used, if there is no row with it
 //! [4][name in lower case]  -> name, table, column and first number of a sequence
+//! [5][name in lower case]  -> name and body of a function
 //! ```
 
 use std::sync::Arc;
@@ -33,6 +34,7 @@ const SETTINGS_ID: u32 = 1;
 const NUMBERS_ID: u32 = 2;
 const VIEWS_ID: u32 = 3;
 pub(super) const SEQUENCES_ID: u32 = 4;
+pub(super) const FUNCTIONS_ID: u32 = 5;
 /// Lower IDs are reserved for the database itself.
 const FIRST_TABLE_ID: u32 = 100;
 
@@ -126,6 +128,7 @@ pub async fn create_table<S: PageStore>(
         foreign_keys: Vec::new(),
         referenced_by: Vec::new(),
         checks: Vec::new(),
+        triggers: Vec::new(),
         unknown: UnknownFields::default(),
     };
     txn.reset_numbers(table.id);
