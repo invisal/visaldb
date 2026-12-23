@@ -13,9 +13,9 @@ use super::{
     group::{Grouping, Groups},
     pg::{Session, catalog::Snapshot},
     plan::{
-        Part, SelectPlan, SortKey, Source, analyze, assigned_columns, check_inserted, from_of,
-        insert_positions, plan_all_at_once, plan_delete, plan_select, plan_subquery, plan_update,
-        returning,
+        Part, RowNumber, SelectPlan, SortKey, Source, analyze, assigned_columns, check_inserted,
+        from_of, insert_positions, plan_all_at_once, plan_delete, plan_select, plan_subquery,
+        plan_update, returning,
     },
     prepared::{Known, Prepared},
     sequence,
@@ -607,7 +607,7 @@ impl<'p> Output<'p> {
             needed: match plan.is_direct() {
                 true => plan.limit.count,
                 // Which rows are left is only known after sorting all of them.
-                false if !plan.distinct_on.is_empty() => None,
+                false if !plan.distinct_on.is_empty() || !plan.row_numbers.is_empty() => None,
                 false => plan.limit.needed(),
             },
             last: None,
@@ -666,10 +666,16 @@ impl<'p> Output<'p> {
 
     fn finish(mut self) -> Vec<Vec<Value>> {
         let plan = self.plan;
+        for number in &plan.row_numbers {
+            number.count(&mut self.rows);
+        }
         if !plan.sort.is_empty() {
             self.sort();
         }
-        let mut needed = self.needed;
+        let mut needed = match plan.row_numbers.is_empty() {
+            true => self.needed,
+            false => plan.limit.needed(),
+        };
         if !plan.distinct_on.is_empty() {
             let key = |row: &[Value]| {
                 let mut encoded = Vec::new();
@@ -689,6 +695,28 @@ impl<'p> Output<'p> {
                 .for_each(|row| row.truncate(plan.width));
         }
         self.rows
+    }
+}
+
+impl RowNumber {
+    /// Numbers all rows, and leaves them where they are.
+    fn count(&self, rows: &mut [Vec<Value>]) {
+        let mut sorted: Vec<_> = (0..rows.len()).collect();
+        sorted.sort_by(|left, right| {
+            let (left, right) = (&rows[*left], &rows[*right]);
+            compare_rows(&self.partition, left, right)
+                .then_with(|| compare_rows(&self.order, left, right))
+        });
+        let mut number = 0;
+        let mut before = None;
+        for position in sorted {
+            let is_same = before.is_some_and(|before: usize| {
+                compare_rows(&self.partition, &rows[before], &rows[position]).is_eq()
+            });
+            number = if is_same { number + 1 } else { 1 };
+            rows[position][self.output] = Value::Integer(number);
+            before = Some(position);
+        }
     }
 }
 

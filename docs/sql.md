@@ -23,7 +23,12 @@ this page says otherwise.
 
 Each takes one argument, and `DISTINCT` works with all of them. `ORDER BY` inside the
 parentheses, as in `string_agg(name, ', ' ORDER BY name DESC)`, sorts what the aggregate
-gets. `FILTER` and `WITHIN GROUP` are not supported. There are no window functions (`OVER`).
+gets. `FILTER` and `WITHIN GROUP` are not supported.
+
+`row_number() OVER ([PARTITION BY a, ...] [ORDER BY b, ...])` is the only window function. It
+must be a whole column of `SELECT`, not a part of a calculation, and there can be no `DISTINCT`
+next to it. To use the number in a condition, put the query in FROM:
+`SELECT * FROM (SELECT ..., row_number() OVER (...) AS n FROM t) AS t WHERE n = 1`.
 
 A query with `GROUP BY` can use any column of a table whose whole primary key is in
 `GROUP BY`, as in PostgreSQL.
@@ -101,6 +106,7 @@ array is a text, as PostgreSQL writes it: `{1,2}`.
 | `array_to_string(a, separator)`, `array_length(a, 1)`, `array_lower(a, 1)`, `array_upper(a, 1)` | |
 | `a[i]`, `t.a[i]`, `(expression)[i]` | |
 | `array(SELECT ...)` | |
+| `information_schema._pg_expandarray(a)` | Only for arrays of numbers in the select list, and with `(...).x` and `(...).n`. JDBC reads indexes with it |
 | `unnest(a)`, `generate_subscripts(a, 1)` | In FROM, or in the select list |
 
 The server reads an array parameter, such as one that Django or Prisma sends, as that text.
@@ -377,7 +383,7 @@ A query of `WITH` is the same as writing it where its name is used. `WITH RECURS
 `SELECT ... FOR UPDATE` works, as every transaction is serializable anyway.
 
 Not supported: `RIGHT JOIN`, `FULL JOIN`, `NATURAL JOIN`, `USING (...) AS`, `GROUPING SETS`,
-`ROLLUP`, `CUBE`, window functions, `IS DISTINCT FROM` and `COLLATE`.
+`ROLLUP`, `CUBE`, window functions other than `row_number()`, `IS DISTINCT FROM` and `COLLATE`.
 
 ### Transactions
 

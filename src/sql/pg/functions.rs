@@ -52,10 +52,17 @@ pub enum PgFunction {
     /// The bound of a `generate_series` that is only known while the query runs. It reads
     /// a table of the numbers from 0 to `SERIES_END`, so others are refused.
     SeriesBound,
+    /// `(row).x` and `(row).n`, of what `information_schema._pg_expandarray(array)` returns for
+    /// each element: the element and its position, as a text such as `(7,1)`.
+    ExpandedElement,
+    ExpandedPosition,
     /// `value = ANY(array)`.
     ArrayContains,
     /// `text ~ pattern`, or `!~` if negated, and `~*` and `!~*`, which ignore case.
-    Match { negated: bool, ignores_case: bool },
+    Match {
+        negated: bool,
+        ignores_case: bool,
+    },
     /// `current_database()`.
     Database,
     /// `session_user` and `pg_get_userbyid`: there is one role, whoever is connected.
@@ -172,6 +179,8 @@ impl PgFunction {
             | PgFunction::ArrayLower
             | PgFunction::ArrayElement
             | PgFunction::NumberElement
+            | PgFunction::ExpandedElement
+            | PgFunction::ExpandedPosition
             | PgFunction::SeriesBound => Type::Int32,
             PgFunction::ArrayContains | PgFunction::Match { .. } => Type::Boolean,
             _ => Type::Text,
@@ -239,6 +248,23 @@ impl PgFunction {
                     }
                 }
             }
+            PgFunction::ExpandedElement | PgFunction::ExpandedPosition => {
+                let parts = match first {
+                    Value::Text(text) => text.strip_prefix('(').and_then(|text| {
+                        let (element, position) = text.strip_suffix(')')?.split_once(',')?;
+                        Some((element.parse().ok()?, position.parse().ok()?))
+                    }),
+                    _ => None,
+                };
+                let Some((element, position)) = parts else {
+                    let reason = "a field of something else than _pg_expandarray";
+                    return Err(Error::Unsupported(reason.into()));
+                };
+                Value::Integer(match self {
+                    PgFunction::ExpandedElement => element,
+                    _ => position,
+                })
+            }
             PgFunction::SerialSequence => match (first, arguments.get(1)) {
                 (Value::Text(table), Some(Value::Text(column))) => {
                     text(catalog()?.serial_sequence(table, column)?)
@@ -255,10 +281,18 @@ impl PgFunction {
                 Some(super::catalog::PUBLIC) => "public".into(),
                 found => found.map_or_else(String::new, |found| found.to_string()),
             }),
-            PgFunction::Definition => match oid(first) {
-                Some(found) => text(catalog()?.definition_of(found)),
-                None => Value::Null,
-            },
+            PgFunction::Definition => {
+                let Some(found) = oid(first) else {
+                    return Ok(Value::Null);
+                };
+                match arguments {
+                    // Only `pg_get_indexdef` has three. The column 0 is all of them.
+                    [_, Value::Integer(column @ 1..), _] => {
+                        text(catalog()?.index_column(found, *column as usize))
+                    }
+                    _ => text(catalog()?.definition_of(found)),
+                }
+            }
             PgFunction::ArrayToString => {
                 let separator = match arguments.get(1) {
                     Some(Value::Text(separator)) => separator.as_str(),

@@ -289,6 +289,18 @@ impl IndexInfo<'_> {
         )
     }
 
+    /// What `pg_get_indexdef` returns for one column, counted from 1: only its name or
+    /// expression. Without that column, it is empty.
+    fn column_definition(&self, number: usize) -> String {
+        let position = number.checked_sub(1).and_then(|at| self.columns.get(at));
+        position.map_or(String::new(), |position| {
+            match self.table.columns.get(*position) {
+                Some(column) => quote(&column.name),
+                None => self.table.key_column(*position).name.clone(),
+            }
+        })
+    }
+
     /// `indkey`: the number of each column, or 0 for an expression.
     fn keys(&self) -> String {
         let keys = self
@@ -726,6 +738,13 @@ impl Snapshot {
         views
             .next()
             .map(|view| format!(" {};", view.query.trim_end_matches(';')))
+    }
+
+    /// What `pg_get_indexdef(oid, column, pretty)` returns for a column, counted from 1.
+    pub fn index_column(&self, oid: i32, column: usize) -> Option<String> {
+        let indexes = self.indexes();
+        let found = indexes.iter().find(|each| each.oid == oid)?;
+        Some(found.column_definition(column))
     }
 
     /// Returns the rows of a table of the catalog.
@@ -1617,6 +1636,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("integer_datetimes", "on"),
     ("IntervalStyle", "postgres"),
     ("max_identifier_length", "63"),
+    // As in PostgreSQL. JDBC reads foreign keys with it.
+    ("max_index_keys", "32"),
     ("search_path", "\"$user\", public"),
     ("server_encoding", "UTF8"),
     ("server_version", super::SERVER_VERSION),

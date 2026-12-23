@@ -30,6 +30,9 @@ pub enum Expression {
     /// A column of the query around a subquery that is planned for all rows at once. The
     /// planner takes these out.
     Outer(usize),
+    /// What `row_number()` counts, by its position in the plan. It is NULL until all rows are
+    /// there.
+    RowNumber(usize),
     Not(Box<Expression>),
     Negate(Box<Expression>),
     IsNull(Box<Expression>),
@@ -125,6 +128,7 @@ impl Expression {
             Expression::Constant(value) => Ok(Cow::Borrowed(value)),
             Expression::Column(index) => Ok(Cow::Borrowed(&row[*index])),
             Expression::RandomUuid => Ok(Cow::Owned(Value::Uuid(Uuid::random()?))),
+            Expression::RowNumber(_) => Ok(Cow::Owned(Value::Null)),
             Expression::Case(_) | Expression::Coalesce(_) | Expression::NullIf(..) => {
                 self.choose(row)
             }
@@ -281,6 +285,7 @@ impl Expression {
             | Expression::RandomUuid
             | Expression::Subquery(_)
             | Expression::Outer(_)
+            | Expression::RowNumber(_)
             | Expression::Negate(_)
             | Expression::Arithmetic(..)
             | Expression::Cast(..)
@@ -305,7 +310,8 @@ impl Expression {
             | Expression::Column(_)
             | Expression::RandomUuid
             | Expression::Subquery(_)
-            | Expression::Outer(_) => {}
+            | Expression::Outer(_)
+            | Expression::RowNumber(_) => {}
             Expression::Not(value)
             | Expression::Negate(value)
             | Expression::IsNull(value)
@@ -376,6 +382,10 @@ impl Expression {
         self.has(&|part| matches!(part, Expression::Column(_)))
     }
 
+    pub fn has_row_number(&self) -> bool {
+        self.has(&|part| matches!(part, Expression::RowNumber(_)))
+    }
+
     fn has(&self, is_wanted: &impl Fn(&Self) -> bool) -> bool {
         let mut has = is_wanted(self);
         self.for_each_part(&mut |part| has = has || part.has(is_wanted));
@@ -394,7 +404,8 @@ impl Expression {
             | Expression::Column(_)
             | Expression::RandomUuid
             | Expression::Subquery(_)
-            | Expression::Outer(_) => Ok(replace(self)),
+            | Expression::Outer(_)
+            | Expression::RowNumber(_) => Ok(replace(self)),
             other => other.map_parts(&mut |part| part.try_replace_leaves(replace)),
         }
     }
@@ -407,7 +418,8 @@ impl Expression {
             | Expression::Column(_)
             | Expression::RandomUuid
             | Expression::Subquery(_)
-            | Expression::Outer(_) => self,
+            | Expression::Outer(_)
+            | Expression::RowNumber(_) => self,
             Expression::Not(value) => Expression::Not(one(value)?),
             Expression::Negate(value) => Expression::Negate(one(value)?),
             Expression::IsNull(value) => Expression::IsNull(one(value)?),
@@ -473,6 +485,7 @@ impl Expression {
                 | Expression::RandomUuid
                 | Expression::Subquery(_)
                 | Expression::Outer(_)
+                | Expression::RowNumber(_)
         );
         self.for_each_part(&mut |part| can_fold &= matches!(part, Expression::Constant(_)));
         let value = match can_fold {
