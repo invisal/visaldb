@@ -1,0 +1,88 @@
+# Compares the database with SQLite, on the same machine and disk. Only runs when someone starts
+# it: Actions, Benchmark, Run workflow. Or:
+#
+#   gh workflow run bench.yml -f rows=100000 -f runs=3
+#
+# The report is the summary of the run. GitHub gives each run another machine, which it shares
+# with others, so compare the columns of one report, not the numbers of two reports. A result
+# that differs much between the runs of one report says little.
+
+name: Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      rows:
+        description: Rows in the table of the first benchmark
+        default: "100000"
+      runs:
+        description: How many times to run each benchmark
+        default: "3"
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: bench
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bench
+
+      - name: Build
+        run: cargo build --locked --release
+
+      # One after the other, so that they do not slow each other down.
+      - name: Run
+        env:
+          ROWS: ${{ inputs.rows }}
+          RUNS: ${{ inputs.runs }}
+        run: |
+          set -o pipefail
+          for run in $(seq 1 "$RUNS"); do
+            echo "== Run $run of $RUNS"
+            cargo run --locked --release --bin bench -- "$ROWS" 2>&1 | tee "bench-$run.txt"
+            cargo run --locked --release --bin threads 2>&1 | tee "threads-$run.txt"
+          done
+
+      # Also after a failure, with what there is. Only the tables: the rest is in the files.
+      - name: Report
+        if: always()
+        run: |
+          {
+            echo "### Benchmark of \`${GITHUB_SHA:0:7}\`"
+            echo
+            echo "$(nproc) CPUs, $(lscpu | sed -n 's/^Model name: *//p')." \
+              "All numbers are per second, so higher is better, except the retries."
+            for name in bench threads; do
+              for file in "$name"-*.txt; do
+                [ -f "$file" ] || continue
+                run=${file#"$name-"}
+                echo
+                echo "**$name, run ${run%.txt}**"
+                echo
+                echo '```'
+                sed -n '/ per second$/,$p' "$file"
+                echo '```'
+              done
+            done
+          } | tee report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: benchmark
+          path: |
+            bench/report.md
+            bench/bench-*.txt
+            bench/threads-*.txt
+          retention-days: 90
