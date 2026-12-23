@@ -3,6 +3,7 @@
 use std::{
     cell::RefCell,
     collections::HashSet,
+    marker::PhantomData,
     pin::Pin,
     sync::{
         Arc,
@@ -11,7 +12,12 @@ use std::{
     task::{Context, Wake, Waker},
 };
 
-use super::{client::Client, model::Model, store::Db};
+use super::{
+    client::Client,
+    model::Model,
+    store::{Db, let_others_continue},
+    workload::Workload,
+};
 use crate::test_util::Random;
 
 const CLIENTS: u32 = 6;
@@ -27,29 +33,46 @@ impl Wake for Flag {
 
 type Task<'a> = (Arc<Flag>, Pin<Box<dyn Future<Output = ()> + 'a>>);
 
-fn start<'a>(db: &'a Db, id: u32, model: &'a RefCell<Model>, random: &mut Random) -> Task<'a> {
-    let client = Client {
+fn start<'a, W: Workload>(
+    db: &'a Db,
+    id: u32,
+    model: &'a RefCell<Model>,
+    random: &mut Random,
+) -> Task<'a> {
+    let mut client = Client {
         db,
         id,
         model,
         random: Random::from_seed(random.next()),
     };
     let flag = Arc::new(Flag(AtomicBool::new(true)));
-    (flag, Box::pin(client.work()))
+    let work = async move {
+        loop {
+            let_others_continue().await;
+            W::step(&mut client).await;
+        }
+    };
+    (flag, Box::pin(work))
 }
 
 /// The clients of one session. Dropping them is a crash: each stops wherever it is.
-pub struct Clients<'a> {
+pub struct Clients<'a, W> {
     db: &'a Db,
     model: &'a RefCell<Model>,
     tasks: Vec<Task<'a>>,
+    workload: PhantomData<W>,
 }
 
-impl<'a> Clients<'a> {
+impl<'a, W: Workload> Clients<'a, W> {
     pub fn start(db: &'a Db, model: &'a RefCell<Model>, random: &mut Random) -> Self {
-        let tasks = (0..CLIENTS).map(|id| start(db, id, model, random));
+        let tasks = (0..CLIENTS).map(|id| start::<W>(db, id, model, random));
         let tasks = tasks.collect();
-        Self { db, model, tasks }
+        Self {
+            db,
+            model,
+            tasks,
+            workload: PhantomData,
+        }
     }
 
     /// Lets a random client continue, of those that can, and returns which one it was.
@@ -69,7 +92,7 @@ impl<'a> Clients<'a> {
     /// The connection of a random client breaks, and it starts again.
     pub fn break_connection(&mut self, random: &mut Random) {
         let index = random.below(self.tasks.len());
-        self.tasks[index] = start(self.db, index as u32, self.model, random);
+        self.tasks[index] = start::<W>(self.db, index as u32, self.model, random);
     }
 
     /// Everyone must get their turn at some time.

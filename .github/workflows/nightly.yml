@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        simulation: [simulate_sql_for_long, simulate_s3_for_long]
+        simulation: [simulate_sql_for_long, simulate_queue_for_long, simulate_s3_for_long]
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:

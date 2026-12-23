@@ -370,7 +370,7 @@ For a new kind of thing, or a new part of a table:
 5. **`check_integrity`** in `check.rs`: does it fit the rest? Are there leftovers in its space?
 6. **`pg_catalog`**: its rows in `src/sql/pg/catalog.rs`, its OID, and its `pg_get_...def`.
 7. **Clients**: the tag in `Prepared::command`, and the lists of `Connection`.
-8. **Simulation**: `src/sql/sim.rs` should create, use and drop it.
+8. **Simulation**: `OTHERS` in `src/sql/sim/bank.rs` should create, use and drop it.
 9. **Docs**: [sql.md](../sql.md), the layout on this page and in the comments of the code.
 
 Branches, going back in time, rollback and GC need nothing, if it is in the tree.

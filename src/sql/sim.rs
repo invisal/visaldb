@@ -13,7 +13,7 @@
 //!
 //! This file says what happens, in which order. The details are in:
 //!
-//! - `bank`: what the clients do, and what must always be true.
+//! - `workload`: what a workload must say. `bank` and `queue` are workloads.
 //! - `client`: how a client makes a change, and what it knows after a failure.
 //! - `model`: what the database must have.
 //! - `scheduler`: who continues next.
@@ -22,15 +22,19 @@
 mod bank;
 mod client;
 mod model;
+mod queue;
 mod scheduler;
 mod store;
+mod workload;
 
 use std::cell::RefCell;
 
-use bank::{SCHEMA, check_balances, read_items};
+use bank::Bank;
 use model::{Counts, Model};
+use queue::Queue;
 use scheduler::Clients;
 use store::{Db, Pausing, Sim};
+use workload::Workload;
 
 use crate::{
     Database, Result,
@@ -39,19 +43,20 @@ use crate::{
     test_util::{Random, for_long, run, with_seed},
 };
 
-fn simulate(seed: u64) -> Counts {
+/// Runs a workload with a few crashes, and checks after each that nothing is lost.
+fn simulate<W: Workload>(seed: u64) -> Counts {
     let mut random = Random::from_seed(seed);
     let sim = Sim::new(!seed);
     let model = RefCell::new(Model::default());
     for _ in 0..5 {
         let steps = random.below(2_500);
         // When it ends, everything that is not in the objects is gone, as after a crash.
-        match session(&sim, &model, &mut random, steps) {
+        match session::<W>(&sim, &model, &mut random, steps) {
             Err(error) if !is_simulated(&error) => panic!("cannot open: {error}"),
             _ => {}
         }
     }
-    sim.without_faults(|| session(&sim, &model, &mut random, 0))
+    sim.without_faults(|| session::<W>(&sim, &model, &mut random, 0))
         .unwrap();
     Counts {
         operations: sim.request_count(),
@@ -60,28 +65,33 @@ fn simulate(seed: u64) -> Counts {
 }
 
 /// Opens the database, and lets the clients work until it ends.
-fn session(sim: &Sim, model: &RefCell<Model>, random: &mut Random, steps: usize) -> Result<()> {
+fn session<W: Workload>(
+    sim: &Sim,
+    model: &RefCell<Model>,
+    random: &mut Random,
+    steps: usize,
+) -> Result<()> {
     let db = open(sim)?;
-    if model.borrow().next == 0 {
-        create_tables(&db, sim);
+    if !std::mem::replace(&mut model.borrow_mut().has_tables, true) {
+        create_tables::<W>(&db, sim);
     }
-    check(&db, sim, model, true);
+    check::<W>(&db, sim, model, true);
     let first_version = version(&db, sim);
 
-    let mut clients = Clients::start(&db, model, random);
+    let mut clients = Clients::<W>::start(&db, model, random);
     for _ in 0..steps {
         clients.continue_one(random);
         if random.below(150) == 0 {
             clients.break_connection(random);
         }
         if random.below(60) == 0 {
-            check(&db, sim, model, false);
+            check::<W>(&db, sim, model, false);
         }
     }
     if steps > 0 {
         clients.check_nobody_waits_forever(random);
     }
-    check(&db, sim, model, false);
+    check::<W>(&db, sim, model, false);
     model.borrow_mut().counts.versions += version(&db, sim) - first_version;
     Ok(())
 }
@@ -95,24 +105,22 @@ fn open(sim: &Sim) -> Result<Db> {
     Ok(Database::new(Cache::new(pausing, 64 * PAGE_SIZE)))
 }
 
-/// Unless a session before has created them, and then ended before any client did something.
-fn create_tables(db: &Db, sim: &Sim) {
+fn create_tables<W: Workload>(db: &Db, sim: &Sim) {
     sim.without_faults(|| {
-        let has_tables = run(db.execute(MAIN_BRANCH, "SELECT 1 FROM accounts", &[])).is_ok();
-        for sql in SCHEMA.iter().filter(|_| !has_tables) {
+        for sql in W::SCHEMA {
             run(db.execute(MAIN_BRANCH, sql, &[])).unwrap();
         }
     });
 }
 
 /// Compares the database with what the clients know. `is_new` if it was just opened.
-fn check(db: &Db, sim: &Sim, model: &RefCell<Model>, is_new: bool) {
+fn check<W: Workload>(db: &Db, sim: &Sim, model: &RefCell<Model>, is_new: bool) {
     sim.without_faults(|| {
         let snapshot = run(db.read(MAIN_BRANCH)).unwrap();
         assert_eq!(run(check_integrity(&snapshot)).unwrap(), [""; 0]);
         drop(snapshot);
-        run(check_balances(db)).unwrap();
-        let items = run(read_items(db)).unwrap();
+        run(W::check_rules(db)).unwrap();
+        let items = run(W::read_items(db)).unwrap();
         model.borrow_mut().check(&items, is_new);
     });
 }
@@ -122,23 +130,27 @@ fn version(db: &Db, sim: &Sim) -> u64 {
     sim.without_faults(|| run(db.store().root(MAIN_BRANCH)).unwrap().version.0)
 }
 
+/// Runs a workload with many seeds, and returns how much happened in total.
+fn simulate_seeds<W: Workload>(seeds: std::ops::Range<u64>) -> Counts {
+    let mut all = Counts::default();
+    for seed in seeds {
+        all.add(&with_seed(seed, || simulate::<W>(seed)));
+    }
+    eprintln!("{all:?}");
+    all
+}
+
 #[test]
 fn a_seed_always_gives_the_same_run() {
     for seed in 0..5 {
-        assert_eq!(simulate(seed), simulate(seed));
+        assert_eq!(simulate::<Bank>(seed), simulate::<Bank>(seed));
+        assert_eq!(simulate::<Queue>(seed), simulate::<Queue>(seed));
     }
 }
 
 #[test]
 fn simulate_sql() {
-    let mut all = Counts::default();
-    for seed in 0..80 {
-        let counts = with_seed(seed, || simulate(seed));
-        all.commits += counts.commits;
-        all.conflicts += counts.conflicts;
-        all.failures += counts.failures;
-        all.versions += counts.versions;
-    }
+    let all = simulate_seeds::<Bank>(0..80);
     // Enough must happen, and many must be saved together.
     assert!(all.commits > 5_000 && all.conflicts > 500, "{all:?}");
     assert!(all.failures > 200, "{all:?}");
@@ -149,6 +161,21 @@ fn simulate_sql() {
 #[ignore = "runs for as long as VISALDB_SIM_MINUTES says"]
 fn simulate_sql_for_long() {
     for_long(|seed| {
-        simulate(seed);
+        simulate::<Bank>(seed);
+    });
+}
+
+#[test]
+fn simulate_queue() {
+    let all = simulate_seeds::<Queue>(0..40);
+    assert!(all.commits > 5_000 && all.conflicts > 500, "{all:?}");
+    assert!(all.unknown > 100 && all.failures > 20, "{all:?}");
+}
+
+#[test]
+#[ignore = "runs for as long as VISALDB_SIM_MINUTES says"]
+fn simulate_queue_for_long() {
+    for_long(|seed| {
+        simulate::<Queue>(seed);
     });
 }
