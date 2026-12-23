@@ -1,13 +1,34 @@
-//! Runs a store on objects that fail like a network does, and compares it with a model.
+//! A simulation of a store whose network fails and whose server crashes.
 //!
-//! A request can fail before it arrives, or arrive and lose its answer. Another server can
-//! open the database. Everything is decided by one seed:
+//! # What it proves
+//!
+//! - A confirmed change is never lost, except that another server does not have the local log.
+//! - A failed change is saved completely or not at all.
+//! - A store that was replaced cannot change the database anymore.
+//! - A restore brings back what the branch had at that time.
+//!
+//! # How it works
+//!
+//! The store is real, but S3 is a fake in memory, whose requests fail before they arrive or after.
+//! A model, which is a simple map of records, gets the same changes. After each random operation,
+//! the store must have what the model has. One seed decides everything, so a failure can be
+//! repeated.
+//!
+//! # What it does not test
+//!
+//! - A crash in the middle of an operation. It only comes between two.
+//! - Several changes at once. `sql::sim` does that.
+//! - Failures of the local disk, and damaged bytes.
+//!
+//! # How to run it
 //!
 //! ```text
 //! VISALDB_SIM_MINUTES=60 cargo test --release simulate_s3_for_long -- --ignored --nocapture
 //! ```
 //!
-//! This file says what happens, in which order. The details are in:
+//! `VISALDB_SIM_SEED=7` instead of the minutes repeats one seed.
+//!
+//! # Where the details are
 //!
 //! - `objects`: the objects that fail.
 //! - `model`: what the store must have.

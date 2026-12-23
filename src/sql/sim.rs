@@ -1,17 +1,39 @@
-//! Runs a whole database on objects that fail like a network does, with several clients at once,
-//! and opens it again from time to time, as after a crash.
+//! A simulation of a whole database with several clients, whose network fails and which crashes.
 //!
-//! See `store::s3::sim` for the objects. Here too, everything is decided by one seed. All clients
-//! run in one thread, and the seed decides who continues next. To look for new failures:
+//! # What it proves
+//!
+//! - A confirmed change is never lost.
+//! - A failed change is saved completely or not at all.
+//! - Clients that work at the same time do not break the rules of the workload, such as that no
+//!   job is done twice.
+//! - Indexes always fit their tables, and no client waits forever.
+//!
+//! # How it works
+//!
+//! The database is real, but S3 is the fake one of `store::s3::sim`. Clients take turns in one
+//! thread, and can stop in the middle of a transaction to let others continue. A crash can come
+//! there too. A model remembers what each client was told, and the database must have that. One
+//! seed decides everything, so a failure can be repeated.
+//!
+//! What the clients do is a workload. `docs/guide/simulation.md` says how to write one.
+//!
+//! # What it does not test
+//!
+//! - A crash between two requests of one call to the store, such as in the middle of compaction.
+//! - Several threads.
+//! - A local log, other branches and restore. `store::s3::sim` does that.
+//! - Damaged bytes.
+//!
+//! # How to run it
 //!
 //! ```text
 //! VISALDB_SIM_MINUTES=60 cargo test --release simulate_sql_for_long -- --ignored --nocapture
 //! ```
 //!
-//! Each client remembers what it was told about its own changes. From time to time, and after
-//! each crash, the content of the database is compared with that.
+//! `VISALDB_SIM_SEED=7` instead of the minutes repeats one seed. `simulate_queue_for_long` runs
+//! the other workload.
 //!
-//! This file says what happens, in which order. The details are in:
+//! # Where the details are
 //!
 //! - `workload`: what a workload must say. `bank` and `queue` are workloads.
 //! - `client`: how a client makes a change, and what it knows after a failure.
