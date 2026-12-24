@@ -131,6 +131,7 @@ mod tests {
             base: *run(store.root(MAIN_BRANCH)).unwrap(),
             root: pages.last().map(|(id, _)| *id),
             pages,
+            made_from: Default::default(),
         };
         run(store.commit(MAIN_BRANCH, commit)).unwrap();
     }

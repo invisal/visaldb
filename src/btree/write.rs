@@ -75,6 +75,8 @@ pub(super) struct Changes {
     nodes: Vec<NodeBuf>,
     /// Values that are too large for a leaf. Empty if no longer used.
     large_values: Vec<Vec<u8>>,
+    /// The stored page that a node was made from, by its index in `nodes`.
+    made_from: HashMap<usize, PageId>,
 }
 
 const CHANGED: u64 = 1 << 63;
@@ -104,6 +106,12 @@ impl Changes {
     fn add_node(&mut self, node: NodeBuf) -> PageId {
         self.nodes.push(node);
         PageId(CHANGED | (self.nodes.len() - 1) as u64)
+    }
+
+    /// Adds a copy of the stored node `id`.
+    fn add_copy(&mut self, copy: NodeBuf, id: PageId) -> PageId {
+        self.made_from.insert(self.nodes.len(), id);
+        self.add_node(copy)
     }
 
     /// Frees the memory of the value at `index`, if it is a large one that is
@@ -482,17 +490,22 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
         }
 
         let mut pages = Vec::new();
+        let mut made_from = HashMap::new();
         let mut root = self.root;
         if let Some(node) = root.and_then(changed_index) {
             let mut runs = Vec::new();
             self.changes.page_runs(node, &mut runs);
             let mut ids = self.store.allocate(&runs).await?.into_iter();
-            root = Some(self.changes.store(node, &mut ids, &mut pages).page);
+            let stored = self
+                .changes
+                .store(node, &mut ids, &mut pages, &mut made_from);
+            root = Some(stored.page);
         }
         let commit = Commit {
             base: *self.base,
             root,
             pages,
+            made_from,
         };
         self.store.commit(&self.branch, commit).await
     }
@@ -552,7 +565,7 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
                 Some(node) => node,
                 None => {
                     let node = NodeBuf::copy_of(&load(self.store, id, level).await?);
-                    let id = self.changes.add_node(node);
+                    let id = self.changes.add_copy(node, id);
                     match self.path.last() {
                         Some((parent, index)) => self.changes.set_page(*parent, *index, id),
                         None => self.root = Some(id),
@@ -617,8 +630,12 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
         self.last_leaf = None;
         loop {
             let (separator, right) = self.changes.split_node(node, index, &record);
+            let right = match self.changes.made_from.get(&node) {
+                Some(id) => self.changes.add_copy(right, *id),
+                None => self.changes.add_node(right),
+            };
             let right = Child {
-                page: self.changes.add_node(right),
+                page: right,
                 summary: Summary::EMPTY, // Set when it is stored.
             };
             let Some((parent, child_index)) = self.path.pop() else {
@@ -708,7 +725,7 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
         }
 
         if let Some((position, child)) = loaded {
-            ids[position] = self.changes.add_node(child);
+            ids[position] = self.changes.add_copy(child, ids[position]);
             self.changes.set_page(node, left + position, ids[position]);
         }
         let indexes = ids.map(|id| changed_index(id).expect("both nodes are in memory"));
@@ -828,6 +845,7 @@ impl Changes {
         node: usize,
         ids: &mut vec::IntoIter<PageId>,
         pages: &mut Vec<(PageId, Page)>,
+        made_from: &mut HashMap<PageId, PageId>,
     ) -> Child {
         const COUNTED: &str = "page_runs counted every page";
         let mut summary = Summary::EMPTY;
@@ -850,7 +868,7 @@ impl Changes {
             for index in 0..self.nodes[node].len() {
                 let mut child = self.internal(node).get(index).1;
                 if let Some(changed) = changed_index(child.page) {
-                    child = self.store(changed, ids, pages);
+                    child = self.store(changed, ids, pages, made_from);
                     self.nodes[node].set_child(index, child);
                 }
                 summary.count += child.summary.count;
@@ -861,6 +879,9 @@ impl Changes {
         summary.pages += 1; // This node.
         let page = ids.next().expect(COUNTED);
         pages.push((page, self.nodes[node].finish(page)));
+        if let Some(old) = self.made_from.get(&node) {
+            made_from.insert(page, *old);
+        }
         Child { page, summary }
     }
 }

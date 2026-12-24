@@ -173,17 +173,47 @@ file is its **base**, and each one after it is a **change**:
 |---|---|---|
 | Kind | 1 | 0 |
 | Magic | 8 | `vdblog` and two zero bytes |
-| Format version | 4 | Always 1 |
+| Format version | 4 | Always 2 |
 | Database ID | 16 | |
+| Time | 8 | When the file began, in milliseconds since 1970 |
 | Branches | varies | As in a segment, when the file began |
 
 | Field of a change | Size | Description |
 |---|---|---|
 | Kind | 1 | 1 |
+| Time | 8 | Of the change, in milliseconds since 1970 |
 | Branches | varies | After the change |
 | Next page ID | 8 | |
 | Page count | 4 | |
-| Pages | 4104 each | The ID (8) and the page (4096) |
+| Pages | varies | The ID (8), the kind (1), and what the kind says |
+
+A change of one row makes a new page of every page from the row to the root, and most of them
+differ from the older page in a few bytes. So the log saves only what is new in a page:
+
+| Kind | Content |
+|---|---|
+| 0, whole | The page (4096), if it cannot be compressed |
+| 1, compressed | CRC-32 of the page (4), length (2), the page as an LZ4 block |
+| 2, changed | Number of the base (4), and then as in 1, with the base as the dictionary |
+
+Every page of kind 0 or 1 is a **base**. They are numbered from 0 in each file. A changed page is
+the difference to a base, never to another changed page, so reading any page takes at most two
+reads. If the difference is more than 1 KB, the page is written as a new base.
+
+**The base is always in a record before, in the same file.** So a file can be read without the
+ones before it: with what was flushed before it began, it has every state that the database went
+through after that, and the time of each. Which page a new one was made from is a hint from the
+tree (`Commit::made_from`), and the difference is to what the log itself has saved, so a wrong
+hint only takes more space. Up to 32 MB of the bases of a file are kept in memory to write
+differences. The others are read again.
+
+Before a page is written, it is put together again and compared, and written whole if that is not
+the same page. After a crash, the CRC of each page is checked too, before anything is uploaded.
+The CRC of the record finds damage, and this one a mistake of ours.
+
+Version 1 had no times, and only whole pages without a kind. Such a log can still be read, and as
+opening always begins a new file, nothing is ever added to it. An older program refuses a log of
+version 2.
 
 A length of zero is where the records end, as a file is filled with zeros ahead of them.
 

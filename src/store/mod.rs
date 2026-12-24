@@ -17,7 +17,10 @@ pub use page::{PAGE_SIZE, Page, PageId};
 pub use s3::{DiskCache, Durability, LocalLog, MIN_RETENTION, PIECE, S3Options, S3Store};
 pub use space::{Gc, PinnedRoot};
 
-use std::{collections::HashSet, future::Future};
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+};
 
 pub use crate::error::{Error, Result};
 
@@ -48,6 +51,9 @@ pub struct Commit {
     /// New pages. Their IDs must come from [`PageStore::allocate`].
     /// The new tree must use all of them, as GC frees any others.
     pub pages: Vec<(PageId, Page)>,
+    /// The page that a new one was made from, if any. Only a hint: a store can save the
+    /// difference to it. The new page is on the left.
+    pub made_from: HashMap<PageId, PageId>,
 }
 
 /// Goes back to an earlier state of a branch.

@@ -1,0 +1,452 @@
+//! How the local log saves a page: only what is new in it, if it can.
+//!
+//! ```text
+//! page:  ID (u64), kind (u8), and then
+//!   0  whole:       the page
+//!   1  compressed:  CRC-32 of the page (u32), length (u16), LZ4 of the page
+//!   2  changed:     number of the base (u32), and then as in 1, but with the base as the
+//!                   dictionary of LZ4, so that what is the same takes almost nothing
+//! ```
+//!
+//! A page that is only changed a little is a new page here, as pages are never overwritten.
+//! Every page of kind 0 or 1 is a **base**. They are numbered from 0 in each file, and a changed
+//! page is the difference to one in a record before, **in the same file**. So a file needs
+//! nothing else to be read, and can be deleted, or read much later, on its own.
+//!
+//! A base is never a changed page itself, so any page takes at most two reads. A page that
+//! differs too much from its base becomes a new one.
+//!
+//! Records have a checksum already. The one of the page finds a mistake in how it was put
+//! together again, and not only damage.
+
+use std::{collections::HashMap, fs::File, io, os::unix::fs::FileExt, sync::Arc};
+
+use lz4_flex::block::{compress, compress_with_dict, decompress_into, decompress_into_with_dict};
+
+use super::encoding::{Reader, Writer};
+use crate::store::{Error, PAGE_SIZE, Page, PageId, Result};
+
+const WHOLE: u8 = 0;
+const COMPRESSED: u8 = 1;
+const CHANGED: u8 = 2;
+
+/// If the difference takes more, the page becomes a base.
+const MOST_CHANGED: usize = PAGE_SIZE / 4;
+
+/// Bytes before what LZ4 wrote: the checksum of the page, and the length.
+const PACKED_HEAD: usize = 6;
+
+/// The most memory for the bases of one file. The others are read from it, so a long time
+/// without a flush costs disk, not memory.
+pub(super) const MOST_IN_MEMORY: usize = 32 << 20;
+
+const DAMAGED: Error = Error::CorruptObject("a page of the local log is damaged");
+
+/// Where bytes are in a file.
+#[derive(Clone, Copy)]
+struct Place {
+    offset: u64,
+    length: usize,
+}
+
+impl Place {
+    fn read(self, file: &File) -> io::Result<Vec<u8>> {
+        let mut bytes = vec![0; self.length];
+        file.read_exact_at(&mut bytes, self.offset)?;
+        Ok(bytes)
+    }
+}
+
+/// A page that others can be the difference to.
+struct Base {
+    file: Arc<File>,
+    /// Counted from 0 in each file.
+    number: u32,
+    /// Of its bytes, or of what they were packed to if that is shorter.
+    place: Place,
+    /// Up to [`MOST_IN_MEMORY`] in all.
+    in_memory: Option<Page>,
+}
+
+impl Base {
+    fn page(&self) -> Result<Page> {
+        if let Some(page) = &self.in_memory {
+            return Ok(page.clone());
+        }
+        let bytes = self.place.read(&self.file)?;
+        match bytes.as_slice().try_into() {
+            Ok(page) => Ok(Page::new(page)),
+            Err(_) => unpack(&bytes, None),
+        }
+    }
+}
+
+/// A page that is in the log.
+#[derive(Clone)]
+pub(super) struct LogPage {
+    base: Arc<Base>,
+    /// Where the difference is, unless it is the base itself.
+    changed: Option<Place>,
+}
+
+impl LogPage {
+    /// All bytes of the page are at `offset`.
+    pub fn whole(file: Arc<File>, offset: u64) -> Self {
+        let place = Place {
+            offset,
+            length: PAGE_SIZE,
+        };
+        let base = Base {
+            file,
+            number: 0,
+            place,
+            in_memory: None,
+        };
+        Self {
+            base: Arc::new(base),
+            changed: None,
+        }
+    }
+
+    pub fn read(&self) -> Result<Page> {
+        let base = self.base.page()?;
+        match self.changed {
+            Some(place) => unpack(&place.read(&self.base.file)?, Some(&base)),
+            None => Ok(base),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Totals {
+    count: u32,
+    memory: usize,
+}
+
+/// The pages of one file.
+pub(super) struct LogPages {
+    file: Arc<File>,
+    /// The base of each page. If an ID was used again, of the newest page.
+    bases: HashMap<PageId, Arc<Base>>,
+    /// How many bases the file has, and how much memory they may still take.
+    totals: Totals,
+    /// The same, with the record that is being written.
+    new_totals: Totals,
+    /// The bases of the pages in the record that is being written.
+    new: Vec<(PageId, Arc<Base>)>,
+    /// Only while reading a file: its bases, by their number.
+    read: Vec<Arc<Base>>,
+}
+
+impl LogPages {
+    pub fn new(file: Arc<File>, memory: usize) -> Self {
+        let totals = Totals { count: 0, memory };
+        Self {
+            file,
+            bases: HashMap::new(),
+            totals,
+            new_totals: totals,
+            new: Vec::new(),
+            read: Vec::new(),
+        }
+    }
+
+    /// Before each record. What was written since [`saved`](Self::saved) is not in the file.
+    pub fn begin_record(&mut self) {
+        self.new.clear();
+        self.new_totals = self.totals;
+    }
+
+    /// After a record is in the file, as only then its pages can be used by later ones.
+    pub fn saved(&mut self) {
+        self.bases.extend(self.new.drain(..));
+        self.totals = self.new_totals;
+    }
+
+    fn add_base(&mut self, id: PageId, page: &Page, place: Place) -> LogPage {
+        let in_memory = (self.new_totals.memory >= PAGE_SIZE).then(|| page.clone());
+        self.new_totals.memory -= in_memory.as_ref().map_or(0, |_| PAGE_SIZE);
+        let base = Arc::new(Base {
+            file: self.file.clone(),
+            number: self.new_totals.count,
+            place,
+            in_memory,
+        });
+        self.new_totals.count += 1;
+        self.new.push((id, base.clone()));
+        LogPage {
+            base,
+            changed: None,
+        }
+    }
+
+    /// Writes a page. `older` is the ID of the page that it was made from. It is only a hint:
+    /// what is written is the difference to a page that the file has, so a wrong one only takes
+    /// more space. The file has what the writer has from `start` on.
+    pub fn write(
+        &mut self,
+        writer: &mut Writer,
+        start: u64,
+        id: PageId,
+        page: &Page,
+        older: Option<PageId>,
+    ) -> Result<LogPage> {
+        // Without the kind before it.
+        let place = |writer: &Writer, length| Place {
+            offset: start + (writer.0.len() - length) as u64,
+            length,
+        };
+        if let Some(base) = older.and_then(|id| self.bases.get(&id)) {
+            let older = base.page()?;
+            let packed = pack(page, Some(&older));
+            if let Some(packed) = packed.filter(|packed| packed.len() <= MOST_CHANGED) {
+                writer.u8(CHANGED);
+                writer.u32(base.number);
+                writer.bytes(&packed);
+                let changed = Some(place(writer, packed.len()));
+                let base = base.clone();
+                self.new.push((id, base.clone()));
+                return Ok(LogPage { base, changed });
+            }
+        }
+        let length = match pack(page, None).filter(|packed| packed.len() < PAGE_SIZE) {
+            Some(packed) => {
+                writer.u8(COMPRESSED);
+                writer.bytes(&packed);
+                packed.len()
+            }
+            None => {
+                writer.u8(WHOLE);
+                writer.bytes(page.bytes());
+                PAGE_SIZE
+            }
+        };
+        let place = place(writer, length);
+        Ok(self.add_base(id, page, place))
+    }
+
+    /// Reads what [`write`](Self::write) wrote, and checks it. `end` is where the file has the
+    /// end of what the reader has.
+    pub fn read(&mut self, reader: &mut Reader, end: u64) -> Result<LogPage> {
+        let kind = reader.u8()?;
+        let base = match kind {
+            WHOLE | COMPRESSED => None,
+            CHANGED => {
+                let missing = "the local log lacks a page that another one is the difference to";
+                let base = self.read.get(reader.u32()? as usize);
+                Some(base.ok_or(Error::CorruptObject(missing))?.clone())
+            }
+            _ => return Err(Error::CorruptObject("a page of the local log is malformed")),
+        };
+        let offset = end - reader.0.len() as u64;
+        let length = match (kind, reader.0.get(4..PACKED_HEAD)) {
+            (WHOLE, _) => PAGE_SIZE,
+            (_, Some(length)) => {
+                PACKED_HEAD + usize::from(length[0]) + usize::from(length[1]) * 256
+            }
+            _ => return Err(DAMAGED),
+        };
+        let bytes = reader.bytes(length)?;
+        let place = Place { offset, length };
+        if let Some(base) = base {
+            unpack(bytes, Some(&base.page()?))?;
+            let changed = Some(place);
+            return Ok(LogPage { base, changed });
+        }
+        let page = match kind {
+            WHOLE => Page::new(bytes.try_into().expect("the size of a page")),
+            _ => unpack(bytes, None)?,
+        };
+        let read = self.add_base(PageId(0), &page, place);
+        self.new.clear();
+        self.read.push(read.base.clone());
+        Ok(read)
+    }
+}
+
+/// The checksum of the page, the length of what follows, and the page as an LZ4 block. None if
+/// that does not give the same page again. This tries it now, while the page is there, and not
+/// only after a crash.
+fn pack(page: &Page, base: Option<&Page>) -> Option<Vec<u8>> {
+    let packed = match base {
+        Some(base) => compress_with_dict(page.bytes(), base.bytes()),
+        None => compress(page.bytes()),
+    };
+    let mut writer = Writer::default();
+    writer.u32(crc32fast::hash(page.bytes()));
+    writer.u16(packed.len() as u16);
+    writer.bytes(&packed);
+    let same = unpack(&writer.0, base).is_ok_and(|unpacked| unpacked == *page);
+    same.then_some(writer.0)
+}
+
+fn unpack(bytes: &[u8], base: Option<&Page>) -> Result<Page> {
+    let mut reader = Reader(bytes);
+    let checksum = reader.u32()?;
+    let length = reader.u16()?.into();
+    let packed = reader.bytes(length)?;
+    let mut page = [0; PAGE_SIZE];
+    let length = match base {
+        Some(base) => decompress_into_with_dict(packed, &mut page, base.bytes()),
+        None => decompress_into(packed, &mut page),
+    };
+    if length.ok() != Some(PAGE_SIZE) || crc32fast::hash(&page) != checksum {
+        return Err(DAMAGED);
+    }
+    Ok(Page::new(&page))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::{Random, TemporaryDirectory};
+
+    type Bytes = [u8; PAGE_SIZE];
+
+    const OLD: PageId = PageId(7);
+    const NEW: PageId = PageId(8);
+
+    /// Bytes that cannot be compressed.
+    fn noise(random: &mut Random) -> Bytes {
+        std::array::from_fn(|_| random.below(256) as u8)
+    }
+
+    fn file_with(directory: &TemporaryDirectory, bytes: &[u8]) -> Arc<File> {
+        std::fs::create_dir_all(directory.path()).unwrap();
+        let path = directory.path().join("file");
+        std::fs::write(&path, bytes).unwrap();
+        let file = File::options().read(true).write(true).open(path);
+        Arc::new(file.unwrap())
+    }
+
+    /// Writes `old` and then `new`, without records. Returns the bytes of each.
+    fn written(old: &Bytes, new: &Page, older: Option<PageId>, memory: usize) -> [Vec<u8>; 2] {
+        let directory = TemporaryDirectory::new("log-pages");
+        let file = file_with(&directory, &[]);
+        let mut pages = LogPages::new(file.clone(), memory);
+        let mut writer = Writer::default();
+        let old = Page::new(old);
+        pages.write(&mut writer, 0, OLD, &old, None).unwrap();
+        pages.saved();
+        file.write_all_at(&writer.0, 0).unwrap();
+        let start = writer.0.len();
+        let page = pages.write(&mut writer, 0, NEW, new, older).unwrap();
+        file.write_all_at(&writer.0, 0).unwrap();
+        assert!(page.read().unwrap() == *new);
+        let new = writer.0.split_off(start);
+        [writer.0, new]
+    }
+
+    /// Reads all pages, and returns the last one.
+    fn read(bytes: &[u8]) -> Result<Page> {
+        let directory = TemporaryDirectory::new("log-pages-read");
+        let mut pages = LogPages::new(file_with(&directory, bytes), 0);
+        let mut reader = Reader(bytes);
+        loop {
+            let page = pages.read(&mut reader, bytes.len() as u64)?;
+            if reader.0.is_empty() {
+                return page.read();
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_is_the_same_after_any_change() {
+        let mut random = Random::from_seed(1);
+        for round in 0..1_000 {
+            let mut old = [0; PAGE_SIZE];
+            let filled = random.below(PAGE_SIZE + 1);
+            old[..filled].copy_from_slice(&noise(&mut random)[..filled]);
+            let mut new = old;
+            for _ in 0..random.below(6) {
+                // Like a node: bytes move to make space, and others are overwritten.
+                let at = random.below(PAGE_SIZE);
+                let length = random.below(PAGE_SIZE - at + 1);
+                let from = random.below(PAGE_SIZE - length + 1);
+                match random.below(2) {
+                    0 => new.copy_within(from..from + length, at),
+                    _ => new[at..at + length.min(50)].fill(random.below(256) as u8),
+                }
+            }
+            let new = Page::new(&new);
+            // With and without the base in memory.
+            let memory = random.below(2) * PAGE_SIZE;
+            for older in [Some(OLD), None, Some(PageId(9))] {
+                let bytes = written(&old, &new, older, memory);
+                assert!(bytes[1].len() <= PAGE_SIZE + 1);
+                assert!(read(&bytes.concat()).unwrap() == new, "round {round}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_change_takes_little_space() {
+        let old = noise(&mut Random::from_seed(2));
+        let mut new = old;
+        new[1000..1010].fill(0);
+        let new = Page::new(&new);
+        assert!(written(&old, &new, Some(OLD), 0)[1].len() < 100);
+        // Without the older page, noise only fits whole.
+        assert_eq!(written(&old, &new, None, 0)[1].len(), PAGE_SIZE + 1);
+    }
+
+    /// The checksum of the record would not find these: it is right for what was written.
+    #[test]
+    fn a_page_with_the_wrong_base_is_an_error() {
+        let mut random = Random::from_seed(3);
+        let old = noise(&mut random);
+        let mut new = old;
+        new[0] ^= 1;
+        let new = Page::new(&new);
+        let [_, bytes] = written(&old, &new, Some(OLD), 0);
+        assert!(read(&bytes).is_err());
+        let [wrong, _] = written(&noise(&mut random), &new, None, 0);
+        assert!(read(&[wrong, bytes].concat()).is_err());
+    }
+
+    /// A record can fail before it is in the file. Then the numbers must not go on.
+    #[test]
+    fn a_record_that_was_not_written_leaves_nothing() {
+        let directory = TemporaryDirectory::new("log-pages-failed");
+        let file = file_with(&directory, &[]);
+        let mut pages = LogPages::new(file.clone(), 2 * PAGE_SIZE);
+        let mut random = Random::from_seed(5);
+        let [failed, old] = [(); 2].map(|_| Page::new(&noise(&mut random)));
+        let mut unused = Writer::default();
+        pages.begin_record();
+        pages.write(&mut unused, 0, OLD, &failed, None).unwrap();
+        // Again, with other pages.
+        let mut writer = Writer::default();
+        pages.begin_record();
+        pages.write(&mut writer, 0, OLD, &old, None).unwrap();
+        pages.saved();
+        let mut new = *old.bytes();
+        new[9] ^= 1;
+        let new = Page::new(&new);
+        pages.begin_record();
+        pages.write(&mut writer, 0, NEW, &new, Some(OLD)).unwrap();
+        assert!(writer.0.len() < PAGE_SIZE + 100);
+        assert!(read(&writer.0).unwrap() == new);
+    }
+
+    #[test]
+    fn damaged_bytes_are_an_error_and_never_a_wrong_page() {
+        let old = noise(&mut Random::from_seed(4));
+        let mut new = old;
+        new[500..900].fill(3);
+        let new = Page::new(&new);
+        let [base, bytes] = written(&old, &new, Some(OLD), 0);
+        for at in 0..bytes.len() {
+            for bit in 0..8 {
+                let mut damaged = bytes.clone();
+                damaged[at] ^= 1 << bit;
+                if let Ok(page) = read(&[&base[..], &damaged].concat()) {
+                    assert!(page == new, "byte {at}, bit {bit}");
+                }
+            }
+            if at > 0 {
+                assert!(read(&[&base[..], &bytes[..at]].concat()).is_err());
+            }
+        }
+    }
+}

@@ -178,6 +178,7 @@ mod tests {
             base,
             root: Some(id),
             pages: vec![(id, page(fill))],
+            made_from: Default::default(),
         };
         run(store.commit(branch, commit)).unwrap()
     }
@@ -284,6 +285,7 @@ mod tests {
                 base: empty,
                 root: Some(id),
                 pages: vec![(id, page(2))],
+                made_from: Default::default(),
             },
         );
         assert!(matches!(
@@ -316,6 +318,7 @@ mod tests {
                     base: *run(store.root(MAIN_BRANCH)).unwrap(),
                     root: Some(root),
                     pages,
+                    made_from: Default::default(),
                 },
             );
             assert!(matches!(error, Error::InvalidCommit(_)));

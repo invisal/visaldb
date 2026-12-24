@@ -23,7 +23,7 @@ use crate::{
         DirObjects, Error, MAIN_BRANCH, MemoryObjects, ObjectStore, PAGE_SIZE, PageId, PageStore,
         Put, Restore, RestoreTo, Root,
     },
-    test_util::{TemporaryDirectory, block_on, read_all, run},
+    test_util::{Random, TemporaryDirectory, block_on, read_all, run},
 };
 
 fn put<O: ObjectStore>(
@@ -737,8 +737,11 @@ fn a_new_log_file_starts_with_few_zeros() {
     };
     put(&store, MAIN_BRANCH, b"a", b"1").unwrap();
     assert!(size() <= 256 << 10, "{} bytes", size());
-    for number in 0..300_u32 {
-        put(&store, MAIN_BRANCH, &number.to_be_bytes(), &[1; 3000]).unwrap();
+    // Random, as the log compresses pages.
+    let mut random = Random::from_seed(1);
+    for number in 0..700_u32 {
+        let value: Vec<_> = (0..3000).map(|_| random.below(256) as u8).collect();
+        put(&store, MAIN_BRANCH, &number.to_be_bytes(), &value).unwrap();
     }
     assert!(size() >= 2 << 20, "{} bytes", size());
     run(store.flush()).unwrap();

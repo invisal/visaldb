@@ -5,9 +5,13 @@
 //! <directory>/<database id>/lock         held while a store uses it
 //! <directory>/<database id>/<number>.log
 //!   records: length of the content (u32), content, CRC-32 of the content
-//!   the first record of a file is its base: the branches when the file began
-//!   then one record for each change: the branches after it, the next page ID, its pages
+//!   the first record of a file is its base: the time and the branches when the file began
+//!   then one record for each change: its time, the branches after it, the next page ID, its
+//!   pages, as `log_pages.rs` writes them
 //! ```
+//!
+//! A file can be read without the ones before it: with what was flushed before it began, it
+//! has every state that the database went through after that, and when.
 //!
 //! Every record is synced before the change is visible. A flush begins a new file, so once its
 //! segment is in the objects, all files before can be deleted. Only the end of the newest file
@@ -30,7 +34,7 @@
 //! the last segment of this log, which the ID of the log in that segment says.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, File},
     io::{self, Read},
     os::unix::fs::FileExt,
@@ -39,10 +43,13 @@ use std::{
 };
 
 use super::encoding::{DatabaseId, Reader, Writer};
+pub(super) use super::log_pages::LogPage;
+use super::log_pages::{LogPages, MOST_IN_MEMORY};
 use crate::store::{Error, PAGE_SIZE, Page, PageId, Result, Root};
 
 const MAGIC: &[u8; 8] = b"vdblog\0\0";
-const FORMAT_VERSION: u32 = 1;
+/// Version 1 had no times, and only whole pages, without their kind. It can still be read.
+const FORMAT_VERSION: u32 = 2;
 const BASE: u8 = 0;
 const CHANGE: u8 = 1;
 
@@ -52,24 +59,16 @@ pub(super) const ALLOCATE: u64 = 4 << 20;
 /// What a new file is filled with first.
 const FIRST_ZEROS: u64 = 64 << 10;
 
-/// One file of the log. Pages that are not in a segment yet are read from it.
-pub(super) struct LogFile {
-    file: File,
-}
-
-impl LogFile {
-    pub fn read_page(&self, offset: u64) -> io::Result<Page> {
-        let mut bytes = [0; PAGE_SIZE];
-        self.file.read_exact_at(&mut bytes, offset)?;
-        Ok(Page::new(&bytes))
-    }
-}
-
-/// Where a page is in the log.
-#[derive(Clone)]
-pub(super) struct LogPage {
-    pub file: Arc<LogFile>,
-    pub offset: u64,
+/// A change to add to the log.
+pub(super) struct Entry<'a> {
+    /// In milliseconds since 1970.
+    pub time: u64,
+    /// After the change.
+    pub branches: &'a BTreeMap<String, Root>,
+    pub next_page_id: u64,
+    pub pages: &'a [(PageId, Page)],
+    /// See `Commit::made_from`.
+    pub made_from: &'a HashMap<PageId, PageId>,
 }
 
 /// A change that the log has.
@@ -91,13 +90,17 @@ pub(super) struct Recovered {
 pub(super) struct Log {
     directory: PathBuf,
     /// The files, by number. The last one is written to.
-    files: BTreeMap<u64, Arc<LogFile>>,
+    files: BTreeMap<u64, Arc<File>>,
     /// Where the next record goes in the last file.
     end: u64,
     /// How long the last file is, with the zeros after its records.
     allocated: u64,
     /// How many zeros to write next time.
     zeros: u64,
+    /// The pages of the last file.
+    pages: Option<LogPages>,
+    /// See [`MOST_IN_MEMORY`]. Tests set less.
+    pub most_in_memory: usize,
     _lock: File,
     /// Makes the next append fail, for tests.
     #[cfg(test)]
@@ -141,6 +144,8 @@ impl Log {
             end: 0,
             allocated: 0,
             zeros: FIRST_ZEROS,
+            pages: None,
+            most_in_memory: MOST_IN_MEMORY,
             _lock: lock,
             #[cfg(test)]
             fail_next: false,
@@ -150,17 +155,17 @@ impl Log {
             let is_last = index + 1 == numbers.len();
             let path = log.path(*number);
             let file = File::options().read(true).write(true).open(&path)?;
-            let file = Arc::new(LogFile { file });
+            let file = Arc::new(file);
             let (read, end, only_zeros_after) = read_file(&file, database)?;
-            let mut length = file.file.metadata()?.len();
+            let mut length = file.metadata()?.len();
             if !only_zeros_after {
                 if !is_last {
                     let reason = "the local log is damaged before its end";
                     return Err(Error::CorruptObject(reason));
                 }
                 // A record that a crash interrupted, which was never reported as saved.
-                file.file.set_len(end)?;
-                file.file.sync_all()?;
+                file.set_len(end)?;
+                file.sync_all()?;
                 length = end;
             }
             if read.is_empty() {
@@ -187,6 +192,7 @@ impl Log {
         &mut self,
         branches: &BTreeMap<String, Root>,
         database: DatabaseId,
+        time: u64,
     ) -> Result<u64> {
         let number = self.files.keys().next_back().map_or(1, |last| last + 1);
         let mut writer = Writer::default();
@@ -194,6 +200,7 @@ impl Log {
         writer.bytes(MAGIC);
         writer.u32(FORMAT_VERSION);
         writer.bytes(&database.0);
+        writer.u64(time);
         writer.branches(branches)?;
         let record = frame(writer.0)?;
         let path = self.path(number);
@@ -209,7 +216,9 @@ impl Log {
         file.sync_all()?;
         // So that the file is there after a crash.
         File::open(&self.directory)?.sync_all()?;
-        self.files.insert(number, Arc::new(LogFile { file }));
+        let file = Arc::new(file);
+        self.pages = Some(LogPages::new(file.clone(), self.most_in_memory));
+        self.files.insert(number, file);
         self.end = record.len() as u64;
         self.allocated = allocated;
         self.zeros = (FIRST_ZEROS * 2).min(ALLOCATE);
@@ -217,12 +226,7 @@ impl Log {
     }
 
     /// Adds a change, and returns where its pages are once it is safe on the disk.
-    pub fn append(
-        &mut self,
-        branches: &BTreeMap<String, Root>,
-        next_page_id: u64,
-        pages: &[(PageId, Page)],
-    ) -> Result<Vec<(PageId, LogPage)>> {
+    pub fn append(&mut self, entry: &Entry) -> Result<Vec<(PageId, LogPage)>> {
         let file = self
             .files
             .values()
@@ -231,39 +235,39 @@ impl Log {
             .clone();
         let mut writer = Writer::default();
         writer.u8(CHANGE);
-        writer.branches(branches)?;
-        writer.u64(next_page_id);
-        writer.u32(pages.len() as u32);
-        let mut offsets = Vec::with_capacity(pages.len());
-        for (id, page) in pages {
+        writer.u64(entry.time);
+        writer.branches(entry.branches)?;
+        writer.u64(entry.next_page_id);
+        writer.u32(entry.pages.len() as u32);
+        let log_pages = self.pages.as_mut().expect("a file to write to");
+        log_pages.begin_record();
+        let mut logged = Vec::with_capacity(entry.pages.len());
+        for (id, page) in entry.pages {
             writer.u64(id.0);
-            // After the length of the record.
-            offsets.push((*id, self.end + 4 + writer.0.len() as u64));
-            writer.bytes(page.bytes());
+            let older = entry.made_from.get(id).copied();
+            // The content is after the length of the record.
+            let page = log_pages.write(&mut writer, self.end + 4, *id, page, older)?;
+            logged.push((*id, page));
         }
         let record = frame(writer.0)?;
         let end = self.end + record.len() as u64;
         if end > self.allocated {
             let size = self.zeros.max(end - self.allocated);
-            self.allocated = fill_with_zeros(&file.file, self.allocated, size)?;
-            file.file.sync_data()?;
+            self.allocated = fill_with_zeros(&file, self.allocated, size)?;
+            file.sync_data()?;
             self.zeros = (self.zeros * 2).min(ALLOCATE);
         }
         #[cfg(test)]
         if std::mem::take(&mut self.fail_next) {
             // Half of it, like a disk that fails while writing.
-            file.file
-                .write_all_at(&record[..record.len() / 2], self.end)?;
+            file.write_all_at(&record[..record.len() / 2], self.end)?;
             return Err(Error::Io(io::Error::other("the disk failed")));
         }
-        file.file.write_all_at(&record, self.end)?;
-        file.file.sync_data()?;
+        file.write_all_at(&record, self.end)?;
+        file.sync_data()?;
         self.end += record.len() as u64;
-        let at = |(id, offset)| {
-            let file = file.clone();
-            (id, LogPage { file, offset })
-        };
-        Ok(offsets.into_iter().map(at).collect())
+        log_pages.saved();
+        Ok(logged)
     }
 
     /// Deletes the files before `number`, whose changes are in a segment.
@@ -344,10 +348,12 @@ type States = Vec<(BTreeMap<String, Root>, Option<Logged>)>;
 
 /// Reads the records of a file, until the first that is not whole. Returns them, where they
 /// end, and whether only zeros come after them.
-fn read_file(file: &Arc<LogFile>, database: DatabaseId) -> Result<(States, u64, bool)> {
+fn read_file(file: &Arc<File>, database: DatabaseId) -> Result<(States, u64, bool)> {
     let mut bytes = Vec::new();
-    (&file.file).read_to_end(&mut bytes)?;
+    file.as_ref().read_to_end(&mut bytes)?;
     let mut states = Vec::new();
+    let mut log_pages = LogPages::new(file.clone(), MOST_IN_MEMORY);
+    let mut version = FORMAT_VERSION;
     let mut at = 0;
     loop {
         let Some(content) = record_at(&bytes, at) else {
@@ -360,27 +366,36 @@ fn read_file(file: &Arc<LogFile>, database: DatabaseId) -> Result<(States, u64, 
         let malformed = Error::CorruptObject("a record of the local log is malformed");
         match (reader.u8()?, states.is_empty()) {
             (BASE, true) => {
-                if reader.bytes(MAGIC.len())? != MAGIC || reader.u32()? != FORMAT_VERSION {
+                let is_log = reader.bytes(MAGIC.len())? == MAGIC;
+                version = reader.u32()?;
+                if !is_log || !(1..=FORMAT_VERSION).contains(&version) {
                     let reason = "the local log is of another version of visaldb";
                     return Err(Error::CorruptObject(reason));
                 }
                 if DatabaseId(reader.array()?) != database {
                     return Err(Error::CorruptObject("the local log is of another database"));
                 }
+                if version > 1 {
+                    let _time = reader.u64()?;
+                }
                 states.push((reader.branches()?, None));
             }
             (CHANGE, false) => {
+                if version > 1 {
+                    let _time = reader.u64()?;
+                }
                 let branches = reader.branches()?;
                 let next_page_id = reader.u64()?;
                 let count = reader.u32()? as usize;
-                let mut pages = Vec::with_capacity(count.min(content.len() / PAGE_SIZE));
+                let mut pages = Vec::with_capacity(count.min(content.len() / 8));
                 for _ in 0..count {
                     let id = PageId(reader.u64()?);
-                    let offset = content_at + (content.len() - reader.0.len());
-                    reader.bytes(PAGE_SIZE)?;
-                    let page = LogPage {
-                        file: file.clone(),
-                        offset: offset as u64,
+                    let page = if version > 1 {
+                        log_pages.read(&mut reader, (content_at + content.len()) as u64)?
+                    } else {
+                        reader.bytes(PAGE_SIZE)?;
+                        let end = content_at + content.len() - reader.0.len();
+                        LogPage::whole(file.clone(), (end - PAGE_SIZE) as u64)
                     };
                     pages.push((id, page));
                 }
@@ -407,4 +422,254 @@ fn record_at(bytes: &[u8], at: usize) -> Option<&[u8]> {
     let content = bytes.get(at + 4..at + 4 + length)?;
     let checksum = bytes.get(at + 4 + length..at + 8 + length)?;
     (crc32fast::hash(content).to_le_bytes() == checksum).then_some(content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Version;
+    use crate::test_util::{Random, TemporaryDirectory};
+
+    const DATABASE: DatabaseId = DatabaseId([5; 16]);
+
+    fn branches(version: u64) -> BTreeMap<String, Root> {
+        let root = Root {
+            version: Version(version),
+            page: Some(PageId(version)),
+        };
+        BTreeMap::from([("main".to_owned(), root)])
+    }
+
+    /// The only log in `directory`.
+    fn path(directory: &TemporaryDirectory, number: u64) -> PathBuf {
+        let database = directory.path().join("05".repeat(16));
+        database.join(format!("{number:020}.log"))
+    }
+
+    fn entry<'a>(
+        branches: &'a BTreeMap<String, Root>,
+        pages: &'a [(PageId, Page)],
+        made_from: &'a HashMap<PageId, PageId>,
+    ) -> Entry<'a> {
+        Entry {
+            time: 1_000,
+            branches,
+            next_page_id: 99,
+            pages,
+            made_from,
+        }
+    }
+
+    /// The branches after a change, and its pages.
+    type Saved = (BTreeMap<String, Root>, Vec<(PageId, Page)>);
+
+    /// The changes that the log has.
+    fn changes(recovered: Recovered) -> Vec<Saved> {
+        let logged = recovered
+            .states
+            .into_iter()
+            .filter_map(|(_, logged)| logged);
+        let read = |(id, page): (PageId, LogPage)| (id, page.read().unwrap());
+        logged
+            .map(|logged| {
+                let pages = logged.pages.into_iter().map(read).collect();
+                (logged.branches, pages)
+            })
+            .collect()
+    }
+
+    fn change_a_little(random: &mut Random, page: &Page) -> Page {
+        let mut bytes = *page.bytes();
+        for _ in 0..=random.below(3) {
+            let at = random.below(PAGE_SIZE - 200);
+            let length = random.below(200);
+            bytes[at..at + length].fill(random.below(256) as u8);
+        }
+        Page::new(&bytes)
+    }
+
+    /// Random changes, whose pages are made from older ones or not, with IDs that are used
+    /// again, wrong hints, new files, files before them that are deleted, and more pages than
+    /// memory may have. Then the power fails during the last one: of its blocks, any can be on
+    /// the disk, as nothing says in which order the disk writes them.
+    #[test]
+    fn a_power_failure_leaves_the_last_change_or_nothing_of_it() {
+        let (mut kept, mut lost) = (0, 0);
+        for seed in 0..150 {
+            let mut random = Random::from_seed(seed);
+            let directory = TemporaryDirectory::new("log-power");
+            let (mut log, _) = Log::open(directory.path(), DATABASE).unwrap();
+            if random.below(2) == 0 {
+                log.most_in_memory = random.below(40) * PAGE_SIZE;
+            }
+            let mut file = log.begin(&branches(0), DATABASE, 1).unwrap();
+            let mut newest: HashMap<PageId, Page> = HashMap::new();
+            // The changes in each file.
+            let mut saved: BTreeMap<u64, Vec<_>> = BTreeMap::new();
+            let mut before = Vec::new();
+            let count = 1 + random.below(30) as u64;
+            for version in 1..=count {
+                if random.below(12) == 0 {
+                    file = log.begin(&branches(version - 1), DATABASE, 1).unwrap();
+                    if random.below(2) == 0 {
+                        log.delete_before(file).unwrap();
+                        saved = saved.split_off(&file);
+                    }
+                }
+                let mut pages: BTreeMap<PageId, Page> = BTreeMap::new();
+                let mut made_from = HashMap::new();
+                for _ in 0..random.below(5) {
+                    let (id, old) = (
+                        PageId(random.below(20) as u64),
+                        PageId(random.below(20) as u64),
+                    );
+                    let page = match newest.get(&old) {
+                        Some(old) => change_a_little(&mut random, old),
+                        None => Page::new(&std::array::from_fn(|_| random.below(256) as u8)),
+                    };
+                    pages.insert(id, page);
+                    let hint = if random.below(8) == 0 { PageId(3) } else { old };
+                    made_from.insert(id, hint);
+                }
+                newest.extend(pages.clone());
+                let pages: Vec<_> = pages.into_iter().collect();
+                before = std::fs::read(path(&directory, file)).unwrap();
+                let branches = branches(version);
+                let logged = log.append(&entry(&branches, &pages, &made_from)).unwrap();
+                for ((id, page), (logged_id, logged)) in pages.iter().zip(&logged) {
+                    assert!(id == logged_id && logged.read().unwrap() == *page);
+                }
+                saved.entry(file).or_default().push((branches, pages));
+            }
+            drop(log);
+
+            let path = path(&directory, file);
+            let after = std::fs::read(&path).unwrap();
+            before.resize(after.len(), 0);
+            let mut torn = after.clone();
+            // Sometimes all of them arrive.
+            let missing = random.below(4);
+            for at in (0..after.len()).step_by(512) {
+                let block = at..(at + 512).min(after.len());
+                if random.below(4) < missing {
+                    torn[block.clone()].copy_from_slice(&before[block]);
+                }
+            }
+            std::fs::write(&path, &torn).unwrap();
+
+            let (_, recovered) = Log::open(directory.path(), DATABASE).unwrap();
+            let found = changes(recovered);
+            let mut expected: Vec<_> = saved.into_values().flatten().collect();
+            if torn != after {
+                expected.pop();
+                lost += 1;
+            } else {
+                kept += 1;
+            }
+            assert!(found == expected, "seed {seed}");
+        }
+        assert!(kept > 20 && lost > 20, "{kept} kept, {lost} lost");
+    }
+
+    /// A small change takes little space, and only what is in the same file counts, so that
+    /// the files before can be deleted.
+    #[test]
+    fn a_new_file_needs_none_before_it() {
+        let directory = TemporaryDirectory::new("log-alone");
+        let (mut log, _) = Log::open(directory.path(), DATABASE).unwrap();
+        let mut random = Random::from_seed(1);
+        let noise = Page::new(&std::array::from_fn(|_| random.below(256) as u8));
+        let similar = |byte: u8| {
+            let mut bytes = *noise.bytes();
+            bytes[70] = byte;
+            Page::new(&bytes)
+        };
+        let append = |log: &mut Log, id: u64| {
+            let pages = [(PageId(id), similar(id as u8))];
+            let made_from = HashMap::from([(PageId(id), PageId(id - 1))]);
+            let start = log.end;
+            log.append(&entry(&branches(id), &pages, &made_from))
+                .unwrap();
+            log.end - start
+        };
+        log.begin(&branches(0), DATABASE, 1).unwrap();
+        assert!(append(&mut log, 1) > 4096);
+        assert!(append(&mut log, 2) < 200);
+        let second = log.begin(&branches(2), DATABASE, 1).unwrap();
+        assert!(append(&mut log, 3) > 4096);
+        assert!(append(&mut log, 4) < 200);
+        log.delete_before(second).unwrap();
+        drop(log);
+        let (_, recovered) = Log::open(directory.path(), DATABASE).unwrap();
+        let expected = [3, 4].map(|id| (branches(id), vec![(PageId(id), similar(id as u8))]));
+        assert!(changes(recovered) == expected);
+    }
+
+    /// An ID can be used again after GC, and then the difference must not be to the page that
+    /// had it before, unless the hint means that one.
+    #[test]
+    fn an_id_that_is_used_again_does_not_confuse_the_pages() {
+        let directory = TemporaryDirectory::new("log-replaced");
+        let (mut log, _) = Log::open(directory.path(), DATABASE).unwrap();
+        log.begin(&branches(0), DATABASE, 1).unwrap();
+        let mut random = Random::from_seed(1);
+        let mut noise = || Page::new(&std::array::from_fn(|_| random.below(256) as u8));
+        let first = noise();
+        let near = |seed| change_a_little(&mut Random::from_seed(seed), &first);
+        let steps = [
+            (1, first.clone(), 1),
+            (2, near(2), 1),
+            // ID 1 is another page now, and 2 still needs the first one.
+            (1, noise(), 9),
+            (3, near(3), 2),
+            (4, near(4), 1),
+        ];
+        let mut expected = Vec::new();
+        for (version, (id, page, older)) in (1..).zip(steps) {
+            let made_from = HashMap::from([(PageId(id), PageId(older))]);
+            let (branches, pages) = (branches(version), vec![(PageId(id), page)]);
+            log.append(&entry(&branches, &pages, &made_from)).unwrap();
+            expected.push((branches, pages));
+        }
+        drop(log);
+        let (_, recovered) = Log::open(directory.path(), DATABASE).unwrap();
+        assert!(changes(recovered) == expected);
+    }
+
+    /// As version 1 of the format wrote it.
+    #[test]
+    fn a_log_of_version_1_can_be_read() {
+        let directory = TemporaryDirectory::new("log-version-1");
+        drop(Log::open(directory.path(), DATABASE).unwrap());
+        let mut base = Writer::default();
+        base.u8(BASE);
+        base.bytes(MAGIC);
+        base.u32(1);
+        base.bytes(&DATABASE.0);
+        base.branches(&branches(0)).unwrap();
+        let mut change = Writer::default();
+        change.u8(CHANGE);
+        change.branches(&branches(1)).unwrap();
+        change.u64(99);
+        change.u32(2);
+        for id in [7, 8] {
+            change.u64(id);
+            change.bytes(&[id as u8; PAGE_SIZE]);
+        }
+        let mut bytes = frame(base.0).unwrap();
+        bytes.extend(frame(change.0).unwrap());
+        bytes.extend([0; 5000]);
+        std::fs::write(path(&directory, 1), &bytes).unwrap();
+        let (_, recovered) = Log::open(directory.path(), DATABASE).unwrap();
+        let pages = [7, 8].map(|id| (PageId(id), Page::new(&[id as u8; PAGE_SIZE])));
+        assert!(changes(recovered) == [(branches(1), pages.to_vec())]);
+
+        // A version that does not exist yet is refused, and not taken for a torn end.
+        bytes[13..17].copy_from_slice(&3_u32.to_le_bytes());
+        let length = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let checksum = crc32fast::hash(&bytes[4..4 + length]).to_le_bytes();
+        bytes[4 + length..8 + length].copy_from_slice(&checksum);
+        std::fs::write(path(&directory, 1), &bytes).unwrap();
+        assert!(Log::open(directory.path(), DATABASE).is_err());
+    }
 }

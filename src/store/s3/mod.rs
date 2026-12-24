@@ -26,6 +26,7 @@ mod disk_cache;
 mod encoding;
 mod headers;
 mod log;
+mod log_pages;
 mod restore;
 mod segment;
 #[cfg(test)]
@@ -47,7 +48,7 @@ use std::{
 use checkpoint::{Checkpoint, Location, SegmentInfo};
 use encoding::DatabaseId;
 use headers::{Headers, read_header};
-use log::{Log, LogPage};
+use log::{Entry, Log, LogPage};
 use segment::SegmentHeader;
 use turn::Turns;
 
@@ -257,7 +258,7 @@ enum Kind {
 struct Local {
     /// After all of them.
     branches: BTreeMap<String, Root>,
-    /// Their pages, which are read from the log.
+    /// Their pages, in memory or in the log.
     pages: HashMap<PageId, LogPage>,
     /// When the oldest of them that the next flush takes was made.
     since: Option<Moment>,
@@ -544,6 +545,8 @@ impl From<Sent> for Error {
 struct Change {
     branches: BTreeMap<String, Root>,
     pages: Vec<(PageId, Page)>,
+    /// See `Commit::made_from`.
+    made_from: HashMap<PageId, PageId>,
     /// Only for `Kind::Restored`.
     restored: Vec<(PageId, Location)>,
     kind: Kind,
@@ -556,6 +559,7 @@ impl Change {
         Self {
             branches: branches.clone(),
             pages: Vec::new(),
+            made_from: HashMap::new(),
             restored: Vec::new(),
             kind: Kind::Change,
             nothing: false,
@@ -706,9 +710,13 @@ impl<O: ObjectStore> S3Store<O> {
         }
         change.pages.sort_by_key(|(id, _)| *id);
         let next_page_id = self.space.next();
-        let appended = self
-            .log()
-            .append(&change.branches, next_page_id, &change.pages);
+        let appended = self.log().append(&Entry {
+            time: now(),
+            branches: &change.branches,
+            next_page_id,
+            pages: &change.pages,
+            made_from: &change.made_from,
+        });
         let logged = match appended {
             Ok(logged) => logged,
             // It may be on the disk or not, so it must not be tried again
@@ -762,12 +770,12 @@ impl<O: ObjectStore> S3Store<O> {
             };
             // Changes from now on go into a new file, which this flush does not need.
             let database = self.state().database;
-            let through = self.log().begin(&branches, database)?;
+            let through = self.log().begin(&branches, database, time)?;
             self.state_mut().local.as_mut().expect("a log").since = None;
             (ids, at, branches, through, time)
         };
-        let pages = at.iter().map(|page| page.file.read_page(page.offset));
-        let pages = pages.collect::<io::Result<Vec<_>>>()?;
+        let pages = at.iter().map(|page| page.read());
+        let pages = pages.collect::<Result<Vec<_>>>()?;
         let header = SegmentHeader {
             database: self.state().database,
             sequence: self.state().sequence + 1,
@@ -1118,7 +1126,7 @@ impl<O: ObjectStore> S3Store<O> {
         let others: Vec<_> = others.map(|(id, _)| *id).collect();
         let mut others = self.read_segments(&others).await?.into_iter();
         let page = |at: Option<LogPage>| match at {
-            Some(at) => Ok(at.file.read_page(at.offset)?),
+            Some(at) => Ok(at.read()?),
             None => Ok(others.next().expect("one for each")),
         };
         logged.into_iter().map(page).collect()
@@ -1415,7 +1423,7 @@ fn recover(directory: &Path, loaded: &mut Loaded) -> Result<Log> {
             None => log.set_aside()?,
         }
     }
-    log.begin(&local.branches, state.database)?;
+    log.begin(&local.branches, state.database, now())?;
     state.local = Some(local);
     Ok(log)
 }
@@ -1515,6 +1523,7 @@ impl<O: ObjectStore> PageStore for S3Store<O> {
             let mut change = Change::of(state.current());
             change.branches.insert(branch.to_owned(), root);
             change.pages = commit.pages;
+            change.made_from = commit.made_from;
             Ok((change, root))
         })
         .await
