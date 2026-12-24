@@ -854,6 +854,48 @@ fn counting_sees_the_changes_of_the_transaction() {
 }
 
 #[test]
+fn the_smallest_and_largest_see_the_changes_of_the_transaction() {
+    let db = Database::new(MemoryStore::new());
+    run(&db, "CREATE TABLE n (id INT PRIMARY KEY)").unwrap();
+    let values: Vec<_> = (0..2_000).map(|i| format!("({i})")).collect();
+    run(&db, &format!("INSERT INTO n VALUES {}", values.join(", "))).unwrap();
+    let mut connection = db.connect(MAIN_BRANCH);
+    let mut execute = |sql: &str| wait(connection.execute(sql, &[])).unwrap().rows;
+    let of = |values: [i64; 3]| vec![values.map(Value::Integer).to_vec()];
+    let sql = "SELECT min(id), max(id), count(*) FROM n";
+    execute("BEGIN");
+    assert_eq!(execute(sql), of([0, 1999, 2000]));
+    execute("DELETE FROM n WHERE id < 10 OR id > 1500");
+    assert_eq!(execute(sql), of([10, 1500, 1491]));
+    execute("INSERT INTO n VALUES (-5), (9000)");
+    assert_eq!(execute(sql), of([-5, 9000, 1493]));
+    execute("DELETE FROM n");
+    assert_eq!(
+        execute(sql),
+        [[Value::Null, Value::Null, Value::Integer(0)]]
+    );
+}
+
+#[test]
+fn the_smallest_and_largest_conflict_with_new_ones() {
+    for (id, conflicts) in [(-1, true), (3_000, true), (1_000, false)] {
+        let db = Database::new(MemoryStore::new());
+        run(&db, "CREATE TABLE n (id INT PRIMARY KEY)").unwrap();
+        run(&db, "CREATE TABLE found (id INT PRIMARY KEY)").unwrap();
+        let values = (0..2_000).filter(|i| *i != 1_000).map(|i| format!("({i})"));
+        let values = values.collect::<Vec<_>>().join(", ");
+        run(&db, &format!("INSERT INTO n VALUES {values}")).unwrap();
+        let (mut one, mut other) = (db.connect(MAIN_BRANCH), db.connect(MAIN_BRANCH));
+        wait(one.execute("BEGIN", &[])).unwrap();
+        wait(one.execute("SELECT min(id), max(id) FROM n", &[])).unwrap();
+        wait(one.execute("INSERT INTO found VALUES (1)", &[])).unwrap();
+        wait(other.execute(&format!("INSERT INTO n VALUES ({id})"), &[])).unwrap();
+        let result = wait(one.execute("COMMIT", &[]));
+        assert_eq!(result.is_err(), conflicts, "{id}: {result:?}");
+    }
+}
+
+#[test]
 fn counting_conflicts_with_new_rows() {
     let db = sales();
     let (mut one, mut other) = (db.connect(MAIN_BRANCH), db.connect(MAIN_BRANCH));

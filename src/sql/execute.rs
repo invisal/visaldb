@@ -398,7 +398,14 @@ pub async fn run_select(
         // LIMIT 0.
     } else if let Some(group) = &plan.group {
         let mut groups = Groups::new(group);
-        read(reader, plan, inputs, &mut groups).await?;
+        for part in &plan.apart {
+            let mut found = Groups::new(&part.grouping);
+            read_source(reader, &part.source, plan.filter.as_ref(), 0, &mut found).await?;
+            groups.take(&part.positions, found);
+        }
+        if plan.apart.is_empty() {
+            read(reader, plan, inputs, &mut groups).await?;
+        }
         for row in groups.finish() {
             let mut row = row?;
             let having = group.having.as_ref();

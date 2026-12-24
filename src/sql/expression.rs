@@ -393,6 +393,11 @@ impl Expression {
         self.has(&|part| matches!(part, Expression::RowNumber(_)))
     }
 
+    /// Returns whether it can be another value each time, for the same row.
+    pub fn is_random(&self) -> bool {
+        self.has(&|part| matches!(part, Expression::RandomUuid))
+    }
+
     fn has(&self, is_wanted: &impl Fn(&Self) -> bool) -> bool {
         let mut has = is_wanted(self);
         self.for_each_part(&mut |part| has = has || part.has(is_wanted));

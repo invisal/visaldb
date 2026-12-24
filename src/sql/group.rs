@@ -29,7 +29,7 @@ pub struct Grouping {
     pub is_sorted: bool,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Aggregate {
     pub function: Function,
     /// `None` for `COUNT(*)`.
@@ -148,6 +148,14 @@ impl<'p> Groups<'p> {
     pub fn add_rows(&mut self, count: usize) {
         for state in &mut self.states {
             state.result.add_rows(count);
+        }
+    }
+
+    /// Takes over the results of other groups for the aggregates at these positions. Both must
+    /// have all rows in one group.
+    pub fn take(&mut self, positions: &[usize], other: Groups<'_>) {
+        for (position, state) in positions.iter().zip(other.states) {
+            self.states[*position] = state;
         }
     }
 

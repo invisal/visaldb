@@ -20,7 +20,7 @@ use super::{
         expect_sortable, expect_type_of,
     },
     expression::Expression,
-    group::Grouping,
+    group::{Aggregate, Grouping},
     like::{Rest, after_prefix},
     plpgsql::Variables,
     prepared::Known,
@@ -103,6 +103,8 @@ pub struct SelectPlan {
     pub row_width: usize,
     /// With this, the outputs use the rows of the groups.
     pub group: Option<Grouping>,
+    /// If not empty, the aggregates of the group are found with these, and not with the source.
+    pub apart: Vec<Apart>,
     pub distinct: bool,
     /// DISTINCT ON: the positions in the outputs of the keys. Of sorted rows with equal keys,
     /// only the first is kept.
@@ -115,6 +117,16 @@ pub struct SelectPlan {
     /// Empty if there is no need to sort.
     pub sort: Vec<SortKey>,
     pub limit: Limit,
+}
+
+/// Some of the aggregates, with their own way to read the rows. For `min(id), max(id)`, the first
+/// one stops after the first row, and the other one after the last.
+pub struct Apart {
+    /// Has only these aggregates, and no keys.
+    pub grouping: Grouping,
+    /// Where they are in the group of the plan.
+    pub positions: Vec<usize>,
+    pub source: Source,
 }
 
 /// A `row_number() OVER (PARTITION BY ... ORDER BY ...)`.
@@ -840,6 +852,7 @@ async fn plan_bound(
         start: 0,
         row_width: 0,
         group: shape.group,
+        apart: Vec::new(),
         distinct: shape.distinct,
         distinct_on: shape.distinct_on,
         outputs: shape.outputs,
@@ -869,6 +882,7 @@ async fn plan_bound(
         let (needed, goal) = (plan.needed(&table), plan.goal(Some(&table)));
         let choice = choose(reader, &table, plan.filter.as_ref(), &needed, &goal).await?;
         plan.use_order(choice.is_sorted, &goal);
+        plan.apart = plan.read_apart(reader, &table, choice.cost).await?;
         plan.source = Some(Source {
             table,
             parts: choice.parts,
@@ -901,6 +915,76 @@ impl SelectPlan {
             None if is_sorted => self.sort.clear(),
             None => {}
         }
+    }
+
+    /// Returns how to read the rows for each `min(a)`, `max(a)` and `count(*)` on its own, or
+    /// nothing if that costs no less than reading them once for all.
+    async fn read_apart(
+        &self,
+        reader: &impl Reader,
+        table: &Relation,
+        cost: u64,
+    ) -> Result<Vec<Apart>> {
+        let group = match &self.group {
+            Some(group) if group.keys.is_empty() && self.applies.is_empty() => group,
+            _ => return Ok(Vec::new()),
+        };
+        // All rows are there already, in no order.
+        if table.rows.is_some() || self.filter.as_ref().is_some_and(Expression::is_random) {
+            return Ok(Vec::new());
+        }
+        let mut sets: Vec<Vec<usize>> = Vec::new();
+        for (position, aggregate) in group.aggregates.iter().enumerate() {
+            let is_quick = match aggregate.function {
+                Function::Min | Function::Max => true,
+                Function::Count => aggregate.argument.is_none(),
+                _ => false,
+            };
+            if !is_quick {
+                return Ok(Vec::new()); // It needs every row anyway.
+            }
+            let is_same = |set: &&mut Vec<usize>| {
+                let first = &group.aggregates[set[0]];
+                (first.function, &first.argument) == (aggregate.function, &aggregate.argument)
+            };
+            match sets.iter_mut().find(is_same) {
+                Some(set) => set.push(position),
+                None => sets.push(vec![position]),
+            }
+        }
+        // Each has to go down the tree at least once.
+        if sets.len() < 2 || cost <= sets.len() as u64 * RANGE_COST {
+            return Ok(Vec::new());
+        }
+        let mut total = 0;
+        let mut apart = Vec::new();
+        for positions in sets {
+            let aggregates = positions.iter().map(|each| group.aggregates[*each].clone());
+            let aggregates: Vec<_> = aggregates.collect();
+            let goal = goal_of_aggregates(Some(table), &aggregates);
+            let arguments = aggregates.iter().flat_map(Aggregate::parts);
+            let needed = Needed::new(table, self.filter.as_ref(), arguments);
+            let choice = choose(reader, table, self.filter.as_ref(), &needed, &goal).await?;
+            total += choice.cost;
+            if total >= cost {
+                return Ok(Vec::new());
+            }
+            apart.push(Apart {
+                grouping: Grouping {
+                    keys: Vec::new(),
+                    aggregates,
+                    having: None,
+                    only_first: choice.is_sorted && goal.has_order(),
+                    is_sorted: false,
+                },
+                positions,
+                source: Source {
+                    table: table.clone(),
+                    parts: choice.parts,
+                },
+            });
+        }
+        Ok(apart)
     }
 
     fn needed(&self, table: &Table) -> Needed {
@@ -967,32 +1051,37 @@ impl SelectPlan {
                 only_counts: false,
             };
         }
-        // The smallest value of a column is the first one in its order.
-        let extreme = match group.aggregates.as_slice() {
-            [first, others @ ..] => match (first.function, &first.argument) {
-                (Function::Min | Function::Max, Some(argument))
-                    if others.iter().all(|other| {
-                        (other.function, &other.argument) == (first.function, &first.argument)
-                    }) =>
-                {
-                    let is_max = first.function == Function::Max;
-                    let direction = Direction {
-                        descending: is_max,
-                        nulls_first: !is_max,
-                    };
-                    position_of(table, argument).map(|column| (column, direction))
-                }
-                _ => None,
-            },
+        goal_of_aggregates(table, &group.aggregates)
+    }
+}
+
+/// The goal for the aggregates of all rows.
+fn goal_of_aggregates(table: Option<&Table>, aggregates: &[Aggregate]) -> Goal {
+    // The smallest value of a column is the first one in its order.
+    let extreme = match aggregates {
+        [first, others @ ..] => match (first.function, &first.argument) {
+            (Function::Min | Function::Max, Some(argument))
+                if others.iter().all(|other| {
+                    (other.function, &other.argument) == (first.function, &first.argument)
+                }) =>
+            {
+                let is_max = first.function == Function::Max;
+                let direction = Direction {
+                    descending: is_max,
+                    nulls_first: !is_max,
+                };
+                position_of(table, argument).map(|column| (column, direction))
+            }
             _ => None,
-        };
-        Goal {
-            rows: extreme.is_some().then_some(1),
-            order: Some(extreme.into_iter().collect()),
-            skipped: 0,
-            can_sort: false,
-            only_counts: group.only_counts(),
-        }
+        },
+        _ => None,
+    };
+    Goal {
+        rows: extreme.is_some().then_some(1),
+        order: Some(extreme.into_iter().collect()),
+        skipped: 0,
+        can_sort: false,
+        only_counts: aggregates.iter().all(|each| each.argument.is_none()),
     }
 }
 
@@ -1836,10 +1925,7 @@ impl SelectPlan {
     /// Returns whether all rows in the ranges match, and no others.
     fn has_exact_ranges(&self) -> bool {
         match &self.source {
-            // With several parts, a row can be in more than one.
-            Some(source) if self.joins.is_empty() && self.applies.is_empty() => {
-                matches!(&source.parts[..], [part] if part.is_exact())
-            }
+            Some(source) if self.joins.is_empty() && self.applies.is_empty() => source.is_exact(),
             _ => false,
         }
     }
@@ -1848,26 +1934,24 @@ impl SelectPlan {
     /// (age =), about 12 rows`. Shows no values, as they can be long.
     pub fn describe(&self) -> Vec<String> {
         let mut lines = Vec::new();
+        for Apart {
+            grouping, source, ..
+        } in &self.apart
+        {
+            lines.extend(source.describe());
+            lines.push(grouping.describe(source.is_exact()).to_owned());
+        }
         match &self.source {
-            Some(Source { table, parts }) => {
-                let parts = parts.iter();
-                lines.extend(parts.map(|part| part.access.describe(table)));
-            }
+            _ if !self.apart.is_empty() => {}
+            Some(source) => lines.extend(source.describe()),
             None => lines.push("no table".to_owned()),
         }
         lines.extend(self.joins.iter().map(Join::describe));
         for apply in &self.applies {
             lines.push(format!("find subquery {} for each row", apply.subquery + 1));
         }
-        match &self.group {
-            Some(group) if group.is_sorted => lines.push("group neighbors".to_owned()),
-            Some(group) if !group.keys.is_empty() => lines.push("group".to_owned()),
-            Some(group) if group.only_first => lines.push("stop after the first value".to_owned()),
-            Some(group) if group.only_counts() && self.has_exact_ranges() => {
-                lines.push("count without reading the rows".to_owned());
-            }
-            Some(_) => lines.push("make one row of all".to_owned()),
-            None => {}
+        if let (Some(group), true) = (&self.group, self.apart.is_empty()) {
+            lines.push(group.describe(self.has_exact_ranges()).to_owned());
         }
         if !self.row_numbers.is_empty() {
             lines.push("number the rows".to_owned());
@@ -1889,6 +1973,32 @@ impl SelectPlan {
             (false, false) => lines.push(format!("sort, and only keep {keep}")),
         }
         lines
+    }
+}
+
+impl Source {
+    /// Returns whether all rows in the ranges match, and no others.
+    fn is_exact(&self) -> bool {
+        // With several parts, a row can be in more than one.
+        matches!(&self.parts[..], [part] if part.is_exact())
+    }
+
+    fn describe(&self) -> impl Iterator<Item = String> {
+        let parts = self.parts.iter();
+        parts.map(|part| part.access.describe(&self.table))
+    }
+}
+
+impl Grouping {
+    /// `is_exact` is whether all rows that would be read match.
+    fn describe(&self, is_exact: bool) -> &'static str {
+        match self {
+            group if group.is_sorted => "group neighbors",
+            group if !group.keys.is_empty() => "group",
+            group if group.only_first => "stop after the first value",
+            group if group.only_counts() && is_exact => "count without reading the rows",
+            _ => "make one row of all",
+        }
     }
 }
 
@@ -2415,6 +2525,82 @@ mod tests {
         assert!(split_count > 300, "{split_count}");
     }
 
+    #[test]
+    fn aggregates_that_are_found_apart_are_the_same() {
+        let db = Database::new(MemoryStore::new());
+        execute_all(
+            &db,
+            &[
+                "CREATE TABLE r (a INT, b INT, t TEXT, id INT, PRIMARY KEY (a, id))",
+                "CREATE INDEX by_b ON r (b)",
+                "CREATE INDEX by_bt ON r (b, t DESC)",
+                "CREATE INDEX by_t ON r (t DESC)",
+                "CREATE INDEX by_sum ON r ((b + a))",
+                "CREATE INDEX some ON r (id) WHERE b = 3",
+            ],
+        );
+        let mut random = Random(11);
+        let rows = (0..1_500).map(|id| {
+            let b = match random.below(3) {
+                0 => "NULL".into(),
+                _ => random.below(8).to_string(),
+            };
+            format!("({}, {b}, {}, {id})", random.below(8), text(&mut random))
+        });
+        let rows = rows.collect::<Vec<_>>().join(", ");
+        execute_all(&db, &[&format!("INSERT INTO r VALUES {rows}")]);
+        let snapshot = run(db.read(MAIN_BRANCH)).unwrap();
+        let select = |sql: &str| {
+            let plan = run(plan_select(
+                &snapshot,
+                &Known::default(),
+                &parsed(sql),
+                Inputs::default(),
+            ))
+            .unwrap();
+            let result = run(execute::run_select(&snapshot, &plan, Inputs::default()));
+            (plan, result.unwrap().rows)
+        };
+
+        let mut apart = 0;
+        for _ in 0..2_000 {
+            let condition = match random.below(8) {
+                0 | 1 => "true".to_owned(),
+                2 => format!("a = {}", random.below(9)),
+                3 => format!("b IN ({}, {})", random.below(9), random.below(9)),
+                4 => format!("t = 'a' AND b < {}", random.below(8)),
+                5 => format!("b = 3 AND id > {}", random.below(1_600)),
+                6 => "b IS NULL".to_owned(),
+                _ => format!("b = {} OR t = 'ab'", random.below(8)),
+            };
+            let wanted: Vec<_> = (0..2 + random.below(3))
+                .map(|_| {
+                    let column = ["a", "b", "t", "id", "b + a", "DISTINCT b"][random.below(6)];
+                    match random.below(5) {
+                        0 => "count(*)".to_owned(),
+                        1 | 2 => format!("min({column})"),
+                        _ => format!("max({column})"),
+                    }
+                })
+                .collect();
+            let having = ["", "", "HAVING count(*) > 100"][random.below(3)];
+            let sql = |more: &str| {
+                let wanted = wanted.join(", ");
+                format!("SELECT {wanted}{more} FROM r WHERE {condition} {having}")
+            };
+            let (plan, found) = select(&sql(""));
+            apart += usize::from(!plan.apart.is_empty());
+            // The sum needs every row.
+            let (all, mut expected) = select(&sql(", sum(id)"));
+            assert!(all.apart.is_empty());
+            expected.iter_mut().for_each(|row| {
+                row.pop();
+            });
+            assert_eq!(found, expected, "{}\n{:?}", sql(""), plan.describe());
+        }
+        assert!(apart > 300, "{apart}");
+    }
+
     /// Returns how to sort, also if the plan found that this is not needed.
     fn sort_keys(select: &Select, plan: &SelectPlan) -> Vec<SortKey> {
         let table = &plan.source.as_ref().unwrap().table;
@@ -2609,7 +2795,24 @@ mod tests {
             ),
             (
                 "min(age), max(age) FROM p",
+                "read all of p in the order of index by_age, without reading the table, about 10000 rows; stop after the first value; read all of p in the order of index by_age, without reading the table, backwards, about 10000 rows; stop after the first value",
+            ),
+            (
+                "max(id), count(*), max(id) + 1 FROM p",
+                "read all of p, backwards, about 10000 rows; stop after the first value; read all of p, about 10000 rows; count without reading the rows",
+            ),
+            // One of them needs all rows, so the others can use them too.
+            (
+                "min(id), max(email || 'x') FROM p",
                 "read all of p, about 10000 rows; make one row of all",
+            ),
+            (
+                "min(id), max(id), sum(id) FROM p",
+                "read all of p, about 10000 rows; make one row of all",
+            ),
+            (
+                "min(id), max(id) FROM p WHERE id < 2",
+                "search p by primary key (id in a range), about 2 rows; make one row of all",
             ),
             (
                 "city, count(*) FROM p GROUP BY city ORDER BY 2 LIMIT 3",
