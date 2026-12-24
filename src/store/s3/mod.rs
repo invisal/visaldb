@@ -423,23 +423,19 @@ impl State {
     fn apply(&mut self, header: &SegmentHeader, header_length: usize, kind: &Kind) {
         let sequence = header.sequence;
         let mut live = 0;
-        for (slot, id) in header.pages.iter().enumerate() {
+        for (id, location) in header.places() {
             let known = match kind {
                 Kind::Change | Kind::Restored => true,
-                Kind::Moved => self.pages.contains_key(id),
+                Kind::Moved => self.pages.contains_key(&id),
                 Kind::Flush { .. } => {
                     let local = self.local.as_mut().expect("a log to flush");
-                    local.pages.remove(id).is_some()
+                    local.pages.remove(&id).is_some()
                 }
             };
             if !known {
                 continue;
             }
-            let location = Location {
-                segment: sequence,
-                slot: slot as u32,
-            };
-            if let Some(old) = self.pages.insert(*id, location) {
+            if let Some(old) = self.pages.insert(id, location) {
                 self.lose(old.segment, sequence);
             }
             live += 1;
@@ -451,8 +447,9 @@ impl State {
         let info = SegmentInfo {
             sequence,
             time: header.time,
-            slots: header.pages.len() as u32,
+            page_count: header.pages.len() as u32,
             header_length: header_length as u32,
+            pages_length: header.pages_length(),
             // One without live pages, such as one that only changed branches, is dead at once.
             died_at: (live == 0).then_some(sequence),
         };
@@ -558,9 +555,13 @@ impl State {
             if live == 0 || *sequence == self.sequence {
                 continue;
             }
-            if live * 2 < u64::from(segment.info.slots) {
+            if live * 2 < u64::from(segment.info.page_count) {
                 // The emptiest first: the fewest pages to copy for each segment freed.
-                sparse.push((live * 1000 / u64::from(segment.info.slots), *sequence, live));
+                sparse.push((
+                    live * 1000 / u64::from(segment.info.page_count),
+                    *sequence,
+                    live,
+                ));
             } else if live < small_pages && now.saturating_sub(segment.info.time) >= age {
                 small.push((*sequence, live));
             }
@@ -592,7 +593,7 @@ impl State {
             .filter(|(_, at)| chosen.contains(&at.segment));
         let mut pages: Vec<_> = pages.map(|(id, at)| (*id, *at)).collect();
         // So that pages next to each other are read together.
-        pages.sort_unstable_by_key(|(_, at)| (at.segment, at.slot));
+        pages.sort_unstable_by_key(|(_, at)| (at.segment, at.start));
         pages
     }
 
@@ -603,8 +604,8 @@ impl State {
         for location in self.pages.values() {
             let segment = &self.segments[&location.segment];
             assert!(
-                location.slot < segment.info.slots,
-                "a page in a missing slot"
+                location.end() <= segment.info.pages_length.into(),
+                "a page after the end of its segment"
             );
             *live.entry(location.segment).or_default() += 1;
         }
@@ -803,7 +804,7 @@ impl<O: ObjectStore> S3Store<O> {
     fn flushed(&self) -> (u32, usize) {
         let state = self.state();
         let left_out = state.local.as_ref().map_or(0, |local| local.left_out.len());
-        (state.segments[&state.sequence].info.slots, left_out)
+        (state.segments[&state.sequence].info.page_count, left_out)
     }
 
     /// The segment of the unsure change, for tests.
@@ -937,7 +938,7 @@ impl<O: ObjectStore> S3Store<O> {
         };
         let pages = at.iter().map(|page| page.read());
         let pages = pages.collect::<Result<Vec<_>>>()?;
-        let header = SegmentHeader {
+        let mut header = SegmentHeader {
             database: self.state().database,
             sequence: self.state().sequence + 1,
             writer: self.writer,
@@ -946,9 +947,10 @@ impl<O: ObjectStore> S3Store<O> {
             next_page_id: self.space.next(),
             branches,
             pages: ids,
+            lengths: Vec::new(),
             restored: Vec::new(),
         };
-        let bytes = segment::encode(&header, &pages)?;
+        let bytes = segment::encode(&mut header, &pages)?;
         let kind = Kind::Flush { through };
         self.state_mut().unsure = Some(Unsure {
             header,
@@ -998,7 +1000,7 @@ impl<O: ObjectStore> S3Store<O> {
             pages.sort_by_key(|(id, _)| *id);
             pages.into_iter().unzip()
         };
-        let header = SegmentHeader {
+        let mut header = SegmentHeader {
             database: self.state().database,
             sequence: self.state().sequence + 1,
             writer: self.writer,
@@ -1007,9 +1009,10 @@ impl<O: ObjectStore> S3Store<O> {
             next_page_id: self.space.next(),
             branches: std::mem::take(&mut change.branches),
             pages: std::mem::take(&mut ids),
+            lengths: Vec::new(),
             restored: std::mem::take(&mut change.restored),
         };
-        let bytes = segment::encode(&header, &pages).map_err(Sent::No)?;
+        let bytes = segment::encode(&mut header, &pages).map_err(Sent::No)?;
         // Before sending, so that if this future is dropped, the next change knows.
         let kind = change.kind;
         self.state_mut().unsure = Some(Unsure {
@@ -1362,15 +1365,16 @@ impl<O: ObjectStore> S3Store<O> {
             let place = |id: &PageId| {
                 let location = *state.pages.get(id).ok_or(Error::PageNotFound(*id))?;
                 let info = state.segments[&location.segment].info;
-                let length = info.header_length as u64 + info.slots as u64 * PAGE_SIZE as u64;
-                Ok((location, info.header_length as usize, length))
+                let header_length = u64::from(info.header_length);
+                let length = header_length + u64::from(info.pages_length);
+                Ok((location, header_length, length))
             };
             let places = ids.iter().map(place).collect::<Result<Vec<_>>>()?;
             (state.database, places)
         };
         // Pages next to each other in a segment are read with one request.
         let mut order: Vec<_> = (0..ids.len()).collect();
-        order.sort_by_key(|index| (places[*index].0.segment, places[*index].0.slot));
+        order.sort_by_key(|index| (places[*index].0.segment, places[*index].0.start));
         let mut pages = vec![None; ids.len()];
         let mut start = 0;
         while start < order.len() {
@@ -1378,15 +1382,14 @@ impl<O: ObjectStore> S3Store<O> {
             let mut end = start + 1;
             while end < order.len() {
                 let (next, previous) = (places[order[end]].0, places[order[end - 1]].0);
-                if next.segment != first.segment || next.slot > previous.slot + 1 {
+                if next.segment != first.segment || u64::from(next.start) > previous.end() {
                     break;
                 }
                 end += 1;
             }
-            let count = (places[order[end - 1]].0.slot - first.slot + 1) as usize;
-            let offset = segment::slot_offset(header_length, first.slot as usize);
+            let offset = header_length + u64::from(first.start);
+            let length = places[order[end - 1]].0.end() - u64::from(first.start);
             let key = segment_key(first.segment);
-            let length = (count * PAGE_SIZE) as u64;
             let bytes = match &self.options.disk_cache {
                 Some(cache) => {
                     let (segment, objects) = (first.segment, &self.objects);
@@ -1406,15 +1409,15 @@ impl<O: ObjectStore> S3Store<O> {
             let Some(bytes) = bytes else {
                 return Err(self.missing_segment().await);
             };
-            if bytes.len() != count * PAGE_SIZE {
+            if bytes.len() as u64 != length {
                 return Err(Error::CorruptObject(
-                    "a segment has fewer pages than its header",
+                    "a segment is shorter than its header says",
                 ));
             }
             for index in &order[start..end] {
-                let slot = (places[*index].0.slot - first.slot) as usize;
-                let page = bytes[slot * PAGE_SIZE..][..PAGE_SIZE].try_into();
-                pages[*index] = Some(Page::new(page.expect("one page")));
+                let at = places[*index].0;
+                let page = &bytes[(at.start - first.start) as usize..][..at.length.into()];
+                pages[*index] = Some(segment::unpack(page)?);
             }
             start = end;
         }
@@ -1582,7 +1585,7 @@ async fn create(objects: &impl ObjectStore, writer: u64, log: u64) -> Result<Opt
         version: Version(0),
         page: None,
     };
-    let header = SegmentHeader {
+    let mut header = SegmentHeader {
         database: DatabaseId(random_bytes()),
         sequence: 1,
         writer,
@@ -1591,9 +1594,10 @@ async fn create(objects: &impl ObjectStore, writer: u64, log: u64) -> Result<Opt
         next_page_id: FIRST_PAGE_ID,
         branches: BTreeMap::from([(MAIN_BRANCH.to_owned(), empty)]),
         pages: Vec::new(),
+        lengths: Vec::new(),
         restored: Vec::new(),
     };
-    let bytes = segment::encode(&header, &[])?;
+    let bytes = segment::encode(&mut header, &[])?;
     let length = bytes.len();
     if objects.put_new(&segment_key(1), bytes).await? == Put::Exists {
         return Ok(None);

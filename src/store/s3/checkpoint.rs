@@ -7,15 +7,18 @@
 //! ```text
 //! magic, format version, database, sequence, time, next page ID, branches
 //! segments: count, then for each the difference to the sequence before, the difference to
-//!           the time before, the number of slots, the length of its header in pages, and
-//!           when it died
+//!           the time before, the number of pages, the length of its header in units of
+//!           PAGE_SIZE, the length of its pages, and when it died
 //! page map: count, then for each the difference to the page ID before, the difference to
-//!           the segment before, and the slot
+//!           the segment before, the difference to where the page before ends, and the length
 //! CRC-32 of all of the above
 //! ```
 //!
 //! Both lists are sorted, and their numbers are close to each other, so most take one or two
-//! bytes. A page map of 1 GB of pages takes about 1–1.5 MB.
+//! bytes. A page map of 1 GB of pages takes about 1–2 MB.
+//!
+//! Version 1 is from before pages were compressed. It has the slot of a page instead of where
+//! it starts and its length, and no length of the pages.
 
 use std::collections::BTreeMap;
 
@@ -23,13 +26,33 @@ use super::encoding::{DatabaseId, Reader, Writer, check_kind, checked};
 use crate::store::{Error, PAGE_SIZE, PageId, Result, Root};
 
 const MAGIC: &[u8; 8] = b"vdbchkp\0";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 
 /// Where a page is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Location {
     pub segment: u64,
-    pub slot: u32,
+    /// From the end of the header.
+    pub start: u32,
+    /// Less than a page if it is compressed.
+    pub length: u16,
+}
+
+impl Location {
+    /// Where a page is that was written before pages were compressed.
+    pub fn of_slot(segment: u64, slot: u64) -> Result<Self> {
+        let start = slot.checked_mul(PAGE_SIZE as u64);
+        let start = start.and_then(|start| u32::try_from(start).ok());
+        Ok(Self {
+            segment,
+            start: start.ok_or(Error::CorruptObject("a slot is too large"))?,
+            length: PAGE_SIZE as u16,
+        })
+    }
+
+    pub fn end(&self) -> u64 {
+        u64::from(self.start) + u64::from(self.length)
+    }
 }
 
 /// A segment that is still in S3.
@@ -38,10 +61,12 @@ pub struct SegmentInfo {
     pub sequence: u64,
     /// Milliseconds since 1970, from its header.
     pub time: u64,
-    /// How many slots it has, live or not.
-    pub slots: u32,
-    /// Where its slots start, which is a multiple of the page size.
+    /// How many pages it has, live or not.
+    pub page_count: u32,
+    /// Where its pages start, which is a multiple of the page size.
     pub header_length: u32,
+    /// How many bytes its pages take.
+    pub pages_length: u32,
     /// The segment after whose flush none of its pages was live any more. A segment cannot
     /// die before it was written.
     pub died_at: Option<u64>,
@@ -59,7 +84,7 @@ pub struct Checkpoint {
     pub branches: BTreeMap<String, Root>,
     /// In increasing order of sequence.
     pub segments: Vec<SegmentInfo>,
-    /// In increasing order of page ID. Each points to a slot of one of `segments`.
+    /// In increasing order of page ID. Each is in one of `segments`.
     pub pages: Vec<(PageId, Location)>,
 }
 
@@ -91,7 +116,7 @@ impl Checkpoint {
             writer.varint(segment.sequence - sequence.unwrap_or(0));
             // Clocks of different machines can go back.
             writer.signed(segment.time.wrapping_sub(time) as i64);
-            writer.varint(segment.slots.into());
+            writer.varint(segment.page_count.into());
             if segment.header_length == 0
                 || !(segment.header_length as usize).is_multiple_of(PAGE_SIZE)
             {
@@ -100,6 +125,7 @@ impl Checkpoint {
                 ));
             }
             writer.varint(u64::from(segment.header_length) / PAGE_SIZE as u64);
+            writer.varint(segment.pages_length.into());
             writer.varint(died);
             (sequence, time) = (Some(segment.sequence), segment.time);
         }
@@ -111,7 +137,7 @@ impl Checkpoint {
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut reader = Reader(bytes);
-        check_kind(&mut reader, MAGIC, FORMAT_VERSION)?;
+        let version = check_kind(&mut reader, MAGIC, FORMAT_VERSION)?;
         let mut reader = Reader(&checked(bytes)?[12..]);
         let database = DatabaseId(reader.array()?);
         let sequence = reader.u64()?;
@@ -136,8 +162,8 @@ impl Checkpoint {
             let time = previous
                 .map_or(0, |previous| previous.time)
                 .wrapping_add(reader.signed()? as u64);
-            let slots = u32::try_from(reader.varint()?)
-                .map_err(|_| Error::CorruptObject("a segment has too many slots"))?;
+            let page_count = u32::try_from(reader.varint()?)
+                .map_err(|_| Error::CorruptObject("a segment has too many pages"))?;
             let header_length = reader
                 .varint()?
                 .checked_mul(PAGE_SIZE as u64)
@@ -146,6 +172,12 @@ impl Checkpoint {
                 .ok_or(Error::CorruptObject(
                     "the header of a segment has a wrong length",
                 ))?;
+            let pages_length = match version {
+                1 => u64::from(page_count) * PAGE_SIZE as u64,
+                _ => reader.varint()?,
+            };
+            let pages_length = u32::try_from(pages_length)
+                .map_err(|_| Error::CorruptObject("the pages of a segment are too long"))?;
             let died_at = match reader.varint()? {
                 0 => None,
                 died => Some(
@@ -157,23 +189,24 @@ impl Checkpoint {
             segments.push(SegmentInfo {
                 sequence,
                 time,
-                slots,
+                page_count,
                 header_length,
+                pages_length,
                 died_at,
             });
         }
 
-        let pages = read_places(&mut reader)?;
-        for (_, Location { segment, slot }) in &pages {
-            // Every page must be in a segment that it knows, in a slot that it has.
+        let pages = read_places(&mut reader, version)?;
+        for (_, location) in &pages {
+            // Every page must be in a segment that it knows, and inside of it.
             let index = segments
-                .binary_search_by_key(segment, |info| info.sequence)
+                .binary_search_by_key(&location.segment, |info| info.sequence)
                 .map_err(|_| {
                     Error::CorruptObject("a page is in a segment that it does not know")
                 })?;
-            if *slot >= segments[index].slots {
+            if location.end() > segments[index].pages_length.into() {
                 return Err(Error::CorruptObject(
-                    "a page is in a slot that its segment lacks",
+                    "a page is after the end of its segment",
                 ));
             }
         }
@@ -194,21 +227,24 @@ impl Checkpoint {
 /// Writes where pages are, in increasing order of their IDs.
 pub fn write_places(writer: &mut Writer, pages: &[(PageId, Location)]) -> Result<()> {
     writer.varint(pages.len() as u64);
-    let (mut id, mut segment) = (None, 0);
+    let (mut id, mut segment, mut end) = (None, 0, 0);
     for (page, location) in pages {
         if id.is_some_and(|id| page.0 <= id) {
             return Err(Error::InvalidCommit("pages must be in increasing order"));
         }
         writer.varint(page.0 - id.unwrap_or(0));
         writer.signed(location.segment.wrapping_sub(segment) as i64);
-        writer.varint(location.slot.into());
-        (id, segment) = (Some(page.0), location.segment);
+        // Pages that were made together are next to each other, so this is often 0.
+        writer.signed(i64::from(location.start) - end);
+        writer.varint(location.length.into());
+        (id, segment, end) = (Some(page.0), location.segment, location.end() as i64);
     }
     Ok(())
 }
 
-/// Reads what [`write_places`] wrote.
-pub fn read_places(reader: &mut Reader) -> Result<Vec<(PageId, Location)>> {
+/// Reads what [`write_places`] wrote. `version` is that of a checkpoint or a segment: they
+/// changed together.
+pub fn read_places(reader: &mut Reader, version: u32) -> Result<Vec<(PageId, Location)>> {
     let count = reader.count()?;
     let mut pages: Vec<(PageId, Location)> = Vec::with_capacity(count);
     for _ in 0..count {
@@ -224,9 +260,22 @@ pub fn read_places(reader: &mut Reader) -> Result<Vec<(PageId, Location)>> {
         let segment = previous
             .map_or(0, |previous| previous.1.segment)
             .wrapping_add(reader.signed()? as u64);
-        let slot = u32::try_from(reader.varint()?)
-            .map_err(|_| Error::CorruptObject("a slot is too large"))?;
-        pages.push((PageId(id), Location { segment, slot }));
+        let location = if version == 1 {
+            Location::of_slot(segment, reader.varint()?)?
+        } else {
+            let end = previous.map_or(0, |previous| previous.1.end() as i64);
+            let start = end.checked_add(reader.signed()?);
+            let start = start.and_then(|start| u32::try_from(start).ok());
+            let length = u16::try_from(reader.varint()?).ok();
+            Location {
+                segment,
+                start: start.ok_or(Error::CorruptObject("a page starts at a wrong place"))?,
+                length: length
+                    .filter(|length| (1..=PAGE_SIZE as u16).contains(length))
+                    .ok_or(Error::CorruptObject("a page has a wrong length"))?,
+            }
+        };
+        pages.push((PageId(id), location));
     }
     Ok(pages)
 }
@@ -259,14 +308,19 @@ mod tests {
         SegmentInfo {
             sequence,
             time,
-            slots,
+            page_count: slots,
             header_length: PAGE_SIZE as u32 * (1 + slots % 3),
+            pages_length: slots * PAGE_SIZE as u32,
             died_at,
         }
     }
 
     fn at(segment: u64, slot: u32) -> Location {
-        Location { segment, slot }
+        Location {
+            segment,
+            start: slot * PAGE_SIZE as u32,
+            length: PAGE_SIZE as u16,
+        }
     }
 
     /// Segments 1 to `count`, each with `slots` slots, about 10 seconds apart.
@@ -291,7 +345,8 @@ mod tests {
             .map(|_| {
                 id += 1 + random.below(3) as u64;
                 let location = at(1 + random.below(500) as u64, random.below(300) as u32);
-                (PageId(id), location)
+                let length = 1 + random.below(PAGE_SIZE) as u16;
+                (PageId(id), Location { length, ..location })
             })
             .collect();
         let checkpoint = checkpoint(segments, pages);
@@ -308,9 +363,9 @@ mod tests {
         );
     }
 
-    /// The estimate in docs/internals/03-segments.md: about 1–1.5 MB for the page map of 1 GB.
+    /// The estimate in docs/internals/03-segments.md: about 1–2 MB for the page map of 1 GB.
     #[test]
-    fn a_gigabyte_of_scattered_pages_takes_about_a_megabyte() {
+    fn a_gigabyte_of_scattered_pages_takes_about_two_megabytes() {
         let mut random = Random::from_seed(4);
         let segments = segments(&mut random, 1000, 4096);
         // The worst case: every page in another segment and slot than the one before.
@@ -321,7 +376,7 @@ mod tests {
             })
             .collect();
         let bytes = checkpoint(segments, pages).encode().unwrap();
-        assert!(bytes.len() < 1_600_000, "{} bytes", bytes.len());
+        assert!(bytes.len() < 2_500_000, "{} bytes", bytes.len());
     }
 
     #[test]
@@ -380,5 +435,42 @@ mod tests {
             }
             let _ = Checkpoint::decode(&bytes);
         }
+    }
+
+    /// As version 1 of the format wrote it.
+    #[test]
+    fn reads_a_checkpoint_from_before_pages_were_compressed() {
+        let expected = checkpoint(
+            vec![segment(1, 5, 9, None), segment(3, 9, 2, Some(4))],
+            vec![(PageId(4), at(1, 8)), (PageId(9), at(1, 0))],
+        );
+        let mut writer = Writer::default();
+        writer.bytes(MAGIC);
+        writer.u32(1);
+        writer.bytes(&expected.database.0);
+        for number in [3, expected.log, expected.time, expected.next_page_id] {
+            writer.u64(number);
+        }
+        writer.branches(&expected.branches).unwrap();
+        // Two segments: sequence, time, slots, pages of the header, and when it died.
+        writer.varint(2);
+        writer.varint(1);
+        writer.signed(5);
+        [9, 1, 0, 2]
+            .into_iter()
+            .for_each(|number| writer.varint(number));
+        writer.signed(4);
+        [2, 3, 2, 2]
+            .into_iter()
+            .for_each(|number| writer.varint(number));
+        // Two pages: ID, segment and slot.
+        writer.varint(4);
+        writer.signed(1);
+        writer.varint(8);
+        writer.varint(5);
+        writer.signed(0);
+        writer.varint(0);
+        writer.checksum();
+        assert_eq!(Checkpoint::decode(&writer.0).unwrap(), expected);
     }
 }

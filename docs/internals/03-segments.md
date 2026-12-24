@@ -16,7 +16,7 @@ back in time too, see [In a directory](#in-a-directory). The code is in `src/sto
 | **Segment** | An object with the pages of one flush. It is created once and never changed |
 | **Local log** | A file on a local disk with the commits that are not in a segment yet |
 | **Flush** | Uploading everything in the local log as the next segment |
-| **Page map** | In memory: where each live page is, as a segment and a slot in it |
+| **Page map** | In memory: where each live page is, as a segment, where it starts there, and its length |
 | **Checkpoint** | An object with the whole page map at one segment, so that opening is fast |
 | **Page GC** | Finds the pages that nothing needs any more, and removes them from the page map. Only memory changes |
 | **Compaction** | Copies the live pages of sparse or small segments into a new one |
@@ -47,7 +47,7 @@ A header, padded with zeros to a multiple of 4096 bytes, and then the pages.
 | Field | Size | Description |
 |---|---|---|
 | Magic | 8 | `vdbsegm` and a zero byte |
-| Format version | 4 | Always 1 |
+| Format version | 4 | Always 2 |
 | Header length | 4 | Without the padding |
 | Database ID | 16 | Random, made with the database |
 | Sequence | 8 | The number of this segment |
@@ -60,7 +60,7 @@ A header, padded with zeros to a multiple of 4096 bytes, and then the pages.
 | Sections | varies | Each has its kind (4), its length (4) and its content |
 | Checksum | 4 | CRC-32 of everything above |
 | Padding | varies | Zeros |
-| Page slots | 4096 each | The pages, sorted by ID |
+| Pages | varies | One after the other, sorted by ID |
 
 The branches are a count (4), then for each:
 
@@ -72,22 +72,31 @@ The branches are a count (4), then for each:
 | Has a root | 1 | 0 if the branch is empty |
 | Root page ID | 8 | Only if it has a root |
 
-There are two kinds of sections:
+There are three kinds of sections:
 
 | Kind | Content |
 |---|---|
-| 1 | The ID of the page in each slot |
+| 1 | The ID of each page |
 | 2 | Pages of older segments that a [restore](#restore) brings back, and where they are. Only if there are any |
+| 3 | The length of each page (varints) |
 
-- Slot `i` is at `padded header length + i × 4096`, so reading a page needs no lookup.
-- Pages have a [checksum](02-pages-and-rows.md#page-header) already, so slots have none.
+- **Each page is compressed on its own**: a byte that says how, which is always 1 for LZ4, and the
+  LZ4 block. A page that would not get shorter is there as it is, with a length of 4096. So
+  reading one page needs only that page. Larger blocks were measured: 16 KB or 1 MB save at most
+  2 percent more, and take 4 to 200 times as long to read one page.
+- A page starts where the one before ends. The page map has the start and the length, so reading
+  a page needs no lookup.
+- Before a segment is sent, each page is decompressed and compared. If it is not the same, it is
+  written as it is.
+- Pages have a [checksum](02-pages-and-rows.md#page-header) already, with their ID in it, so one
+  that is read from the wrong place is found.
+- Version 1 had no lengths, and every page was as it is, 4096 bytes. Such segments can still be
+  read, and restored from. Compaction writes what it moves in the new format.
 - The header has the root of every branch, so a segment stands alone.
 - The database ID is in every segment, checkpoint and cache path. Page IDs start from the same
   numbers in every database, so a page of a database that was created again would otherwise pass
   its checksum.
 - A section of a kind that this version does not know is an error, not ignored.
-- There is no compression. If it comes later, it is per 1 MB piece, so that reading a part of a
-  segment still works.
 
 ### Checkpoint
 
@@ -97,19 +106,21 @@ encoding](02-pages-and-rows.md#row-encoding).
 | Field | Size | Description |
 |---|---|---|
 | Magic | 8 | `vdbchkp` and a zero byte |
-| Format version | 4 | Always 1 |
+| Format version | 4 | Always 2 |
 | Database ID | 16 | |
 | Sequence | 8 | The last segment that it covers |
 | Log | 8 | As in that segment |
 | Time | 8 | When it was made |
 | Next page ID | 8 | |
 | Branches | varies | As in a segment |
-| Segments | varints | For each that is kept: its sequence, its time, its number of slots, the length of its header in pages, and when it died |
-| Page map | varints | For each live page: its ID, its segment and its slot |
+| Segments | varints | For each that is kept: its sequence, its time, its number of pages, the length of its header in units of 4096 bytes, the length of its pages, and when it died |
+| Page map | varints | For each live page: its ID, its segment, where it starts, and its length |
 | Checksum | 4 | CRC-32 of everything above |
 
 - Both lists are sorted, and most numbers are stored as the difference from the one before. So
-  the page map of 1 GB of pages takes about 1 to 1.5 MB.
+  the page map of 1 GB of pages takes about 1 to 2 MB.
+- Version 1 had the slot of a page instead of where it starts and its length. It can still be
+  read.
 - How many pages of a segment are live is not stored. The page map already says it, and two
   answers could disagree.
 - A checkpoint has nothing that the segments do not have. It only saves reading them all. One is

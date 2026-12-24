@@ -195,16 +195,11 @@ impl<O: ObjectStore> S3Store<O> {
             let Some((header, _)) = header? else {
                 return Err(self.missing_history().await);
             };
-            let sequence = header.sequence;
             if header.branches != past.branches {
                 past.changed = header.time;
             }
+            past.pages.extend(header.places());
             past.branches = header.branches;
-            for (slot, id) in header.pages.iter().enumerate() {
-                let slot = slot as u32;
-                let segment = sequence;
-                past.pages.insert(*id, Location { segment, slot });
-            }
             past.pages.extend(header.restored);
         }
         self.continue_with_log(&mut past, found, time).await?;
