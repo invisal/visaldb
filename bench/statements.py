@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
-"""Times one kind of statement after the other on visaldb and on PostgreSQL, and writes a report.
+"""Times one kind of statement after the other on visaldb, PostgreSQL and SQLite, and writes a
+report.
 
-    python3 bench/statements.py --terminals 8 --seconds 2 --rounds 3
+    python3 bench/statements.py --terminals 8 --seconds 1 --rounds 3
 
-benchbase.py says how fast whole transactions are. This says which statements are slow. Both
-databases run as servers on this computer and its disk, with the same client, which is pgbench
-with prepared statements. It needs Docker, for PostgreSQL and pgbench, and Rust, to build visaldb.
-The report goes to bench/target/statements.
+benchbase.py says how fast whole transactions are. This says which statements are slow. All run
+on this computer and its disk, one database after the other, with prepared statements. visaldb
+and PostgreSQL are servers, with pgbench as the client. SQLite is a library, so nothing goes to a
+server and back: src/bin/sqlite.rs calls it.
+
+PostgreSQL has its default isolation level, read committed, as most people use it. visaldb is
+always serializable, which promises more, and so is SQLite.
+
+It needs Docker, for PostgreSQL and pgbench, and Rust, for the others. The report goes to
+bench/target/statements.
 """
 
 import argparse
@@ -17,110 +24,291 @@ import subprocess
 import sys
 
 import benchbase
-from benchbase import CACHE, POSTGRES, ROOT, Failed, Postgres, Visaldb, commit, cpu, wait_until
+from benchbase import CACHE, POSTGRES, ROOT, Failed, commit, cpu, wait_until
 
 WORK = ROOT / "bench/target/statements"
-# How often a statement runs in each transaction, so that BEGIN and COMMIT hardly matter.
+SQLITE = ROOT / "bench/target/release/sqlite"
+# How often the small statements run in each transaction, so that BEGIN and COMMIT hardly matter.
 REPEAT = 10
 CUSTOMERS = 100_000
 ORDERS = 20_000
 LINES = 10
+DOCUMENTS = 2_000
 
-# Rows as wide as those of tpcc, which is where most of these statements are from.
+# A small shop. SERIES(n, 5) has the numbers 1 to 5 in the column n.
 TABLES = f"""
 CREATE TABLE customers (
     area integer NOT NULL, id integer NOT NULL, name varchar(20) NOT NULL,
-    street varchar(40) NOT NULL, city varchar(20) NOT NULL, phone varchar(20) NOT NULL,
+    email varchar(40) NOT NULL, street varchar(40) NOT NULL, city varchar(20) NOT NULL,
     balance numeric(12, 2) NOT NULL, payments integer NOT NULL, since timestamp NOT NULL,
     data varchar(500) NOT NULL, PRIMARY KEY (area, id)
+);
+CREATE TABLE orders (
+    id integer PRIMARY KEY, customer integer NOT NULL, day integer NOT NULL,
+    status varchar(10) NOT NULL, total numeric(10, 2) NOT NULL
 );
 CREATE TABLE lines (
     order_id integer NOT NULL, number integer NOT NULL, item integer NOT NULL,
     quantity integer NOT NULL, amount numeric(8, 2) NOT NULL, info varchar(24) NOT NULL,
     PRIMARY KEY (order_id, number)
 );
-CREATE TABLE history (id bigint PRIMARY KEY, customer integer NOT NULL, info varchar(24) NOT NULL);
-INSERT INTO customers SELECT id % 10, id, 'name' || id % ({CUSTOMERS} / 5), 'A street, number ' || id,
-    'City ' || id % 100, '555-' || id, 10, 0, TIMESTAMP '2026-01-01 00:00:00', '{"some data " * 30}'
-    FROM generate_series(1, {CUSTOMERS}) AS all_customers (id);
+CREATE TABLE documents (
+    id integer PRIMARY KEY, version integer NOT NULL, data jsonb NOT NULL, body text NOT NULL
+);
+CREATE TABLE history (id BIGINT PRIMARY KEY, customer integer NOT NULL, info varchar(24) NOT NULL);
+CREATE TABLE events (id BIGINT PRIMARY KEY, customer integer NOT NULL, kind varchar(24) NOT NULL);
+CREATE TABLE visits (customer integer PRIMARY KEY, visits integer NOT NULL);
+INSERT INTO customers SELECT id % 10, id, 'name' || (id % ({CUSTOMERS} / 5)),
+    'user' || id || '@example.com', 'A street, number ' || id, 'City ' || (id % 100), 10, 0,
+    TIMESTAMP '2026-01-01 00:00:00', '{"some data " * 30}'
+    FROM SERIES(id, {CUSTOMERS});
+INSERT INTO orders SELECT o, 1 + o % ({ORDERS} / 10), (o * 37) % 365, 'status' || (o % 4), o % 1000
+    FROM SERIES(o, {ORDERS});
 INSERT INTO lines SELECT o, n, (o * 7 + n * 13) % 1000, n, n * 1.5, 'information of a line'
-    FROM generate_series(1, {ORDERS}) AS orders (o), generate_series(1, {LINES}) AS numbers (n);
+    FROM SERIES(o, {ORDERS}), SERIES(n, {LINES});
+INSERT INTO documents SELECT d, 1, ('{{"kind": "k' || (d % 10) || '", "tags": ["a", "b"], "size": '
+    || d || '}}')::jsonb, d || '{"A long text. " * 700}'
+    FROM SERIES(d, {DOCUMENTS});
+CREATE UNIQUE INDEX customers_by_email ON customers (email);
 CREATE INDEX customers_by_name ON customers (area, name);
+CREATE INDEX orders_by_customer ON orders (customer, day);
+CREATE INDEX events_by_customer ON events (customer);
+CREATE INDEX events_by_kind ON events (kind, customer);
 """
 
-CUSTOMER = f"\\set id random(1, {CUSTOMERS})\n\\set area :id % 10\n"
-ORDER = f"\\set id random(1, {ORDERS})\n"
-# Never the same for two clients, or in two runs.
-NEW = "\\set n :n + 1\n\\set id (:run * 1000 + :client_id) * 1000000000 + :n\n"
+# The highest random ID in a statement, or that each has a new one, or that it has none.
+ANY_CUSTOMER, ANY_ORDER, ANY_DOCUMENT, NEW, NONE = CUSTOMERS, ORDERS, DOCUMENTS, 0, None
+
 UPDATE = (
     "UPDATE customers SET balance = balance - 1.5, payments = payments + 1 "
     "WHERE area = :area AND id = :id;"
 )
 INSERT = "INSERT INTO history VALUES (:id, 5, 'information of a row');"
+INSERT_MANY = (
+    "INSERT INTO history SELECT CAST(:id AS bigint) * 1000 + id, customer, 'many rows' "
+    "FROM orders WHERE id <= 1000;"
+)
 
-# The name, what comes before each statement, and the statement.
-IN_TRANSACTION = [
-    ("SELECT 1", "", "SELECT 1;"),
-    ("SELECT a row by key, 2 columns", CUSTOMER,
-     "SELECT name, balance FROM customers WHERE area = :area AND id = :id;"),
-    ("SELECT a row by key, all columns", CUSTOMER,
-     "SELECT * FROM customers WHERE area = :area AND id = :id;"),
-    ("SELECT 5 rows by an index, sorted", CUSTOMER + f"\\set name :id % ({CUSTOMERS} / 5)\n",
-     "SELECT * FROM customers WHERE area = :area AND name = 'name' || :name ORDER BY id;"),
-    ("SELECT 10 rows by part of the key", ORDER,
-     "SELECT item, quantity, amount FROM lines WHERE order_id = :id;"),
-    ("SELECT sum of 10 rows", ORDER, "SELECT sum(amount) FROM lines WHERE order_id = :id;"),
-    ("SELECT join, 200 rows with 200", ORDER,
-     "SELECT count(DISTINCT l.item) FROM lines l JOIN customers c "
-     "ON c.area = l.item % 10 AND c.id = l.item "
-     "WHERE l.order_id >= :id AND l.order_id < :id + 20 AND c.payments < 10;"),
-    ("INSERT a row", NEW, INSERT),
-    ("UPDATE a row by key", CUSTOMER, UPDATE),
-    ("SELECT FOR UPDATE, then UPDATE", CUSTOMER,
-     "SELECT balance FROM customers WHERE area = :area AND id = :id FOR UPDATE;\n" + UPDATE),
-    ("DELETE a row, INSERT it again", ORDER,
-     "DELETE FROM lines WHERE order_id = :id AND number = 3;\n"
-     "INSERT INTO lines VALUES (:id, 3, 5, 3, 4.5, 'information of a line');"),
+# The title of each group, how often its statements run in a transaction, and the statements: the
+# name, the ID, and the SQL, with each statement in a line. `:area` and `:name` are those of the
+# customer `:id`. An UPDATE must change the row each time, as SQLite does not write it otherwise.
+GROUPS = [
+    ("Find a few rows", REPEAT, [
+        ("SELECT 1, without a table", NONE, "SELECT 1;"),
+        ("A row by key, 2 columns", ANY_CUSTOMER,
+         "SELECT name, balance FROM customers WHERE area = :area AND id = :id;"),
+        ("A row by key, all columns", ANY_CUSTOMER,
+         "SELECT * FROM customers WHERE area = :area AND id = :id;"),
+        ("A key that is not there", ANY_CUSTOMER,
+         "SELECT name, balance FROM customers WHERE area = 10 AND id = :id;"),
+        ("A row by a unique index", ANY_CUSTOMER,
+         "SELECT id, name, balance FROM customers WHERE email = 'user' || :id || '@example.com';"),
+        ("5 rows by an index, sorted", ANY_CUSTOMER,
+         "SELECT * FROM customers WHERE area = :area AND name = 'name' || :name ORDER BY id;"),
+        ("10 rows by part of the key", ANY_ORDER,
+         "SELECT item, quantity, amount FROM lines WHERE order_id = :id;"),
+        ("5 rows by a list of keys", ORDERS - 100,
+         "SELECT * FROM orders WHERE id IN (:id, :id + 9, :id + 27, :id + 55, :id + 81);"),
+        ("The last 10 rows", NONE, "SELECT * FROM orders ORDER BY id DESC LIMIT 10;"),
+        ("The next page: 20 rows after a key", ORDERS - 100,
+         "SELECT * FROM orders WHERE id > :id ORDER BY id LIMIT 20;"),
+        ("A value in JSON", ANY_DOCUMENT,
+         "SELECT data ->> 'kind' FROM documents WHERE id = :id;"),
+        ("A text of 9 KB", ANY_DOCUMENT, "SELECT body FROM documents WHERE id = :id;"),
+    ]),
+    # visaldb knows how many rows are in each part of a tree, so it does not read what it only
+    # counts or skips.
+    ("Count and skip", 1, [
+        ("COUNT(*), all 200,000 rows", NONE, "SELECT count(*) FROM lines;"),
+        ("COUNT(*), 50,000 rows by a range of the key", ORDERS - 5000,
+         "SELECT count(*) FROM lines WHERE order_id >= :id AND order_id < :id + 5000;"),
+        ("COUNT(*), 10,000 rows by an index", ANY_CUSTOMER,
+         "SELECT count(*) FROM customers WHERE area = :area AND name >= 'name';"),
+        ("COUNT(*), a condition without an index", NONE,
+         "SELECT count(*) FROM lines WHERE quantity = 3;"),
+        ("COUNT(DISTINCT), 200,000 rows", NONE, "SELECT count(DISTINCT item) FROM lines;"),
+        ("10 rows after OFFSET 100,000", NONE,
+         "SELECT * FROM lines ORDER BY order_id, number LIMIT 10 OFFSET 100000;"),
+    ]),
+    ("Read many rows", 1, [
+        ("1,000 rows by a range of the key", ORDERS - 100,
+         "SELECT * FROM lines WHERE order_id >= :id AND order_id < :id + 100;"),
+        ("Sum of 10 rows", ANY_ORDER, "SELECT sum(amount) FROM lines WHERE order_id = :id;"),
+        ("Sum of 200,000 rows", NONE, "SELECT sum(amount) FROM lines;"),
+        ("MIN and MAX of a key", NONE, "SELECT min(id), max(id) FROM orders;"),
+        ("GROUP BY, 200,000 rows in 10 groups", NONE,
+         "SELECT number, sum(quantity), avg(amount) FROM lines GROUP BY number ORDER BY number;"),
+        ("GROUP BY, 20,000 rows in 2,000 groups", NONE,
+         "SELECT customer, sum(total) FROM orders GROUP BY customer HAVING sum(total) > 9000;"),
+        ("DISTINCT, 20,000 rows", NONE, "SELECT DISTINCT status FROM orders;"),
+        ("The first 10 of 20,000, without an index", NONE,
+         "SELECT * FROM orders ORDER BY total DESC, id LIMIT 10;"),
+        ("Sort 20,000 rows, without an index", NONE,
+         "SELECT id, total FROM orders ORDER BY total, id;"),
+        ("LIKE 'start%', 100,000 rows with an index", NONE,
+         "SELECT id FROM customers WHERE email LIKE 'user5000%';"),
+        ("LIKE '%part%', 100,000 rows", NONE,
+         "SELECT id FROM customers WHERE street LIKE '%number 5000%';"),
+        ("row_number(), 20,000 rows", NONE,
+         "SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY customer ORDER BY day, id) "
+         "AS n FROM orders) AS numbered WHERE n = 1;"),
+    ]),
+    ("Join", 1, [
+        ("An order and its 10 lines", ANY_ORDER,
+         "SELECT o.day, o.status, l.item, l.amount FROM orders o JOIN lines l "
+         "ON l.order_id = o.id WHERE o.id = :id;"),
+        ("LEFT JOIN, 10 orders of a customer", ORDERS // 10,
+         "SELECT c.name, o.id, o.total FROM customers c LEFT JOIN orders o ON o.customer = c.id "
+         "WHERE c.area = :area AND c.id = :id ORDER BY o.day, o.id;"),
+        ("A count for each of 10 orders, in SELECT", ORDERS // 10,
+         "SELECT o.id, (SELECT count(*) FROM lines l WHERE l.order_id = o.id) FROM orders o "
+         "WHERE o.customer = :id;"),
+        ("200 rows with 200", ORDERS - 20,
+         "SELECT count(DISTINCT l.item) FROM lines l JOIN customers c "
+         "ON c.area = l.item % 10 AND c.id = l.item "
+         "WHERE l.order_id >= :id AND l.order_id < :id + 20 AND c.payments >= 0;"),
+        ("EXISTS, for 10,000 rows", ANY_CUSTOMER,
+         "SELECT count(*) FROM customers c WHERE c.area = :area AND EXISTS "
+         "(SELECT 1 FROM orders o WHERE o.customer = c.id AND o.day < 100);"),
+        ("IN (SELECT), 20,000 rows", NONE,
+         "SELECT count(*) FROM orders WHERE id IN (SELECT order_id FROM lines WHERE item = 7);"),
+        ("20,000 rows with 200,000, GROUP BY", NONE,
+         "SELECT o.status, sum(l.amount) FROM orders o JOIN lines l ON l.order_id = o.id "
+         "GROUP BY o.status ORDER BY o.status;"),
+    ]),
+    ("Write a row, without its commit", REPEAT, [
+        ("INSERT", NEW, INSERT),
+        ("INSERT, with 2 indexes", NEW,
+         "INSERT INTO events VALUES (:id, CAST(:id AS bigint) % 1000, 'kind of an event');"),
+        ("INSERT ON CONFLICT DO UPDATE", ANY_CUSTOMER,
+         "INSERT INTO visits VALUES (:id, 1) "
+         "ON CONFLICT (customer) DO UPDATE SET visits = visits.visits + 1;"),
+        ("UPDATE", ANY_CUSTOMER, UPDATE),
+        ("UPDATE of a column in an index", ANY_ORDER,
+         "UPDATE orders SET day = (day + 1) % 365 WHERE id = :id;"),
+        ("UPDATE next to a text of 9 KB", ANY_DOCUMENT,
+         "UPDATE documents SET version = version + 1 WHERE id = :id;"),
+        ("SELECT FOR UPDATE, then UPDATE", ANY_CUSTOMER,
+         "SELECT balance FROM customers WHERE area = :area AND id = :id FOR UPDATE;\n" + UPDATE),
+        # Not a row that is there, as two clients could take the same. PostgreSQL then inserts it
+        # twice, and fails.
+        ("INSERT, then DELETE", NEW, INSERT + "\nDELETE FROM history WHERE id = :id;"),
+    ]),
+    ("Transactions, with their commit", 1, [
+        ("BEGIN, SELECT a row, COMMIT", ANY_CUSTOMER,
+         "BEGIN;\nSELECT name, balance FROM customers WHERE area = :area AND id = :id;\nCOMMIT;"),
+        ("INSERT a row", NEW, INSERT),
+        ("UPDATE a row", ANY_CUSTOMER, UPDATE),
+        ("INSERT 1,000 rows", NEW, INSERT_MANY),
+        ("UPDATE 100 rows", ORDERS - 10,
+         "UPDATE lines SET amount = amount + 1 WHERE order_id >= :id AND order_id < :id + 10;"),
+        ("INSERT 1,000 rows, DELETE them", NEW,
+         f"BEGIN;\n{INSERT_MANY}\nDELETE FROM history WHERE id > CAST(:id AS bigint) * 1000 "
+         "AND id <= CAST(:id AS bigint) * 1000 + 1000;\nCOMMIT;"),
+    ]),
 ]
-# Each is a transaction of its own.
-ALONE = [
-    ("SELECT sum of all rows", "", "SELECT sum(amount), count(*) FROM lines;"),
-    ("SELECT GROUP BY, all rows", "",
-     "SELECT number, sum(quantity), avg(amount) FROM lines GROUP BY number ORDER BY number;"),
-    ("BEGIN, SELECT a row, COMMIT", CUSTOMER,
-     "BEGIN;\nSELECT name, balance FROM customers WHERE area = :area AND id = :id;\nCOMMIT;"),
-    ("INSERT a row, with its commit", NEW, INSERT),
-    ("UPDATE a row, with its commit", CUSTOMER, UPDATE),
-]
 
 
-def scripts():
-    """The name of each kind, its script, and how many statements are in it."""
-    for name, before, statement in IN_TRANSACTION:
-        yield name, "BEGIN;\n" + f"{before}{statement}\n" * REPEAT + "COMMIT;\n", REPEAT
-    for name, before, statement in ALONE:
-        yield name, f"{before}{statement}\n", 1
+class Visaldb(benchbase.Visaldb):
+    def load(self):
+        load_server(self)
+
+    def rate(self, *arguments):
+        return pgbench(self, *arguments)
 
 
-def client(server, command, text):
-    done = subprocess.run([
-        "docker", "run", "--rm", "-i", "--network", "host", "-e", "PGPASSWORD=password", POSTGRES,
-        *command, "-h", "127.0.0.1", "-p", str(server.port), "-U", "admin",
-    ], input=text, capture_output=True, text=True, timeout=300)
+class Postgres(benchbase.Postgres):
+    def load(self):
+        load_server(self)
+        # The others have nothing like this to do.
+        psql(self, "VACUUM ANALYZE;\nCHECKPOINT;")
+
+    def rate(self, *arguments):
+        return pgbench(self, *arguments)
+
+
+class Sqlite:
+    name = "SQLite"
+
+    def __init__(self, directory):
+        (directory / "data").mkdir()
+        self.file = directory / "data/sqlite.db"
+
+    def is_ready(self):
+        return True
+
+    def stop(self):
+        pass
+
+    def load(self):
+        series = (
+            r"(WITH RECURSIVE s (\1) AS (SELECT 1 UNION ALL SELECT \1 + 1 FROM s WHERE \1 < \2) "
+            r"SELECT \1 FROM s)"
+        )
+        tables = re.sub(r"SERIES\((\w+), (\d+)\)", series, TABLES)
+        # It has no type for a time. And only an INTEGER can be the key of the table itself.
+        tables = tables.replace("TIMESTAMP '", "'").replace("BIGINT PRIMARY", "INTEGER PRIMARY")
+        # JSON is a text.
+        tables = tables.replace("::jsonb", "")
+        output(["cargo", "build", "--locked", "--release", "--bin", "sqlite"], cwd=ROOT / "bench")
+        output([SQLITE, self.file, "load"], tables + "ANALYZE;")
+
+    def rate(self, kind, clients, seconds, number):
+        _, highest, statements, repeat = kind
+        # Whoever writes has the whole database, so there is nothing for FOR UPDATE to lock. It
+        # must say so at the start, or it can fail later.
+        script = "NEXT\n" + statements.replace(" FOR UPDATE;", ";") + "\n"
+        if repeat > 1:
+            script = f"BEGIN;\n{script * repeat}COMMIT;\n"
+        if re.search("INSERT|UPDATE|DELETE", statements):
+            script = script.replace("BEGIN;", "BEGIN IMMEDIATE;")
+        numbers = [highest or 0, clients, seconds, number]
+        return float(output([SQLITE, self.file, "run", *map(str, numbers)], script))
+
+
+def output(command, text="", **options):
+    done = subprocess.run(
+        command, input=text, capture_output=True, text=True, timeout=300, **options
+    )
     if done.returncode != 0:
         raise Failed(done.stderr.strip()[-300:])
     return done.stdout
+
+
+def client(server, command, text):
+    return output([
+        "docker", "run", "--rm", "-i", "--network", "host", "-e", "PGPASSWORD=password", POSTGRES,
+        *command, "-h", "127.0.0.1", "-p", str(server.port), "-U", "admin",
+    ], text)
 
 
 def psql(server, text):
     return client(server, ["psql", "-v", "ON_ERROR_STOP=1", "-qAt", "-d", "postgres"], text)
 
 
-def pgbench(server, script, clients, seconds, run):
+def load_server(server):
+    psql(server, re.sub(r"SERIES\((\w+), (\d+)\)", r"generate_series(1, \2) AS s\1 (\1)", TABLES))
+
+
+def pgbench(server, kind, clients, seconds, number):
     """Returns the transactions per second."""
+    _, highest, statements, repeat = kind
+    if highest == NEW:
+        # Never the same for two clients, or in two runs.
+        variables = "\\set n :n + 1\n\\set id (:run * 1000 + :client_id) * 1000000000 + :n\n"
+    elif highest is NONE:
+        variables = ""
+    else:
+        variables = (
+            f"\\set id random(1, {highest})\n\\set area :id % 10\n"
+            f"\\set name :id % ({CUSTOMERS} / 5)\n"
+        )
+    script = f"{variables}{statements}\n"
+    if repeat > 1:
+        script = f"BEGIN;\n{script * repeat}COMMIT;\n"
     text = client(server, [
         "pgbench", "-n", "-M", "prepared", "-f", "/dev/stdin", "-c", str(clients),
-        "-j", str(min(clients, 4)), "-T", str(seconds), "-D", "n=0", "-D", f"run={run}",
+        "-j", str(min(clients, 4)), "-T", str(seconds), "-D", "n=0", "-D", f"run={number}",
         "--max-tries=100", "postgres",
     ], script)
     # At most one for each client is one that had to try again when the time was over.
@@ -130,38 +318,47 @@ def pgbench(server, script, clients, seconds, run):
     return float(re.search(r"^tps = ([\d.]+)", text, re.M)[1])
 
 
+def groups(only):
+    """The groups, with only the kinds that have `only` in their name or that of the group."""
+    for title, repeat, kinds in GROUPS:
+        found = [
+            (*kind, repeat) for kind in kinds if only.lower() in f"{title}: {kind[0]}".lower()
+        ]
+        if found:
+            yield title, found
+
+
 def run(database, options):
-    """Returns the statements per second, by the name of the kind and the number of clients."""
+    """Returns the statements per second, by the group, the name of the kind and the number
+    of clients."""
     directory = WORK / database.name
     directory.mkdir(parents=True)
-    # The default is too little for so many reads in serializable transactions: they fail with
-    # "out of shared memory".
-    settings = ["max_pred_locks_per_transaction=4096"] if database is Postgres else []
-    server = database(directory, *settings)
+    server = database(directory)
     rates = {}
     try:
         wait_until(server.is_ready, database.name)
-        psql(server, TABLES)
-        if database is Postgres:
-            # visaldb is always serializable, and needs neither of the others.
-            psql(server, "ALTER DATABASE postgres SET default_transaction_isolation = "
-                 "'serializable';\nVACUUM ANALYZE;\nCHECKPOINT;")
+        server.load()
         number = 0
+        ways = [
+            (title, kind, clients)
+            for title, kinds in groups(options.only)
+            for kind in kinds
+            for clients in [1, options.terminals]
+        ]
         # Every kind once, and then all of them again, so that a slow moment does not hit all
         # the rounds of one kind.
         for _ in range(options.rounds):
-            for name, script, count in scripts():
-                for clients in [1, options.terminals]:
-                    number += 1
-                    found = rates.setdefault((name, clients), [])
-                    if isinstance(found, Failed):
-                        continue
-                    try:
-                        rate = pgbench(server, script, clients, options.seconds, number)
-                        found.append(rate * count)
-                    except Failed as error:
-                        rates[name, clients] = error
-                        print(f"  {name}, {clients} clients: {error}", flush=True)
+            for title, kind, clients in ways:
+                number += 1
+                found = rates.setdefault((title, kind[0], clients), [])
+                if isinstance(found, Failed):
+                    continue
+                try:
+                    rate = server.rate(kind, clients, options.seconds, number)
+                    found.append(rate * kind[-1])
+                except Failed as error:
+                    rates[title, kind[0], clients] = error
+                    print(f"  {kind[0]}, {clients} clients: {error}", flush=True)
     finally:
         server.stop()
         shutil.rmtree(directory / "data", ignore_errors=True)
@@ -171,39 +368,57 @@ def run(database, options):
     }
 
 
-def report(ours, theirs, options):
+def report(results, options):
     many = options.terminals
     lines = [
-        f"### Statements: visaldb `{commit()}` and PostgreSQL {POSTGRES.split(':')[1]}",
+        f"### Statements: visaldb `{commit()}`, PostgreSQL {POSTGRES.split(':')[1]} and SQLite",
         "",
-        f"{cpu()}. The median of {options.rounds} rounds of {options.seconds} seconds. Both are "
-        f"servers on the same computer as the clients, serializable, wait for the disk at each "
-        f"commit, and have {CACHE} for pages.",
-        "",
-        f"| Statement | visaldb, 1 client | PostgreSQL | | visaldb, {many} clients | PostgreSQL | |",
-        "|---|--:|--:|--:|--:|--:|--:|",
+        f"{cpu()}. The median of {options.rounds} x {options.seconds} s for each number. All "
+        f"wait for the disk at each commit, and have {CACHE} for pages. PostgreSQL has its default "
+        f"isolation level. SQLite is a library in the program, so nothing goes to a server and "
+        f"back: `SELECT 1` shows how much that is. `2.00x` is twice as fast as PostgreSQL.",
     ]
-    for name, _, _ in scripts():
-        cells = [name]
-        for clients, show in [(1, microseconds), (many, per_second)]:
-            pair = [ours[name, clients], theirs[name, clients]]
-            cells += ["failed" if isinstance(rate, Failed) else show(rate) for rate in pair]
-            works = not any(isinstance(rate, Failed) for rate in pair)
-            cells.append(f"{pair[0] / pair[1]:.2f}x" if works else "")
-        lines.append("| " + " | ".join(cells) + " |")
+    for clients, show, title in [
+        (1, microseconds, "1 client: the time of a statement, so less is better"),
+        (many, per_second, f"{many} clients: statements of all together, so more is better"),
+    ]:
+        lines += [
+            "",
+            f"**{title}**",
+            "",
+            "| Statement | " + " | ".join(results) + " |",
+            "|---" + "|--:" * len(results) + "|",
+        ]
+        for group, kinds in groups(options.only):
+            lines.append(f"| **{group}** |" + " |" * len(results))
+            for name, *_ in kinds:
+                rates = {
+                    database: rate[group, name, clients] for database, rate in results.items()
+                }
+                lines.append(f"| {name} | " + " | ".join(cells(rates, show)) + " |")
+    small = " and ".join(f'"{title}"' for title, repeat, _ in GROUPS if repeat > 1)
     lines += [
         "",
-        f"With 1 client, how long a statement takes, with the way to the server and back. With "
-        f"{many}, how many statements all clients together finish in a second. `2.00x` is twice "
-        f"as fast as PostgreSQL. Statements without \"commit\" in the name run {REPEAT} times in "
-        f"each transaction, so only a small part of BEGIN and COMMIT is in their time. That part "
-        f"is larger for those that write.",
+        f"The statements of {small} run {REPEAT} times in each transaction, so only a small part "
+        f"of BEGIN and COMMIT is in their time. That part is larger for those that write.",
     ]
     return "\n".join(lines) + "\n"
 
 
+def cells(rates, show):
+    """The rate of each database, and for visaldb how that is next to PostgreSQL."""
+    for database, rate in rates.items():
+        if isinstance(rate, Failed):
+            yield "failed"
+        elif database == Visaldb.name and not isinstance(rates[Postgres.name], Failed):
+            yield f"{show(rate)} ({rate / rates[Postgres.name]:.2f}x)"
+        else:
+            yield show(rate)
+
+
 def microseconds(rate):
-    return f"{1e6 / rate:,.0f} µs"
+    time = 1e6 / rate
+    return f"{time:,.0f} µs" if time >= 10 else f"{time:.1f} µs"
 
 
 def per_second(rate):
@@ -211,24 +426,28 @@ def per_second(rate):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--terminals", type=int, default=8, help="clients at once")
-    parser.add_argument("--seconds", type=int, default=2, help="for each measurement")
+    parser.add_argument("--seconds", type=int, default=1, help="for each measurement")
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--only", default="", help="those with this in the name, such as UPDATE")
     options = parser.parse_args()
     if options.terminals < 2:
         parser.error("--terminals must be at least 2, as 1 is always measured")
+    if not list(groups(options.only)):
+        parser.error("--only fits no kind of statement")
 
     subprocess.run(["cargo", "build", "--locked", "--release"], cwd=ROOT / "cli", check=True)
     shutil.rmtree(WORK, ignore_errors=True)
-    results = []
-    for database in [Visaldb, Postgres]:
+    results = {}
+    for database in [Visaldb, Postgres, Sqlite]:
         print(f"{database.name}...", flush=True)
-        results.append(run(database, options))
-    text = report(*results, options)
+        results[database.name] = run(database, options)
+    text = report(results, options)
     (WORK / "report.md").write_text(text)
     print("\n" + text)
-    return int(any(isinstance(rate, Failed) for rates in results for rate in rates.values()))
+    rates = [rate for database in results.values() for rate in database.values()]
+    return int(any(isinstance(rate, Failed) for rate in rates))
 
 
 if __name__ == "__main__":

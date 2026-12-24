@@ -4,9 +4,9 @@
     python3 bench/benchbase.py --benchmarks tpcc,ycsb --terminals 8 --seconds 60
 
 It needs Docker, for BenchBase and PostgreSQL, and Rust, to build visaldb. Both databases run one
-after the other on this computer and its disk, with the same transactions, isolation level and
-page cache, and each benchmark starts with an empty database. The report and the output of
-everything go to bench/target/benchbase.
+after the other on this computer and its disk, with the same transactions and page cache, and
+each benchmark starts with an empty database. The report and the output of everything go to
+bench/target/benchbase.
 """
 
 import argparse
@@ -88,7 +88,7 @@ class Visaldb:
 class Postgres:
     name = "PostgreSQL"
 
-    def __init__(self, directory, *settings):
+    def __init__(self, directory):
         self.port = free_port()
         self.container = f"visaldb-benchbase-{self.port}"
         self.log = directory / "server.txt"
@@ -100,7 +100,6 @@ class Postgres:
             "-e", "POSTGRES_DB=postgres", POSTGRES,
             "-c", "listen_addresses=127.0.0.1", "-c", f"port={self.port}",
             "-c", f"shared_buffers={CACHE}",
-            *(part for setting in settings for part in ("-c", setting)),
         ], check=True, stdout=subprocess.DEVNULL)
 
     def is_ready(self):
@@ -145,6 +144,8 @@ def benchbase_config(benchmark, port, seconds, options):
     url.text = re.sub(r"//[^?]*", f"//127.0.0.1:{port}/postgres", url.text, count=1)
     root.find("scalefactor").text = str(scale_of(benchmark, options))
     root.find("terminals").text = str(options.terminals)
+    # The default of PostgreSQL, as most people use it. visaldb is always serializable.
+    root.find("isolation").text = "TRANSACTION_READ_COMMITTED"
     work = root.find("works/work")
     work.find("time").text = str(seconds)
     work.find("rate").text = "unlimited"
@@ -237,7 +238,8 @@ def report(all_results, options):
         "",
         f"{cpu()}. {options.terminals} clients on the same computer, {options.seconds} seconds "
         f"after {options.warmup} to warm up, scale {options.scale} (tpcc: "
-        f"{scale_of('tpcc', options)} warehouses, {HOT}: 1). Both are serializable, "
+        f"{scale_of('tpcc', options)} warehouses, {HOT}: 1). PostgreSQL has its "
+        f"default isolation level, read committed, and visaldb is always serializable. Both "
         f"wait for the disk at each commit, and have {CACHE} for pages.",
         "",
         "| Benchmark | Database | Transactions/s | NewOrders/s | Median ms | 95% ms | 99% ms "

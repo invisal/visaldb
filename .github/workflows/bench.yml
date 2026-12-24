@@ -1,4 +1,4 @@
-# Compares the database with SQLite, and the server with PostgreSQL for each kind of statement, on
+# Compares the database with SQLite, and each kind of statement with PostgreSQL and SQLite, on
 # the same machine and disk. bench/statements.py is the second part. Only runs when someone starts
 # it: Actions, Benchmark, Run workflow. Or:
 #
@@ -57,7 +57,7 @@ jobs:
             cargo run --locked --release --bin threads 2>&1 | tee "threads-$run.txt"
           done
 
-      - name: PostgreSQL
+      - name: Statements
         run: python3 statements.py --rounds "$RUNS"
         env:
           RUNS: ${{ inputs.runs }}
