@@ -45,6 +45,22 @@ export type Database = {
   name: string;
   /** How many PostgreSQL sessions use it now. */
   sessions: number;
+  /** Everything in storage: all branches, and the history that is kept. `null` until the server
+   * has listed it, soon after it started. */
+  stored_bytes: number | null;
+  /** Only in the log on the computer of the server, and not in storage yet. */
+  waiting_bytes: number;
+  /** How old the oldest change is that waits. */
+  waiting_seconds: number | null;
+  /** The last time that waiting changes went to storage since the server started, in
+   * milliseconds since 1970. */
+  last_flush: number | null;
+  /** The earliest time to restore to, in milliseconds since 1970. */
+  oldest_restore: number | null;
+  /** Another server has opened it, so this one no longer serves it. */
+  taken_over: boolean;
+  /** Why storage does not work, and since when, in milliseconds since 1970. */
+  problem: { reason: string; since: number } | null;
 };
 
 export const getMe = () => api<Me>("/me");
@@ -92,6 +108,20 @@ export type ServerInfo = {
 };
 
 export const getServer = () => api<ServerInfo>("/server");
+
+/** The counts are since the server started. */
+export type CacheUsage = { bytes: number; capacity: number; hits: number; misses: number };
+
+/** What changes while the server runs, unlike `ServerInfo`. */
+export type Usage = {
+  memory_cache: CacheUsage;
+  /** Only with S3. */
+  disk_cache: CacheUsage | null;
+  /** The disk that has the local log. */
+  disk: { free: number; total: number } | null;
+};
+
+export const getUsage = () => api<Usage>("/usage");
 
 /** The same as CREATE DATABASE. */
 export const createDatabase = (name: string) =>

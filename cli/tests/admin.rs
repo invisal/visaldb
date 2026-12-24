@@ -175,11 +175,11 @@ fn without_users_the_pages_are_open_on_this_computer() {
     assert_eq!(me.status, 200, "{}", me.body);
     assert_eq!(me.body, r#"{"has_users":false,"user":null}"#);
     let databases = server.get("/api/databases", &[API]);
-    assert_eq!(databases.status, 200, "{}", databases.body);
-    assert_eq!(
-        databases.body,
-        r#"{"databases":[{"name":"postgres","sessions":0}],"retention_seconds":3600,"storage":"files"}"#
-    );
+    let databases: serde_json::Value = serde_json::from_str(&databases.body).unwrap();
+    assert_eq!(databases["storage"], "files");
+    assert_eq!(databases["retention_seconds"], 3600);
+    assert_eq!(databases["databases"][0]["name"], "postgres");
+    assert_eq!(databases["databases"][0]["sessions"], 0);
     let login = r#"{"user": "app", "password": "secret"}"#;
     assert_eq!(
         server.request("POST", "/api/login", &[API], login).status,
@@ -532,6 +532,17 @@ fn databases_are_created_and_dropped() {
         .map(|database| database["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["logs", "postgres", "shop"]);
+    for database in list["databases"].as_array().unwrap() {
+        assert_eq!(database["problem"], serde_json::Value::Null, "{database}");
+        assert_eq!(database["taken_over"], false, "{database}");
+        assert!(database["waiting_bytes"].is_u64(), "{database}");
+        assert!(database["oldest_restore"].is_u64(), "{database}");
+    }
+    let usage = server.get("/api/usage", &[API]);
+    let usage: serde_json::Value = serde_json::from_str(&usage.body).unwrap();
+    assert!(usage["memory_cache"]["capacity"].as_u64() > Some(0));
+    assert_eq!(usage["disk_cache"], serde_json::Value::Null);
+    assert!(usage["disk"]["total"].as_u64() >= usage["disk"]["free"].as_u64());
 
     assert_eq!(
         server

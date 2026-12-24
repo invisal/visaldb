@@ -11,7 +11,7 @@ import { DatabaseIcon, PlusIcon, WarningIcon } from "@phosphor-icons/react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useId, useState } from "react";
 import { Link } from "react-router";
-import { createDatabase, dropDatabase, getDatabaseSize, getDatabases } from "../api";
+import { createDatabase, type Database, dropDatabase, getDatabaseSize, getDatabases } from "../api";
 import { formatBytes } from "../catalog";
 import { RowMenu } from "../components/RowMenu";
 import { ServerPanel } from "../components/ServerPanel";
@@ -47,6 +47,9 @@ export function Dashboard() {
             </Button>
           </div>
         </div>
+        {databases.data?.databases.map((database) => (
+          <Problem key={database.name} database={database} />
+        ))}
         <LayerCard className="p-0">
           {databases.isPending ? (
             <div className="flex justify-center p-8">
@@ -68,7 +71,13 @@ export function Dashboard() {
                 <tr className="text-left text-kumo-subtle">
                   <th className="border-b border-kumo-hairline px-4 py-2 font-medium">Name</th>
                   <th className="border-b border-kumo-hairline px-4 py-2 text-right font-medium">
-                    Size
+                    Data
+                  </th>
+                  <th className="border-b border-kumo-hairline px-4 py-2 text-right font-medium">
+                    Stored
+                  </th>
+                  <th className="border-b border-kumo-hairline px-4 py-2 text-right font-medium">
+                    Waiting
                   </th>
                   <th className="border-b border-kumo-hairline px-4 py-2 font-medium">Sessions</th>
                   <th className="border-b border-kumo-hairline px-4 py-2" />
@@ -87,6 +96,22 @@ export function Dashboard() {
                     </td>
                     <td className="border-b border-kumo-hairline px-4 py-2 text-right tabular-nums">
                       <Size database={database.name} />
+                    </td>
+                    <td
+                      className="border-b border-kumo-hairline px-4 py-2 text-right tabular-nums"
+                      title={restoreWindow(database)}
+                    >
+                      {database.stored_bytes === null ? (
+                        <span className="text-kumo-subtle">…</span>
+                      ) : (
+                        formatBytes(database.stored_bytes)
+                      )}
+                    </td>
+                    <td
+                      className="border-b border-kumo-hairline px-4 py-2 text-right tabular-nums"
+                      title={lastFlush(database)}
+                    >
+                      <Waiting database={database} />
                     </td>
                     <td className="border-b border-kumo-hairline px-4 py-2">
                       {database.sessions > 0 ? (
@@ -117,6 +142,12 @@ export function Dashboard() {
             </table>
           )}
         </LayerCard>
+        {databases.data && databases.data.databases.length > 0 && (
+          <Text variant="secondary" size="sm">
+            Data is what main has now. Stored is everything in storage, with all branches and the
+            history that is kept. Waiting is only in the log on the server, and not in storage yet.
+          </Text>
+        )}
       </div>
       <aside
         aria-label="Server"
@@ -128,6 +159,56 @@ export function Dashboard() {
       {dialog?.kind === "create" && <CreateDatabase onDone={close} />}
       {dialog?.kind === "drop" && <DropDatabase name={dialog.name} onDone={close} />}
     </div>
+  );
+}
+
+const showTime = (time: number) => new Date(time).toLocaleString();
+
+const restoreWindow = ({ oldest_restore }: Database) =>
+  oldest_restore === null ? undefined : `Can be restored back to ${showTime(oldest_restore)}`;
+
+const lastFlush = ({ last_flush }: Database) =>
+  last_flush === null
+    ? "Nothing was written to storage since the server started"
+    : `Last written to storage at ${showTime(last_flush)}`;
+
+function Waiting({ database }: { database: Database }) {
+  if (database.waiting_seconds === null) {
+    return <span className="text-kumo-subtle">none</span>;
+  }
+  return (
+    <>
+      {formatBytes(database.waiting_bytes)}{" "}
+      <span className="text-kumo-subtle">for {formatAge(database.waiting_seconds)}</span>
+    </>
+  );
+}
+
+/** About how long, such as `8 s` or `3 min`. */
+function formatAge(seconds: number): string {
+  if (seconds < 60) {
+    return `${Math.floor(seconds)} s`;
+  }
+  return seconds < 3600 ? `${Math.floor(seconds / 60)} min` : `${Math.floor(seconds / 3600)} h`;
+}
+
+/** What someone has to look at, as commits are at risk, or not possible. */
+function Problem({ database }: { database: Database }) {
+  if (!database.taken_over && !database.problem) {
+    return null;
+  }
+  return (
+    <Banner
+      variant="error"
+      size="sm"
+      icon={<WarningIcon weight="fill" />}
+      title={database.name}
+      description={
+        database.taken_over
+          ? "Another server has opened this database, so this one no longer serves it."
+          : `Storage has not worked since ${showTime(database.problem?.since ?? 0)}: ${database.problem?.reason}`
+      }
+    />
   );
 }
 

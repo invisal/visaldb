@@ -341,7 +341,11 @@ the newest checkpoint. If a dead segment is old enough but no checkpoint covers 
 one first.
 
 It deletes the logs whose segment is older than the retention: a restore needs the first log
-*after* its time. The first reclaim after opening lists them.
+*after* its time. They are listed once after opening, together with the checkpoints.
+
+`S3Store::status` says how much all of this takes, without a request: the segments are in memory
+with their sizes, and `measure` lists the sizes of the logs and checkpoints from before. It also
+has what is only in the local log, and since when. The admin pages show it for each database.
 
 GC runs reclaim, after compaction. A database that changes rarely does not run GC, so the server
 also calls `reclaim` every few minutes.

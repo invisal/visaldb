@@ -66,6 +66,10 @@ impl ObjectStore for Objects {
         forward!(self.list(prefix, after))
     }
 
+    async fn list_sizes(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        forward!(self.list_sizes(prefix))
+    }
+
     async fn delete(&self, keys: &[String]) -> Result<()> {
         forward!(self.delete(keys))
     }

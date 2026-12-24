@@ -32,6 +32,16 @@ pub struct Pool {
     stores: AtomicU64,
 }
 
+/// How a cache is used. The counts are since it was opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheUsage {
+    pub bytes: u64,
+    /// The most that it keeps.
+    pub capacity: u64,
+    pub hits: u64,
+    pub misses: u64,
+}
+
 /// Page IDs are only unique in a store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Key {
@@ -46,6 +56,9 @@ struct Shard {
     positions: HashMap<Key, usize, BuildHasherDefault<IdHasher>>,
     hand: usize,
     capacity: usize,
+    /// Under the lock of the shard anyway, so counting costs next to nothing.
+    hits: u64,
+    misses: u64,
 }
 
 struct Slot {
@@ -63,11 +76,26 @@ impl Pool {
             positions: HashMap::default(),
             hand: 0,
             capacity,
+            hits: 0,
+            misses: 0,
         };
         Self {
             shards: (0..SHARDS).map(|_| Mutex::new(shard())).collect(),
             stores: AtomicU64::new(0),
         }
+    }
+
+    /// How full it is, and how often it had what was looked for.
+    pub fn usage(&self) -> CacheUsage {
+        let mut usage = CacheUsage::default();
+        for shard in &self.shards {
+            let shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
+            usage.bytes += (shard.slots.len() * PAGE_SIZE) as u64;
+            usage.capacity += (shard.capacity * PAGE_SIZE) as u64;
+            usage.hits += shard.hits;
+            usage.misses += shard.misses;
+        }
+        usage
     }
 }
 
@@ -103,7 +131,12 @@ impl<S> Cache<S> {
 
 impl Shard {
     fn get(&mut self, key: Key) -> Option<Page> {
-        let slot = &mut self.slots[*self.positions.get(&key)?];
+        let Some(position) = self.positions.get(&key) else {
+            self.misses += 1;
+            return None;
+        };
+        self.hits += 1;
+        let slot = &mut self.slots[*position];
         slot.used = true;
         Some(slot.page.clone())
     }

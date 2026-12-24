@@ -3,7 +3,7 @@ import { Text } from "@cloudflare/kumo/components/text";
 import { CaretDownIcon, CloudIcon, HardDrivesIcon } from "@phosphor-icons/react";
 import { useQuery } from "@tanstack/react-query";
 import { type ReactNode, useId, useState } from "react";
-import { getServer, type ServerInfo } from "../api";
+import { type CacheUsage, getServer, getUsage, type ServerInfo } from "../api";
 import { formatBytes } from "../catalog";
 import { MiddleTruncate } from "./MiddleTruncate";
 
@@ -103,7 +103,6 @@ function Details({ server }: { server: ServerInfo }) {
             <Row label="Local path" mono>
               <MiddleTruncate text={storage.local_path} />
             </Row>
-            <Row label="Disk cache">{formatBytes(storage.disk_cache_bytes)}</Row>
           </>
         ) : (
           <>
@@ -118,6 +117,7 @@ function Details({ server }: { server: ServerInfo }) {
           </>
         )}
       </Section>
+      <UsageSection />
       <Section title="History">
         <Row label="Retention">{formatDuration(server.retention_seconds)}</Row>
         <Row label="Flush interval">{formatDuration(storage.flush.interval_seconds)}</Row>
@@ -134,6 +134,53 @@ function Details({ server }: { server: ServerInfo }) {
         </Row>
       </Section>
     </div>
+  );
+}
+
+/** Below this, the disk is shown as a problem: when it is full, no commit works. */
+const LEAST_FREE = 0.1;
+
+function UsageSection() {
+  const usage = useQuery({ queryKey: ["usage"], queryFn: getUsage, refetchInterval: 5000 });
+  if (!usage.data) {
+    return usage.isError ? (
+      <Section title="Usage">
+        <Text variant="error">{usage.error.message}</Text>
+      </Section>
+    ) : null;
+  }
+  const { memory_cache, disk_cache, disk } = usage.data;
+  return (
+    <Section title="Usage">
+      <CacheRow label="Memory cache" usage={memory_cache} />
+      {disk_cache && <CacheRow label="Disk cache" usage={disk_cache} />}
+      {disk && (
+        <Row label="Free disk space">
+          <span className={disk.free < disk.total * LEAST_FREE ? "text-kumo-danger" : ""}>
+            {formatBytes(disk.free)} of {formatBytes(disk.total)}
+          </span>
+        </Row>
+      )}
+    </Section>
+  );
+}
+
+function CacheRow({ label, usage }: { label: string; usage: CacheUsage }) {
+  const reads = usage.hits + usage.misses;
+  return (
+    <Row label={label}>
+      <span className="flex flex-col tabular-nums">
+        <span>
+          {formatBytes(usage.bytes)} of {formatBytes(usage.capacity)}
+        </span>
+        {reads > 0 && (
+          <span className="text-kumo-subtle">
+            {/* Rounded down, so that 100% means every one. */}
+            {Math.floor((usage.hits / reads) * 1000) / 10}% of reads found
+          </span>
+        )}
+      </span>
+    </Row>
   );
 }
 

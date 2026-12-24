@@ -639,6 +639,74 @@ fn local(directory: &TemporaryDirectory) -> S3Options {
     }
 }
 
+/// The bytes of all objects.
+fn stored(objects: &MemoryObjects) -> u64 {
+    let sizes = run(objects.list_sizes("")).unwrap();
+    sizes.iter().map(|(_, size)| size).sum()
+}
+
+#[test]
+fn the_status_has_the_size_of_all_objects_and_what_waits() {
+    let directory = TemporaryDirectory::new("status");
+    let objects = MemoryObjects::new();
+    set_minute(0);
+    let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+    let created = store.status().oldest_restore;
+    assert!(created.is_some());
+    // Not known before the logs are listed.
+    assert_eq!(store.status().stored_bytes, None);
+    run(store.measure()).unwrap();
+    // Enough segments for a checkpoint.
+    for i in 0..CHECKPOINT_EVERY as u32 + 2 {
+        put(&store, MAIN_BRANCH, &i.to_le_bytes(), &[1; 500]).unwrap();
+        run(store.flush()).unwrap();
+        assert_eq!(store.status().stored_bytes, Some(stored(&objects)));
+    }
+    assert!(!run(objects.list("checkpoint/", None)).unwrap().is_empty());
+    let status = store.status();
+    assert_eq!((status.waiting_bytes, status.waiting_for), (0, None));
+    assert!(status.last_flush.is_some());
+    set_minute(1);
+    put(&store, MAIN_BRANCH, b"x", b"1").unwrap();
+    set_minute(3);
+    let status = store.status();
+    assert!(status.waiting_bytes > 0);
+    assert!(status.waiting_for >= Some(Duration::from_secs(120)));
+    // Nothing is deleted yet, so it goes back to when the database was created.
+    assert_eq!(status.oldest_restore, created);
+    drop(store);
+
+    // After a restart, and after reclaim deleted some of it.
+    let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+    run(store.measure()).unwrap();
+    assert_eq!(store.status().stored_bytes, Some(stored(&objects)));
+    set_minute(600);
+    let before = stored(&objects);
+    run(store.reclaim()).unwrap();
+    assert!(stored(&objects) < before);
+    assert_eq!(store.status().stored_bytes, Some(stored(&objects)));
+    let retention = S3Options::default().retention.as_millis() as u64;
+    let oldest = store.status().oldest_restore;
+    assert_eq!(oldest, Some(super::now() - retention));
+}
+
+/// While S3 does not answer, the oldest change is the one that the failed flush took.
+#[test]
+fn what_a_failed_flush_took_still_waits() {
+    let directory = TemporaryDirectory::new("status-failed");
+    let objects = SimObjects::default();
+    set_minute(0);
+    let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+    put(&store, MAIN_BRANCH, b"a", b"1").unwrap();
+    objects.fail_puts_of("segment/", Hold::BeforeArriving, 1);
+    run(store.flush()).unwrap_err();
+    set_minute(5);
+    put(&store, MAIN_BRANCH, b"b", b"2").unwrap();
+    assert!(store.status().waiting_for >= Some(Duration::from_secs(300)));
+    run(store.flush()).unwrap();
+    assert_eq!(store.status().waiting_for, None);
+}
+
 /// The log files of the only database in `directory`, with their extensions.
 fn log_files(directory: &TemporaryDirectory) -> Vec<String> {
     let mut files = Vec::new();
@@ -1344,6 +1412,10 @@ impl ObjectStore for SlowObjects {
         let keys = self.objects.list(prefix, after).await;
         self.arrive(false);
         keys
+    }
+
+    async fn list_sizes(&self, prefix: &str) -> crate::Result<Vec<(String, u64)>> {
+        self.objects.list_sizes(prefix).await
     }
 
     async fn delete(&self, keys: &[String]) -> crate::Result<()> {

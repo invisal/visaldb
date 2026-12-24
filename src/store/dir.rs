@@ -310,6 +310,19 @@ impl ObjectStore for DirObjects {
         self.list_now(prefix, after)
     }
 
+    async fn list_sizes(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        let mut sizes = Vec::new();
+        for key in self.list_now(prefix, None)? {
+            match fs::metadata(self.path(&key)?) {
+                Ok(metadata) => sizes.push((key, metadata.len())),
+                // Deleted meanwhile.
+                Err(error) if is_not_found(&error) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(sizes)
+    }
+
     async fn delete(&self, keys: &[String]) -> Result<()> {
         self.delete_now(keys)
     }

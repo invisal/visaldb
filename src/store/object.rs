@@ -65,6 +65,9 @@ pub trait ObjectStore: Send + Sync {
         after: Option<&str>,
     ) -> impl Future<Output = Result<Vec<String>>> + Send;
 
+    /// The keys that start with `prefix`, in byte order, and how many bytes each object has.
+    fn list_sizes(&self, prefix: &str) -> impl Future<Output = Result<Vec<(String, u64)>>> + Send;
+
     /// Deletes the objects. Keys that do not exist are no error.
     fn delete(&self, keys: &[String]) -> impl Future<Output = Result<()>> + Send;
 }
@@ -156,6 +159,16 @@ impl ObjectStore for MemoryObjects {
             .take_while(|key| key.starts_with(prefix))
             .filter(|key| after.is_none_or(|after| key.as_str() > after))
             .cloned()
+            .collect())
+    }
+
+    async fn list_sizes(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        let mut state = self.state();
+        state.requests.lists += 1;
+        let objects = state.objects.range(prefix.to_owned()..);
+        Ok(objects
+            .take_while(|(key, _)| key.starts_with(prefix))
+            .map(|(key, bytes)| (key.clone(), bytes.len() as u64))
             .collect())
     }
 

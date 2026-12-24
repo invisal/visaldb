@@ -28,7 +28,7 @@ use std::{
 };
 
 use super::encoding::DatabaseId;
-use crate::store::{Error, ObjectStore, PAGE_SIZE, Result};
+use crate::store::{CacheUsage, Error, ObjectStore, PAGE_SIZE, Result};
 
 /// A miss reads this much, so that the pages around a page need no request of their own.
 pub const PIECE: u64 = 1 << 20;
@@ -45,9 +45,10 @@ struct Inner {
     state: Mutex<Pieces>,
     /// Names of temporary files.
     next_temporary: AtomicU64,
-    /// Reads of a piece from the disk, for tests.
-    #[cfg(test)]
+    /// Reads of a piece from the disk.
     hits: AtomicU64,
+    /// Reads of a piece that was not there.
+    misses: AtomicU64,
     /// Held while the cache is open, so that no other process uses the same directory.
     _lock: File,
 }
@@ -177,8 +178,8 @@ impl DiskCache {
             capacity,
             state: Mutex::new(pieces),
             next_temporary: AtomicU64::new(0),
-            #[cfg(test)]
             hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
             _lock: lock,
         }));
         let evicted = cache.state().evict(capacity);
@@ -269,7 +270,10 @@ impl DiskCache {
     fn read_piece(&self, key: &Key, from: u64, to: u64) -> Option<Vec<u8>> {
         let length = {
             let mut state = self.state();
-            let entry = state.entries.get_mut(key)?;
+            let Some(entry) = state.entries.get_mut(key) else {
+                self.0.misses.fetch_add(1, Ordering::Relaxed);
+                return None;
+            };
             entry.referenced = true;
             entry.length
         };
@@ -299,12 +303,12 @@ impl DiskCache {
         };
         match read() {
             Ok(Some(bytes)) => {
-                #[cfg(test)]
                 self.0.hits.fetch_add(1, Ordering::Relaxed);
                 Some(bytes)
             }
             // Broken, or deleted by someone else: it is read again.
             _ => {
+                self.0.misses.fetch_add(1, Ordering::Relaxed);
                 if self.state().remove(key) {
                     self.delete(&[*key]);
                 }
@@ -369,6 +373,16 @@ impl DiskCache {
     /// The bytes of all pieces.
     pub fn bytes(&self) -> u64 {
         self.state().bytes
+    }
+
+    /// How full it is, and how often it had what was looked for.
+    pub fn usage(&self) -> CacheUsage {
+        CacheUsage {
+            bytes: self.bytes(),
+            capacity: self.0.capacity,
+            hits: self.0.hits.load(Ordering::Relaxed),
+            misses: self.0.misses.load(Ordering::Relaxed),
+        }
     }
 
     #[cfg(test)]

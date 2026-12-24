@@ -179,6 +179,13 @@ impl ObjectStore for SimObjects {
         self.objects.list(prefix, after).await
     }
 
+    async fn list_sizes(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        if self.fault(false) == Fault::Before {
+            return Err(error());
+        }
+        self.objects.list_sizes(prefix).await
+    }
+
     async fn delete(&self, keys: &[String]) -> Result<()> {
         let fault = self.fault(true);
         if fault == Fault::Before {

@@ -153,6 +153,7 @@ fn router(web: Arc<Web>) -> Router {
         .route("/logout", post(logout))
         .route("/me", get(me))
         .route("/server", get(server))
+        .route("/usage", get(usage))
         .route("/databases", get(databases).post(create_database))
         .route("/databases/{name}", delete(drop_database))
         .route("/databases/{name}/query", post(run_query))
@@ -331,19 +332,18 @@ async fn server(State(web): State<Arc<Web>>) -> Json<Value> {
     Json(web.server.describe())
 }
 
+/// How full the caches and the disk are now.
+async fn usage(State(web): State<Arc<Web>>) -> Json<Value> {
+    Json(web.server.usage())
+}
+
 async fn databases(State(web): State<Arc<Web>>) -> Json<Value> {
-    let databases = web
-        .server
-        .databases()
-        .into_iter()
-        .map(|(name, sessions)| json!({ "name": name, "sessions": sessions }));
-    let databases: Vec<_> = databases.collect();
     let retention = web.server.retention().as_secs();
     Json(json!({
         "storage": web.server.storage(),
         // How far back CREATE BRANCH ... AT and RESTORE can go.
         "retention_seconds": retention,
-        "databases": databases,
+        "databases": web.server.databases(),
     }))
 }
 

@@ -131,6 +131,23 @@ pub enum Durability {
     Local(LocalLog),
 }
 
+/// What [`S3Store::status`] returns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    /// Everything in the objects: the segments, with the history that is kept, the checkpoints
+    /// and the logs. `None` until [`S3Store::measure`] has listed them.
+    pub stored_bytes: Option<u64>,
+    /// The pages that are only in the local log, as `flush_size` counts them.
+    pub waiting_bytes: u64,
+    /// How long ago the oldest change was made that is only in the local log.
+    pub waiting_for: Option<Duration>,
+    /// When the last flush since the store opened was, in milliseconds since 1970.
+    pub last_flush: Option<u64>,
+    /// The earliest time that a restore can go back to, in milliseconds since 1970, if it is
+    /// known.
+    pub oldest_restore: Option<u64>,
+}
+
 /// Where the local log is, and when [`S3Store::flush_if_due`] flushes.
 #[derive(Clone, Debug)]
 pub struct LocalLog {
@@ -204,9 +221,12 @@ pub struct S3Store<O> {
     /// only to begin a new file, so a slow PUT does not hold up changes.
     log_turns: Turns,
     log: Option<Mutex<Log>>,
-    /// The logs in the objects, by the segment they belong to. `None` until the first reclaim
-    /// has listed them.
-    logs: Mutex<Option<BTreeSet<u64>>>,
+    /// The bytes of the logs in the objects, by the segment they belong to. `None` until
+    /// `measure` has listed them.
+    logs: Mutex<Option<BTreeMap<u64, u64>>>,
+    /// The bytes of the checkpoints. Those from before this store opened are only known once
+    /// `measure` has listed them.
+    checkpoint_sizes: Mutex<BTreeMap<u64, u64>>,
     /// The ID of the local log, or 0.
     log_id: u64,
 }
@@ -236,6 +256,8 @@ struct State {
     /// The first file of the local log that no segment has completely, as far as this store
     /// flushed.
     flushed_through: u64,
+    /// The time of the last flush since the store opened, in milliseconds since 1970.
+    last_flush: Option<u64>,
     /// What the local log has that no segment has yet.
     local: Option<Local>,
     /// How many pages compaction moved, for tests.
@@ -293,6 +315,8 @@ struct Local {
     is_flushing_other_changes: bool,
     /// When the oldest of them that the next flush takes was made.
     since: Option<Moment>,
+    /// When the oldest was made that a flush took which is not known to have arrived.
+    flushing_since: Option<Moment>,
     /// Writing to the log failed. What it has is unknown, so it is not written to any more.
     failed: bool,
 }
@@ -308,6 +332,7 @@ impl Local {
             has_other_changes: false,
             is_flushing_other_changes: false,
             since: None,
+            flushing_since: None,
             failed: false,
         }
     }
@@ -466,6 +491,8 @@ impl State {
         }
         if let (Kind::Flush { .. }, Some(local)) = (kind, &mut self.local) {
             local.is_flushing_other_changes = false;
+            local.flushing_since = None;
+            self.last_flush = Some(header.time);
         }
         self.branches = header.branches.clone();
         self.sequence = sequence;
@@ -737,6 +764,7 @@ impl<O: ObjectStore> S3Store<O> {
                 log_turns: Turns::default(),
                 log: log.map(Mutex::new),
                 logs: Mutex::new(None),
+                checkpoint_sizes: Mutex::default(),
                 log_id,
             };
             // A segment that changes nothing, so that an older writer can no longer write.
@@ -932,7 +960,8 @@ impl<O: ObjectStore> S3Store<O> {
             local.leave_out_replaced();
             local.is_flushing_other_changes |= std::mem::take(&mut local.has_other_changes);
             local.forget_left_out(&self.space);
-            local.since = None;
+            let since = local.since.take();
+            local.flushing_since = local.flushing_since.or(since);
             drop(state);
             (ids, at, branches, through, time)
         };
@@ -1113,9 +1142,13 @@ impl<O: ObjectStore> S3Store<O> {
         };
         let history = self.log().history_before(through)?;
         if let Some(history) = history {
+            let size = match &history {
+                History::File(_, end) => *end,
+                History::Several(bytes) => bytes.len() as u64,
+            };
             // Before, as it may arrive although this fails.
             if let Some(logs) = &mut *self.logs() {
-                logs.insert(sequence);
+                logs.insert(sequence, size);
             }
             // If it exists, it is this one, from a try whose answer was lost: only the writer
             // of the segment uploads it.
@@ -1128,7 +1161,7 @@ impl<O: ObjectStore> S3Store<O> {
         self.log().delete_before(through)
     }
 
-    fn logs(&self) -> std::sync::MutexGuard<'_, Option<BTreeSet<u64>>> {
+    fn logs(&self) -> std::sync::MutexGuard<'_, Option<BTreeMap<u64, u64>>> {
         self.logs.lock().expect("logs lock poisoned")
     }
 
@@ -1232,6 +1265,7 @@ impl<O: ObjectStore> S3Store<O> {
             }
         };
         let bytes = checkpoint.encode()?;
+        let size = bytes.len() as u64;
         let key = checkpoint_key(checkpoint.sequence);
         // Without the turn, so another can be writing the same. Both are right.
         if self.objects.put_new(&key, bytes).await? == Put::Exists
@@ -1239,6 +1273,7 @@ impl<O: ObjectStore> S3Store<O> {
         {
             return Err(Error::CorruptObject("a checkpoint went missing"));
         }
+        self.checkpoint_sizes().insert(checkpoint.sequence, size);
         let mut state = self.state_mut();
         state.checkpoints.insert(checkpoint.sequence);
         state.checkpoint = state.checkpoint.max(checkpoint.sequence);
@@ -1303,24 +1338,75 @@ impl<O: ObjectStore> S3Store<O> {
                 state.checkpoints.remove(sequence);
             }
         }
+        self.checkpoint_sizes()
+            .retain(|sequence, _| !checkpoints.contains(sequence));
         let logs = self.reclaim_logs(before).await?;
         Ok(segments.len() + checkpoints.len() + logs)
+    }
+
+    /// Lists the logs and the checkpoints, for [`Self::status`]. Only the first time: after
+    /// that, this store knows what it adds and deletes. The server calls this early, and
+    /// reclaim does too, as it has to know the logs.
+    pub async fn measure(&self) -> Result<()> {
+        if self.logs().is_some() {
+            return Ok(());
+        }
+        let checkpoints = self.objects.list_sizes("checkpoint/").await?;
+        let sizes = checkpoints.iter().filter_map(|(key, size)| {
+            let sequence = key.strip_prefix("checkpoint/")?.parse().ok()?;
+            Some((sequence, *size))
+        });
+        self.checkpoint_sizes().extend(sizes);
+        let logs = self.objects.list_sizes("log/").await?;
+        let listed = logs
+            .iter()
+            .filter_map(|(key, size)| Some((log_sequence(key)?, *size)));
+        // A flush can have uploaded one meanwhile, which may not be in the list. Then it is
+        // only deleted after the next start.
+        self.logs().get_or_insert_with(|| listed.collect());
+        Ok(())
+    }
+
+    fn checkpoint_sizes(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, u64>> {
+        self.checkpoint_sizes.lock().expect("sizes lock poisoned")
+    }
+
+    /// What the store has, and what is not in the objects yet. Makes no request.
+    pub fn status(&self) -> Status {
+        // One lock after the other, so that no order between them can matter.
+        let log_bytes = self.logs().as_ref().map(|logs| logs.values().sum::<u64>());
+        let sizes = self.checkpoint_sizes().clone();
+        let now = now();
+        let retention = self.options.retention.as_millis() as u64;
+        let state = self.state();
+        let size = |segment: &Segment| {
+            u64::from(segment.info.header_length) + u64::from(segment.info.pages_length)
+        };
+        let segments: u64 = state.segments.values().map(size).sum();
+        let known = |sequence: &u64| sizes.get(sequence);
+        let checkpoints: u64 = state.checkpoints.iter().filter_map(known).sum();
+        let local = state.local.as_ref();
+        let is_waiting =
+            |local: &&Local| !local.pages.is_empty() || local.branches != state.branches;
+        let waiting = local.filter(is_waiting);
+        let since = waiting.and_then(|local| local.flushing_since.or(local.since));
+        Status {
+            stored_bytes: log_bytes.map(|logs| segments + checkpoints + logs),
+            waiting_bytes: waiting.map_or(0, Local::bytes),
+            waiting_for: since.map(|since| since.elapsed()),
+            last_flush: state.last_flush,
+            oldest_restore: state.oldest(now.saturating_sub(retention)),
+        }
     }
 
     /// Deletes the logs whose segment is older than `before`. A restore to that time or later
     /// needs only the changes after it, and those are in the log of a segment after it.
     async fn reclaim_logs(&self, before: u64) -> Result<usize> {
-        if self.logs().is_none() {
-            let keys = self.objects.list("log/", None).await?;
-            let listed = keys.iter().filter_map(|key| log_sequence(key));
-            // A flush can have uploaded one meanwhile, which may not be in the list. Then it
-            // is only deleted after the next start.
-            *self.logs() = Some(listed.collect());
-        }
+        self.measure().await?;
         let old: Vec<_> = {
             let (state, logs) = (self.state(), self.logs());
             let is_old = |sequence: &&u64| state.time_of(**sequence).is_none_or(|at| at < before);
-            let logs = logs.iter().flatten();
+            let logs = logs.iter().flatten().map(|(sequence, _)| sequence);
             // One after the newest segment was written while this ran.
             let known = logs.filter(|sequence| **sequence <= state.sequence);
             known.filter(is_old).copied().collect()
@@ -1329,7 +1415,7 @@ impl<O: ObjectStore> S3Store<O> {
             let keys: Vec<_> = old.iter().map(|sequence| log_key(*sequence)).collect();
             self.objects.delete(&keys).await?;
             if let Some(logs) = &mut *self.logs() {
-                logs.retain(|sequence| !old.contains(sequence));
+                logs.retain(|sequence, _| !old.contains(sequence));
             }
         }
         Ok(old.len())
@@ -1505,6 +1591,7 @@ async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
                 unsure: None,
                 taken_over: false,
                 flushed_through: 0,
+                last_flush: None,
                 local: None,
                 #[cfg(test)]
                 moved: 0,
@@ -1533,6 +1620,7 @@ async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
                 unsure: None,
                 taken_over: false,
                 flushed_through: 0,
+                last_flush: None,
                 local: None,
                 #[cfg(test)]
                 moved: 0,
@@ -1615,6 +1703,7 @@ async fn create(objects: &impl ObjectStore, writer: u64, log: u64) -> Result<Opt
         unsure: None,
         taken_over: false,
         flushed_through: 0,
+        last_flush: None,
         local: None,
         #[cfg(test)]
         moved: 0,

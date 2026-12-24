@@ -73,6 +73,16 @@ impl State {
         Ok((found, base))
     }
 
+    /// The earliest time that a restore can go back to, if none can go back before `cutoff`:
+    /// that, or when the database was created. `None` if some of the history after it is
+    /// missing, as after the retention was made longer.
+    pub(super) fn oldest(&self, cutoff: u64) -> Option<u64> {
+        if self.at(cutoff).is_ok() {
+            return Some(cutoff);
+        }
+        self.time_of(1).filter(|created| *created > cutoff)
+    }
+
     /// Adds a page back to the page map, in segment `at`. The caller has checked that the
     /// segment of the page is there.
     pub(super) fn bring_back(&mut self, id: PageId, location: Location, at: u64) {

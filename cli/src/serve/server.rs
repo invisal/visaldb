@@ -15,12 +15,15 @@ use std::{
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use visaldb::{
     Database, Error,
-    store::{Cache, DiskCache, Durability, LocalLog, ObjectStore, Pool, Put, S3Options, S3Store},
+    store::{
+        Cache, CacheUsage, DiskCache, Durability, LocalLog, ObjectStore, Pool, Put, S3Options,
+        S3Store,
+    },
 };
 use visaldb_s3::S3Objects;
 
@@ -71,6 +74,37 @@ pub struct Served {
     pub locks: super::locks::Locks,
     /// The thread that looks after it, and what ends that thread once it is dropped.
     care: Mutex<Option<(JoinHandle<()>, Sender<()>)>>,
+    /// Why its storage does not work, if it does not, and since when.
+    problem: Mutex<Option<(String, SystemTime)>>,
+}
+
+impl Served {
+    fn describe(&self) -> serde_json::Value {
+        let store = self.database.store().store();
+        let status = store.status();
+        let millis = |time: SystemTime| {
+            let since = time.duration_since(SystemTime::UNIX_EPOCH);
+            since.map_or(0, |since| since.as_millis() as u64)
+        };
+        let problem = lock(&self.problem).clone();
+        serde_json::json!({
+            "name": self.name,
+            "sessions": self.sessions.load(Ordering::SeqCst),
+            // With all branches, and the history that is kept.
+            "stored_bytes": status.stored_bytes,
+            // Only on this computer.
+            "waiting_bytes": status.waiting_bytes,
+            "waiting_seconds": status.waiting_for.map(|waiting| waiting.as_secs_f64()),
+            // Both in milliseconds since 1970.
+            "last_flush": status.last_flush,
+            "oldest_restore": status.oldest_restore,
+            "taken_over": store.is_taken_over(),
+            "problem": problem.map(|(reason, since)| serde_json::json!({
+                "reason": reason,
+                "since": millis(since),
+            })),
+        })
+    }
 }
 
 /// That a session uses a database, until it is dropped.
@@ -174,6 +208,7 @@ impl Server {
             sessions: AtomicUsize::new(0),
             locks: super::locks::Locks::default(),
             care: Mutex::default(),
+            problem: Mutex::default(),
         }));
         start_care(served);
         write(&self.databases).insert(name, served);
@@ -240,14 +275,38 @@ impl Server {
         })
     }
 
-    /// The names of the databases, in order, and how many sessions use each.
-    pub fn databases(&self) -> Vec<(String, usize)> {
-        let databases = read(&self.databases);
-        let sessions = |served: &Served| served.sessions.load(Ordering::SeqCst);
-        databases
-            .iter()
-            .map(|(name, served)| (name.clone(), sessions(served)))
-            .collect()
+    /// The databases, in order of their names, for the admin pages: how many sessions use each,
+    /// what it has in storage, and what is not there yet.
+    pub fn databases(&self) -> Vec<serde_json::Value> {
+        // Not locked while looking at each.
+        let databases: Vec<_> = read(&self.databases).values().copied().collect();
+        databases.into_iter().map(Served::describe).collect()
+    }
+
+    /// How full the caches and the disk are, for the admin pages.
+    pub fn usage(&self) -> serde_json::Value {
+        let cache = |usage: CacheUsage| {
+            serde_json::json!({
+                "bytes": usage.bytes,
+                "capacity": usage.capacity,
+                "hits": usage.hits,
+                "misses": usage.misses,
+            })
+        };
+        // The disk with the local log: if it is full, no commit works.
+        let (path, disk_cache) = match &self.home.place {
+            Where::Files { directory, .. } => (directory, None),
+            Where::S3 { config, cache } => (&config.local_path, Some(cache.usage())),
+        };
+        let disk = disk_space(path);
+        serde_json::json!({
+            "memory_cache": cache(self.pool.usage()),
+            "disk_cache": disk_cache.map(cache),
+            "disk": disk.map(|disk| serde_json::json!({
+                "free": disk.free,
+                "total": disk.total,
+            })),
+        })
     }
 
     /// The database with this name, which cannot be dropped until the result is.
@@ -575,6 +634,24 @@ impl Home {
     }
 }
 
+/// How much of a disk can be used, in bytes.
+struct DiskSpace {
+    free: u64,
+    total: u64,
+}
+
+/// Of the disk with this file or directory, if it exists.
+// The types differ between systems.
+#[allow(clippy::unnecessary_cast)]
+fn disk_space(path: &Path) -> Option<DiskSpace> {
+    let disk = nix::sys::statvfs::statvfs(path).ok()?;
+    let bytes = |blocks: u64| blocks.saturating_mul(disk.fragment_size() as u64);
+    Some(DiskSpace {
+        free: bytes(disk.blocks_available() as u64),
+        total: bytes(disk.blocks() as u64),
+    })
+}
+
 /// The size of the disk cache if the config has none.
 fn default_disk_cache(directory: &Path) -> u64 {
     // It can not exist yet. The disk is that of the first directory above it that does.
@@ -584,10 +661,7 @@ fn default_disk_cache(directory: &Path) -> u64 {
         } else {
             path
         };
-        let disk = nix::sys::statvfs::statvfs(path).ok()?;
-        // Their types differ between systems.
-        #[allow(clippy::unnecessary_cast)]
-        Some((disk.blocks_available() as u64).saturating_mul(disk.fragment_size() as u64))
+        Some(disk_space(path)?.free)
     });
     share_of_disk(free.unwrap_or(0), size_of_files(directory))
 }
@@ -639,6 +713,8 @@ fn look_after(served: &Served, ended: &Receiver<()>) {
         }
         let result = block_on(async {
             store.flush_if_due().await?;
+            // Only asks the first time.
+            store.measure().await?;
             store.check_newest(OWNER_CHECK).await?;
             if reclaimed.elapsed() >= RECLAIM_EVERY {
                 reclaimed = Instant::now();
@@ -659,6 +735,13 @@ fn look_after(served: &Served, ended: &Receiver<()>) {
             _ => {}
         }
         is_failing = result.is_err();
+        let mut problem = lock(&served.problem);
+        *problem = result.err().map(|error| {
+            let since = problem
+                .take()
+                .map_or_else(SystemTime::now, |(_, since)| since);
+            (error.to_string(), since)
+        });
     }
 }
 

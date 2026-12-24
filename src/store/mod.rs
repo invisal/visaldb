@@ -9,12 +9,12 @@ mod page;
 pub(crate) mod s3;
 mod space;
 
-pub use cache::{Cache, Pool};
+pub use cache::{Cache, CacheUsage, Pool};
 pub use dir::DirObjects;
 pub use memory::MemoryStore;
 pub use object::{MemoryObjects, ObjectStore, Put, Requests};
 pub use page::{PAGE_SIZE, Page, PageId};
-pub use s3::{DiskCache, Durability, LocalLog, MIN_RETENTION, PIECE, S3Options, S3Store};
+pub use s3::{DiskCache, Durability, LocalLog, MIN_RETENTION, PIECE, S3Options, S3Store, Status};
 pub use space::{Gc, PinnedRoot};
 
 use std::{

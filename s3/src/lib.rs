@@ -193,6 +193,45 @@ fn failure(error: impl std::error::Error) -> Error {
     Error::Io(io::Error::other(DisplayErrorContext(error).to_string()))
 }
 
+impl S3Objects {
+    /// The keys and sizes of the objects.
+    fn list_objects(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+    ) -> impl Future<Output = Result<Vec<(String, u64)>>> + Send + use<> {
+        let client = self.client.clone();
+        let bucket = self.bucket.clone();
+        let ours = self.prefix.clone();
+        let prefix = self.key(prefix);
+        let after = after.map(|after| self.key(after));
+        run(&self.handle, async move {
+            let mut objects = Vec::new();
+            let mut token = None;
+            loop {
+                let request = client
+                    .list_objects_v2()
+                    .bucket(&bucket)
+                    .prefix(&prefix)
+                    .set_start_after(after.clone())
+                    .set_continuation_token(token);
+                let output = request.send().await.map_err(failure)?;
+                for object in output.contents() {
+                    let key = object.key().unwrap_or_default();
+                    // Every key starts with our prefix, as it starts with `prefix`.
+                    let key = key.strip_prefix(ours.as_str()).unwrap_or(key).to_owned();
+                    let size = object.size().unwrap_or(0);
+                    objects.push((key, u64::try_from(size).unwrap_or(0)));
+                }
+                token = output.next_continuation_token().map(str::to_owned);
+                if token.is_none() {
+                    return Ok(objects);
+                }
+            }
+        })
+    }
+}
+
 impl ObjectStore for S3Objects {
     fn put_new(&self, key: &str, bytes: Vec<u8>) -> impl Future<Output = Result<Put>> + Send {
         let request = self
@@ -258,33 +297,12 @@ impl ObjectStore for S3Objects {
         prefix: &str,
         after: Option<&str>,
     ) -> impl Future<Output = Result<Vec<String>>> + Send {
-        let client = self.client.clone();
-        let bucket = self.bucket.clone();
-        let ours = self.prefix.clone();
-        let prefix = self.key(prefix);
-        let after = after.map(|after| self.key(after));
-        run(&self.handle, async move {
-            let mut keys = Vec::new();
-            let mut token = None;
-            loop {
-                let request = client
-                    .list_objects_v2()
-                    .bucket(&bucket)
-                    .prefix(&prefix)
-                    .set_start_after(after.clone())
-                    .set_continuation_token(token);
-                let output = request.send().await.map_err(failure)?;
-                for object in output.contents() {
-                    let key = object.key().unwrap_or_default();
-                    // Every key starts with our prefix, as it starts with `prefix`.
-                    keys.push(key.strip_prefix(ours.as_str()).unwrap_or(key).to_owned());
-                }
-                token = output.next_continuation_token().map(str::to_owned);
-                if token.is_none() {
-                    return Ok(keys);
-                }
-            }
-        })
+        let objects = self.list_objects(prefix, after);
+        async move { Ok(objects.await?.into_iter().map(|(key, _)| key).collect()) }
+    }
+
+    fn list_sizes(&self, prefix: &str) -> impl Future<Output = Result<Vec<(String, u64)>>> + Send {
+        self.list_objects(prefix, None)
     }
 
     fn delete(&self, keys: &[String]) -> impl Future<Output = Result<()>> + Send {
