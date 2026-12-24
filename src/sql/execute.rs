@@ -907,7 +907,13 @@ async fn update<S: PageStore>(
     let triggers = firing
         .begin(txn, &table.table, Event::Update, &assigned)
         .await?;
-    let keep = !table.foreign_keys.is_empty() || !outputs.is_empty();
+    // The rows are only copied if something looks at them afterwards. A trigger can change any
+    // column.
+    let mut keys = table.foreign_keys.iter();
+    let has_new_parents = keys.any(|key| {
+        triggers.has_before_row() || key.columns.iter().any(|column| assigned.contains(column))
+    });
+    let keep = has_new_parents || !outputs.is_empty();
     let update = change::update(txn, firing, &triggers, &checks, &assigned, changes, keep);
     let changed = update.await?;
     foreign::check_parents(txn, known, table, Some(&changed.columns), &changed.rows).await?;

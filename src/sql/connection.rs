@@ -9,7 +9,7 @@ use super::{
 use crate::{
     Database, Error, Raised, Result, Writer,
     btree::Saved,
-    relational::{Table, Type, Value, View, list_tables, list_views},
+    relational::{Function, Table, Type, Value, View, list_functions, list_tables, list_views},
     store::PageStore,
 };
 
@@ -328,6 +328,15 @@ impl<'a, S: PageStore> Connection<'a, S> {
         match &self.transaction {
             Transaction::Open(txn) => list_tables(&***txn).await,
             Transaction::None => list_tables(&self.database.read(&self.branch).await?).await,
+            Transaction::Failed(_) => Err(Error::TransactionFailed),
+        }
+    }
+
+    /// Returns the functions of triggers, like `tables`.
+    pub async fn functions(&self) -> Result<Vec<Function>> {
+        match &self.transaction {
+            Transaction::Open(txn) => list_functions(&***txn).await,
+            Transaction::None => list_functions(&self.database.read(&self.branch).await?).await,
             Transaction::Failed(_) => Err(Error::TransactionFailed),
         }
     }

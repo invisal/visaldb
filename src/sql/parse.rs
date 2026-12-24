@@ -2382,7 +2382,7 @@ impl Converter {
                 Some(CatalogType::Function(function)) => {
                     Expression::Pg(function, vec![self.expression(*expr)?])
                 }
-                Some(CatalogType::Procedure) => match *expr {
+                Some(CatalogType::Procedure { has_arguments }) => match *expr {
                     // Only names of functions, which are compared with others.
                     Expr::Value(ast::ValueWithSpan {
                         value: ast::Value::SingleQuotedString(name),
@@ -2391,7 +2391,11 @@ impl Converter {
                         let name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
                         Expression::Constant(Value::Text(name.to_owned()))
                     }
-                    other => self.expression(other)?,
+                    other => {
+                        self.uses_catalog = true;
+                        let function = PgFunction::FunctionName { has_arguments };
+                        Expression::Pg(function, vec![self.expression(other)?])
+                    }
                 },
                 Some(CatalogType::Same(to)) => Expression::Cast(boxed(self, expr)?, to, Size::Any),
                 None => {
@@ -4115,8 +4119,10 @@ fn type_oids(expr: &Expr, data_type: &ast::DataType) -> Option<Result<Value>> {
 enum CatalogType {
     /// `regclass`: from a name to an OID, or the other way.
     Relation,
-    /// `regproc`: the name of a function.
-    Procedure,
+    /// `regproc`: the name of a function. `regprocedure` also has its arguments.
+    Procedure {
+        has_arguments: bool,
+    },
     Function(PgFunction),
     /// A type that is one of ours here, such as `oid` or `name`.
     Same(Type),
@@ -4154,7 +4160,12 @@ fn catalog_type(data_type: &ast::DataType) -> Option<CatalogType> {
     }
     Some(match name.value.to_ascii_lowercase().as_str() {
         "regclass" => CatalogType::Relation,
-        "regproc" | "regprocedure" => CatalogType::Procedure,
+        "regproc" => CatalogType::Procedure {
+            has_arguments: false,
+        },
+        "regprocedure" => CatalogType::Procedure {
+            has_arguments: true,
+        },
         "regtype" => CatalogType::Function(PgFunction::TypeName),
         "regnamespace" => CatalogType::Function(PgFunction::NamespaceName),
         "oid" | "xid" | "regrole" | "int4" => CatalogType::Same(Type::Int32),

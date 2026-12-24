@@ -95,6 +95,13 @@ CREATE TABLE order_details (
 );
 CREATE VIEW big_orders AS SELECT order_id, freight FROM orders WHERE freight > 100;
 CREATE SEQUENCE invoice_numbers;
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.note := coalesce(NEW.note, TG_ARGV[0]);
+    RETURN NEW;
+END $$;
+CREATE TRIGGER orders_touch BEFORE INSERT OR UPDATE OF note ON orders
+    FOR EACH ROW WHEN (NEW.freight > 0) EXECUTE FUNCTION touch('none');
 INSERT INTO customers VALUES ('ALFKI', 'Alfreds Futterkiste', 'Maria Anders', 'Germany');
 INSERT INTO orders (customer_id, order_date, freight) VALUES ('ALFKI', '1997-08-25', 29.46);
 INSERT INTO order_details VALUES (1, 28, 45.60, 15, 0);

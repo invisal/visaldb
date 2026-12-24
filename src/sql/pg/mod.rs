@@ -9,6 +9,8 @@ pub mod catalog;
 pub mod functions;
 pub mod types;
 
+pub use catalog::{function_definition, trigger_definition};
+
 /// The version of PostgreSQL that this is like, which clients choose their queries by. The
 /// columns of the catalog are those of this version, in `columns.txt`: `psql` asks a 16 for
 /// `daticulocale`, which 17 calls `datlocale`.

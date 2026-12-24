@@ -158,14 +158,16 @@ Tools such as psql and DBeaver call these. [clients.md](clients.md) says more ab
 | `pg_stat_get_numscans(...)` | 0 |
 | `pg_tablespace_location(...)` | An empty text |
 | `pg_get_serial_sequence(table, column)` | The sequence of a column that gets numbers, such as `public.users_id_seq`, or NULL |
-| `obj_description`, `col_description`, `shobj_description`, `pg_get_function_*`, `pg_get_functiondef`, `pg_get_partkeydef`, `pg_get_statisticsobjdef_columns`, `pg_get_ruledef`, `pg_get_triggerdef` | NULL, or the same as for nothing |
+| `pg_get_triggerdef(oid [, pretty])`, `pg_get_functiondef(oid)` | The statement that creates a trigger or a function |
+| `pg_get_function_result(oid)`, `pg_get_function_arguments(oid)` | `trigger`, and an empty text |
+| `obj_description`, `col_description`, `shobj_description`, `pg_get_partkeydef`, `pg_get_statisticsobjdef_columns`, `pg_get_ruledef` | NULL, or the same as for nothing |
 | `nextval`, `setval` | Only in the forms that `pg_dump` writes. See [Sequences](#sequences) |
 
 Casts to `regclass`, `regtype`, `regnamespace`, `regproc`, `oid`, `name`, `int2vector` and
 `oidvector` work as in PostgreSQL. The tables of `pg_catalog` are those of PostgreSQL 17,
 with the same columns. Each column of an index has the default operator class of its type in
 `pg_opclass`. The index that visaldb makes for a foreign key is not in the catalog, as
-PostgreSQL has none. Of `information_schema`, there are `columns`, `sequences`,
+PostgreSQL has none. Of `information_schema`, there are `columns`, `sequences`, `triggers`,
 `table_constraints`, `constraint_column_usage` and `key_column_usage`, which Prisma and Drizzle
 read; they have no rows for `NOT NULL`, and a check uses no columns there.
 
@@ -341,6 +343,8 @@ DROP TRIGGER [IF EXISTS] name ON t;
   other.
 - A client gets what `RAISE` says, as far as `client_min_messages` allows. The program with a
   database file prints it.
+- `pg_trigger`, `pg_proc` and `information_schema.triggers` show what there is. In the program,
+  `.schema` prints the statements.
 - `DROP FUNCTION` fails if a trigger runs the function, and with `CASCADE` drops the trigger too.
   So does dropping a column that a trigger names in `UPDATE OF` or `WHEN`. The type of such a
   column cannot change.

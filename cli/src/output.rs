@@ -8,8 +8,11 @@ use std::{
 use unicode_width::UnicodeWidthStr;
 use visaldb::{
     btree::Order,
-    relational::{DefaultValue, Numbering, OnDelete, Table, Type, Value, View},
-    sql::QueryResult,
+    relational::{DefaultValue, Function, Numbering, OnDelete, Table, Type, Value, View},
+    sql::{
+        QueryResult,
+        pg::{function_definition, trigger_definition},
+    },
 };
 
 /// Unlike `print!`, returns an error if nobody reads the output any more.
@@ -200,7 +203,34 @@ pub fn show_view(view: &View, is_name: &impl Fn(&str) -> bool) -> String {
     format!("CREATE VIEW {name}{columns} AS {}{end}", view.query)
 }
 
-/// Returns the statements that create the table. `is_name` says whether a word can be a
+/// Returns the statements that create the triggers of these tables, after the functions that
+/// they run, or after all functions.
+pub fn show_triggers(tables: &[&Table], functions: &[Function], all_functions: bool) -> String {
+    let triggers = || {
+        let tables = tables.iter();
+        tables.flat_map(|table| table.triggers.iter().map(move |trigger| (table, trigger)))
+    };
+    let mut text = String::new();
+    for function in functions {
+        let mut triggers = triggers();
+        if all_functions
+            || triggers.any(|(_, each)| each.function.eq_ignore_ascii_case(&function.name))
+        {
+            let _ = writeln!(text, "{};", function_definition(function).trim_end());
+        }
+    }
+    for (table, trigger) in triggers() {
+        let _ = writeln!(text, "{};", trigger_definition(table, trigger, false));
+        if trigger.is_disabled {
+            let quoted = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
+            let (table, trigger) = (quoted(&table.name), quoted(&trigger.name));
+            let _ = writeln!(text, "ALTER TABLE {table} DISABLE TRIGGER {trigger};");
+        }
+    }
+    text
+}
+
+/// Returns the statements that create the table, without its triggers. `is_name` says whether a word can be a
 /// name without quotes. `parents` has the tables that it has foreign keys to.
 pub fn show_schema(table: &Table, parents: &[Table], is_name: &impl Fn(&str) -> bool) -> String {
     let quote = |name: &str| quote(name, is_name);
@@ -268,7 +298,7 @@ pub fn show_schema(table: &Table, parents: &[Table], is_name: &impl Fn(&str) -> 
         };
         let _ = write!(
             text,
-            ",\n    CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}){}",
+            ",\n    CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}){}{}",
             quote(&key.name),
             list(&key.columns),
             quote(&parent.name),
@@ -277,6 +307,11 @@ pub fn show_schema(table: &Table, parents: &[Table], is_name: &impl Fn(&str) -> 
                 OnDelete::NoAction => "",
                 OnDelete::Cascade => " ON DELETE CASCADE",
                 OnDelete::SetNull => " ON DELETE SET NULL",
+            },
+            match key.on_update {
+                OnDelete::NoAction => "",
+                OnDelete::Cascade => " ON UPDATE CASCADE",
+                OnDelete::SetNull => " ON UPDATE SET NULL",
             }
         );
     }
@@ -364,6 +399,54 @@ mod tests {
     }
 
     #[test]
+    fn triggers_can_be_created_again() {
+        let statements = [
+            "CREATE TABLE \"Odd t\" (id INT PRIMARY KEY, \"select\" INT)",
+            "CREATE TABLE u (id INT PRIMARY KEY)",
+            "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE NOTICE '$function$; %', TG_ARGV[0]; RETURN NEW; END $$",
+            "CREATE FUNCTION unused() RETURNS trigger LANGUAGE plpgsql AS
+             'BEGIN RETURN NULL; END'",
+            "CREATE TRIGGER \"A b\" BEFORE UPDATE OF \"select\", id OR INSERT ON \"Odd t\"
+             FOR EACH ROW WHEN (NEW.id > 1 -- all
+             ) EXECUTE FUNCTION f('it''s', 2)",
+            "CREATE TRIGGER c AFTER DELETE ON u EXECUTE FUNCTION f()",
+            "ALTER TABLE \"Odd t\" DISABLE TRIGGER \"A b\"",
+        ];
+        let create = |statements: &[String]| {
+            let database = Database::new(MemoryStore::new());
+            for sql in statements {
+                let result = block_on(database.execute(MAIN_BRANCH, sql, &[]));
+                result.unwrap_or_else(|error| panic!("{sql}: {error}"));
+            }
+            let connection = database.connect(MAIN_BRANCH);
+            let tables = block_on(connection.tables()).unwrap();
+            let functions = block_on(connection.functions()).unwrap();
+            let all: Vec<_> = tables.iter().collect();
+            let schemas = tables
+                .iter()
+                .map(|table| show_schema(table, &[], &|_| false));
+            let one = show_triggers(&all[1..], &functions, false);
+            let text = schemas.collect::<String>() + &show_triggers(&all, &functions, true);
+            (text, one, tables)
+        };
+        let (text, one, tables) = create(&statements.map(str::to_owned));
+        assert!(!one.contains("unused") && !one.contains("A b"), "{one}");
+        assert!(one.contains("FUNCTION public.f()"), "{one}");
+        assert!(text.contains("DISABLE TRIGGER \"A b\""), "{text}");
+        let mut again = Vec::new();
+        let mut rest = text.clone();
+        while let Some(end) = visaldb::sql::statement_end(&rest) {
+            let next = rest.split_off(end);
+            again.push(std::mem::replace(&mut rest, next));
+        }
+        let (copy, _, copied) = create(&again);
+        assert_eq!(copy, text);
+        assert_eq!(copied[0].triggers.len() + copied[1].triggers.len(), 2);
+        assert_eq!(copied.len(), tables.len());
+    }
+
+    #[test]
     fn the_schema_creates_the_same_table() {
         let original = Database::new(MemoryStore::new());
         let is_name = |name: &str| {
@@ -384,7 +467,7 @@ mod tests {
         };
         let child = r#"CREATE TABLE child (id INT PRIMARY KEY, up INT CONSTRAINT "my up" REFERENCES child,
             b TEXT CHECK (b <> 'it''s'), s INT, CONSTRAINT "the sum" CHECK (id + s > 0 OR s IS NULL), FOREIGN KEY (s, b) REFERENCES "odd ""name" ("select", b) ON DELETE CASCADE)"#;
-        let grandchild = "CREATE TABLE a (id INT PRIMARY KEY REFERENCES child ON DELETE SET NULL, c INT REFERENCES child)";
+        let grandchild = "CREATE TABLE a (id INT PRIMARY KEY REFERENCES child ON DELETE SET NULL, c INT REFERENCES child ON UPDATE CASCADE)";
         let own = "CREATE INDEX own ON a (c DESC, id) WHERE ((c > 1) /* ; */ OR id = 3 -- all\n)";
         let numbers = "CREATE TABLE numbers (id SERIAL, b TEXT, c DECIMAL(8, 3) DEFAULT -1.5, d CHAR(2) DEFAULT 'a', e TIMESTAMP DEFAULT now(), f TIMESTAMP DEFAULT '2024-01-01 10:00', g DATE DEFAULT '2024-01-01', h DATE DEFAULT CURRENT_DATE, PRIMARY KEY (id, b))";
         let always = "CREATE TABLE always (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY)";

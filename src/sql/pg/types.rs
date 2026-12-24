@@ -40,6 +40,9 @@ const fn base(
     }
 }
 
+/// What the functions of triggers return.
+pub const TRIGGER: i32 = 2279;
+
 /// The types of values here, and those that the catalog itself has. Their OIDs are those of
 /// PostgreSQL, which clients know.
 pub const BASE_TYPES: &[PgType] = &[
@@ -89,6 +92,10 @@ pub const BASE_TYPES: &[PgType] = &[
     PgType {
         kind: "p",
         ..base(2277, "anyarray", "anyarray", -1, "P", 0)
+    },
+    PgType {
+        kind: "p",
+        ..base(TRIGGER, "trigger", "trigger", 4, "P", 0)
     },
     base(2950, "uuid", "uuid", 16, "U", 2951),
     base(3802, "jsonb", "jsonb", -1, "U", 3807),

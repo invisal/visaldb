@@ -26,8 +26,18 @@ pub enum PgFunction {
     SerialSequence,
     /// `oid::regnamespace`.
     NamespaceName,
-    /// `pg_get_constraintdef`, `pg_get_indexdef` and `pg_get_viewdef`.
+    /// `pg_get_constraintdef`, `pg_get_indexdef`, `pg_get_viewdef`, `pg_get_triggerdef` and
+    /// `pg_get_functiondef`.
     Definition,
+    /// `oid::regproc`, or with `()` after the name for `oid::regprocedure`. The catalog has
+    /// texts in the columns of this type, which stay as they are.
+    FunctionName {
+        has_arguments: bool,
+    },
+    /// `pg_get_function_result(oid)`.
+    FunctionResult,
+    /// `pg_get_function_arguments(oid)`: there never are any.
+    FunctionArguments,
     /// `array_to_string(array, separator)`, for an array as PostgreSQL writes it.
     ArrayToString,
     /// `array_length(array, dimension)`.
@@ -91,6 +101,7 @@ pub fn find(name: &str) -> Option<Found> {
         | "pg_get_indexdef"
         | "pg_get_viewdef"
         | "pg_get_ruledef"
+        | "pg_get_functiondef"
         | "pg_get_triggerdef" => Function(PgFunction::Definition),
         "array_to_string" => Function(PgFunction::ArrayToString),
         "array_length" => Function(PgFunction::ArrayLength),
@@ -138,11 +149,11 @@ pub fn find(name: &str) -> Option<Found> {
         | "obj_description"
         | "col_description"
         | "shobj_description"
-        | "pg_get_function_result"
-        | "pg_get_functiondef"
-        | "pg_get_function_arguments"
-        | "pg_get_function_identity_arguments"
         | "pg_get_statisticsobjdef_columns" => null(),
+        "pg_get_function_result" => Function(PgFunction::FunctionResult),
+        "pg_get_function_arguments" | "pg_get_function_identity_arguments" => {
+            Function(PgFunction::FunctionArguments)
+        }
         "pg_get_serial_sequence" => Function(PgFunction::SerialSequence),
         _ => return None,
     })
@@ -194,6 +205,9 @@ impl PgFunction {
             PgFunction::RelationName
                 | PgFunction::RelationOid
                 | PgFunction::Definition
+                | PgFunction::FunctionName { .. }
+                | PgFunction::FunctionResult
+                | PgFunction::FunctionArguments
                 | PgFunction::SerialSequence
         )
     }
@@ -281,16 +295,47 @@ impl PgFunction {
                 Some(super::catalog::PUBLIC) => "public".into(),
                 found => found.map_or_else(String::new, |found| found.to_string()),
             }),
-            PgFunction::Definition => {
+            PgFunction::FunctionName { has_arguments } => {
                 let Some(found) = oid(first) else {
+                    return Ok(first.clone());
+                };
+                let name = match catalog()?.function(found) {
+                    Some(function) => {
+                        let end = if has_arguments { "()" } else { "" };
+                        super::catalog::quote(&function.name) + end
+                    }
+                    None if found == 0 => "-".to_owned(),
+                    None => found.to_string(),
+                };
+                Value::Text(name)
+            }
+            PgFunction::FunctionResult | PgFunction::FunctionArguments => {
+                let is_known = match oid(first) {
+                    Some(found) => catalog()?.function(found).is_some(),
+                    None => false,
+                };
+                let shown = match self {
+                    PgFunction::FunctionResult => "trigger",
+                    _ => "",
+                };
+                text(is_known.then(|| shown.to_owned()))
+            }
+            PgFunction::Definition => {
+                let found = match (oid(first), first) {
+                    // `'f'::regproc` is only the name here.
+                    (None, Value::Text(name)) => catalog()?.function_oid(name),
+                    (found, _) => found,
+                };
+                let Some(found) = found else {
                     return Ok(Value::Null);
                 };
+                let pretty = arguments.get(1) == Some(&Value::Boolean(true));
                 match arguments {
                     // Only `pg_get_indexdef` has three. The column 0 is all of them.
                     [_, Value::Integer(column @ 1..), _] => {
                         text(catalog()?.index_column(found, *column as usize))
                     }
-                    _ => text(catalog()?.definition_of(found)),
+                    _ => text(catalog()?.definition_of(found, pretty)),
                 }
             }
             PgFunction::ArrayToString => {

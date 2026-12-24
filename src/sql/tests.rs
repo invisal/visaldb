@@ -5590,7 +5590,7 @@ fn the_catalog_describes_the_tables() {
         "visaldb|visaldb|public|\"Parents\"|\"select\"|_x1"
     );
     // Tables of the catalog that this has no rows for.
-    assert_eq!(rows(&db, "SELECT count(*) FROM pg_catalog.pg_trigger"), "0");
+    assert_eq!(rows(&db, "SELECT count(*) FROM pg_catalog.pg_policy"), "0");
     assert_eq!(
         rows(&db, "SELECT tableoid FROM pg_catalog.pg_class LIMIT 1"),
         "1259"

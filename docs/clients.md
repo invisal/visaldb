@@ -6,10 +6,11 @@ PostgreSQL about itself. visaldb answers those questions from its own definition
 
 ## What works
 
-- DBeaver shows schemas, tables, views, sequences, columns, keys, foreign keys, indexes and
-  checks.
+- DBeaver shows schemas, tables, views, sequences, columns, keys, foreign keys, indexes,
+  checks and triggers.
 - psql: `\d`, `\d+` of a table, a view, an index or a sequence, `\dt`, `\di`, `\dv`, `\ds`,
-  `\dn`, `\du`, `\l`, `\df`, `\dp`, and the other lists, which are empty.
+  `\dn`, `\du`, `\l`, `\df`, `\dp`, and the other lists, which are empty. `\d` shows the triggers
+  of a table, and `\df` their functions.
 
 - JDBC (pgjdbc 42.7), the driver of Java programs: schemas, tables, columns, primary keys,
   indexes and foreign keys, as `DatabaseMetaData` returns them.
@@ -28,14 +29,15 @@ PostgreSQL about itself. visaldb answers those questions from its own definition
 
 - The tables of `pg_catalog` are those of PostgreSQL 17, with the same columns
   (`src/sql/pg/columns.txt`). A statement that reads one reads the definitions first, and the
-  rows are made from them. Tables of things that visaldb does not have, such as triggers and
-  policies, have no rows.
-- Tables and indexes have the OID 16384 plus their ID. Views, sequences and constraints have
-  an OID made from their name.
+  rows are made from them. Tables of things that visaldb does not have, such as policies
+  and rules, have no rows.
+- Tables and indexes have the OID 16384 plus their ID. Views, sequences, constraints,
+  triggers and functions have an OID made from their name.
 - Arrays are texts, as PostgreSQL writes them: `{1,2}`, or `1 2` for vectors like `indkey`.
   `array_to_string`, `array_length`, `array_upper`, `= ANY (...)`, `indkey[0]`, `unnest` and
   `array(SELECT ...)` read and write them like that.
-- Functions such as `format_type`, `pg_get_constraintdef`, `pg_get_indexdef`, `pg_get_expr`,
+- Functions such as `format_type`, `pg_get_constraintdef`, `pg_get_indexdef`, `pg_get_triggerdef`,
+  `pg_get_functiondef`, `pg_get_expr`,
   `quote_ident` and `pg_size_pretty` work. Those about privileges and visibility always say
   yes: there is one role, which may do everything.
 - `current_database()` is the name that the client connected with, and `session_user` the

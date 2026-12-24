@@ -15,7 +15,7 @@ use visaldb::{
 
 use crate::{
     Failure, HELP, block_on, is_empty, open,
-    output::{parents_first, print_rows, show_schema, show_view, used_first, write},
+    output::{parents_first, print_rows, show_schema, show_triggers, show_view, used_first, write},
 };
 
 const SHELL_HELP: &str = "\
@@ -228,9 +228,17 @@ impl Session<'_> {
                 if shown.is_empty() && views.is_empty() && name.is_some() {
                     eprintln!("error: no such table");
                 }
+                let functions = match block_on(self.connection.functions()) {
+                    Ok(functions) => functions,
+                    Err(error) => {
+                        eprintln!("error: {error}");
+                        return Ok(());
+                    }
+                };
+                let triggers = show_triggers(&shown, &functions, name.is_none());
                 let all = shown.iter().map(|table| show_schema(table, &all, &is_name));
                 let views = views.iter().map(|view| show_view(view, &is_name));
-                write(&all.chain(views).collect::<String>())?;
+                write(&(all.chain(views).collect::<String>() + &triggers))?;
             }
             Err(error) => eprintln!("error: {error}"),
         }

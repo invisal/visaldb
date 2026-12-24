@@ -5,7 +5,7 @@
 //! DBeaver reads all tables, and later the columns of one with `WHERE attrelid = $1`. Tables
 //! and indexes have IDs already. Everything else gets one from its name.
 //!
-//! What does not exist here, such as functions, triggers and rules, has empty tables, so that
+//! What does not exist here, such as rules and policies, has empty tables, so that
 //! the queries of clients for them work.
 
 use std::{
@@ -18,8 +18,8 @@ use crate::{
     Error, Result,
     btree::{Order, Reader},
     relational::{
-        Column, DefaultValue, Numbering, OnDelete, Sequence, Size, Table, Type, Value, View,
-        list_sequences, list_tables, list_views,
+        Column, DefaultValue, Event, Function, Numbering, OnDelete, Sequence, Size, Table, Timing,
+        Trigger, Type, Value, View, list_functions, list_sequences, list_tables, list_views,
     },
 };
 
@@ -28,6 +28,8 @@ pub const PUBLIC: i32 = 2200;
 pub const INFORMATION_SCHEMA: i32 = 13_000;
 /// The only role, which is whoever is connected.
 pub const ROLE: i32 = 10;
+/// The language of functions.
+const PLPGSQL: i32 = 13_500;
 const HEAP: i32 = 2;
 const BTREE: i32 = 403;
 /// The collation of texts, as `pg_collation` has it.
@@ -227,6 +229,7 @@ pub struct Snapshot {
     /// as one of a table that was dropped.
     view_columns: Vec<Vec<(String, Option<Type>)>>,
     sequences: Vec<Sequence>,
+    functions: Vec<Function>,
 }
 
 /// A constraint as `pg_constraint` has it.
@@ -473,6 +476,7 @@ impl Snapshot {
             views,
             view_columns,
             sequences: list_sequences(reader).await?,
+            functions: list_functions(reader).await?,
         })
     }
 
@@ -724,8 +728,38 @@ impl Snapshot {
         index.map(|index| index.oid).or_else(|| catalog_oid(&name))
     }
 
-    /// What `pg_get_constraintdef`, `pg_get_indexdef` and `pg_get_viewdef` return.
-    pub fn definition_of(&self, oid: i32) -> Option<String> {
+    /// Returns the triggers of all tables, with their OIDs.
+    fn triggers(&self) -> impl Iterator<Item = (i32, &Table, &Trigger)> {
+        self.tables.iter().flat_map(|table| {
+            table.triggers.iter().map(move |trigger| {
+                let name = format!("{}.{}", table.name, trigger.name);
+                (oid_of_name("trigger", &name), table, trigger)
+            })
+        })
+    }
+
+    pub fn function(&self, oid: i32) -> Option<&Function> {
+        let mut functions = self.functions.iter();
+        functions.find(|function| function_oid(&function.name) == oid)
+    }
+
+    /// The OID of a function by its name, as `'f'::regproc` or `'f()'::regprocedure` has it.
+    pub fn function_oid(&self, name: &str) -> Option<i32> {
+        let name = unquote(name.strip_suffix("()").unwrap_or(name));
+        let mut functions = self.functions.iter();
+        let found = functions.find(|function| function.name.eq_ignore_ascii_case(&name))?;
+        Some(function_oid(&found.name))
+    }
+
+    /// What `pg_get_constraintdef`, `pg_get_indexdef`, `pg_get_viewdef`, `pg_get_triggerdef` and
+    /// `pg_get_functiondef` return. `pretty` is what the client asks for.
+    pub fn definition_of(&self, oid: i32, pretty: bool) -> Option<String> {
+        if let Some((_, table, trigger)) = self.triggers().find(|(each, ..)| *each == oid) {
+            return Some(trigger_definition(table, trigger, !pretty));
+        }
+        if let Some(function) = self.function(oid) {
+            return Some(function_definition(function));
+        }
         let constraints = self.constraints();
         if let Some(found) = constraints.iter().find(|each| each.oid == oid) {
             return Some(found.definition.clone());
@@ -864,7 +898,12 @@ impl Snapshot {
                 }
             }
             "pg_language" => {
-                for (oid, name) in [(12, "internal"), (13, "c"), (14, "sql")] {
+                for (oid, name) in [
+                    (12, "internal"),
+                    (13, "c"),
+                    (14, "sql"),
+                    (PLPGSQL, "plpgsql"),
+                ] {
                     rows.add(&[
                         ("oid", int(oid)),
                         ("lanname", text(name)),
@@ -915,6 +954,27 @@ impl Snapshot {
                     ]);
                 }
             }
+            "pg_trigger" => self.trigger_rows(&mut rows),
+            "pg_proc" => {
+                for function in &self.functions {
+                    rows.add(&[
+                        ("oid", int(function_oid(&function.name))),
+                        ("proname", text(&function.name)),
+                        ("pronamespace", int(PUBLIC)),
+                        ("proowner", int(ROLE)),
+                        ("prolang", int(PLPGSQL)),
+                        ("procost", Value::Real(100.0)),
+                        ("prosupport", text("-")),
+                        ("prokind", text("f")),
+                        ("provolatile", text("v")),
+                        ("proparallel", text("u")),
+                        ("prorettype", int(types::TRIGGER)),
+                        ("proargtypes", text("")),
+                        ("prosrc", text(&function.body)),
+                    ]);
+                }
+            }
+            "information_schema.triggers" => self.information_triggers(&mut rows, session),
             "pg_index" => self.index_rows(&mut rows),
             "pg_constraint" => self.constraint_rows(&mut rows),
             "pg_sequence" => {
@@ -1066,11 +1126,12 @@ impl Snapshot {
                 .filter(|each| std::ptr::eq(each.table, table) && each.kind == "c");
             // In PostgreSQL, a foreign key is kept by triggers on both tables. psql shows
             // foreign keys only for a table that has them.
-            let has_triggers = constraints.iter().any(|each| {
-                let parent = each.parent.as_ref().map(|parent| parent.0);
-                std::ptr::eq(each.table, table) && each.kind == "f"
-                    || parent.is_some_and(|parent| std::ptr::eq(parent, table))
-            });
+            let has_triggers = !table.triggers.is_empty()
+                || constraints.iter().any(|each| {
+                    let parent = each.parent.as_ref().map(|parent| parent.0);
+                    std::ptr::eq(each.table, table) && each.kind == "f"
+                        || parent.is_some_and(|parent| std::ptr::eq(parent, table))
+                });
             rows.add(&class(
                 table_oid(table),
                 &table.name,
@@ -1455,6 +1516,93 @@ impl Snapshot {
         }
     }
 
+    fn trigger_rows(&self, rows: &mut Rows<'_>) {
+        for (oid, table, trigger) in self.triggers() {
+            // As in PostgreSQL.
+            let bits = [
+                (trigger.for_each_row, 1),
+                (trigger.timing == Timing::Before, 2),
+                (trigger.events.insert, 4),
+                (trigger.events.delete, 8),
+                (trigger.events.update, 16),
+            ];
+            let bits = bits.iter().map(|(is_set, bit)| i32::from(*is_set) * bit);
+            let columns = trigger.update_columns.iter();
+            let columns: Vec<_> = columns.map(|column| (column + 1).to_string()).collect();
+            // Each one ends with a zero byte.
+            let arguments = trigger.arguments.iter();
+            let arguments = arguments.flat_map(|text| text.bytes().chain([0]));
+            rows.add(&[
+                ("oid", int(oid)),
+                ("tgrelid", int(table_oid(table))),
+                ("tgname", text(&trigger.name)),
+                ("tgfoid", int(function_oid(&trigger.function))),
+                ("tgtype", int(bits.sum())),
+                (
+                    "tgenabled",
+                    text(if trigger.is_disabled { "D" } else { "O" }),
+                ),
+                ("tgnargs", int(trigger.arguments.len() as i32)),
+                ("tgattr", text(columns.join(" "))),
+                ("tgargs", Value::Blob(arguments.collect())),
+                (
+                    "tgqual",
+                    trigger.condition.as_ref().map_or(Value::Null, text),
+                ),
+            ]);
+        }
+    }
+
+    /// `information_schema.triggers`, which has a row for each event of a trigger.
+    fn information_triggers(&self, rows: &mut Rows<'_>, session: &Session) {
+        for (_, table, trigger) in self.triggers() {
+            let events = [
+                (trigger.events.insert, Event::Insert, "INSERT"),
+                (trigger.events.delete, Event::Delete, "DELETE"),
+                (trigger.events.update, Event::Update, "UPDATE"),
+            ];
+            for (_, event, event_name) in events.into_iter().filter(|(is_for, ..)| *is_for) {
+                // Its place among those that run at the same moment. They are sorted.
+                let before = table.triggers.iter().filter(|each| {
+                    let is_for = match event {
+                        Event::Insert => each.events.insert,
+                        Event::Update => each.events.update,
+                        Event::Delete => each.events.delete,
+                    };
+                    is_for
+                        && (each.timing, each.for_each_row)
+                            == (trigger.timing, trigger.for_each_row)
+                });
+                let order = before.take_while(|each| each.name != trigger.name).count() + 1;
+                let condition = trigger.condition.as_ref();
+                rows.add(&[
+                    ("trigger_catalog", text(&session.database)),
+                    ("trigger_schema", text("public")),
+                    ("trigger_name", text(&trigger.name)),
+                    ("event_manipulation", text(event_name)),
+                    ("event_object_catalog", text(&session.database)),
+                    ("event_object_schema", text("public")),
+                    ("event_object_table", text(&table.name)),
+                    ("action_order", int(order as i32)),
+                    (
+                        "action_condition",
+                        condition.map_or(Value::Null, |each| text(format!("({each})"))),
+                    ),
+                    ("action_statement", text(action(trigger))),
+                    (
+                        "action_orientation",
+                        text(if trigger.for_each_row {
+                            "ROW"
+                        } else {
+                            "STATEMENT"
+                        }),
+                    ),
+                    ("action_timing", text(timing(trigger))),
+                ]);
+            }
+        }
+    }
+
     fn constraint_rows(&self, rows: &mut Rows<'_>) {
         let indexes = self.indexes();
         for each in self.constraints() {
@@ -1503,6 +1651,76 @@ impl Snapshot {
             rows.add(&values);
         }
     }
+}
+
+fn function_oid(name: &str) -> i32 {
+    oid_of_name("function", name)
+}
+
+fn timing(trigger: &Trigger) -> &'static str {
+    match trigger.timing {
+        Timing::Before => "BEFORE",
+        Timing::After => "AFTER",
+    }
+}
+
+fn action(trigger: &Trigger) -> String {
+    let arguments = trigger.arguments.iter();
+    let arguments = arguments.map(|text| format!("'{}'", text.replace('\'', "''")));
+    let arguments = arguments.collect::<Vec<_>>().join(", ");
+    format!("EXECUTE FUNCTION {}({arguments})", quote(&trigger.function))
+}
+
+/// Returns the statement that creates a trigger, as `pg_get_triggerdef` writes it.
+/// `with_schema` puts `public.` before the table.
+pub fn trigger_definition(table: &Table, trigger: &Trigger, with_schema: bool) -> String {
+    let mut events = Vec::new();
+    if trigger.events.insert {
+        events.push("INSERT".to_owned());
+    }
+    if trigger.events.delete {
+        events.push("DELETE".to_owned());
+    }
+    if trigger.events.update {
+        events.push(match trigger.update_columns.is_empty() {
+            true => "UPDATE".to_owned(),
+            false => format!("UPDATE OF {}", names(table, &trigger.update_columns)),
+        });
+    }
+    let level = if trigger.for_each_row {
+        "ROW"
+    } else {
+        "STATEMENT"
+    };
+    let condition = match &trigger.condition {
+        // It can end with a comment.
+        Some(condition) if condition.contains("--") => format!(" WHEN ({condition}\n)"),
+        Some(condition) => format!(" WHEN ({condition})"),
+        None => String::new(),
+    };
+    format!(
+        "CREATE TRIGGER {} {} {} ON {}{} FOR EACH {level}{condition} {}",
+        quote(&trigger.name),
+        timing(trigger),
+        events.join(" OR "),
+        if with_schema { "public." } else { "" },
+        quote(&table.name),
+        action(trigger),
+    )
+}
+
+/// Returns the statement that creates a function, as `pg_get_functiondef` writes it.
+pub fn function_definition(function: &Function) -> String {
+    let mut delimiter = "$function".to_owned();
+    while function.body.contains(&delimiter) {
+        delimiter.push('x');
+    }
+    format!(
+        "CREATE OR REPLACE FUNCTION public.{}()\n RETURNS trigger\n LANGUAGE plpgsql\n\
+         AS {delimiter}${}{delimiter}$\n",
+        quote(&function.name),
+        function.body,
+    )
 }
 
 /// A row of `pg_class`.

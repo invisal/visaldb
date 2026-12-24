@@ -297,3 +297,79 @@ fn wrong_triggers_and_functions_are_refused() {
     }
     assert_eq!(names(&db), "");
 }
+
+#[test]
+fn the_catalog_shows_triggers_and_functions() {
+    let db = Database::new(MemoryStore::new());
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT, \"B c\" INT)",
+        "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$",
+        "CREATE TRIGGER one BEFORE UPDATE OF a, \"B c\" OR INSERT ON t FOR EACH ROW
+             WHEN (NEW.a > 1) EXECUTE FUNCTION f('x', 'it''s')",
+        "CREATE TRIGGER two BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
+        "CREATE TRIGGER three AFTER DELETE ON t EXECUTE FUNCTION f()",
+        "ALTER TABLE t DISABLE TRIGGER two",
+    ] {
+        run(&db, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT tgname, tgtype, tgenabled, tgisinternal, tgnargs, tgattr, tgfoid::regproc \
+             FROM pg_trigger WHERE tgrelid = 't'::regclass ORDER BY tgname"
+        ),
+        "one|23|O|false|2|2 3|f, three|8|O|false|0||f, two|7|D|false|0||f"
+    );
+    let definitions = |pretty| {
+        let sql = format!("SELECT pg_get_triggerdef(oid{pretty}) FROM pg_trigger ORDER BY tgname");
+        rows(&db, &sql)
+    };
+    assert_eq!(
+        definitions(""),
+        "CREATE TRIGGER one BEFORE INSERT OR UPDATE OF a, \"B c\" ON public.t FOR EACH ROW \
+         WHEN (NEW.a > 1) EXECUTE FUNCTION f('x', 'it''s'), \
+         CREATE TRIGGER three AFTER DELETE ON public.t FOR EACH STATEMENT EXECUTE FUNCTION f(), \
+         CREATE TRIGGER two BEFORE INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION f()"
+    );
+    assert!(definitions(", true").contains("ON t FOR EACH ROW"));
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT p.proname, l.lanname, p.prosrc, pg_get_function_result(p.oid), \
+             pg_get_function_arguments(p.oid) || '.', p.oid::regprocedure, \
+             format_type(p.prorettype, NULL) \
+             FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang"
+        ),
+        "f|plpgsql|BEGIN RETURN NEW; END|trigger|.|f()|trigger"
+    );
+    let function = "CREATE OR REPLACE FUNCTION public.f()\n RETURNS trigger\n LANGUAGE plpgsql\n\
+                    AS $function$BEGIN RETURN NEW; END$function$\n";
+    for sql in [
+        "SELECT pg_get_functiondef(oid) FROM pg_proc",
+        "SELECT pg_get_functiondef('f'::regproc)",
+        "SELECT pg_get_functiondef('public.f()'::regprocedure)",
+    ] {
+        assert_eq!(rows(&db, sql), function, "{sql}");
+    }
+    run(&db, function).unwrap();
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT trigger_name, event_manipulation, action_order, action_condition, \
+             action_statement, action_orientation, action_timing \
+             FROM information_schema.triggers \
+             WHERE event_object_table = 't' ORDER BY trigger_name, event_manipulation"
+        ),
+        "one|INSERT|1|(NEW.a > 1)|EXECUTE FUNCTION f('x', 'it''s')|ROW|BEFORE, \
+         one|UPDATE|1|(NEW.a > 1)|EXECUTE FUNCTION f('x', 'it''s')|ROW|BEFORE, \
+         three|DELETE|1|NULL|EXECUTE FUNCTION f()|STATEMENT|AFTER, \
+         two|INSERT|2|NULL|EXECUTE FUNCTION f()|ROW|BEFORE"
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT relhastriggers FROM pg_class WHERE relname = 't'"
+        ),
+        "true"
+    );
+}
