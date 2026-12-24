@@ -1,13 +1,15 @@
+pub mod change;
 mod combine;
 pub mod foreign;
 mod join;
 mod subquery;
+pub mod triggers;
 
-use std::{cmp::Ordering, collections::HashSet};
+use std::{cmp::Ordering, collections::HashSet, pin::Pin};
 
 use super::{
     QueryResult,
-    bind::{Context, Inputs, OuterColumn, Parameters, SubqueryInfo, evaluate},
+    bind::{self, Context, Inputs, OuterColumn, Parameters, SubqueryInfo, evaluate},
     check::{self, Checks},
     expression::Expression,
     group::{Grouping, Groups},
@@ -31,12 +33,14 @@ use super::{
 };
 use join::read_joined;
 use subquery::run_subqueries;
+use triggers::{Firing, Messages};
 
 use crate::{
     Error, Result,
     btree::{Order, Reader, WriteTxn},
     relational::{
-        self, Column, DefaultValue, Defaults, KeyPart, NewForeignKey, Type, Value, encode_equal,
+        self, Column, DefaultValue, Defaults, Event, KeyPart, NewForeignKey, Type, Value,
+        encode_equal,
         rows::{self, Change},
     },
     store::PageStore,
@@ -52,6 +56,20 @@ pub struct Given<'a> {
     /// If a function runs it.
     pub variables: Option<&'a Variables<'a>>,
     pub session: &'a Session,
+    /// Gets what RAISE says.
+    pub messages: &'a Messages,
+    /// How many triggers this is inside of.
+    pub depth: usize,
+}
+
+/// Runs a statement of a function. This is boxed, as the statement can run triggers with other
+/// functions.
+pub fn run_nested<'a, S: PageStore>(
+    txn: &'a mut WriteTxn<'_, S>,
+    prepared: &'a Prepared,
+    given: Given<'a>,
+) -> Pin<Box<dyn Future<Output = Result<QueryResult>> + Send + 'a>> {
+    Box::pin(run(txn, prepared, given))
 }
 
 /// Runs a statement in a transaction. If this fails, it may have changed some rows
@@ -102,9 +120,24 @@ async fn run_parsed<S: PageStore>(
             read_statement(txn, parsed, known, inputs).await
         }
         Statement::CreateView(create) => create_view(txn, create).await,
-        Statement::Insert(statement) => insert(txn, statement, inputs, known).await,
-        Statement::Update(statement) => update(txn, statement, inputs, known).await,
-        Statement::Delete(statement) => delete(txn, statement, inputs, known).await,
+        Statement::Insert(statement) => {
+            let mut firing = Firing::new(known, given);
+            let result = insert(txn, statement, inputs, &mut firing).await?;
+            firing.finish(txn).await?;
+            Ok(result)
+        }
+        Statement::Update(statement) => {
+            let mut firing = Firing::new(known, given);
+            let result = update(txn, statement, inputs, &mut firing).await?;
+            firing.finish(txn).await?;
+            Ok(result)
+        }
+        Statement::Delete(statement) => {
+            let mut firing = Firing::new(known, given);
+            let result = delete(txn, statement, inputs, &mut firing).await?;
+            firing.finish(txn).await?;
+            Ok(result)
+        }
         Statement::Sequence(statement) => sequence::run(txn, statement).await,
         Statement::Trigger(statement) => trigger::run(txn, statement).await,
         Statement::Comment => Ok(QueryResult::default()),
@@ -736,10 +769,10 @@ async fn insert<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     insert: &Insert,
     inputs: Inputs<'_>,
-    known: &Known,
+    firing: &mut Firing<'_>,
 ) -> Result<QueryResult> {
+    let known = firing.known;
     let table = known.table(txn, &insert.table).await?;
-    trigger::check_none(&table)?;
     let positions = insert_positions(&table, insert)?;
     let defaults = Defaults::new(&table, inputs.now);
     let outputs = returning(&table, &insert.returning, inputs)?;
@@ -773,20 +806,31 @@ async fn insert<S: PageStore>(
             result.rows
         }
     };
+    let triggers = firing.begin(txn, &table, Event::Insert, &[]).await?;
+    // As in PostgreSQL, ON CONFLICT DO UPDATE is both for the triggers of the statement.
+    let for_update = match upsert.as_ref().and_then(Upsert::updated_columns) {
+        Some(columns) => Some(firing.begin(txn, &table, Event::Update, columns).await?),
+        None => None,
+    };
     let mut count = 0;
     for values in new_rows {
         let mut row = defaults.row(&positions)?;
         for (position, value) in positions.iter().zip(values) {
             row[*position] = value;
         }
+        let Some(row) = change::before_insert(txn, firing, &triggers, row).await? else {
+            continue;
+        };
         let row = match &upsert {
             None => {
                 let row = rows::insert(txn, &table, row).await?;
                 checks.row(&row)?;
+                firing.changed(&triggers, None, Some(&row))?;
                 row
             }
             Some(upsert) => {
-                let applied = upsert.apply(txn, known, &table, &checks, row, &mut progress);
+                let triggers = (&triggers, for_update.as_ref());
+                let applied = upsert.apply(txn, firing, triggers, &checks, row, &mut progress);
                 let Some(row) = applied.await? else { continue };
                 row
             }
@@ -798,18 +842,14 @@ async fn insert<S: PageStore>(
     }
     // After all rows, as they can refer to each other.
     foreign::check_parents(txn, known, &table, None, &inserted).await?;
-    progress.finish(txn, known).await?;
-    if outputs.is_empty() {
-        inserted.clear();
-    }
-    let returned = inserted.iter().map(|row| {
-        let values = outputs.iter().map(|output| output.expression.evaluate(row));
-        values.map(|value| Ok(value?.into_owned())).collect()
-    });
+    // Before other tables change, whose triggers AFTER that come later.
+    for_update.into_iter().for_each(|each| firing.end(each));
+    firing.end(triggers);
+    progress.finish(txn, firing).await?;
     Ok(QueryResult {
         columns: outputs.iter().map(|output| output.name.clone()).collect(),
         types: outputs.iter().map(|output| output.value_type).collect(),
-        rows: returned.collect::<Result<_>>()?,
+        rows: returned(&outputs, &inserted)?,
         changes: count,
     })
 }
@@ -818,8 +858,9 @@ async fn update<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     update: &Update,
     inputs: Inputs<'_>,
-    known: &Known,
+    firing: &mut Firing<'_>,
 ) -> Result<QueryResult> {
+    let known = firing.known;
     let plan = plan_update(txn, known, update, inputs).await?;
     // All rows are found before the first one changes. Otherwise a row that moves in
     // an index could be found again.
@@ -827,75 +868,67 @@ async fn update<S: PageStore>(
     let Some(Source { table, .. }) = &plan.source else {
         return Ok(QueryResult::default());
     };
-    trigger::check_none(table)?;
-    let count = found.len() as u64;
     let changes = found.into_iter().map(|mut old| {
         let new = old.split_off(old.len() - table.columns.len());
         Change { old, new }
     });
+    let changes: Vec<_> = changes.collect();
     let assigned = assigned_columns(table, &update.assignments)?;
-    let mut changes: Vec<_> = changes.collect();
-    Checks::new(txn, table, known)?.changes(&assigned, &mut changes)?;
+    let checks = Checks::new(txn, table, known)?;
     let outputs = returning(table, &update.returning, inputs)?;
-    let mut returned = Vec::new();
-    if !outputs.is_empty() {
-        for change in &changes {
-            let new = change.new.iter().zip(&table.columns);
-            let new = new.map(|(value, column)| column.stored(value.clone()));
-            let new = new.collect::<Result<Vec<_>>>()?;
-            let values = outputs
-                .iter()
-                .map(|output| output.expression.evaluate(&new));
-            returned.push(
-                values
-                    .map(|value| Ok(value?.into_owned()))
-                    .collect::<Result<_>>()?,
-            );
-        }
-    }
-    let new_rows = match table.foreign_keys.is_empty() {
-        true => Vec::new(),
-        false => changes.iter().map(|change| change.new.clone()).collect(),
-    };
-    let updated = foreign::before_update(txn, known, &table.table, &assigned, &changes).await?;
-    rows::update_all(txn, table, &assigned, changes).await?;
-    foreign::check_parents(txn, known, table, Some(&assigned), &new_rows).await?;
-    foreign::after_update(txn, known, updated).await?;
+    let triggers = firing
+        .begin(txn, &table.table, Event::Update, &assigned)
+        .await?;
+    let keep = !table.foreign_keys.is_empty() || !outputs.is_empty();
+    let update = change::update(txn, firing, &triggers, &checks, &assigned, changes, keep);
+    let changed = update.await?;
+    foreign::check_parents(txn, known, table, Some(&changed.columns), &changed.rows).await?;
+    firing.end(triggers);
+    foreign::after_update(txn, firing, changed.updated).await?;
     Ok(QueryResult {
         columns: outputs.iter().map(|output| output.name.clone()).collect(),
         types: outputs.iter().map(|output| output.value_type).collect(),
-        rows: returned,
-        changes: count,
+        rows: returned(&outputs, &changed.rows)?,
+        changes: changed.count,
     })
+}
+
+/// Returns what RETURNING says about each of these rows.
+fn returned(outputs: &[bind::Output], rows: &[Vec<Value>]) -> Result<Vec<Vec<Value>>> {
+    if outputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let returned = rows.iter().map(|row| {
+        let values = outputs.iter().map(|output| output.expression.evaluate(row));
+        values.map(|value| Ok(value?.into_owned())).collect()
+    });
+    returned.collect()
 }
 
 async fn delete<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     delete: &Delete,
     inputs: Inputs<'_>,
-    known: &Known,
+    firing: &mut Firing<'_>,
 ) -> Result<QueryResult> {
+    let known = firing.known;
     let plan = plan_delete(txn, known, delete, inputs).await?;
     let found = run_select(txn, &plan, inputs).await?.rows;
-    let count = found.len() as u64;
-    let mut result = QueryResult {
-        // Without those that were deleted since they needed one of these.
-        changes: count,
-        ..QueryResult::default()
+    let Some(Source { table, .. }) = &plan.source else {
+        return Ok(QueryResult::default());
     };
-    if let Some(Source { table, .. }) = &plan.source {
-        trigger::check_none(table)?;
-        let outputs = returning(table, &delete.returning, inputs)?;
-        for row in found.iter().filter(|_| !outputs.is_empty()) {
-            let values = outputs.iter().map(|output| output.expression.evaluate(row));
-            let values = values.map(|value| Ok(value?.into_owned()));
-            result.rows.push(values.collect::<Result<_>>()?);
-        }
-        result.columns = outputs.iter().map(|output| output.name.clone()).collect();
-        result.types = outputs.iter().map(|output| output.value_type).collect();
-        rows::delete_all(txn, table, &found).await?;
-        foreign::after_delete(txn, known, &table.table, found).await?;
-    }
+    let outputs = returning(table, &delete.returning, inputs)?;
+    let triggers = firing.begin(txn, &table.table, Event::Delete, &[]).await?;
+    let deleted = change::delete(txn, firing, &triggers, found).await?;
+    let result = QueryResult {
+        columns: outputs.iter().map(|output| output.name.clone()).collect(),
+        types: outputs.iter().map(|output| output.value_type).collect(),
+        rows: returned(&outputs, &deleted)?,
+        // Without those that were deleted since they needed one of these.
+        changes: deleted.len() as u64,
+    };
+    firing.end(triggers);
+    foreign::after_delete(txn, firing, &table.table, deleted).await?;
     Ok(result)
 }
 

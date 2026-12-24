@@ -70,15 +70,22 @@ fn call_for(db: &Db, body: &str, event: Event) -> Result<Called> {
         old: row("old", 150).filter(|_| event != Event::Insert),
         new: row("new", 200).filter(|_| event != Event::Delete),
     };
-    let mut messages = Vec::new();
+    let messages = Messages::default();
     let session = pg::Session::default();
-    let called = body.call(&mut txn, &about, rows, &session, &mut messages);
+    let given = Given {
+        parameters: &[],
+        variables: None,
+        session: &session,
+        messages: &messages,
+        depth: 0,
+    };
+    let called = body.call(&mut txn, &about, rows, given);
     let row = wait(send(called))?;
     wait(txn.commit())?;
     let row = row.map(|row| row.iter().map(show).collect::<Vec<_>>().join("|"));
     Ok(Called {
         row: row.unwrap_or_else(|| "NULL".into()),
-        messages,
+        messages: messages.take(),
     })
 }
 
@@ -508,6 +515,8 @@ fn variables_find_rows_with_an_index() {
         parameters: &[],
         variables: None,
         session: &session,
+        messages: &Messages::default(),
+        depth: 0,
     };
     wait(execute::run(&mut other, &change, given)).unwrap();
     call(&db, body).unwrap();

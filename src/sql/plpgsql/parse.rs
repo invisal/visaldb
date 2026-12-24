@@ -71,6 +71,18 @@ pub fn parse(text: &str) -> Result<Body> {
     }
 }
 
+/// Returns the condition of a trigger with a name in place of each `OLD IS DISTINCT FROM NEW`
+/// and the like, which `distinct_name` gives it.
+pub fn read_rows(text: &str) -> Result<String> {
+    let parser = Parser {
+        text,
+        tokens: tokens(text)?,
+        position: 0,
+        names: Names::default(),
+    };
+    parser.sql((0, parser.tokens.len()))
+}
+
 fn unsupported<T>(what: &str) -> Result<T> {
     Err(Error::Unsupported(format!("{what} in a function")))
 }

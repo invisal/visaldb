@@ -2,12 +2,12 @@ use super::branch::BranchStatement;
 use super::{
     Description, Prepared, QueryResult,
     copy::{self, Copy},
-    execute::{self, Given},
+    execute::{self, Given, triggers::Messages},
     pg::Session,
     syntax::Statement,
 };
 use crate::{
-    Database, Error, Result, Writer,
+    Database, Error, Raised, Result, Writer,
     btree::Saved,
     relational::{Table, Type, Value, View, list_tables, list_views},
     store::PageStore,
@@ -34,6 +34,7 @@ pub struct Connection<'a, S> {
     /// The changes at each SAVEPOINT of the open transaction, the latest last.
     savepoints: Vec<(String, Saved)>,
     session: Session,
+    messages: Messages,
 }
 
 enum Transaction<'a, S> {
@@ -52,6 +53,7 @@ impl<S: PageStore> Database<S> {
             transaction: Transaction::None,
             savepoints: Vec::new(),
             session: Session::default(),
+            messages: Messages::default(),
         }
     }
 }
@@ -76,12 +78,19 @@ impl<'a, S: PageStore> Connection<'a, S> {
 
     /// Like `execute`, for a statement from [`Database::prepare`].
     pub async fn run(&mut self, prepared: &Prepared, parameters: &[Value]) -> Result<QueryResult> {
+        self.messages.take();
         let transaction = self.take();
         let result = self.run_in(transaction, prepared, parameters).await;
         if !self.in_transaction() {
             self.savepoints.clear();
         }
         result
+    }
+
+    /// Returns what triggers said with RAISE NOTICE and the like in the last statement, also if
+    /// it failed.
+    pub fn take_messages(&mut self) -> Vec<Raised> {
+        self.messages.take()
     }
 
     /// Returns the types of the parameters and of the result, without running the
@@ -225,7 +234,8 @@ impl<'a, S: PageStore> Connection<'a, S> {
             }
             (Transaction::None, _) => {
                 let database = self.database;
-                return (database.run_as(&self.branch, prepared, parameters, &self.session)).await;
+                let given = given(parameters, &self.session, &self.messages);
+                return database.run_as(&self.branch, prepared, given).await;
             }
             (Transaction::Open(_), Statement::Begin) => return Err(Error::TransactionOpen),
             (Transaction::Open(txn), Statement::Commit) => {
@@ -233,11 +243,7 @@ impl<'a, S: PageStore> Connection<'a, S> {
                 txn.commit().await?;
             }
             (Transaction::Open(mut txn), statement) if *statement != Statement::Rollback => {
-                let given = Given {
-                    parameters,
-                    variables: None,
-                    session: &self.session,
-                };
+                let given = given(parameters, &self.session, &self.messages);
                 let result = execute::run(&mut txn, prepared, given).await;
                 match result {
                     Ok(_) => self.transaction = Transaction::Open(txn),
@@ -286,15 +292,18 @@ impl<'a, S: PageStore> Connection<'a, S> {
     pub async fn copy(&mut self, prepared: &Prepared, data: &[u8]) -> Result<u64> {
         let copy = copy_of(prepared)?;
         let known = &prepared.known;
+        self.messages.take();
         match self.take() {
             Transaction::Open(mut txn) => {
-                let count = copy::run(&mut txn, copy, data, known).await?;
+                let given = given(&[], &self.session, &self.messages);
+                let count = copy::run(&mut txn, copy, data, known, given).await?;
                 self.transaction = Transaction::Open(txn);
                 Ok(count)
             }
             Transaction::None if data.len() > LARGE_COPY => {
                 let mut txn = self.database.write_exclusive(&self.branch).await?;
-                let count = copy::run(&mut txn, copy, data, known).await?;
+                let given = given(&[], &self.session, &self.messages);
+                let count = copy::run(&mut txn, copy, data, known, given).await?;
                 txn.commit().await?;
                 Ok(count)
             }
@@ -302,7 +311,8 @@ impl<'a, S: PageStore> Connection<'a, S> {
                 let mut attempt = 0;
                 loop {
                     let mut txn = self.database.begin_attempt(&self.branch, attempt).await?;
-                    let count = copy::run(&mut txn, copy, data, known).await?;
+                    let given = given(&[], &self.session, &self.messages);
+                    let count = copy::run(&mut txn, copy, data, known, given).await?;
                     match txn.commit().await {
                         Ok(_) => return Ok(count),
                         Err(error) => self.database.check_retry(error, &mut attempt)?,
@@ -346,6 +356,16 @@ impl<'a, S: PageStore> Connection<'a, S> {
 /// More data than this can take longer than a transaction has time. Then others wait with
 /// their changes.
 const LARGE_COPY: usize = 1 << 20;
+
+fn given<'a>(parameters: &'a [Value], session: &'a Session, messages: &'a Messages) -> Given<'a> {
+    Given {
+        parameters,
+        variables: None,
+        session,
+        messages,
+        depth: 0,
+    }
+}
 
 fn copy_of(prepared: &Prepared) -> Result<&Copy> {
     match &prepared.parsed.statement {

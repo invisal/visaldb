@@ -6,13 +6,21 @@ import type { Cell, QueryResponse, QueryResult } from "../api";
 
 /** Each result of a run, then the error that stopped it. */
 export function Results({ response, took }: { response: QueryResponse; took: number }) {
-  const { results, error, rolled_back } = response;
+  const { results, notices, error, rolled_back } = response;
   return (
     <div className="flex flex-col gap-3">
       {results.map((result, index) => (
         // The results of one run do not change, so their order is their identity.
         // biome-ignore lint/suspicious/noArrayIndexKey: see above
         <ResultView key={index} result={result} index={index} several={results.length > 1} />
+      ))}
+      {notices.map((notice, index) => (
+        // biome-ignore lint/suspicious/noArrayIndexKey: see above
+        <Text key={index} variant="secondary" size="sm">
+          {[`${notice.severity}: ${notice.message}`, notice.detail, notice.hint]
+            .filter(Boolean)
+            .join(" · ")}
+        </Text>
       ))}
       {error && (
         <Banner

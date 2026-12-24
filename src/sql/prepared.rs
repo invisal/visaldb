@@ -7,6 +7,7 @@ use super::{
     bind::Output,
     parse::{self, parse_condition},
     plan,
+    plpgsql::{self, Body},
     syntax::{Expression, Parsed, Statement},
     view::{Expanded, expand},
 };
@@ -200,6 +201,8 @@ pub struct Known {
     rows_per_key: Mutex<HashMap<(u32, usize), RowsPerKey>>,
     /// The conditions of checks, by their text.
     conditions: Mutex<HashMap<String, Arc<Expression>>>,
+    /// The functions of triggers, by their text.
+    functions: Mutex<HashMap<String, Arc<Body>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -222,6 +225,16 @@ impl Known {
         let condition = Arc::new(parse_condition(text)?);
         lock(&self.conditions).insert(text.to_owned(), condition.clone());
         Ok(condition)
+    }
+
+    /// Returns a function from its text.
+    pub fn function(&self, text: &str) -> Result<Arc<Body>> {
+        if let Some(known) = lock(&self.functions).get(text) {
+            return Ok(known.clone());
+        }
+        let body = Arc::new(plpgsql::parse(text)?);
+        lock(&self.functions).insert(text.to_owned(), body.clone());
+        Ok(body)
     }
 
     /// Returns the table as it is now. Always reads it, so that a transaction notices if

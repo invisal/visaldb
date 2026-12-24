@@ -7,6 +7,7 @@ use crate::{
 };
 
 mod alter;
+mod firing;
 mod frameworks;
 mod plpgsql;
 mod triggers;

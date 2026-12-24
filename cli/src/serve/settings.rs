@@ -22,7 +22,7 @@ const LEVELS: &[&str] = &[
 /// can have any, as it changes nothing here.
 const KNOWN: &[(&str, &str, &[&str])] = &[
     ("application_name", "", &[]),
-    // Functions and tablespaces do not exist here.
+    // Those of triggers are always checked. Tablespaces do not exist here.
     ("check_function_bodies", "on", &[]),
     ("client_encoding", "UTF8", &["utf8", "utf-8", "unicode"]),
     ("client_min_messages", "notice", &[]),

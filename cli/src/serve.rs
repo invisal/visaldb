@@ -62,7 +62,7 @@ use pgwire::{
 };
 use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard};
 use visaldb::{
-    Error,
+    Error, Raised, Severity,
     relational::{Type, Value},
     sql::{Connection, Description, Prepared, QueryResult, statement_end},
     store::MAIN_BRANCH,
@@ -310,6 +310,42 @@ struct State {
     copy: Option<Incoming>,
     /// The advisory locks that the session has.
     locks: locks::Held,
+    /// What triggers said, which the client has not got yet.
+    notices: Vec<Raised>,
+}
+
+impl State {
+    /// Must be called after each statement, as the next one forgets what this one said.
+    fn keep_notices(&mut self) {
+        let level = self
+            .settings
+            .get("client_min_messages")
+            .to_ascii_lowercase();
+        let said = self.connection.take_messages().into_iter();
+        // As in PostgreSQL, INFO is always sent.
+        self.notices.extend(said.filter(|each| match &*level {
+            "warning" => matches!(each.severity, Severity::Warning | Severity::Info),
+            "error" => each.severity == Severity::Info,
+            _ => true,
+        }));
+    }
+
+    async fn send_notices<C>(&mut self, client: &mut C) -> PgWireResult<()>
+    where
+        C: Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        for raised in std::mem::take(&mut self.notices) {
+            let severity = raised.severity.to_string();
+            let mut info = ErrorInfo::new(severity, raised.code, raised.message);
+            info.detail = raised.detail;
+            info.hint = raised.hint;
+            let notice = PgWireBackendMessage::NoticeResponse(info.into());
+            client.feed(notice).await?;
+        }
+        Ok(())
+    }
 }
 
 /// A COPY whose data is on its way.
@@ -414,6 +450,7 @@ impl StartupHandler for Session {
             closed: Vec::new(),
             copy: None,
             locks: locks::Held::default(),
+            notices: Vec::new(),
         });
         driver.complete_authentication(client, last).await
     }
@@ -472,7 +509,9 @@ impl SimpleQueryHandler for Session {
     {
         let state = &mut *self.state().await?;
         let mut responses = Vec::new();
-        if let Err(error) = run_all(state, query, &mut responses).await {
+        let ran = run_all(state, query, &mut responses).await;
+        state.send_notices(client).await?;
+        if let Err(error) = ran {
             // What follows is not run, but what was before it has its answer.
             for response in responses {
                 match response {
@@ -607,6 +646,7 @@ impl ExtendedQueryHandler for Session {
             &portal.result_column_format,
         );
         let result = result.await;
+        state.send_notices(client).await?;
         if result.is_err() {
             state.show_transaction(client);
         }
@@ -750,6 +790,8 @@ impl CopyHandler for Session {
                 return Err(failure("08P01", "the end of data without COPY"));
             };
             let count = state.connection.copy(&prepared, &data).await;
+            state.keep_notices();
+            state.send_notices(client).await?;
             count.map_err(|error| sql_failure(&error))?
         };
         send_execution_response(client, Tag::new("COPY").with_rows(count as usize)).await
@@ -943,7 +985,9 @@ async fn run_command(
             stream::empty(),
         )));
     }
-    let result = match (command, state.connection.run(prepared, parameters).await) {
+    let result = state.connection.run(prepared, parameters).await;
+    state.keep_notices();
+    let result = match (command, result) {
         // PostgreSQL only warns about these.
         ("COMMIT" | "ROLLBACK", Err(Error::NoTransaction)) => QueryResult::default(),
         ("COMMIT", Err(Error::TransactionFailed)) => {
@@ -1038,7 +1082,11 @@ fn fatal(code: &str, reason: impl Into<String>) -> PgWireError {
 
 fn sql_failure(error: &Error) -> PgWireError {
     let mut info = ErrorInfo::new("ERROR".into(), error_code(error).into(), error.to_string());
-    if let Error::Raised(raised) = error {
+    let cause = match error {
+        Error::InCopy { error, .. } => error,
+        error => error,
+    };
+    if let Error::Raised(raised) = cause {
         info.detail.clone_from(&raised.detail);
         info.hint.clone_from(&raised.hint);
     }
@@ -1083,6 +1131,8 @@ fn error_code(error: &Error) -> &str {
         Error::FunctionNotFound(_) => "42883",
         Error::FunctionExists(_) => "42723",
         Error::TriggerNotFound { .. } => "42704",
+        Error::TooManyTriggers(_) => "54001",
+        Error::ChangedByTrigger(_) => "27000",
         Error::TriggerExists { .. } => "42710",
         Error::TextTooLong { .. } => "22001",
         Error::NumberTooLarge { .. } => "22003",

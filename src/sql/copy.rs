@@ -6,11 +6,16 @@
 
 use std::collections::BTreeSet;
 
-use super::{check::Checks, expression::read_text, prepared::Known, trigger};
+use super::{
+    check::Checks,
+    execute::{Given, change, triggers::Firing},
+    expression::read_text,
+    prepared::Known,
+};
 use crate::{
     Error, Result,
     btree::WriteTxn,
-    relational::{Defaults, Table, Value, rows},
+    relational::{Defaults, Event, Table, Value, rows},
     store::PageStore,
 };
 
@@ -54,8 +59,9 @@ pub async fn run<S: PageStore>(
     copy: &Copy,
     data: &[u8],
     known: &Known,
+    given: Given<'_>,
 ) -> Result<u64> {
-    run_limited(txn, copy, data, known, MAX_CHANGED).await
+    run_limited(txn, copy, data, known, given, MAX_CHANGED).await
 }
 
 async fn run_limited<S: PageStore>(
@@ -63,10 +69,10 @@ async fn run_limited<S: PageStore>(
     copy: &Copy,
     data: &[u8],
     known: &Known,
+    given: Given<'_>,
     max_changed: usize,
 ) -> Result<u64> {
     let table = known.table(txn, &copy.table).await?;
-    trigger::check_none(&table)?;
     let positions = copy.positions(&table)?;
     let now = txn.started().into();
     let defaults = Defaults::new(&table, now);
@@ -77,6 +83,8 @@ async fn run_limited<S: PageStore>(
         parents.push((foreign_key, parent, BTreeSet::new()));
     }
 
+    let mut firing = Firing::new(known, given);
+    let triggers = firing.begin(txn, &table, Event::Insert, &[]).await?;
     let mut records = Records::new(data, &copy.format);
     let mut fields = Vec::new();
     let mut count = 0;
@@ -96,8 +104,15 @@ async fn run_limited<S: PageStore>(
                 None => Value::Null,
             };
         }
+        let row = change::before_insert(txn, &firing, &triggers, row).await;
+        let Some(row) = row.map_err(in_line)? else {
+            continue;
+        };
         let row = rows::insert(txn, &table, row).await.map_err(in_line)?;
         checks.row(&row).map_err(in_line)?;
+        firing
+            .changed(&triggers, None, Some(&row))
+            .map_err(in_line)?;
         for (foreign_key, parent, keys) in &mut parents {
             rows::add_parent_key(&table, foreign_key, parent, &row, keys)?;
         }
@@ -110,6 +125,8 @@ async fn run_limited<S: PageStore>(
     for (foreign_key, parent, keys) in parents {
         rows::check_parent_keys(txn, foreign_key, &parent, keys).await?;
     }
+    firing.end(triggers);
+    firing.finish(txn).await?;
     Ok(count)
 }
 
@@ -449,11 +466,18 @@ mod tests {
             };
             let known = Known::default();
             let limit = 1 << 20;
+            let given = Given {
+                parameters: &[],
+                variables: None,
+                session: &Default::default(),
+                messages: &Default::default(),
+                depth: 0,
+            };
             let few = rows(0..1_000);
-            let count = run_limited(&mut txn, &copy, &few, &known, limit).await;
+            let count = run_limited(&mut txn, &copy, &few, &known, given, limit).await;
             assert_eq!(count.unwrap(), 1_000);
             let many = rows(1_000..1_000_000);
-            let error = run_limited(&mut txn, &copy, &many, &known, limit).await;
+            let error = run_limited(&mut txn, &copy, &many, &known, given, limit).await;
             assert!(matches!(error, Err(Error::TransactionTooLarge)));
         });
     }

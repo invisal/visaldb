@@ -130,8 +130,18 @@ export type QueryError = {
   statement: number;
 };
 
+/** What a trigger said with RAISE. */
+export type Notice = {
+  /** Such as NOTICE or WARNING. */
+  severity: string;
+  message: string;
+  detail: string | null;
+  hint: string | null;
+};
+
 export type QueryResponse = {
   results: QueryResult[];
+  notices: Notice[];
   error: QueryError | null;
   /** A transaction was left open, and its changes are gone. */
   rolled_back: boolean;

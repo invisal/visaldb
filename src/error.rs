@@ -145,6 +145,11 @@ pub enum Error {
     InvalidQuery(String),
     /// RAISE EXCEPTION in the function of a trigger.
     Raised(Box<Raised>),
+    /// The trigger with this name ran inside of too many others.
+    TooManyTriggers(String),
+    /// A trigger has changed a row of the table with this name that the statement was about to
+    /// change.
+    ChangedByTrigger(String),
     /// A calculation in a statement has no result.
     Calculation(&'static str),
     WrongParameterCount {
@@ -181,8 +186,20 @@ pub enum Severity {
     Error,
 }
 
+impl fmt::Display for Severity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Severity::Debug => "DEBUG",
+            Severity::Log => "LOG",
+            Severity::Info => "INFO",
+            Severity::Notice => "NOTICE",
+            Severity::Warning => "WARNING",
+            Severity::Error => "ERROR",
+        })
+    }
+}
+
 impl Raised {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(code: &str, message: &str) -> Self {
         Self {
             severity: Severity::Error,
@@ -328,6 +345,16 @@ impl fmt::Display for Error {
             Error::Unsupported(what) => write!(f, "not supported: {what}"),
             Error::InvalidQuery(reason) => write!(f, "invalid query: {reason}"),
             Error::Raised(raised) => f.write_str(&raised.message),
+            Error::TooManyTriggers(name) => write!(
+                f,
+                "too many triggers run inside of each other, up to {name:?}, which may be the \
+                 cause of itself"
+            ),
+            Error::ChangedByTrigger(table) => write!(
+                f,
+                "a trigger has already changed or deleted a row of table {table:?} that the \
+                 statement was about to change"
+            ),
             Error::Calculation(reason) => f.write_str(reason),
             Error::WrongParameterCount { expected, found } => {
                 write!(f, "expected {expected} parameters, found {found}")

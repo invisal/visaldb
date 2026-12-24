@@ -11,16 +11,16 @@ use sqlparser::tokenizer::{Token, TokenWithSpan};
 
 use super::{
     Expression, QueryResult,
-    bind::{Inputs, Parameters, Scope, ScopeColumns, ScopeTable},
-    parse::parse_condition,
+    bind::{Inputs, Parameters, ResultColumn, Scope, ScopeColumns, ScopeTable},
     plpgsql,
-    syntax::Drop,
+    prepared::Known,
+    syntax::{Comparison, Drop},
     words::{Words, expected},
 };
 use crate::{
     Error, Result,
     btree::WriteTxn,
-    relational::{self, Events, Function, Table, Timestamp, Timing, Trigger, UnknownFields},
+    relational::{self, Events, Function, Table, Timestamp, Timing, Trigger, Type, UnknownFields},
     store::PageStore,
 };
 
@@ -473,7 +473,8 @@ fn check_condition(table: &Table, trigger: &Trigger) -> Result<()> {
     let Some(text) = &trigger.condition else {
         return Ok(());
     };
-    let condition = read_condition(Timestamp::default(), table, text)?;
+    let known = Known::default();
+    let condition = read_condition(&known, Timestamp::default(), table, text)?;
     let mut used = vec![false; 2 * table.columns.len()];
     condition.find_columns(&mut used);
     let (old, new) = used.split_at(table.columns.len());
@@ -496,7 +497,39 @@ fn check_condition(table: &Table, trigger: &Trigger) -> Result<()> {
 
 /// Reads the condition of a trigger. It is for a row with the columns of the old row, and then
 /// those of the new one.
-fn read_condition(now: Timestamp, table: &Table, text: &str) -> Result<Expression> {
+pub fn read_condition(
+    known: &Known,
+    now: Timestamp,
+    table: &Table,
+    text: &str,
+) -> Result<Expression> {
+    let width = table.columns.len();
+    let condition = bind_condition(known, now, table, text)?;
+    Ok(condition.replace_leaves(&mut |leaf| match leaf {
+        Expression::Column(column) if column >= 2 * width => {
+            let (one, other) = PAIRS[column - 2 * width];
+            let start = |row| if row == "old" { 0 } else { width };
+            let columns = (0..table.visible_columns().len()).map(|column| {
+                let column_of = |row| Box::new(Expression::Column(start(row) + column));
+                Expression::Compare(Comparison::Distinct, column_of(one), column_of(other))
+            });
+            Expression::Or(columns.collect())
+        }
+        leaf => leaf,
+    }))
+}
+
+/// The rows that a condition can compare as a whole.
+const PAIRS: [(&str, &str); 4] = [
+    ("old", "new"),
+    ("new", "old"),
+    ("old", "old"),
+    ("new", "new"),
+];
+
+/// Like `read_condition`, but after the columns of both rows are those that say whether the
+/// rows of `PAIRS` are distinct.
+fn bind_condition(known: &Known, now: Timestamp, table: &Table, text: &str) -> Result<Expression> {
     let width = table.columns.len();
     let row = |name, start| ScopeTable {
         name,
@@ -505,7 +538,18 @@ fn read_condition(now: Timestamp, table: &Table, text: &str) -> Result<Expressio
         columns: ScopeColumns::Table(table),
         merged: &[],
     };
-    let tables = [row("old", 0), row("new", width)];
+    let pairs = PAIRS.map(|(one, other)| ResultColumn {
+        name: plpgsql::distinct_name(one, other),
+        value_type: Some(Type::Boolean),
+    });
+    let pairs = ScopeTable {
+        name: "",
+        start: 2 * width,
+        width: PAIRS.len(),
+        columns: ScopeColumns::Rows(&pairs),
+        merged: &[],
+    };
+    let tables = [row("old", 0), row("new", width), pairs];
     let scope = Scope {
         tables: &tables,
         parameters: Parameters::Values(Inputs {
@@ -516,7 +560,7 @@ fn read_condition(now: Timestamp, table: &Table, text: &str) -> Result<Expressio
         is_exact: false,
         applied: None,
     };
-    scope.condition(&parse_condition(text)?)
+    scope.condition(&*known.condition(&plpgsql::read_rows(text)?)?)
 }
 
 /// Returns whether a trigger names this column, in UPDATE OF or in its condition.
@@ -527,16 +571,9 @@ pub(crate) fn trigger_uses(table: &Table, trigger: &Trigger, column: usize) -> R
     let Some(text) = &trigger.condition else {
         return Ok(false);
     };
-    let mut used = vec![false; 2 * table.columns.len()];
-    read_condition(Timestamp::default(), table, text)?.find_columns(&mut used);
+    // A comparison of whole rows is fine without the column.
+    let condition = bind_condition(&Known::default(), Timestamp::default(), table, text)?;
+    let mut used = vec![false; 2 * table.columns.len() + PAIRS.len()];
+    condition.find_columns(&mut used);
     Ok(used[column] || used[table.columns.len() + column])
-}
-
-/// Every place that changes rows calls this first. Until triggers can run, this fails if the
-/// table has one, as it must never be left out.
-pub fn check_none(table: &Table) -> Result<()> {
-    match table.triggers.iter().all(|trigger| trigger.is_disabled) {
-        true => Ok(()),
-        false => unsupported("changing rows of a table with triggers"),
-    }
 }

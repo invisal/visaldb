@@ -8,7 +8,7 @@ use std::{thread, time::Duration};
 
 use pgwire::error::PgWireError;
 use serde_json::{Map, Value as Json, json};
-use visaldb::{Error, relational::Value, sql::QueryResult, store::MAIN_BRANCH};
+use visaldb::{Error, Raised, relational::Value, sql::QueryResult, store::MAIN_BRANCH};
 
 use super::{
     STACK_BYTES,
@@ -101,6 +101,7 @@ async fn run_all(server: &'static Server, query: Query) -> Result<Json, Refused>
     });
 
     let mut results = Vec::new();
+    let mut notices = Vec::new();
     let mut error = Json::Null;
     for (index, statement) in split(&query.sql).into_iter().enumerate() {
         let ran = if let Some(admin) = Admin::parse(statement) {
@@ -111,10 +112,14 @@ async fn run_all(server: &'static Server, query: Query) -> Result<Json, Refused>
             Err(("0A000".to_owned(), reason.to_owned()))
         } else {
             match connection.prepare(statement) {
-                Ok(prepared) => match connection.run(&prepared, &[]).await {
-                    Ok(result) => Ok(answer(prepared.command(), &result)),
-                    Err(failed) => Err(sql_error(&failed)),
-                },
+                Ok(prepared) => {
+                    let result = connection.run(&prepared, &[]).await;
+                    notices.extend(connection.take_messages().iter().map(notice));
+                    match result {
+                        Ok(result) => Ok(answer(prepared.command(), &result)),
+                        Err(failed) => Err(sql_error(&failed)),
+                    }
+                }
                 Err(failed) => {
                     connection.fail();
                     Err(sql_error(&failed))
@@ -131,10 +136,21 @@ async fn run_all(server: &'static Server, query: Query) -> Result<Json, Refused>
     }
     Ok(json!({
         "results": results,
+        "notices": notices,
         "error": error,
         // Its changes are gone, as when a client disconnects.
         "rolled_back": connection.in_transaction(),
     }))
+}
+
+/// What a trigger said with RAISE.
+fn notice(raised: &Raised) -> Json {
+    json!({
+        "severity": raised.severity.to_string(),
+        "message": raised.message,
+        "detail": raised.detail,
+        "hint": raised.hint,
+    })
 }
 
 /// A code of PostgreSQL, and the message.

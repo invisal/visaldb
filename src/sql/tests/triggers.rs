@@ -188,41 +188,6 @@ fn changes_of_a_table_keep_its_triggers_right() {
     assert_eq!(triggers(&db, "v"), []);
 }
 
-/// Until triggers can run, a change must not leave them out.
-#[test]
-fn rows_of_a_table_with_triggers_do_not_change() {
-    let db = with(&[
-        "INSERT INTO t VALUES (1, 1, 'x')",
-        "CREATE TABLE child (
-             a INT PRIMARY KEY, t INT REFERENCES t ON DELETE CASCADE ON UPDATE CASCADE
-         )",
-        "INSERT INTO child VALUES (1, 1)",
-        "CREATE TRIGGER one AFTER INSERT ON child EXECUTE FUNCTION f()",
-    ]);
-    let changes = [
-        "INSERT INTO child VALUES (2, 1)",
-        "INSERT INTO child VALUES (1, 1) ON CONFLICT DO NOTHING",
-        "UPDATE child SET t = 1",
-        "DELETE FROM child",
-        "DELETE FROM t",
-        "UPDATE t SET a = 2",
-    ];
-    for sql in changes {
-        assert!(error(&db, sql).contains("not supported"), "{sql}");
-    }
-    let mut connection = db.connect(MAIN_BRANCH);
-    let copy = connection.prepare("COPY child FROM STDIN").unwrap();
-    wait(connection.copy(&copy, b"2\t1\n")).unwrap_err();
-    run(&db, "ALTER TABLE child DISABLE TRIGGER one").unwrap();
-    for sql in changes {
-        run(&db, sql).unwrap();
-    }
-    run(&db, "ALTER TABLE child ENABLE TRIGGER USER").unwrap();
-    assert!(error(&db, changes[0]).contains("not supported"));
-    run(&db, "ALTER TABLE IF EXISTS missing DISABLE TRIGGER one").unwrap();
-    assert!(error(&db, "ALTER TABLE child DISABLE TRIGGER two").contains("not found"));
-}
-
 #[test]
 fn wrong_triggers_and_functions_are_refused() {
     let db = with(&["CREATE VIEW v AS SELECT a FROM t"]);

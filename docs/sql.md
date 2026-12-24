@@ -305,8 +305,7 @@ No parameters, materialized views or temporary views.
 
 ### Triggers
 
-**Not finished:** triggers and their functions are stored and checked, but cannot run yet. Until then, changing rows of a table
-that has one is an error, unless it is disabled.
+A trigger runs a function when rows of a table change, as in PostgreSQL.
 
 ```sql
 CREATE [OR REPLACE] FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ ... $$;
@@ -320,12 +319,32 @@ DROP TRIGGER [IF EXISTS] name ON t;
 
 - A function has no arguments, returns `trigger` and is written in PL/pgSQL.
 - `WHEN` can use the columns of `NEW` and `OLD`, but no query.
+- The order is that of PostgreSQL: `BEFORE STATEMENT`, then `BEFORE ROW` and the change of each
+  row, then the changes that foreign keys make, `AFTER ROW` for all rows, and `AFTER STATEMENT`.
+  Triggers for the same moment run by name.
+- `COPY` runs the triggers of `INSERT`. `INSERT ... ON CONFLICT DO UPDATE` runs those of `INSERT`,
+  and those of `UPDATE` for a row that it updates. `ON DELETE` and `ON UPDATE` of a foreign key
+  run those of the other table.
+- `UPDATE OF a` is about the columns that the statement sets, even if their values stay the same.
+- A function `BEFORE ROW` can change `NEW`, and with `RETURN NULL` leaves the row as it is. Checks,
+  foreign keys and `RETURNING` use the row that it returned. What the other functions return does
+  not matter.
+- If a trigger `BEFORE` changes a row that its statement is still going to change, the statement
+  fails. Use `AFTER` for this.
+- An error in a function undoes the whole statement. Up to 32 triggers can run inside of each
+  other.
+- A client gets what `RAISE` says, as far as `client_min_messages` allows. The program with a
+  database file prints it.
 - `DROP FUNCTION` fails if a trigger runs the function, and with `CASCADE` drops the trigger too.
   So does dropping a column that a trigger names in `UPDATE OF` or `WHEN`. The type of such a
   column cannot change.
 - `ENABLE` and `DISABLE TRIGGER ALL` are not supported, as they would also be about the checks of
   foreign keys in PostgreSQL. `USER` means all triggers.
 - `ALTER FUNCTION ... OWNER TO` and `SECURITY DEFINER` change nothing, as there is one role.
+
+Different from PostgreSQL: a trigger cannot break a foreign key. If one stops the change that
+`ON DELETE CASCADE` wants to make, the statement fails. The
+`FOR EACH STATEMENT` triggers of the other table only run if rows of it change, once for all.
 
 Not supported: `INSTEAD OF`, `TRUNCATE`, `REFERENCING`, `CREATE CONSTRAINT TRIGGER`, triggers of
 views, and options of functions such as `STRICT`, `IMMUTABLE` and `SET`.

@@ -1021,3 +1021,104 @@ fn a_savepoint_undoes_a_mistake_and_the_transaction_goes_on() {
     let outside = client.batch_execute("SAVEPOINT a").unwrap_err();
     assert_eq!(outside.code(), Some(&SqlState::NO_ACTIVE_SQL_TRANSACTION));
 }
+
+/// A server with a table whose trigger says something, or refuses the row.
+fn with_a_trigger(name: &str) -> Server {
+    let server = Server::start(name);
+    let sql = "CREATE TABLE t (id INT PRIMARY KEY, a TEXT);
+        CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF NEW.id < 0 THEN
+                RAISE EXCEPTION 'no % here', NEW.id
+                    USING ERRCODE = 'AB123', DETAIL = 'it is negative', HINT = 'try 1';
+            END IF;
+            RAISE NOTICE 'row %', NEW.id USING HINT = 'a hint';
+            RAISE WARNING 'careful';
+            RAISE LOG 'only for the server';
+            NEW.a := upper(NEW.a);
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER t_f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();";
+    // One statement after the other, as a query with several is one transaction.
+    server.connect().batch_execute(sql).unwrap();
+    server
+}
+
+#[test]
+fn clients_get_what_triggers_say() {
+    let server = with_a_trigger("notices");
+    let (sender, notices) = std::sync::mpsc::channel();
+    let mut client = postgres::Config::new()
+        .host("127.0.0.1")
+        .port(server.port)
+        .user("anyone")
+        .dbname("postgres")
+        .notice_callback(move |notice| {
+            let hint = notice.hint().unwrap_or_default();
+            let text = format!("{} {} {hint}", notice.severity(), notice.message());
+            sender.send(text).unwrap();
+        })
+        .connect(NoTls)
+        .unwrap();
+    let said = || notices.try_iter().collect::<Vec<_>>();
+
+    // With parameters, as one query, and from COPY.
+    let insert = "INSERT INTO t VALUES ($1, $2)";
+    client.execute(insert, &[&1_i32, &"a"]).unwrap();
+    assert_eq!(said(), ["NOTICE row 1 a hint", "WARNING careful "]);
+    let two = "INSERT INTO t VALUES (2, 'b'); INSERT INTO t VALUES (3, 'c')";
+    client.batch_execute(two).unwrap();
+    assert_eq!(said().len(), 4);
+    let mut writer = client.copy_in("COPY t FROM STDIN").unwrap();
+    writer.write_all(b"4\td\n").unwrap();
+    assert_eq!(writer.finish().unwrap(), 1);
+    assert_eq!(said(), ["NOTICE row 4 a hint", "WARNING careful "]);
+    let row = client.query_one("SELECT string_agg(a, '' ORDER BY id) FROM t", &[]);
+    assert_eq!(row.unwrap().get::<_, String>(0), "ABCD");
+
+    // Also before an error.
+    let rows = "INSERT INTO t VALUES (5, 'e'), (-6, 'f')";
+    let error = client.batch_execute(rows).unwrap_err();
+    let error = error.as_db_error().unwrap();
+    assert_eq!(error.code().code(), "AB123");
+    assert_eq!(error.message(), "no -6 here");
+    assert_eq!(error.detail(), Some("it is negative"));
+    assert_eq!(error.hint(), Some("try 1"));
+    assert_eq!(said().len(), 2);
+
+    client
+        .batch_execute("SET client_min_messages = warning")
+        .unwrap();
+    client.execute(insert, &[&7_i32, &"g"]).unwrap();
+    assert_eq!(said(), ["WARNING careful "]);
+}
+
+#[test]
+fn an_error_of_a_trigger_in_copy_has_its_code() {
+    let server = with_a_trigger("trigger-copy");
+    let mut client = server.connect();
+    let mut writer = client.copy_in("COPY t FROM STDIN").unwrap();
+    writer.write_all(b"1\ta\n-2\tb\n").unwrap();
+    let error = writer.finish().unwrap_err();
+    let error = error.as_db_error().unwrap();
+    assert_eq!(error.code().code(), "AB123");
+    assert_eq!(error.message(), "line 2: no -2 here");
+    assert_eq!(error.hint(), Some("try 1"));
+    assert_eq!(client.query("SELECT * FROM t", &[]).unwrap().len(), 0);
+}
+
+/// Each trigger needs more stack than a thread of the runtime has for many of them.
+#[test]
+fn a_trigger_that_runs_itself_ends_with_an_error() {
+    let server = with_a_trigger("recursion");
+    let mut client = server.connect();
+    let sql = "CREATE FUNCTION again() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN INSERT INTO t VALUES (NEW.id + 1, 'x'); RETURN NULL; END $$;
+        CREATE TRIGGER again AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION again();";
+    client.batch_execute(sql).unwrap();
+    let error = client
+        .execute("INSERT INTO t VALUES (1, 'x')", &[])
+        .unwrap_err();
+    assert_eq!(error.code().unwrap().code(), "54001");
+    assert_eq!(client.query("SELECT * FROM t", &[]).unwrap().len(), 0);
+}

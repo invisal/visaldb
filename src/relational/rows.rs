@@ -115,7 +115,7 @@ pub(crate) fn key(table: &Table, row: &[Value]) -> Vec<u8> {
 
 /// If the table gives numbers to its rows, this gives one to the row, or remembers the one
 /// that it has.
-async fn set_number<S: PageStore>(
+pub(crate) async fn set_number<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     table: &Table,
     row: &mut [Value],

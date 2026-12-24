@@ -13,7 +13,8 @@ mod codes;
 mod parse;
 mod variables;
 
-pub use parse::parse;
+pub use parse::{parse, read_rows};
+pub use variables::distinct_name;
 pub use variables::{About, Variables};
 
 use std::sync::Arc;
@@ -23,7 +24,6 @@ use super::{
     bind::{Context, Inputs, evaluate},
     execute::{self, Given},
     expression::as_text,
-    pg::Session,
     prepared::{Known, Prepared},
     syntax,
 };
@@ -139,7 +139,6 @@ pub struct Rows {
 
 impl Body {
     /// Runs the function for a trigger. Returns the row that it returned, or `None` for NULL.
-    /// `messages` gets those of RAISE that are no errors.
     ///
     /// If this fails, it may have changed some rows already, so the transaction must not be
     /// committed.
@@ -148,12 +147,11 @@ impl Body {
         txn: &mut WriteTxn<'_, S>,
         about: &About<'_>,
         rows: Rows,
-        session: &Session,
-        messages: &mut Vec<Raised>,
+        given: Given<'_>,
     ) -> Result<Option<Vec<Value>>> {
         let mut variables = Variables::new(about, rows);
         for each in &self.declarations {
-            self.declare(txn, each, &mut variables, session).await?;
+            self.declare(txn, each, &mut variables, given).await?;
         }
         // The steps that are left, for the list that runs and those around it.
         let mut open = vec![self.steps.iter()];
@@ -170,7 +168,7 @@ impl Body {
                 } => {
                     let mut chosen = otherwise;
                     for (condition, steps) in branches {
-                        let condition = self.calculate(txn, condition, None, &variables, session);
+                        let condition = self.calculate(txn, condition, None, &variables, given);
                         match condition.await? {
                             Value::Boolean(true) => {
                                 chosen = steps;
@@ -187,7 +185,7 @@ impl Body {
                 }
                 Step::Assign(target, value) => {
                     let wanted = variables.type_of(target);
-                    let value = self.calculate(txn, value, wanted, &variables, session);
+                    let value = self.calculate(txn, value, wanted, &variables, given);
                     let value = value.await?;
                     variables.assign(target, value)?;
                 }
@@ -200,26 +198,26 @@ impl Body {
                     });
                 }
                 Step::Raise(raise) => {
-                    let raised = self.raise(txn, raise, &variables, session).await?;
+                    let raised = self.raise(txn, raise, &variables, given).await?;
                     match raised.severity {
                         Severity::Error => return Err(Error::Raised(Box::new(raised))),
                         // PostgreSQL does not send these to clients either.
                         Severity::Debug | Severity::Log => {}
-                        _ => messages.push(raised),
+                        _ => given.messages.add(raised),
                     }
                 }
                 Step::Run(statement, into) => {
                     let given = Given {
                         parameters: &[],
                         variables: Some(&variables),
-                        session,
+                        ..given
                     };
                     let is_query =
                         matches!(statement.parsed.statement, syntax::Statement::Select(_));
                     // Boxed, as a statement can run triggers with other functions.
                     let result = match is_query {
                         true => Box::pin(execute::run_read_only(txn, statement, given)).await?,
-                        false => Box::pin(execute::run(txn, statement, given)).await?,
+                        false => execute::run_nested(txn, statement, given).await?,
                     };
                     let is_found = match is_query {
                         true => !result.rows.is_empty(),
@@ -243,7 +241,7 @@ impl Body {
         txn: &WriteTxn<'_, S>,
         declaration: &Declaration,
         variables: &mut Variables<'_>,
-        session: &Session,
+        given: Given<'_>,
     ) -> Result<()> {
         let name = &declaration.name;
         let (value_type, size) = match &declaration.kind {
@@ -268,7 +266,7 @@ impl Body {
         let value = match &declaration.default {
             Some(default) => {
                 let wanted = Some(value_type);
-                self.calculate(txn, default, wanted, variables, session)
+                self.calculate(txn, default, wanted, variables, given)
                     .await?
             }
             None => Value::Null,
@@ -283,7 +281,7 @@ impl Body {
         calculation: &Calculation,
         wanted: Option<Type>,
         variables: &Variables<'_>,
-        session: &Session,
+        given: Given<'_>,
     ) -> Result<Value> {
         let prepared = match calculation {
             Calculation::Simple(expression) => {
@@ -293,7 +291,7 @@ impl Body {
                     subqueries: &[],
                     infos: &[],
                     catalog: None,
-                    session,
+                    session: given.session,
                 };
                 let inputs = Inputs {
                     context: Some(&context),
@@ -313,7 +311,7 @@ impl Body {
         let given = Given {
             parameters: &[],
             variables: Some(variables),
-            session,
+            ..given
         };
         let result = Box::pin(execute::run_read_only(txn, prepared, given)).await?;
         if result.columns.len() != 1 {
@@ -333,11 +331,11 @@ impl Body {
         txn: &WriteTxn<'_, S>,
         raise: &Raise,
         variables: &Variables<'_>,
-        session: &Session,
+        given: Given<'_>,
     ) -> Result<Raised> {
         let mut values = Vec::new();
         for value in &raise.values {
-            let value = self.calculate(txn, value, None, variables, session).await?;
+            let value = self.calculate(txn, value, None, variables, given).await?;
             values.push(as_text(&value).unwrap_or_else(|| "<NULL>".into()));
         }
         let mut message = raise.message.as_ref().map(|parts| {
@@ -351,7 +349,7 @@ impl Body {
         let mut code = raise.code.clone();
         let (mut detail, mut hint) = (None, None);
         for (option, value) in &raise.options {
-            let value = self.calculate(txn, value, None, variables, session).await?;
+            let value = self.calculate(txn, value, None, variables, given).await?;
             let Some(text) = as_text(&value) else {
                 let reason = "an option of RAISE cannot be NULL";
                 return Err(Error::InvalidQuery(reason.into()));

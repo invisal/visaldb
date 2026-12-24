@@ -5,16 +5,20 @@
 
 use std::{ops::Bound, sync::Arc};
 
+use super::{change, triggers::Firing};
 use crate::{
     Error, Result,
     btree::{Order, WriteTxn},
     relational::{
-        ForeignKey, OnDelete, Table, Value,
+        Event, ForeignKey, OnDelete, Table, Value,
         rows::{self, Change},
     },
-    sql::{check::Checks, prepared::Known, trigger},
+    sql::{check::Checks, prepared::Known},
     store::PageStore,
 };
+
+/// How often triggers can change rows that a foreign key has changed.
+const MAX_ROUNDS: usize = 1_000;
 
 /// Checks that new or updated rows have their parents. `changed` has the columns that can
 /// have new values, or is `None` for all of them.
@@ -50,11 +54,13 @@ struct Gone {
 /// rows need the columns from `rows::old_columns`.
 pub async fn after_delete<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
-    known: &Known,
+    firing: &mut Firing<'_>,
     table: &Arc<Table>,
     old_rows: Vec<Vec<Value>>,
 ) -> Result<()> {
+    let known = firing.known;
     let mut gone = Vec::new();
+    let mut moved = Vec::new();
     let mut deleted = vec![(table.clone(), old_rows)];
     // Ends, as each round only has rows that were still there.
     while let Some((table, old_rows)) = deleted.pop() {
@@ -84,42 +90,100 @@ pub async fn after_delete<S: PageStore>(
             if found.is_empty() {
                 continue;
             }
-            trigger::check_none(&child)?;
-            if foreign_key.on_delete == OnDelete::Cascade {
-                rows::delete_all(txn, &child, &found).await?;
+            let columns = &foreign_key.columns;
+            let (event, changed) = match foreign_key.on_delete {
+                OnDelete::Cascade => (Event::Delete, &[][..]),
+                _ => (Event::Update, &columns[..]),
+            };
+            let triggers = firing.begin(txn, &child, event, changed).await?;
+            if triggers.has_before_row() {
+                // A trigger can keep a row as it is.
+                gone.push(Gone {
+                    foreign_key: position,
+                    parent: table.clone(),
+                    values,
+                    new_values: Vec::new(),
+                    child: child.clone(),
+                });
+            }
+            if event == Event::Delete {
+                let found = change::delete(txn, firing, &triggers, found).await?;
+                firing.end(triggers);
                 deleted.push((child, found));
                 continue;
             }
             let changes = found.into_iter().map(|old| {
                 let mut new = old.clone();
-                for column in &foreign_key.columns {
+                for column in columns {
                     new[*column] = Value::Null;
                 }
                 Change { old, new }
             });
-            let mut changes: Vec<_> = changes.collect();
+            let checks = Checks::new(txn, &child, known)?;
+            let keep = triggers.has_before_row();
+            let changes = changes.collect();
+            let update = change::update(txn, firing, &triggers, &checks, columns, changes, keep);
+            let changed = update.await?;
+            firing.end(triggers);
             // Others can refer to the columns that are NULL now.
-            let columns = &foreign_key.columns;
-            Checks::new(txn, &child, known)?.changes(columns, &mut changes)?;
-            gone.extend(changed_values(txn, known, &child, columns, &changes).await?);
-            rows::update_all(txn, &child, columns, changes).await?;
+            gone.extend(changed.updated.0);
+            if keep {
+                moved.push((child.clone(), changed.columns, changed.rows));
+            }
         }
     }
-    check_gone(txn, gone).await
+    check_gone(txn, gone).await?;
+    check_moved(txn, known, moved).await
+}
+
+/// A table, the columns that changed there, and the new rows.
+type Moved = (Arc<Table>, Vec<usize>, Vec<Vec<Value>>);
+
+/// Triggers can also give other parents to rows.
+async fn check_moved<S: PageStore>(
+    txn: &WriteTxn<'_, S>,
+    known: &Known,
+    moved: Vec<Moved>,
+) -> Result<()> {
+    for (table, columns, rows) in moved {
+        check_parents(txn, known, &table, Some(&columns), &rows).await?;
+    }
+    Ok(())
 }
 
 /// What an update takes away from rows that refer to the table.
+#[derive(Default)]
 pub struct Updated(Vec<Gone>);
+
+impl Updated {
+    /// Adds what another row of the same statement takes away. All of it has to be known before
+    /// other tables change: if 1 becomes 2, and 2 becomes 3, nothing becomes 3 that was 1.
+    pub fn add(&mut self, other: Self) {
+        for gone in other.0 {
+            let mut known = self.0.iter_mut();
+            let is_same = |known: &&mut Gone| {
+                known.child.id == gone.child.id && known.foreign_key == gone.foreign_key
+            };
+            match known.find(is_same) {
+                Some(known) => {
+                    known.values.extend(gone.values);
+                    known.new_values.extend(gone.new_values);
+                }
+                None => self.0.push(gone),
+            }
+        }
+    }
+}
 
 /// Has to be called before an update. `changed` are its columns.
 pub async fn before_update<S: PageStore>(
     txn: &WriteTxn<'_, S>,
-    known: &Known,
+    firing: &Firing<'_>,
     table: &Arc<Table>,
     changed: &[usize],
     changes: &[Change],
 ) -> Result<Updated> {
-    let gone = changed_values(txn, known, table, changed, changes).await?;
+    let gone = changed_values(txn, firing.known, table, changed, changes).await?;
     Ok(Updated(gone))
 }
 
@@ -127,12 +191,16 @@ pub async fn before_update<S: PageStore>(
 /// NULL, and then checks that no row needs it any more.
 pub async fn after_update<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
-    known: &Known,
+    firing: &mut Firing<'_>,
     updated: Updated,
 ) -> Result<()> {
+    let known = firing.known;
     let mut pending = updated.0;
     let mut gone = Vec::new();
-    // Ends, as each round only has values that changed.
+    let mut moved = Vec::new();
+    let mut rounds = 0;
+    // Ends, as each round only has values that changed. Only triggers could go on forever, by
+    // changing them again.
     while let Some(each) = pending.pop() {
         let child = each.child.clone();
         let foreign_key = &child.foreign_keys[each.foreign_key];
@@ -159,14 +227,27 @@ pub async fn after_update<S: PageStore>(
         if changes.is_empty() {
             continue;
         }
-        trigger::check_none(&child)?;
         let columns = &foreign_key.columns;
-        Checks::new(txn, &child, known)?.changes(columns, &mut changes)?;
+        let triggers = firing.begin(txn, &child, Event::Update, columns).await?;
+        let checks = Checks::new(txn, &child, known)?;
+        let keep = triggers.has_before_row();
+        let update = change::update(txn, firing, &triggers, &checks, columns, changes, keep);
+        let changed = update.await?;
+        firing.end(triggers);
         // Others can refer to the columns that changed.
-        pending.extend(changed_values(txn, known, &child, columns, &changes).await?);
-        rows::update_all(txn, &child, columns, changes).await?;
+        pending.extend(changed.updated.0);
+        if keep {
+            rounds += 1;
+            if rounds > MAX_ROUNDS {
+                return Err(Error::ChangedByTrigger(child.name.clone()));
+            }
+            // A trigger can keep a row as it is.
+            gone.push(each);
+            moved.push((child.clone(), changed.columns, changed.rows));
+        }
     }
-    check_gone(txn, gone).await
+    check_gone(txn, gone).await?;
+    check_moved(txn, known, moved).await
 }
 
 async fn changed_values<S: PageStore>(

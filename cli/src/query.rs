@@ -166,6 +166,14 @@ impl Session<'_> {
         }
         let start = Instant::now();
         let result = block_on(self.connection.execute(statement, &[]));
+        for raised in self.connection.take_messages() {
+            eprintln!("{}: {}", raised.severity, raised.message);
+            for (what, text) in [("DETAIL", raised.detail), ("HINT", raised.hint)] {
+                if let Some(text) = text {
+                    eprintln!("{what}: {text}");
+                }
+            }
+        }
         let result = result.map_err(|error| format!("error: {error}"))?;
         let time = start.elapsed().as_secs_f64() * 1e3;
         if !result.columns.is_empty() {

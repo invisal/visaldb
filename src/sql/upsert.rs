@@ -6,10 +6,13 @@ use std::{collections::HashSet, sync::Arc};
 use super::{
     bind::{Parameters, Scope, ScopeColumns, ScopeTable},
     check::{Checks, read_computed},
-    execute::foreign::{self, Updated},
+    execute::{
+        change,
+        foreign::{self, Updated},
+        triggers::{Firing, Triggers},
+    },
     expression::Expression,
     plan::{Limits, assigned_columns},
-    prepared::Known,
     syntax::{ConflictTarget, OnConflict},
 };
 use crate::{
@@ -46,7 +49,7 @@ pub struct Progress {
     /// The keys of all rows that it added or changed.
     changed: HashSet<Vec<u8>>,
     /// What other tables may still need.
-    updated: Vec<Updated>,
+    updated: Updated,
 }
 
 impl Upsert {
@@ -98,12 +101,14 @@ impl Upsert {
     pub async fn apply<S: PageStore>(
         &self,
         txn: &mut WriteTxn<'_, S>,
-        known: &Known,
-        table: &Arc<Table>,
+        firing: &mut Firing<'_>,
+        triggers: (&Arc<Triggers>, Option<&Arc<Triggers>>),
         checks: &Checks<'_>,
         row: Vec<Value>,
         progress: &mut Progress,
     ) -> Result<Option<Vec<Value>>> {
+        let (for_insert, for_update) = triggers;
+        let table = &for_insert.table;
         // As in PostgreSQL, the row has to be valid even if it is not added.
         let row = rows::complete(txn, table, row).await?;
         checks.row(&row)?;
@@ -120,9 +125,10 @@ impl Upsert {
             if self.update.is_some() {
                 progress.changed.insert(rows::key(table, &row));
             }
+            firing.changed(for_insert, None, Some(&row))?;
             return Ok(Some(row));
         };
-        let Some(update) = &self.update else {
+        let (Some(update), Some(for_update)) = (&self.update, for_update) else {
             return Ok(None);
         };
         // Otherwise the result would depend on the order of the rows.
@@ -140,19 +146,23 @@ impl Upsert {
             let value = value.evaluate(&both)?.into_owned();
             new[*column] = table.columns[*column].stored(value)?;
         }
-        checks.row(&new)?;
         let mut old = both;
         old.truncate(table.columns.len());
-        progress.changed.insert(rows::key(table, &new));
-        let changes = vec![Change {
-            old,
-            new: new.clone(),
-        }];
+        let changes = vec![Change { old, new }];
         let columns = &update.columns;
-        let updated = foreign::before_update(txn, known, table, columns, &changes).await?;
-        progress.updated.push(updated);
-        rows::update_all(txn, table, columns, changes).await?;
-        Ok(Some(new))
+        let update = change::update(txn, firing, for_update, checks, columns, changes, true);
+        let mut changed = update.await?;
+        progress.updated.add(changed.updated);
+        let row = changed.rows.pop();
+        if let Some(row) = &row {
+            progress.changed.insert(rows::key(table, row));
+        }
+        Ok(row)
+    }
+
+    /// Returns the columns that DO UPDATE sets, if there is one.
+    pub fn updated_columns(&self) -> Option<&[usize]> {
+        self.update.as_ref().map(|update| &update.columns[..])
     }
 }
 
@@ -161,12 +171,9 @@ impl Progress {
     pub async fn finish<S: PageStore>(
         self,
         txn: &mut WriteTxn<'_, S>,
-        known: &Known,
+        firing: &mut Firing<'_>,
     ) -> Result<()> {
-        for updated in self.updated {
-            foreign::after_update(txn, known, updated).await?;
-        }
-        Ok(())
+        foreign::after_update(txn, firing, self.updated).await
     }
 }
 

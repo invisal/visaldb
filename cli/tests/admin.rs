@@ -578,3 +578,24 @@ fn sql_needs_a_login_when_there_are_users() {
     );
     assert!(answer.body.contains(r#"[["app"]]"#), "{}", answer.body);
 }
+
+#[test]
+fn what_triggers_say_is_in_the_answer() {
+    let directory = Directory::new("notices");
+    let server = open_server(&directory);
+    let answer = server.sql(
+        "postgres",
+        None,
+        "CREATE TABLE t (id INT PRIMARY KEY);
+         CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE NOTICE 'row %', NEW.id USING HINT = 'a hint'; RETURN NEW; END $$;
+         CREATE TRIGGER f BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+         INSERT INTO t VALUES (1), (1)",
+    );
+    let notice = serde_json::json!(
+        { "severity": "NOTICE", "message": "row 1", "detail": null, "hint": "a hint" }
+    );
+    // Also those of a statement that failed.
+    assert_eq!(answer["notices"], serde_json::json!([notice, notice]));
+    assert_eq!(answer["error"]["code"], "23505");
+}

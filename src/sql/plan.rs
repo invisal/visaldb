@@ -43,8 +43,8 @@ use crate::{
     Error, Result,
     btree::{Order, Reader},
     relational::{
-        Column, Date, Decimal, Index, MAX_SMALL_DIGITS, Numbering, Rounding, Size, Table, Type,
-        Value,
+        Column, Date, Decimal, Event, Index, MAX_SMALL_DIGITS, Numbering, Rounding, Size, Table,
+        Type, Value,
         rows::{self, Columns},
     },
 };
@@ -364,9 +364,9 @@ pub async fn plan_delete(
         let table = scope.tables.first().and_then(ScopeTable::table);
         let every = |table: &Table| (0..table.columns.len()).collect::<Vec<_>>();
         let outputs = table.map_or(Vec::new(), |table| match delete.returning.is_empty() {
-            true => old_row(table, &every(table)),
-            // RETURNING can use any column.
-            false => (0..table.columns.len())
+            true if !has_trigger(table, Event::Delete) => old_row(table, &every(table)),
+            // RETURNING and triggers can use any column.
+            _ => (0..table.columns.len())
                 .map(|column| column_output(table, column))
                 .collect(),
         });
@@ -397,7 +397,12 @@ pub async fn plan_update(
             return Ok(Shape::unsorted(Vec::new()));
         };
         let assigned = assigned_columns(table, &update.assignments)?;
-        let mut outputs = old_row(table, &assigned);
+        let mut outputs = match has_trigger(table, Event::Update) {
+            true => (0..table.columns.len())
+                .map(|column| column_output(table, column))
+                .collect(),
+            false => old_row(table, &assigned),
+        };
         let new_row = outputs.len();
         outputs.extend((0..table.columns.len()).map(|column| column_output(table, column)));
         for (column, (_, value)) in assigned.into_iter().zip(&update.assignments) {
@@ -415,6 +420,10 @@ pub async fn plan_update(
         outputs,
     )
     .await
+}
+
+fn has_trigger(table: &Table, event: Event) -> bool {
+    table.triggers.iter().any(|trigger| trigger.runs_for(event))
 }
 
 pub fn assigned_columns(

@@ -16,8 +16,6 @@ mod like;
 mod parse;
 pub mod pg;
 mod plan;
-// Only tests call functions, until the statements that change rows run triggers.
-#[cfg_attr(not(test), allow(dead_code))]
 mod plpgsql;
 mod prepared;
 mod rename;
@@ -38,7 +36,7 @@ use crate::{
 };
 pub(crate) use check::{read_computed, read_condition};
 pub use connection::Connection;
-use execute::Given;
+use execute::{Given, triggers::Messages};
 pub(crate) use expression::Expression;
 pub use prepared::{Description, Prepared};
 pub(crate) use rename::{Renamed, rename};
@@ -81,8 +79,15 @@ impl<S: PageStore> Database<S> {
         prepared: &Prepared,
         parameters: &[Value],
     ) -> Result<QueryResult> {
-        self.run_as(branch, prepared, parameters, &pg::Session::default())
-            .await
+        let given = Given {
+            parameters,
+            variables: None,
+            session: &pg::Session::default(),
+            // Only a connection can say what they were.
+            messages: &Messages::default(),
+            depth: 0,
+        };
+        self.run_as(branch, prepared, given).await
     }
 
     /// Like [`Database::run`], for someone who is connected, as the catalog shows.
@@ -90,15 +95,9 @@ impl<S: PageStore> Database<S> {
         &self,
         branch: &str,
         prepared: &Prepared,
-        parameters: &[Value],
-        session: &pg::Session,
+        given: Given<'_>,
     ) -> Result<QueryResult> {
-        prepared.check(parameters)?;
-        let given = Given {
-            parameters,
-            variables: None,
-            session,
-        };
+        prepared.check(given.parameters)?;
         match &prepared.parsed.statement {
             Statement::Branch(statement) => branch::run(self, branch, statement).await,
             Statement::Select(_) | Statement::Explain(_) => {
@@ -115,6 +114,8 @@ impl<S: PageStore> Database<S> {
             _ => {
                 let mut attempt = 0;
                 loop {
+                    // Without those of an attempt that had a conflict.
+                    given.messages.take();
                     let mut txn = self.begin_attempt(branch, attempt).await?;
                     let result = execute::run(&mut txn, prepared, given).await?;
                     match txn.commit().await {

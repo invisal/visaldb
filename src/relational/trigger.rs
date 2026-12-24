@@ -79,6 +79,16 @@ impl Trigger {
         self.name.eq_ignore_ascii_case(name)
     }
 
+    /// Returns whether it runs for this kind of change, if WHEN and UPDATE OF allow it too.
+    pub fn runs_for(&self, event: Event) -> bool {
+        let is_for = match event {
+            Event::Insert => self.events.insert,
+            Event::Update => self.events.update,
+            Event::Delete => self.events.delete,
+        };
+        is_for && !self.is_disabled
+    }
+
     /// The fields are in the comment of `Table`.
     pub(super) fn encode(&self) -> Value {
         let mut fields = Writer::new(&self.unknown);
