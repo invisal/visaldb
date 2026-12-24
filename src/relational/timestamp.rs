@@ -75,7 +75,14 @@ impl Timestamp {
         }
         rest = match rest.strip_prefix(['T', 't']) {
             Some(rest) => rest,
-            None => rest.strip_prefix(' ')?.trim_ascii_start(),
+            None => {
+                let after = rest.trim_ascii_start();
+                // A zone without a time, as JDBC writes a date: `2024-02-29 +00`.
+                if after.starts_with('+') || after.len() < rest.len() && !starts_with_digit(after) {
+                    return Some((Self(micros), zone(after)?));
+                }
+                rest.strip_prefix(' ')?.trim_ascii_start()
+            }
         };
         let hour = number(&mut rest, 1, 2)?;
         let minute = number(after(&mut rest, ":")?, 2, 2)?;
@@ -173,6 +180,10 @@ impl fmt::Display for Timestamp {
 fn after<'t, 'r>(text: &'r mut &'t str, start: &str) -> Option<&'r mut &'t str> {
     *text = text.strip_prefix(start)?;
     Some(text)
+}
+
+fn starts_with_digit(text: &str) -> bool {
+    text.starts_with(|first: char| first.is_ascii_digit())
 }
 
 /// Removes a number with this many digits from the text.
@@ -290,6 +301,8 @@ mod tests {
             ("0001-01-01 00:00:00 utc", "0001-01-01 00:00:00"),
             ("2024-01-01 10:00:00+07", "2024-01-01 10:00:00"),
             ("2024-01-01 10:00:00 -0330", "2024-01-01 10:00:00"),
+            ("2024-01-01 +00", "2024-01-01 00:00:00"),
+            ("2024-01-01+07", "2024-01-01 00:00:00"),
         ] {
             let time = Timestamp::parse(text).unwrap_or_else(|| panic!("{text}"));
             assert_eq!(time.to_string(), expected, "{text}");
@@ -298,6 +311,7 @@ mod tests {
         for (text, expected) in [
             ("2024-01-01 10:00:00+07", "2024-01-01 03:00:00"),
             ("2024-01-01 22:00:00 -03:30", "2024-01-02 01:30:00"),
+            ("2024-01-02 +07", "2024-01-01 17:00:00"),
             ("2024-01-01 22:00:00", "2024-01-01 22:00:00"),
         ] {
             let time = Timestamp::parse_with_zone(text).unwrap();

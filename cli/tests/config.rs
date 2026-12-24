@@ -268,14 +268,13 @@ fn a_database_in_files_goes_back_in_time() {
     let directory = Directory::new("files-restore");
     let config = directory.write(
         r#"{ "listen": "127.0.0.1:0",
-             "files": { "path": "data", "retention": "7d", "flush_interval": "1s" } }"#,
+             "files": { "path": "data", "retention": "7d" } }"#,
     );
     let server = Server::start(&config);
     let mut client = server.connect("postgres");
     client.batch_execute(CREATE).unwrap();
-    // A restore finds the state of a flush, and the server looks every second whether one is
-    // due.
-    thread::sleep(Duration::from_millis(2500));
+    // Without a flush in between, which would come after 10 seconds.
+    thread::sleep(Duration::from_millis(50));
     let before = value(&mut client, "SELECT now()").unwrap();
     thread::sleep(Duration::from_millis(50));
     client.batch_execute("DELETE FROM t").unwrap();
@@ -476,8 +475,7 @@ fn a_mistake_can_be_undone_with_restore() {
         return;
     };
     let directory = Directory::new("restore");
-    // A restore finds the state of a flush, so the table must be flushed before the mistake.
-    let server = bucket.start_with(&directory, r#", "flush_interval": "1s""#);
+    let server = bucket.start(&directory);
     server
         .connect("postgres")
         .batch_execute("CREATE DATABASE shop")
@@ -486,8 +484,8 @@ fn a_mistake_can_be_undone_with_restore() {
     client.batch_execute(CREATE).unwrap();
     // As someone would read it from a clock, in another time zone.
     let time = "SELECT now()";
-    // The server looks every second whether a flush is due.
-    thread::sleep(Duration::from_millis(2500));
+    // Without a flush in between, which would come after 10 seconds.
+    thread::sleep(Duration::from_millis(50));
     let before = value(&mut client, time).unwrap();
     thread::sleep(Duration::from_millis(50));
     client.batch_execute("DELETE FROM t").unwrap();

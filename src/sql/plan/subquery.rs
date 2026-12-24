@@ -152,6 +152,7 @@ pub async fn analyze(
         let is_inline = is_table
             && !is_group.get()
             && !select.distinct
+            && select.row_numbers().next().is_none()
             && select.order.is_empty()
             && select.limit.is_none()
             && select.offset.is_none()
@@ -332,6 +333,7 @@ pub async fn plan_all_at_once(
         || select.offset.is_some()
         || select.having.is_some()
         || !select.distinct_on.is_empty()
+        || select.row_numbers().next().is_some()
     {
         return Ok(None);
     }

@@ -739,3 +739,143 @@ fn the_catalog_has_what_drizzle_reads() {
     let sql = "SELECT count(*) FROM pg_indexes WHERE indexname = 'users_email_unique'";
     assert_eq!(rows(&db, sql), "0");
 }
+
+#[test]
+fn row_number_counts_the_rows() {
+    let db = users();
+    // The results are those of PostgreSQL 17.6.
+    for (sql, expected) in [
+        (
+            "SELECT id, row_number() OVER (ORDER BY id DESC) FROM users ORDER BY id",
+            "1|4, 2|3, 3|2, 4|1",
+        ),
+        (
+            "SELECT id, row_number() OVER (PARTITION BY age IS NULL ORDER BY id) AS n FROM users ORDER BY id",
+            "1|1, 2|2, 3|1, 4|2",
+        ),
+        (
+            "SELECT name FROM (SELECT name, row_number() OVER (PARTITION BY age IS NULL ORDER BY id) AS n FROM users) AS t WHERE n = 1 ORDER BY name",
+            "ann, cat",
+        ),
+        (
+            "SELECT id, row_number() OVER (ORDER BY name) AS n FROM users ORDER BY n DESC",
+            "4|4, 3|3, 2|2, 1|1",
+        ),
+        (
+            "SELECT id, row_number() OVER (ORDER BY id DESC) AS n FROM users ORDER BY id LIMIT 2 OFFSET 1",
+            "2|3, 3|2",
+        ),
+        (
+            "SELECT id, row_number() OVER (ORDER BY id DESC) AS n FROM users ORDER BY 2 LIMIT 1",
+            "4|1",
+        ),
+        (
+            "SELECT row_number() OVER (ORDER BY id), row_number() OVER (ORDER BY id DESC) FROM users ORDER BY id",
+            "1|4, 2|3, 3|2, 4|1",
+        ),
+        (
+            "SELECT age IS NULL, count(*), row_number() OVER (ORDER BY count(*), age IS NULL) FROM users GROUP BY age IS NULL ORDER BY 1",
+            "false|2|1, true|2|2",
+        ),
+        (
+            "SELECT id, row_number() OVER (ORDER BY id) FROM users WHERE id > 2 ORDER BY id",
+            "3|1, 4|2",
+        ),
+        (
+            "SELECT count(*) FROM (SELECT row_number() OVER () FROM users) AS t",
+            "4",
+        ),
+        ("SELECT row_number() OVER ()", "1"),
+        (
+            "SELECT id, (SELECT n FROM (SELECT v.id, row_number() OVER (ORDER BY v.id DESC) AS n FROM users v) AS t WHERE t.id = u.id) FROM users u ORDER BY id",
+            "1|4, 2|3, 3|2, 4|1",
+        ),
+        (
+            "SELECT id FROM users u WHERE EXISTS (SELECT row_number() OVER (ORDER BY v.id) FROM users v WHERE v.id = u.id AND v.age = 25)",
+            "2",
+        ),
+        (
+            "SELECT a.id, b.id, row_number() OVER (PARTITION BY a.id ORDER BY b.id DESC) FROM users a JOIN users b ON b.id < a.id ORDER BY a.id, b.id",
+            "2|1|1, 3|1|2, 3|2|1, 4|1|3, 4|2|2, 4|3|1",
+        ),
+        (
+            "SELECT DISTINCT ON (age IS NULL) id, row_number() OVER (ORDER BY id DESC) FROM users ORDER BY age IS NULL, id",
+            "1|4, 3|2",
+        ),
+    ] {
+        assert_eq!(rows(&db, sql), expected, "{sql}");
+    }
+    for (sql, expected) in [
+        (
+            "SELECT DISTINCT row_number() OVER () FROM users",
+            "DISTINCT with row_number()",
+        ),
+        (
+            "SELECT id FROM users WHERE row_number() OVER () = 1",
+            "not a whole column",
+        ),
+        (
+            "SELECT row_number() OVER () + 1 FROM users",
+            "not a whole column",
+        ),
+        ("SELECT rank() OVER () FROM users", "function rank"),
+        ("SELECT row_number() FROM users", "without OVER"),
+        (
+            "SELECT row_number() OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) FROM users",
+            "row_number",
+        ),
+        (
+            "SELECT id, row_number() OVER () AS n FROM users GROUP BY n",
+            "GROUP BY",
+        ),
+        (
+            "DELETE FROM users RETURNING row_number() OVER ()",
+            "RETURNING",
+        ),
+        (
+            "CREATE TABLE d (a INT DEFAULT (row_number() OVER ()))",
+            "not a whole column",
+        ),
+    ] {
+        let error = error(&db, sql);
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
+    assert_eq!(rows(&db, "SELECT count(*) FROM users"), "4");
+}
+
+#[test]
+fn row_number_reads_all_rows_before_a_limit() {
+    let db = Database::new(MemoryStore::new());
+    run(&db, "CREATE TABLE t (id INT PRIMARY KEY, a INT)").unwrap();
+    run(&db, "INSERT INTO t SELECT generate_series, 5000 - generate_series FROM generate_series(1, 5000)").unwrap();
+    // More rows than are sorted at once with a limit, and in the order of the primary key.
+    let sql = "SELECT id, row_number() OVER (ORDER BY a) FROM t ORDER BY id LIMIT 2";
+    assert_eq!(rows(&db, sql), "1|5000, 2|4999");
+    let sql = "SELECT id, row_number() OVER (ORDER BY a) AS n FROM t ORDER BY n LIMIT 2 OFFSET 1";
+    assert_eq!(rows(&db, sql), "4999|2, 4998|3");
+}
+
+#[test]
+fn jdbc_can_read_the_columns_of_indexes() {
+    let db = Database::new(MemoryStore::new());
+    for sql in [
+        "CREATE TABLE t (a INT, b INT, c TEXT, PRIMARY KEY (b, a))",
+        "CREATE INDEX by_c ON t ((lower(c)), a DESC)",
+    ] {
+        run(&db, sql).unwrap();
+    }
+    // As JDBC does it: `_pg_expandarray` in the select list, and its fields around that.
+    let sql = "SELECT name, position, pg_get_indexdef(oid, position, false), (keys).x, (keys).n FROM (
+                   SELECT ci.oid, ci.relname AS name, information_schema._pg_expandarray(i.indkey) AS keys,
+                          (information_schema._pg_expandarray(i.indkey)).n AS position
+                   FROM pg_index i JOIN pg_class ci ON ci.oid = i.indexrelid
+               ) AS t ORDER BY name, position";
+    assert_eq!(
+        rows(&db, sql),
+        "by_c|1|lower(c)|0|1, by_c|2|a|1|2, t_pkey|1|b|2|1, t_pkey|2|a|1|2"
+    );
+    let sql = "SELECT pg_get_indexdef(oid, 3, false) = '' FROM pg_class WHERE relname = 't_pkey'";
+    assert_eq!(rows(&db, sql), "true");
+    let sql = "SELECT (current_schemas(true))[1], (current_schemas(true))[2]";
+    assert_eq!(rows(&db, sql), "pg_catalog|public");
+}

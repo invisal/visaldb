@@ -375,8 +375,22 @@ impl Scope<'_> {
 
     pub fn outputs(&self, items: &[SelectItem]) -> Result<Vec<Output>> {
         let mut outputs = Vec::new();
+        let mut row_numbers = 0;
         for item in items {
             match item {
+                SelectItem::Expression {
+                    expression: syntax::Expression::RowNumber { .. },
+                    name,
+                    has_alias,
+                } => {
+                    outputs.push(Output {
+                        name: name.clone(),
+                        is_alias: *has_alias,
+                        expression: Expression::RowNumber(row_numbers),
+                        value_type: Some(Type::Integer),
+                    });
+                    row_numbers += 1;
+                }
                 SelectItem::All if self.tables.is_empty() => {
                     return invalid("SELECT * needs a table");
                 }
@@ -473,6 +487,9 @@ impl Scope<'_> {
             },
         };
         expect_sortable(found, "GROUP BY")?;
+        if key.has_row_number() {
+            return invalid("GROUP BY cannot use row_number()");
+        }
         let mut used = vec![false; self.width() + self.aggregate_count()];
         key.find_columns(&mut used);
         match used[self.width()..].contains(&true) {
@@ -1051,6 +1068,10 @@ impl Scope<'_> {
                 let argument = argument.as_deref();
                 return self.aggregate(*function, argument, *distinct, separator, order, depth);
             }
+            Syntax::RowNumber { .. } => {
+                let reason = "row_number() that is not a whole column of SELECT";
+                return Err(Error::Unsupported(reason.to_owned()));
+            }
         })
     }
 
@@ -1154,7 +1175,9 @@ impl Scope<'_> {
                     | PgFunction::ArrayUpper
                     | PgFunction::ArrayLower
                     | PgFunction::ArrayElement
-                    | PgFunction::Element,
+                    | PgFunction::Element
+                    | PgFunction::ExpandedElement
+                    | PgFunction::ExpandedPosition,
                     0,
                 )
                 | (PgFunction::ArrayContains, 0..=1) => Type::Text,

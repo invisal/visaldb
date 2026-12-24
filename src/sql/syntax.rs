@@ -482,6 +482,12 @@ pub enum Expression {
         /// ORDER BY inside the parentheses: the order in which the values are taken.
         order: Vec<OrderTerm>,
     },
+    /// `row_number() OVER (PARTITION BY ... ORDER BY ...)`: the number of the row among those
+    /// with the same values of `partition`. Only as a whole column of the result.
+    RowNumber {
+        partition: Vec<Expression>,
+        order: Vec<OrderTerm>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -607,6 +613,13 @@ impl Expression {
                     term.expression.for_each_query(visit);
                 }
             }
+            Expression::RowNumber { partition, order } => {
+                let order = order.iter_mut().map(|term| &mut term.expression);
+                partition
+                    .iter_mut()
+                    .chain(order)
+                    .for_each(|each| each.for_each_query(visit));
+            }
         }
     }
 }
@@ -620,6 +633,17 @@ impl SelectItem {
 }
 
 impl Select {
+    /// The `row_number()` columns: what they are numbered by, and in which order.
+    pub fn row_numbers(&self) -> impl Iterator<Item = (&[Expression], &[OrderTerm])> {
+        self.items.iter().filter_map(|item| match item {
+            SelectItem::Expression {
+                expression: Expression::RowNumber { partition, order },
+                ..
+            } => Some((&partition[..], &order[..])),
+            _ => None,
+        })
+    }
+
     /// Calls `visit` for the position of each query directly in this one.
     pub fn for_each_query(&mut self, visit: &mut dyn FnMut(&mut usize)) {
         for item in &mut self.items {

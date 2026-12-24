@@ -1,0 +1,72 @@
+# Compares the server with PostgreSQL, with the benchmarks of BenchBase, on the same machine and
+# disk. Only runs when someone starts it: Actions, BenchBase, Run workflow. Or:
+#
+#   gh workflow run benchbase.yml -f benchmarks=tpcc,ycsb -f terminals=8 -f seconds=60
+#
+# The report is the summary of the run. GitHub gives each run another machine, which it shares
+# with others, so compare the two databases in one report, not the numbers of two reports.
+# bench/benchbase.py says how it works, and runs it locally. bench.yml compares with SQLite.
+
+name: BenchBase
+
+on:
+  workflow_dispatch:
+    inputs:
+      benchmarks:
+        description: Benchmarks, with commas. sibench, seats, twitter and epinions work too
+        default: tpcc,tpcc-hot,ycsb,smallbank,tatp
+      terminals:
+        description: Clients at once
+        default: "8"
+      seconds:
+        description: Seconds for each benchmark on each database
+        default: "60"
+      scale:
+        description: How much data. For tpcc, the number of warehouses for each client. tpcc-hot always has one
+        default: "1"
+
+permissions:
+  contents: read
+
+jobs:
+  benchbase:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli
+
+      - name: Run
+        env:
+          BENCHMARKS: ${{ inputs.benchmarks }}
+          TERMINALS: ${{ inputs.terminals }}
+          SECONDS_EACH: ${{ inputs.seconds }}
+          SCALE: ${{ inputs.scale }}
+        run: |
+          python3 bench/benchbase.py --benchmarks "$BENCHMARKS" --terminals "$TERMINALS" \
+            --seconds "$SECONDS_EACH" --scale "$SCALE"
+
+      # Also after a failure, with what there is.
+      - name: Report
+        if: always()
+        run: cat bench/target/benchbase/report.md >> "$GITHUB_STEP_SUMMARY"
+
+      # Without the databases.
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: benchbase
+          path: |
+            bench/target/benchbase/report.md
+            bench/target/benchbase/*/server.txt
+            bench/target/benchbase/*/*/output.txt
+            bench/target/benchbase/*/*/config.xml
+            bench/target/benchbase/*/measure/*.json
+            bench/target/benchbase/*/measure/*.csv
+            !bench/target/benchbase/*/measure/*.raw.csv
+          retention-days: 90

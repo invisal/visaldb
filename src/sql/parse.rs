@@ -2450,8 +2450,18 @@ impl Converter {
                     }
                     _ => unreachable!("was matched above"),
                 };
+                let element = match is_schemas(&root) {
+                    true => PgFunction::Element,
+                    false => PgFunction::ArrayElement,
+                };
                 let arguments = vec![self.expression(root)?, self.expression(index)?];
-                Expression::Pg(PgFunction::ArrayElement, arguments)
+                Expression::Pg(element, arguments)
+            }
+            // `(keys).n`, where `keys` is from `_pg_expandarray`.
+            Expr::CompoundFieldAccess { root, access_chain }
+                if let (Expr::Nested(_), Some(field)) = (&*root, expanded_field(&access_chain)) =>
+            {
+                Expression::Pg(field, vec![self.expression(*root)?])
             }
             Expr::In {
                 expr,
@@ -2488,6 +2498,9 @@ impl Converter {
         };
         if let Some(found) = pg::functions::find(&lower_name) {
             return self.pg_call(function, found);
+        }
+        if lower_name == "row_number" {
+            return self.row_number(function);
         }
         if lower_name == "array"
             && let ast::FunctionArguments::Subquery(query) = function.args
@@ -2653,6 +2666,38 @@ impl Converter {
             distinct,
             separator,
             order,
+        })
+    }
+
+    fn row_number(&mut self, mut function: ast::Function) -> Result<Expression> {
+        const NAME: &str = "row_number";
+
+        let over = function.over.take();
+        if !function
+            .to_string()
+            .to_ascii_lowercase()
+            .ends_with("row_number()")
+        {
+            return unsupported(format!("this use of {NAME}"));
+        }
+        let Some(ast::WindowType::WindowSpec(ast::WindowSpec {
+            window_name: None,
+            partition_by,
+            order_by,
+            window_frame: None,
+        })) = over
+        else {
+            return unsupported(format!(
+                "{NAME} without OVER (PARTITION BY ... ORDER BY ...)"
+            ));
+        };
+        let partition = partition_by.into_iter().map(|key| self.expression(key));
+        Ok(Expression::RowNumber {
+            partition: partition.collect::<Result<_>>()?,
+            order: self.order(ast::OrderBy {
+                kind: ast::OrderByKind::Expressions(order_by),
+                interpolate: None,
+            })?,
         })
     }
 
@@ -3235,6 +3280,34 @@ fn table_reference(mut relation: ast::TableFactor) -> Result<TableReference> {
     })
 }
 
+/// Whether this is `current_schemas(...)`, the only function here that returns an array of texts.
+fn is_schemas(array: &Expr) -> bool {
+    match array {
+        Expr::Nested(inner) => is_schemas(inner),
+        Expr::Function(function) => {
+            let name = function.name.to_string().to_ascii_lowercase();
+            name.strip_prefix("pg_catalog.").unwrap_or(&name) == "current_schemas"
+        }
+        _ => false,
+    }
+}
+
+/// Returns `(1,a), (2,b)` for the elements of an array, as rows with the columns `x` and `n`.
+/// JDBC reads the columns of an index with it.
+const EXPAND: &str = "information_schema._pg_expandarray";
+
+/// The function for `.x` or `.n` after something from `EXPAND`.
+fn expanded_field(access: &[ast::AccessExpr]) -> Option<PgFunction> {
+    let [ast::AccessExpr::Dot(Expr::Identifier(name))] = access else {
+        return None;
+    };
+    match name.value.to_ascii_lowercase().as_str() {
+        "x" => Some(PgFunction::ExpandedElement),
+        "n" => Some(PgFunction::ExpandedPosition),
+        _ => None,
+    }
+}
+
 /// Moves `unnest(array)` and `generate_subscripts(array, 1)` in the items of a SELECT to
 /// FROM, as one `unnest` of all of their arrays next to each other, which is what PostgreSQL
 /// does with them. Each one is a whole item.
@@ -3245,10 +3318,11 @@ fn set_function_calls<'e>(value: &'e mut Expr, found: &mut Vec<&'e mut Expr>) {
         Expr::Function(function) => {
             let name = function.name.to_string().to_ascii_lowercase();
             let name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
-            if matches!(name, "unnest" | "generate_subscripts") {
+            if matches!(name, "unnest" | "generate_subscripts" | EXPAND) {
                 found.push(value);
             }
         }
+        Expr::CompoundFieldAccess { root, .. } => set_function_calls(root, found),
         Expr::BinaryOp { left, right, .. } => {
             set_function_calls(left, found);
             set_function_calls(right, found);
@@ -3281,10 +3355,11 @@ fn set_functions_in_items(items: &mut [ast::SelectItem]) -> Result<Option<ast::T
         let name = function.name.to_string().to_ascii_lowercase();
         let name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
         let is_subscripts = match name {
-            "unnest" => false,
+            "unnest" | EXPAND => false,
             "generate_subscripts" => true,
             _ => continue,
         };
+        let is_expanded = name == EXPAND;
         let FunctionArguments::List(list) = &function.args else {
             continue;
         };
@@ -3311,6 +3386,10 @@ fn set_functions_in_items(items: &mut [ast::SelectItem]) -> Result<Option<ast::T
                 "CASE WHEN {NAME}.n <= COALESCE(array_length({NAME}.{column}_array, 1), 0) \
                  THEN {NAME}.n - 1 + array_lower({NAME}.{column}_array, 1) END"
             ),
+            false if is_expanded => format!(
+                "CASE WHEN {NAME}.n <= COALESCE(array_length({NAME}.{column}_array, 1), 0) \
+                 THEN concat('(', {NAME}.{column}, ',', {NAME}.n, ')') END"
+            ),
             false => format!("{NAME}.{column}"),
         };
         let mut template = template_query(&format!("SELECT {sql}"))?;
@@ -3320,7 +3399,7 @@ fn set_functions_in_items(items: &mut [ast::SelectItem]) -> Result<Option<ast::T
         let ast::SelectItem::UnnamedExpr(mut replacement) = select.projection.remove(0) else {
             unreachable!("it has no alias");
         };
-        if is_subscripts {
+        if is_subscripts || is_expanded {
             // The array itself, which the CASE reads.
             fill_array_name(&mut replacement, &column, &array);
         }

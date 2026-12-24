@@ -26,6 +26,7 @@ mod disk_cache;
 mod encoding;
 mod headers;
 mod log;
+mod log_pages;
 mod restore;
 mod segment;
 #[cfg(test)]
@@ -47,7 +48,7 @@ use std::{
 use checkpoint::{Checkpoint, Location, SegmentInfo};
 use encoding::DatabaseId;
 use headers::{Headers, read_header};
-use log::{Log, LogPage};
+use log::{Entry, History, Log, LogPage, LoggedState};
 use segment::SegmentHeader;
 use turn::Turns;
 
@@ -65,6 +66,16 @@ const CHECKPOINT_EVERY: u64 = 100;
 
 fn segment_key(sequence: u64) -> String {
     format!("segment/{sequence:020}")
+}
+
+/// The local log of the flush that wrote segment `sequence`: every change after the segment
+/// before, one by one.
+fn log_key(sequence: u64) -> String {
+    format!("log/{sequence:020}")
+}
+
+fn log_sequence(key: &str) -> Option<u64> {
+    key.strip_prefix("log/")?.parse().ok()
 }
 
 fn checkpoint_key(sequence: u64) -> String {
@@ -193,6 +204,9 @@ pub struct S3Store<O> {
     /// only to begin a new file, so a slow PUT does not hold up changes.
     log_turns: Turns,
     log: Option<Mutex<Log>>,
+    /// The logs in the objects, by the segment they belong to. `None` until the first reclaim
+    /// has listed them.
+    logs: Mutex<Option<BTreeSet<u64>>>,
     /// The ID of the local log, or 0.
     log_id: u64,
 }
@@ -219,6 +233,9 @@ struct State {
     /// Only changed by who has the turn.
     unsure: Option<Unsure>,
     taken_over: bool,
+    /// The first file of the local log that no segment has completely, as far as this store
+    /// flushed.
+    flushed_through: u64,
     /// What the local log has that no segment has yet.
     local: Option<Local>,
     /// How many pages compaction moved, for tests.
@@ -259,6 +276,21 @@ struct Local {
     branches: BTreeMap<String, Root>,
     /// Their pages, which are read from the log.
     pages: HashMap<PageId, LogPage>,
+    /// Those of `pages` that only one branch can have: they were made by a commit since the
+    /// last flush began, and nothing but commits came after it.
+    fresh: HashSet<PageId>,
+    /// Those of `pages` that no branch has any more. The next flush leaves them out.
+    replaced: HashSet<PageId>,
+    /// The pages that each flush left out, while a snapshot or a transaction can still need
+    /// them. After a restart there is none.
+    left_out: Vec<HashMap<PageId, LogPage>>,
+    /// Something else than a commit came since the last flush began, such as a restore. Then
+    /// the log can have states with old pages that no branch of the newest segment has. GC
+    /// must not forget those before the next segment, or a restore to such a state would not
+    /// find them: it takes the pages as they were at the segment before.
+    has_other_changes: bool,
+    /// The same for the flush that is on its way, and those before it that failed.
+    is_flushing_other_changes: bool,
     /// When the oldest of them that the next flush takes was made.
     since: Option<Moment>,
     /// Writing to the log failed. What it has is unknown, so it is not written to any more.
@@ -270,13 +302,92 @@ impl Local {
         Self {
             branches,
             pages: HashMap::new(),
+            fresh: HashSet::new(),
+            replaced: HashSet::new(),
+            left_out: Vec::new(),
+            has_other_changes: false,
+            is_flushing_other_changes: false,
             since: None,
             failed: false,
         }
     }
 
+    /// Also of the pages that the next flush leaves out, so that they do not make the flushes
+    /// fewer: a restore replays what came after one.
     fn bytes(&self) -> u64 {
         (self.pages.len() * PAGE_SIZE) as u64
+    }
+
+    fn page(&self, id: PageId) -> Option<&LogPage> {
+        let mut left_out = self.left_out.iter();
+        let page = self.pages.get(&id);
+        page.or_else(|| left_out.find_map(|pages| pages.get(&id)))
+    }
+
+    fn page_count(&self) -> usize {
+        self.pages.len() + self.left_out.iter().map(HashMap::len).sum::<usize>()
+    }
+
+    fn page_ids(&self) -> impl Iterator<Item = &PageId> {
+        let left_out = self.left_out.iter().flat_map(HashMap::keys);
+        self.pages.keys().chain(left_out)
+    }
+
+    /// Takes the pages of a change. `replaced` is `None` if it was not a commit.
+    fn add(&mut self, pages: Vec<(PageId, LogPage)>, replaced: Option<&[PageId]>) {
+        let Some(replaced) = replaced else {
+            // A new branch can have any page of an older one from now on.
+            self.fresh.clear();
+            self.has_other_changes = true;
+            for (id, page) in pages {
+                // A restore can bring back what a flush left out.
+                for left_out in &mut self.left_out {
+                    left_out.remove(&id);
+                }
+                self.replaced.remove(&id);
+                self.pages.insert(id, page);
+            }
+            return;
+        };
+        for id in replaced {
+            if self.fresh.remove(id) {
+                self.replaced.insert(*id);
+            }
+        }
+        self.fresh.extend(pages.iter().map(|(id, _)| *id));
+        self.pages.extend(pages);
+    }
+
+    /// Takes the next state that a log has.
+    fn replay(&mut self, logged: LoggedState) {
+        self.branches = logged.branches;
+        match logged.change {
+            Some(change) => self.add(change.pages, change.replaced.as_deref()),
+            // A flush began here.
+            None => self.fresh.clear(),
+        }
+    }
+
+    /// Sets the pages aside that no branch has any more. What is left is for the flush that
+    /// begins, so none of it can be left out after that.
+    fn leave_out_replaced(&mut self) {
+        self.fresh.clear();
+        // GC can have forgotten some already.
+        let replaced = self.replaced.drain();
+        let left_out = replaced.filter_map(|id| Some((id, self.pages.remove(&id)?)));
+        self.left_out.push(left_out.collect());
+    }
+
+    /// Forgets the pages that a flush left out once nothing can need them, as they keep a file
+    /// of the log open that is deleted already.
+    ///
+    /// Whatever still needs one has pinned an old root that has it in its tree. The commit that
+    /// made that root came after the page was made, and before it was replaced, and the next
+    /// commit replaced the root. Between those two there was no flush and nothing but commits,
+    /// or the page would not have been left out. So the root was left out too, by the same
+    /// flush. No new pin can come to it, as no branch has it.
+    fn forget_left_out(&mut self, space: &Space) {
+        self.left_out.retain(|pages| space.may_need(pages));
     }
 }
 
@@ -289,8 +400,15 @@ impl State {
     }
 
     fn has_page(&self, id: PageId) -> bool {
-        let in_log = |local: &Local| local.pages.contains_key(&id);
+        let in_log = |local: &Local| local.page(id).is_some();
         self.pages.contains_key(&id) || self.local.as_ref().is_some_and(in_log)
+    }
+
+    /// Whether a segment has the page, or the next flush writes it.
+    fn is_kept(&self, id: PageId) -> bool {
+        let will_be =
+            |local: &Local| local.pages.contains_key(&id) && !local.replaced.contains(&id);
+        self.pages.contains_key(&id) || self.local.as_ref().is_some_and(will_be)
     }
 
     fn root(&self, branch: &str) -> Result<Root> {
@@ -305,23 +423,19 @@ impl State {
     fn apply(&mut self, header: &SegmentHeader, header_length: usize, kind: &Kind) {
         let sequence = header.sequence;
         let mut live = 0;
-        for (slot, id) in header.pages.iter().enumerate() {
+        for (id, location) in header.places() {
             let known = match kind {
                 Kind::Change | Kind::Restored => true,
-                Kind::Moved => self.pages.contains_key(id),
+                Kind::Moved => self.pages.contains_key(&id),
                 Kind::Flush { .. } => {
                     let local = self.local.as_mut().expect("a log to flush");
-                    local.pages.remove(id).is_some()
+                    local.pages.remove(&id).is_some()
                 }
             };
             if !known {
                 continue;
             }
-            let location = Location {
-                segment: sequence,
-                slot: slot as u32,
-            };
-            if let Some(old) = self.pages.insert(*id, location) {
+            if let Some(old) = self.pages.insert(id, location) {
                 self.lose(old.segment, sequence);
             }
             live += 1;
@@ -333,8 +447,9 @@ impl State {
         let info = SegmentInfo {
             sequence,
             time: header.time,
-            slots: header.pages.len() as u32,
+            page_count: header.pages.len() as u32,
             header_length: header_length as u32,
+            pages_length: header.pages_length(),
             // One without live pages, such as one that only changed branches, is dead at once.
             died_at: (live == 0).then_some(sequence),
         };
@@ -348,6 +463,9 @@ impl State {
             if is_needed {
                 self.bring_back(*id, *location, sequence);
             }
+        }
+        if let (Kind::Flush { .. }, Some(local)) = (kind, &mut self.local) {
+            local.is_flushing_other_changes = false;
         }
         self.branches = header.branches.clone();
         self.sequence = sequence;
@@ -364,6 +482,9 @@ impl State {
                 self.lose(location.segment, at);
             } else if let Some(local) = &mut self.local {
                 local.pages.remove(id);
+                for pages in &mut local.left_out {
+                    pages.remove(id);
+                }
             }
         }
     }
@@ -434,9 +555,13 @@ impl State {
             if live == 0 || *sequence == self.sequence {
                 continue;
             }
-            if live * 2 < u64::from(segment.info.slots) {
+            if live * 2 < u64::from(segment.info.page_count) {
                 // The emptiest first: the fewest pages to copy for each segment freed.
-                sparse.push((live * 1000 / u64::from(segment.info.slots), *sequence, live));
+                sparse.push((
+                    live * 1000 / u64::from(segment.info.page_count),
+                    *sequence,
+                    live,
+                ));
             } else if live < small_pages && now.saturating_sub(segment.info.time) >= age {
                 small.push((*sequence, live));
             }
@@ -468,7 +593,7 @@ impl State {
             .filter(|(_, at)| chosen.contains(&at.segment));
         let mut pages: Vec<_> = pages.map(|(id, at)| (*id, *at)).collect();
         // So that pages next to each other are read together.
-        pages.sort_unstable_by_key(|(_, at)| (at.segment, at.slot));
+        pages.sort_unstable_by_key(|(_, at)| (at.segment, at.start));
         pages
     }
 
@@ -479,13 +604,13 @@ impl State {
         for location in self.pages.values() {
             let segment = &self.segments[&location.segment];
             assert!(
-                location.slot < segment.info.slots,
-                "a page in a missing slot"
+                location.end() <= segment.info.pages_length.into(),
+                "a page after the end of its segment"
             );
             *live.entry(location.segment).or_default() += 1;
         }
         if let Some(local) = &self.local {
-            let both = local.pages.keys().find(|id| self.pages.contains_key(id));
+            let both = local.page_ids().find(|id| self.pages.contains_key(id));
             assert!(both.is_none(), "a page both in a segment and in the log");
         }
         for (sequence, segment) in &self.segments {
@@ -544,6 +669,10 @@ impl From<Sent> for Error {
 struct Change {
     branches: BTreeMap<String, Root>,
     pages: Vec<(PageId, Page)>,
+    /// See `Commit::made_from`.
+    made_from: HashMap<PageId, PageId>,
+    /// See `Commit::replaced`. `None` if this is not a commit.
+    replaced: Option<Vec<PageId>>,
     /// Only for `Kind::Restored`.
     restored: Vec<(PageId, Location)>,
     kind: Kind,
@@ -556,6 +685,8 @@ impl Change {
         Self {
             branches: branches.clone(),
             pages: Vec::new(),
+            made_from: HashMap::new(),
+            replaced: None,
             restored: Vec::new(),
             kind: Kind::Change,
             nothing: false,
@@ -605,6 +736,7 @@ impl<O: ObjectStore> S3Store<O> {
                 turns: Turns::default(),
                 log_turns: Turns::default(),
                 log: log.map(Mutex::new),
+                logs: Mutex::new(None),
                 log_id,
             };
             // A segment that changes nothing, so that an older writer can no longer write.
@@ -646,6 +778,14 @@ impl<O: ObjectStore> S3Store<O> {
         self.state().moved
     }
 
+    /// Whether the segments have everything that the local log has.
+    #[cfg(test)]
+    fn is_flushed(&self) -> bool {
+        let state = self.state();
+        let is_empty = |local: &Local| local.pages.is_empty() && local.branches == state.branches;
+        state.local.as_ref().is_some_and(is_empty)
+    }
+
     /// Makes the next write to the local log fail, for tests.
     #[cfg(test)]
     fn fail_next_log_write(&self) {
@@ -656,6 +796,15 @@ impl<O: ObjectStore> S3Store<O> {
     #[cfg(test)]
     fn waiting(&self) -> u64 {
         self.state().local.as_ref().map_or(0, Local::bytes)
+    }
+
+    /// How many pages the newest segment has, and how many flushes left pages out that are
+    /// still there, for tests.
+    #[cfg(test)]
+    fn flushed(&self) -> (u32, usize) {
+        let state = self.state();
+        let left_out = state.local.as_ref().map_or(0, |local| local.left_out.len());
+        (state.segments[&state.sequence].info.page_count, left_out)
     }
 
     /// The segment of the unsure change, for tests.
@@ -706,9 +855,14 @@ impl<O: ObjectStore> S3Store<O> {
         }
         change.pages.sort_by_key(|(id, _)| *id);
         let next_page_id = self.space.next();
-        let appended = self
-            .log()
-            .append(&change.branches, next_page_id, &change.pages);
+        let appended = self.log().append(&Entry {
+            time: now(),
+            branches: &change.branches,
+            next_page_id,
+            pages: &change.pages,
+            made_from: &change.made_from,
+            replaced: change.replaced.as_deref(),
+        });
         let logged = match appended {
             Ok(logged) => logged,
             // It may be on the disk or not, so it must not be tried again
@@ -724,7 +878,7 @@ impl<O: ObjectStore> S3Store<O> {
             let mut state = self.state_mut();
             let local = state.local.as_mut().expect("a log");
             local.branches = change.branches;
-            local.pages.extend(logged);
+            local.add(logged, change.replaced.as_deref());
             local.since.get_or_insert_with(Moment::now);
         }
         // Only after the pages can be found, so that a GC that begins now keeps them.
@@ -735,6 +889,11 @@ impl<O: ObjectStore> S3Store<O> {
     fn log(&self) -> std::sync::MutexGuard<'_, Log> {
         let log = self.log.as_ref().expect("a log");
         log.lock().expect("log lock poisoned")
+    }
+
+    fn has_other_changes(&self) -> bool {
+        let has = |local: &Local| local.has_other_changes || local.is_flushing_other_changes;
+        self.state().local.as_ref().is_some_and(has)
     }
 
     /// Writes what the local log has into one segment, unless there is nothing. Returns
@@ -749,26 +908,37 @@ impl<O: ObjectStore> S3Store<O> {
             let _log_turn = self.log_turns.take().await;
             // What is changed after this is not in it.
             let time = now();
+            let has_history = self.log().has_history();
             let (ids, at, branches) = {
-                let state = self.state();
-                let local = state.local.as_ref().expect("a log");
-                if local.pages.is_empty() && local.branches == state.branches {
+                let mut state = self.state_mut();
+                let state = &mut *state;
+                let local = state.local.as_mut().expect("a log");
+                if local.pages.is_empty() && local.branches == state.branches && !has_history {
+                    local.has_other_changes = false;
+                    local.is_flushing_other_changes = false;
                     return Ok(false);
                 }
-                let mut ids: Vec<_> = local.pages.keys().copied().collect();
+                let is_needed = |id: &&PageId| !local.replaced.contains(id);
+                let mut ids: Vec<_> = local.pages.keys().filter(is_needed).copied().collect();
                 ids.sort_unstable();
                 let at: Vec<_> = ids.iter().map(|id| local.pages[id].clone()).collect();
                 (ids, at, local.branches.clone())
             };
             // Changes from now on go into a new file, which this flush does not need.
             let database = self.state().database;
-            let through = self.log().begin(&branches, database)?;
-            self.state_mut().local.as_mut().expect("a log").since = None;
+            let through = self.log().begin(&branches, database, time)?;
+            let mut state = self.state_mut();
+            let local = state.local.as_mut().expect("a log");
+            local.leave_out_replaced();
+            local.is_flushing_other_changes |= std::mem::take(&mut local.has_other_changes);
+            local.forget_left_out(&self.space);
+            local.since = None;
+            drop(state);
             (ids, at, branches, through, time)
         };
-        let pages = at.iter().map(|page| page.file.read_page(page.offset));
-        let pages = pages.collect::<io::Result<Vec<_>>>()?;
-        let header = SegmentHeader {
+        let pages = at.iter().map(|page| page.read());
+        let pages = pages.collect::<Result<Vec<_>>>()?;
+        let mut header = SegmentHeader {
             database: self.state().database,
             sequence: self.state().sequence + 1,
             writer: self.writer,
@@ -777,9 +947,10 @@ impl<O: ObjectStore> S3Store<O> {
             next_page_id: self.space.next(),
             branches,
             pages: ids,
+            lengths: Vec::new(),
             restored: Vec::new(),
         };
-        let bytes = segment::encode(&header, &pages)?;
+        let bytes = segment::encode(&mut header, &pages)?;
         let kind = Kind::Flush { through };
         self.state_mut().unsure = Some(Unsure {
             header,
@@ -799,12 +970,12 @@ impl<O: ObjectStore> S3Store<O> {
             return Ok(false);
         };
         let due = {
-            let state = self.state();
-            let local = state.local.as_ref().expect("a log");
+            let mut state = self.state_mut();
+            let local = state.local.as_mut().expect("a log");
+            local.forget_left_out(&self.space);
             let is_old = |since: Moment| since.elapsed() >= options.flush_interval;
-            state.unsure.is_some()
-                || local.bytes() >= options.flush_size
-                || local.since.is_some_and(is_old)
+            let is_due = local.bytes() >= options.flush_size || local.since.is_some_and(is_old);
+            is_due || state.unsure.is_some()
         };
         if !due {
             return Ok(false);
@@ -829,7 +1000,7 @@ impl<O: ObjectStore> S3Store<O> {
             pages.sort_by_key(|(id, _)| *id);
             pages.into_iter().unzip()
         };
-        let header = SegmentHeader {
+        let mut header = SegmentHeader {
             database: self.state().database,
             sequence: self.state().sequence + 1,
             writer: self.writer,
@@ -838,9 +1009,10 @@ impl<O: ObjectStore> S3Store<O> {
             next_page_id: self.space.next(),
             branches: std::mem::take(&mut change.branches),
             pages: std::mem::take(&mut ids),
+            lengths: Vec::new(),
             restored: std::mem::take(&mut change.restored),
         };
-        let bytes = segment::encode(&header, &pages).map_err(Sent::No)?;
+        let bytes = segment::encode(&mut header, &pages).map_err(Sent::No)?;
         // Before sending, so that if this future is dropped, the next change knows.
         let kind = change.kind;
         self.state_mut().unsure = Some(Unsure {
@@ -911,10 +1083,6 @@ impl<O: ObjectStore> S3Store<O> {
             state.contact = sent;
             (unsure.header, state.database, unsure.kind)
         };
-        if let Kind::Flush { through } = kind {
-            // If this fails, opening finds that a segment has what they have.
-            let _ = self.log().delete_before(through);
-        }
         if let Some(cache) = &self.options.disk_cache {
             // The name may have been used before, by a segment that reclaim deleted.
             cache.forget(database, header.sequence);
@@ -925,8 +1093,43 @@ impl<O: ObjectStore> S3Store<O> {
         }
         // Only after the pages can be found, so that a GC that begins now keeps them.
         self.space.committed(header.pages.into_iter());
+        if let Kind::Flush { through } = kind {
+            self.state_mut().flushed_through = through;
+            // If this fails, the files stay, and the next flush uploads them with its own. A
+            // restore only needs that they are in the first log after its time.
+            let _ = self.upload_log().await;
+        }
         self.checkpoint_if_due().await;
         Ok(())
+    }
+
+    /// Uploads the files of the log whose changes are in a segment, and deletes them. Does
+    /// nothing if there are none. The caller has the turn.
+    async fn upload_log(&self) -> Result<()> {
+        // Never those after it, although they are not written to any more if a flush failed.
+        let (sequence, through) = {
+            let state = self.state();
+            (state.sequence, state.flushed_through)
+        };
+        let history = self.log().history_before(through)?;
+        if let Some(history) = history {
+            // Before, as it may arrive although this fails.
+            if let Some(logs) = &mut *self.logs() {
+                logs.insert(sequence);
+            }
+            // If it exists, it is this one, from a try whose answer was lost: only the writer
+            // of the segment uploads it.
+            let key = log_key(sequence);
+            match history {
+                History::File(path, end) => self.objects.put_file(&key, &path, end).await?,
+                History::Several(bytes) => self.objects.put_new(&key, bytes).await?,
+            };
+        }
+        self.log().delete_before(through)
+    }
+
+    fn logs(&self) -> std::sync::MutexGuard<'_, Option<BTreeSet<u64>>> {
+        self.logs.lock().expect("logs lock poisoned")
     }
 
     /// Whether another writer has taken over, as far as this one knows. It then never changes
@@ -1088,17 +1291,48 @@ impl<O: ObjectStore> S3Store<O> {
         if !segments.is_empty() {
             self.objects.delete(&keys(&segments, segment_key)).await?;
         }
-        let mut state = self.state_mut();
-        for sequence in &segments {
-            state.segments.remove(sequence);
-            if let Some(cache) = &self.options.disk_cache {
-                cache.forget(state.database, *sequence);
+        {
+            let mut state = self.state_mut();
+            for sequence in &segments {
+                state.segments.remove(sequence);
+                if let Some(cache) = &self.options.disk_cache {
+                    cache.forget(state.database, *sequence);
+                }
+            }
+            for sequence in &checkpoints {
+                state.checkpoints.remove(sequence);
             }
         }
-        for sequence in &checkpoints {
-            state.checkpoints.remove(sequence);
+        let logs = self.reclaim_logs(before).await?;
+        Ok(segments.len() + checkpoints.len() + logs)
+    }
+
+    /// Deletes the logs whose segment is older than `before`. A restore to that time or later
+    /// needs only the changes after it, and those are in the log of a segment after it.
+    async fn reclaim_logs(&self, before: u64) -> Result<usize> {
+        if self.logs().is_none() {
+            let keys = self.objects.list("log/", None).await?;
+            let listed = keys.iter().filter_map(|key| log_sequence(key));
+            // A flush can have uploaded one meanwhile, which may not be in the list. Then it
+            // is only deleted after the next start.
+            *self.logs() = Some(listed.collect());
         }
-        Ok(segments.len() + checkpoints.len())
+        let old: Vec<_> = {
+            let (state, logs) = (self.state(), self.logs());
+            let is_old = |sequence: &&u64| state.time_of(**sequence).is_none_or(|at| at < before);
+            let logs = logs.iter().flatten();
+            // One after the newest segment was written while this ran.
+            let known = logs.filter(|sequence| **sequence <= state.sequence);
+            known.filter(is_old).copied().collect()
+        };
+        if !old.is_empty() {
+            let keys: Vec<_> = old.iter().map(|sequence| log_key(*sequence)).collect();
+            self.objects.delete(&keys).await?;
+            if let Some(logs) = &mut *self.logs() {
+                logs.retain(|sequence| !old.contains(sequence));
+            }
+        }
+        Ok(old.len())
     }
 }
 
@@ -1108,8 +1342,8 @@ impl<O: ObjectStore> S3Store<O> {
         let logged: Vec<_> = {
             let state = self.state();
             let local = state.local.as_ref();
-            let at = |id| local.and_then(|local: &Local| local.pages.get(id).cloned());
-            ids.iter().map(at).collect()
+            let at = |id| local.and_then(|local: &Local| local.page(id).cloned());
+            ids.iter().copied().map(at).collect()
         };
         if logged.iter().all(Option::is_none) {
             return self.read_segments(ids).await;
@@ -1118,7 +1352,7 @@ impl<O: ObjectStore> S3Store<O> {
         let others: Vec<_> = others.map(|(id, _)| *id).collect();
         let mut others = self.read_segments(&others).await?.into_iter();
         let page = |at: Option<LogPage>| match at {
-            Some(at) => Ok(at.file.read_page(at.offset)?),
+            Some(at) => Ok(at.read()?),
             None => Ok(others.next().expect("one for each")),
         };
         logged.into_iter().map(page).collect()
@@ -1131,15 +1365,16 @@ impl<O: ObjectStore> S3Store<O> {
             let place = |id: &PageId| {
                 let location = *state.pages.get(id).ok_or(Error::PageNotFound(*id))?;
                 let info = state.segments[&location.segment].info;
-                let length = info.header_length as u64 + info.slots as u64 * PAGE_SIZE as u64;
-                Ok((location, info.header_length as usize, length))
+                let header_length = u64::from(info.header_length);
+                let length = header_length + u64::from(info.pages_length);
+                Ok((location, header_length, length))
             };
             let places = ids.iter().map(place).collect::<Result<Vec<_>>>()?;
             (state.database, places)
         };
         // Pages next to each other in a segment are read with one request.
         let mut order: Vec<_> = (0..ids.len()).collect();
-        order.sort_by_key(|index| (places[*index].0.segment, places[*index].0.slot));
+        order.sort_by_key(|index| (places[*index].0.segment, places[*index].0.start));
         let mut pages = vec![None; ids.len()];
         let mut start = 0;
         while start < order.len() {
@@ -1147,15 +1382,14 @@ impl<O: ObjectStore> S3Store<O> {
             let mut end = start + 1;
             while end < order.len() {
                 let (next, previous) = (places[order[end]].0, places[order[end - 1]].0);
-                if next.segment != first.segment || next.slot > previous.slot + 1 {
+                if next.segment != first.segment || u64::from(next.start) > previous.end() {
                     break;
                 }
                 end += 1;
             }
-            let count = (places[order[end - 1]].0.slot - first.slot + 1) as usize;
-            let offset = segment::slot_offset(header_length, first.slot as usize);
+            let offset = header_length + u64::from(first.start);
+            let length = places[order[end - 1]].0.end() - u64::from(first.start);
             let key = segment_key(first.segment);
-            let length = (count * PAGE_SIZE) as u64;
             let bytes = match &self.options.disk_cache {
                 Some(cache) => {
                     let (segment, objects) = (first.segment, &self.objects);
@@ -1175,15 +1409,15 @@ impl<O: ObjectStore> S3Store<O> {
             let Some(bytes) = bytes else {
                 return Err(self.missing_segment().await);
             };
-            if bytes.len() != count * PAGE_SIZE {
+            if bytes.len() as u64 != length {
                 return Err(Error::CorruptObject(
-                    "a segment has fewer pages than its header",
+                    "a segment is shorter than its header says",
                 ));
             }
             for index in &order[start..end] {
-                let slot = (places[*index].0.slot - first.slot) as usize;
-                let page = bytes[slot * PAGE_SIZE..][..PAGE_SIZE].try_into();
-                pages[*index] = Some(Page::new(page.expect("one page")));
+                let at = places[*index].0;
+                let page = &bytes[(at.start - first.start) as usize..][..at.length.into()];
+                pages[*index] = Some(segment::unpack(page)?);
             }
             start = end;
         }
@@ -1270,6 +1504,7 @@ async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
                 contact: Moment::now(),
                 unsure: None,
                 taken_over: false,
+                flushed_through: 0,
                 local: None,
                 #[cfg(test)]
                 moved: 0,
@@ -1297,6 +1532,7 @@ async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
                 contact: Moment::now(),
                 unsure: None,
                 taken_over: false,
+                flushed_through: 0,
                 local: None,
                 #[cfg(test)]
                 moved: 0,
@@ -1349,7 +1585,7 @@ async fn create(objects: &impl ObjectStore, writer: u64, log: u64) -> Result<Opt
         version: Version(0),
         page: None,
     };
-    let header = SegmentHeader {
+    let mut header = SegmentHeader {
         database: DatabaseId(random_bytes()),
         sequence: 1,
         writer,
@@ -1358,9 +1594,10 @@ async fn create(objects: &impl ObjectStore, writer: u64, log: u64) -> Result<Opt
         next_page_id: FIRST_PAGE_ID,
         branches: BTreeMap::from([(MAIN_BRANCH.to_owned(), empty)]),
         pages: Vec::new(),
+        lengths: Vec::new(),
         restored: Vec::new(),
     };
-    let bytes = segment::encode(&header, &[])?;
+    let bytes = segment::encode(&mut header, &[])?;
     let length = bytes.len();
     if objects.put_new(&segment_key(1), bytes).await? == Put::Exists {
         return Ok(None);
@@ -1377,6 +1614,7 @@ async fn create(objects: &impl ObjectStore, writer: u64, log: u64) -> Result<Opt
         contact: Moment::now(),
         unsure: None,
         taken_over: false,
+        flushed_through: 0,
         local: None,
         #[cfg(test)]
         moved: 0,
@@ -1398,15 +1636,24 @@ fn recover(directory: &Path, loaded: &mut Loaded) -> Result<Log> {
     if !recovered.states.is_empty() {
         // The newest state that the objects have. States can repeat, for example when a branch
         // is created and deleted again, and then what comes after either is the same.
-        let is_newest = |(branches, _): &(BTreeMap<String, Root>, _)| *branches == state.branches;
+        let is_newest = |logged: &LoggedState| logged.branches == state.branches;
         let found = recovered.states.iter().rposition(is_newest);
         match found.filter(|_| state.newest_log == recovered.id) {
             Some(index) => {
-                for (_, logged) in recovered.states.into_iter().skip(index + 1) {
-                    let Some(logged) = logged else { continue };
-                    local.branches = logged.branches;
-                    local.pages.extend(logged.pages);
-                    loaded.next_page_id = loaded.next_page_id.max(logged.next_page_id);
+                for logged in recovered.states.into_iter().skip(index + 1) {
+                    if let Some(change) = &logged.change {
+                        loaded.next_page_id = loaded.next_page_id.max(change.next_page_id);
+                    }
+                    local.replay(logged);
+                }
+                // GC had forgotten these, and then a restore wrote them again. An old checkpoint
+                // does not know the first. The bytes are the same, but reclaim can delete the
+                // segment.
+                let at = state.sequence + 1;
+                for id in local.pages.keys() {
+                    if let Some(location) = state.pages.remove(id) {
+                        state.lose(location.segment, at);
+                    }
                 }
                 if !local.pages.is_empty() || local.branches != state.branches {
                     local.since = Some(Moment::now());
@@ -1415,7 +1662,7 @@ fn recover(directory: &Path, loaded: &mut Loaded) -> Result<Log> {
             None => log.set_aside()?,
         }
     }
-    log.begin(&local.branches, state.database)?;
+    log.begin(&local.branches, state.database, now())?;
     state.local = Some(local);
     Ok(log)
 }
@@ -1515,6 +1762,8 @@ impl<O: ObjectStore> PageStore for S3Store<O> {
             let mut change = Change::of(state.current());
             change.branches.insert(branch.to_owned(), root);
             change.pages = commit.pages;
+            change.made_from = commit.made_from;
+            change.replaced = Some(commit.replaced);
             Ok((change, root))
         })
         .await
@@ -1522,11 +1771,15 @@ impl<O: ObjectStore> PageStore for S3Store<O> {
 
     async fn used_pages(&self) -> Result<u64> {
         let state = self.state();
-        let local = state.local.as_ref().map_or(0, |local| local.pages.len());
+        let local = state.local.as_ref().map_or(0, Local::page_count);
         Ok((state.pages.len() + local) as u64)
     }
 
     async fn begin_gc(&self) -> Result<Gc> {
+        // What comes during the GC is kept by it. See `Local::has_other_changes`.
+        while self.has_other_changes() {
+            self.flush().await?;
+        }
         let state = self.state();
         let mut gc = self.space.begin_gc()?;
         // With a local log, also what the objects have, and what an unsure flush may have
@@ -1547,10 +1800,7 @@ impl<O: ObjectStore> PageStore for S3Store<O> {
     async fn finish_gc(&self, gc: Gc, live: &HashSet<PageId>) -> Result<u64> {
         let dead = {
             let mut state = self.state_mut();
-            let local = state
-                .local
-                .as_ref()
-                .map(|local| local.pages.keys().copied());
+            let local = state.local.as_ref().map(|local| local.page_ids().copied());
             let stored = state
                 .pages
                 .keys()

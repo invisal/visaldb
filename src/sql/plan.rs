@@ -80,6 +80,7 @@ const UNKNOWN_SELECTIVITY: u64 = 10;
 /// ```text
 /// limit               skips the first rows, and stops after enough of them
 ///   sort              if the rows do not come in the right order already
+///     row numbers     counts the rows for each `row_number()`, once all are there
 ///     distinct        removes rows that are equal to an earlier one; or for DISTINCT ON,
 ///                     after sorting, those with the keys of the one before
 ///       outputs       calculates the columns of the result
@@ -110,9 +111,19 @@ pub struct SelectPlan {
     pub outputs: Vec<Output>,
     /// Number of columns in the result.
     pub width: usize,
+    pub row_numbers: Vec<RowNumber>,
     /// Empty if there is no need to sort.
     pub sort: Vec<SortKey>,
     pub limit: Limit,
+}
+
+/// A `row_number() OVER (PARTITION BY ... ORDER BY ...)`.
+pub struct RowNumber {
+    /// Position in the outputs.
+    pub output: usize,
+    /// Rows with the same values of these are counted together. The directions mean nothing.
+    pub partition: Vec<SortKey>,
+    pub order: Vec<SortKey>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -144,6 +155,7 @@ struct Shape {
     distinct_on: Vec<usize>,
     outputs: Vec<Output>,
     width: usize,
+    row_numbers: Vec<RowNumber>,
     sort: Vec<SortKey>,
     limit: Limit,
 }
@@ -156,6 +168,7 @@ impl Shape {
             distinct_on: Vec::new(),
             width: outputs.len(),
             outputs,
+            row_numbers: Vec::new(),
             sort: Vec::new(),
             limit: Limit::default(),
         }
@@ -316,6 +329,40 @@ fn shape(select: &Select, scope: &Scope<'_>) -> Result<Shape> {
         (outputs.iter()).try_for_each(|each| expect_sortable(each.value_type, "DISTINCT"))?;
     }
 
+    // After DISTINCT was checked, as this adds columns.
+    let mut row_numbers = Vec::new();
+    for (partition, order) in select.row_numbers() {
+        if select.distinct {
+            return Err(Error::Unsupported("DISTINCT with row_number()".into()));
+        }
+        let ascending = Direction {
+            descending: false,
+            nulls_first: true,
+        };
+        let mut keys = |expression, direction, what| {
+            let (bound, found) = scope.typed(expression)?;
+            expect_sortable(found, what)?;
+            Ok(SortKey {
+                output: position_of(bound, &mut outputs),
+                direction,
+            })
+        };
+        let partition = partition
+            .iter()
+            .map(|each| keys(each, ascending, "PARTITION BY"));
+        let partition = partition.collect::<Result<_>>()?;
+        let order = order
+            .iter()
+            .map(|term| keys(&term.expression, term.direction, "ORDER BY"));
+        let order = order.collect::<Result<_>>()?;
+        let number = Expression::RowNumber(row_numbers.len());
+        row_numbers.push(RowNumber {
+            output: position_of(number, &mut outputs),
+            partition,
+            order,
+        });
+    }
+
     let has_aggregates = !aggregates.borrow().is_empty();
     let group = if !keys.is_empty() || having.is_some() || has_aggregates {
         for output in &mut outputs {
@@ -343,6 +390,7 @@ fn shape(select: &Select, scope: &Scope<'_>) -> Result<Shape> {
         distinct_on,
         outputs,
         width,
+        row_numbers,
         sort,
         limit: Limit {
             count: count(&select.limit, "LIMIT")?,
@@ -468,7 +516,13 @@ pub fn returning(
         is_exact: false,
         applied: None,
     };
-    scope.outputs(items)
+    let outputs = scope.outputs(items)?;
+    match outputs.iter().any(|each| each.expression.has_row_number()) {
+        true => Err(Error::InvalidQuery(
+            "row_number() cannot be used in RETURNING".into(),
+        )),
+        false => Ok(outputs),
+    }
 }
 
 /// Returns all columns, with NULL for those that are not needed. Returns nothing if
@@ -790,6 +844,7 @@ async fn plan_bound(
         distinct_on: shape.distinct_on,
         outputs: shape.outputs,
         width: shape.width,
+        row_numbers: shape.row_numbers,
         sort: shape.sort,
         limit: shape.limit,
     };
@@ -832,6 +887,7 @@ impl SelectPlan {
             && self.group.is_none()
             && !self.distinct
             && self.distinct_on.is_empty()
+            && self.row_numbers.is_empty()
             && self.sort.is_empty()
     }
 
@@ -889,8 +945,8 @@ impl SelectPlan {
     fn goal_of_rows(&self, table: Option<&Table>) -> Goal {
         let Some(group) = &self.group else {
             let mut goal = Goal::new(table, &self.sort, &self.outputs, self.limit);
-            if self.distinct || !self.distinct_on.is_empty() {
-                // Nobody knows how many rows this takes.
+            if self.distinct || !self.distinct_on.is_empty() || !self.row_numbers.is_empty() {
+                // Nobody knows how many rows this takes, or it takes all.
                 (goal.rows, goal.skipped) = (None, 0);
             }
             return goal;
@@ -1812,6 +1868,9 @@ impl SelectPlan {
             }
             Some(_) => lines.push("make one row of all".to_owned()),
             None => {}
+        }
+        if !self.row_numbers.is_empty() {
+            lines.push("number the rows".to_owned());
         }
         if self.distinct {
             lines.push("remove duplicates".to_owned());

@@ -118,6 +118,11 @@ const SEEDS_THAT_FAILED: &[u64] = &[
     1797895366999416510,
     // With a local log: a flush failed, and then a commit failed to read.
     1797939547076445441,
+    // GC forgot pages of a branch that a restore had made, before a segment had the branch.
+    // A restore to a time in between then lacked them.
+    1798107022496844191,
+    // After a crash, a page that a restore had written again was in a segment and in the log.
+    1798107406587660323,
 ];
 
 #[test]

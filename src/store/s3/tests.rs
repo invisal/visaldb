@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     future::poll_fn,
     pin::{Pin, pin},
     sync::{Arc, Mutex},
@@ -12,7 +12,7 @@ use super::{
     disk_cache::{DiskCache, PIECE},
     headers::AT_ONCE,
     now, segment_key,
-    sim::{Hold, SimObjects, read_branches},
+    sim::{Hold, SimObjects, is_simulated, read_branches},
     unchanged,
 };
 use crate::{
@@ -23,7 +23,7 @@ use crate::{
         DirObjects, Error, MAIN_BRANCH, MemoryObjects, ObjectStore, PAGE_SIZE, PageId, PageStore,
         Put, Restore, RestoreTo, Root,
     },
-    test_util::{TemporaryDirectory, block_on, read_all, run},
+    test_util::{Random, TemporaryDirectory, block_on, read_all, run},
 };
 
 fn put<O: ObjectStore>(
@@ -673,7 +673,8 @@ fn with_a_local_log_a_commit_needs_no_request_and_a_flush_writes_one_segment() {
     assert!(store.waiting() > 0);
     let sequence = store.sequence();
     assert!(run(store.flush()).unwrap());
-    assert_eq!(objects.requests().puts, before.puts + 1);
+    // The segment, and the log for restores.
+    assert_eq!(objects.requests().puts, before.puts + 2);
     assert_eq!(store.sequence(), sequence + 1);
     assert_eq!(store.waiting(), 0);
     assert!(!run(store.flush()).unwrap());
@@ -737,8 +738,11 @@ fn a_new_log_file_starts_with_few_zeros() {
     };
     put(&store, MAIN_BRANCH, b"a", b"1").unwrap();
     assert!(size() <= 256 << 10, "{} bytes", size());
-    for number in 0..300_u32 {
-        put(&store, MAIN_BRANCH, &number.to_be_bytes(), &[1; 3000]).unwrap();
+    // Random, as the log compresses pages.
+    let mut random = Random::from_seed(1);
+    for number in 0..700_u32 {
+        let value: Vec<_> = (0..3000).map(|_| random.below(256) as u8).collect();
+        put(&store, MAIN_BRANCH, &number.to_be_bytes(), &value).unwrap();
     }
     assert!(size() >= 2 << 20, "{} bytes", size());
     run(store.flush()).unwrap();
@@ -1394,4 +1398,515 @@ fn a_segment_that_arrives_during_opening_is_read() {
         let store = run(S3Store::open(slow.objects)).unwrap();
         assert_eq!(get(&store, MAIN_BRANCH, &[4]), Some(b"value".to_vec()));
     }
+}
+
+/// The database as another machine finds it, which has nothing but the objects.
+fn elsewhere(objects: &MemoryObjects) -> S3Store<MemoryObjects> {
+    let store = run(S3Store::open(objects.copy())).unwrap();
+    store.check();
+    store
+}
+
+#[test]
+fn a_flush_leaves_out_what_was_replaced_since_the_last_one() {
+    let directory = TemporaryDirectory::new("log-replaced");
+    let objects = MemoryObjects::new();
+    let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+    for i in 0..100u8 {
+        put(&store, MAIN_BRANCH, b"a", &[i; 100]).unwrap();
+    }
+    assert!(run(store.flush()).unwrap());
+    // Nothing needs the others, so they do not wait for GC.
+    assert_eq!(store.flushed(), (1, 0));
+    assert_eq!(run(store.used_pages()).unwrap(), 1);
+    // The newest one is in a segment now, so this flush must not look for it.
+    put(&store, MAIN_BRANCH, b"b", b"1").unwrap();
+    put(&store, MAIN_BRANCH, b"b", b"2").unwrap();
+    assert!(run(store.flush()).unwrap());
+    assert_eq!(store.flushed().0, 1);
+    store.check();
+    let other = elsewhere(&objects);
+    assert_eq!(get(&other, MAIN_BRANCH, b"a"), Some(vec![99; 100]));
+    assert_eq!(get(&other, MAIN_BRANCH, b"b"), Some(b"2".to_vec()));
+}
+
+/// Not replaced as far as the new branch is concerned.
+#[test]
+fn a_flush_has_the_pages_of_a_branch_that_was_made_in_between() {
+    let directory = TemporaryDirectory::new("log-replaced-branch");
+    let objects = MemoryObjects::new();
+    let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+    put(&store, MAIN_BRANCH, b"a", b"old").unwrap();
+    run(store.create_branch("dev", MAIN_BRANCH)).unwrap();
+    put(&store, MAIN_BRANCH, b"a", b"new").unwrap();
+    run(store.flush()).unwrap();
+    let other = elsewhere(&objects);
+    assert_eq!(get(&other, "dev", b"a"), Some(b"old".to_vec()));
+    assert_eq!(get(&other, MAIN_BRANCH, b"a"), Some(b"new".to_vec()));
+}
+
+#[test]
+fn a_snapshot_can_read_what_a_flush_left_out() {
+    let directory = TemporaryDirectory::new("log-replaced-snapshot");
+    let store = run(S3Store::open_with(MemoryObjects::new(), local(&directory))).unwrap();
+    put(&store, MAIN_BRANCH, b"a", b"0").unwrap();
+    let old = run(Snapshot::open(&store, MAIN_BRANCH)).unwrap();
+    for i in 1..5u8 {
+        put(&store, MAIN_BRANCH, b"a", &[i]).unwrap();
+        // The snapshot only keeps what the first of these left out.
+        run(store.flush()).unwrap();
+        run(collect_garbage(&store)).unwrap();
+        store.check();
+        assert_eq!(store.flushed().1, 1);
+        assert_eq!(run(read_all(&old)).unwrap()[b"a".as_slice()], b"0");
+    }
+    drop(old);
+    assert!(!run(store.flush_if_due()).unwrap());
+    assert_eq!(store.flushed().1, 0);
+}
+
+/// A GC reads the roots that were pinned when it began, also once their pins are gone.
+#[test]
+fn a_gc_can_read_what_a_flush_left_out() {
+    let directory = TemporaryDirectory::new("log-replaced-gc");
+    let store = run(S3Store::open_with(MemoryObjects::new(), local(&directory))).unwrap();
+    put(&store, MAIN_BRANCH, b"a", b"old").unwrap();
+    let old = run(store.root(MAIN_BRANCH)).unwrap();
+    let page = old.page.unwrap();
+    put(&store, MAIN_BRANCH, b"a", b"new").unwrap();
+    let gc = run(store.begin_gc()).unwrap();
+    assert!(gc.roots.contains(&page));
+    drop(old);
+    run(store.flush()).unwrap();
+    assert!(run(store.read(&[page])).is_ok());
+    drop(gc);
+    run(store.flush_if_due()).unwrap();
+    assert!(matches!(
+        run(store.read(&[page])),
+        Err(Error::PageNotFound(_))
+    ));
+}
+
+/// Random commits with splits, merges and large values, and branches, flushes, GCs and
+/// snapshots in between. After each flush, the objects alone must have every branch.
+#[test]
+fn the_objects_have_everything_after_each_flush() {
+    let mut left_out_and_needed = 0;
+    for seed in 0..25 {
+        let mut random = Random::from_seed(seed);
+        let directory = TemporaryDirectory::new("log-replaced-random");
+        let objects = MemoryObjects::new();
+        let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+        type Records = BTreeMap<Vec<u8>, Vec<u8>>;
+        let mut branches = BTreeMap::from([(MAIN_BRANCH.to_owned(), Records::new())]);
+        let mut snapshots = Vec::new();
+        for step in 0..120 {
+            let index = random.below(branches.len());
+            let name = branches.keys().nth(index).unwrap().clone();
+            match random.below(20) {
+                0 | 1 if branches.len() < 4 => {
+                    let new = format!("branch{step}");
+                    run(store.create_branch(&new, &name)).unwrap();
+                    branches.insert(new, branches[&name].clone());
+                }
+                2 if name != MAIN_BRANCH => {
+                    run(store.delete_branch(&name)).unwrap();
+                    branches.remove(&name);
+                }
+                3..=5 => {
+                    run(store.flush()).unwrap();
+                    left_out_and_needed += store.flushed().1;
+                    let other = elsewhere(&objects);
+                    for (name, records) in &branches {
+                        let snapshot = run(Snapshot::open(&other, name)).unwrap();
+                        assert!(run(read_all(&snapshot)).unwrap() == *records, "seed {seed}");
+                    }
+                }
+                6 => {
+                    run(collect_garbage(&store)).unwrap();
+                }
+                7 | 8 => {
+                    let snapshot = run(Snapshot::open(&store, &name)).unwrap();
+                    snapshots.push((snapshot, branches[&name].clone()));
+                }
+                9 if !snapshots.is_empty() => {
+                    drop(snapshots.swap_remove(random.below(snapshots.len())));
+                }
+                _ => {
+                    let records = branches.get_mut(&name).unwrap();
+                    let mut txn = run(WriteTxn::begin(&store, &name)).unwrap();
+                    for _ in 0..random.below(12) {
+                        let (key, value) = (random.bytes(4), random.bytes(3_000));
+                        run(txn.put(&key, &value)).unwrap();
+                        records.insert(key, value);
+                    }
+                    let few = random.below(3) == 0;
+                    while !records.is_empty() && (few && records.len() > 3 || random.below(3) == 0)
+                    {
+                        let key = records.keys().nth(random.below(records.len())).unwrap();
+                        let key = key.clone();
+                        run(txn.delete(&key)).unwrap();
+                        records.remove(&key);
+                    }
+                    run(txn.commit()).unwrap();
+                }
+            }
+            store.check();
+            for (snapshot, records) in &snapshots {
+                assert!(run(read_all(snapshot)).unwrap() == *records, "seed {seed}");
+            }
+        }
+    }
+    assert!(left_out_and_needed > 20, "{left_out_and_needed}");
+}
+
+/// Changes `a` to 1, 2, ... at the minutes 1, 2, ..., and flushes at some of them.
+fn change_each_minute<O: ObjectStore>(store: &S3Store<O>, minutes: u8, flush_at: &[u8]) {
+    for minute in 1..=minutes {
+        set_minute(minute.into());
+        put(store, MAIN_BRANCH, b"a", &[minute]).unwrap();
+        if flush_at.contains(&minute) {
+            run(store.flush()).unwrap();
+        }
+    }
+}
+
+/// Restores to each minute, and to half a minute after it.
+fn check_each_minute<O: ObjectStore>(store: &S3Store<O>, minutes: u8) {
+    for minute in 1..=minutes {
+        for later in [0, MINUTE / 2] {
+            let name = format!("at{minute}-{later}");
+            let mut restore = to_new(&name, minute.into());
+            restore.time += later;
+            assert_eq!(
+                run(store.restore(restore)).unwrap(),
+                at_minute(minute.into())
+            );
+            assert_eq!(get(store, &name, b"a"), Some(vec![minute]));
+            store.check();
+        }
+    }
+}
+
+#[test]
+fn a_restore_finds_every_commit_between_two_flushes() {
+    let directory = TemporaryDirectory::new("history");
+    let objects = MemoryObjects::new();
+    set_minute(0);
+    let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+    change_each_minute(&store, 12, &[4, 5, 9]);
+    set_minute(13);
+    check_each_minute(&store, 12);
+    // Also after GC, for another machine, and once what was restored is in a segment.
+    run(collect_garbage(&store)).unwrap();
+    run(store.flush()).unwrap();
+    let other = elsewhere(&objects);
+    for minute in 1..=12 {
+        assert_eq!(
+            get(&other, &format!("at{minute}-0"), b"a"),
+            Some(vec![minute])
+        );
+    }
+    run(other.restore(to_new("other", 3))).unwrap();
+    assert_eq!(get(&other, "other", b"a"), Some(vec![3]));
+}
+
+/// What was in the log at a crash is uploaded when the database is opened, also as history.
+#[test]
+fn a_restore_finds_the_commits_from_before_a_crash() {
+    let directory = TemporaryDirectory::new("history-crash");
+    let objects = MemoryObjects::new();
+    set_minute(0);
+    let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+    change_each_minute(&store, 8, &[3]);
+    drop(store);
+    set_minute(9);
+    let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+    check_each_minute(&store, 8);
+}
+
+/// A flush whose log did not arrive leaves it to the next one.
+#[test]
+fn a_log_that_could_not_be_uploaded_is_uploaded_later() {
+    let directory = TemporaryDirectory::new("history-failed");
+    let objects = SimObjects::default();
+    set_minute(0);
+    let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+    change_each_minute(&store, 3, &[]);
+    objects.fail_puts_of("log/", Hold::BeforeArriving, 1);
+    // The segment arrived, so nothing is wrong for the database.
+    assert!(run(store.flush()).unwrap());
+    assert!(run(objects.list("log/", None)).unwrap().is_empty());
+    change_each_minute_from(&store, 4, 6);
+    run(store.flush()).unwrap();
+    assert_eq!(run(objects.list("log/", None)).unwrap().len(), 1);
+    set_minute(7);
+    check_each_minute(&store, 6);
+}
+
+fn change_each_minute_from<O: ObjectStore>(store: &S3Store<O>, first: u8, last: u8) {
+    for minute in first..=last {
+        set_minute(minute.into());
+        put(store, MAIN_BRANCH, b"a", &[minute]).unwrap();
+    }
+}
+
+/// The next flush must not leave out what a restore brought back, although it was replaced.
+#[test]
+fn what_a_restore_brought_back_is_flushed() {
+    let directory = TemporaryDirectory::new("history-flushed");
+    let objects = MemoryObjects::new();
+    set_minute(0);
+    let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+    change_each_minute(&store, 3, &[]);
+    // Holds what the flush of the restore leaves out.
+    set_minute(1);
+    let snapshot = run(Snapshot::open(&store, MAIN_BRANCH)).unwrap();
+    change_each_minute_from(&store, 4, 5);
+    set_minute(6);
+    for minute in [2, 3, 4] {
+        let to = RestoreTo::Same { keeping: None };
+        run(store.restore(Restore {
+            to,
+            ..to_new("", minute)
+        }))
+        .unwrap();
+        put(&store, MAIN_BRANCH, b"b", b"after").unwrap();
+        run(store.flush()).unwrap();
+        store.check();
+        let expected = Some(vec![minute as u8]);
+        assert_eq!(get(&elsewhere(&objects), MAIN_BRANCH, b"a"), expected);
+        set_minute(6);
+    }
+    assert_eq!(run(read_all(&snapshot)).unwrap()[b"a".as_slice()], [3]);
+}
+
+#[test]
+fn reclaim_deletes_the_logs_that_no_restore_can_need() {
+    let directory = TemporaryDirectory::new("history-reclaim");
+    let objects = MemoryObjects::new();
+    set_minute(0);
+    let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+    change_each_minute(&store, 30, &[10, 20, 30]);
+    let logs = || run(objects.list("log/", None)).unwrap().len();
+    assert_eq!(logs(), 3);
+    // The retention is an hour, so this can still go back to minute 15.
+    set_minute(75);
+    run(store.reclaim()).unwrap();
+    assert_eq!(logs(), 2);
+    for minute in [15, 19, 25] {
+        let name = format!("at{minute}");
+        run(store.restore(to_new(&name, minute))).unwrap();
+        assert_eq!(get(&store, &name, b"a"), Some(vec![minute as u8]));
+    }
+    set_minute(200);
+    run(store.reclaim()).unwrap();
+    // Only that of the restores, which were flushed before minute 200, and that is too old too.
+    assert_eq!(logs(), 0);
+}
+
+/// Random commits, branches, flushes, crashes, GCs and restores, at a new time each, while
+/// some uploads of a log fail. Then a
+/// restore to any time must give exactly what the branch had, and nothing near it.
+#[test]
+fn a_restore_gives_exactly_what_there_was_at_any_time() {
+    type Records = BTreeMap<Vec<u8>, Vec<u8>>;
+    let (mut went_back, mut restored) = (0, 0);
+    for seed in 0..40 {
+        let mut random = Random::from_seed(seed);
+        let directory = TemporaryDirectory::new("history-random");
+        let objects = SimObjects::default();
+        set_minute(0);
+        let options = || S3Options {
+            checkpoint_every: 2,
+            ..local(&directory)
+        };
+        let open = || run(S3Store::open_with(objects.clone(), options())).unwrap();
+        let mut store = Some(open());
+        let mut branches = BTreeMap::from([(MAIN_BRANCH.to_owned(), Records::new())]);
+        let mut history = vec![(at_minute(0), branches.clone())];
+        for step in 1..100 {
+            let time = at_minute(0) + step * 10;
+            CLOCK.set(Some(time));
+            let db = store.as_ref().unwrap();
+            let name = branches.keys().nth(random.below(branches.len())).unwrap();
+            let name = name.clone();
+            let new = format!("branch{step}");
+            if random.below(4) == 0 {
+                let when = [Hold::BeforeArriving, Hold::AfterArriving][random.below(2)];
+                objects.fail_puts_of("log/", when, 1);
+            }
+            let mut changed = true;
+            match random.below(22) {
+                0 | 1 if branches.len() < 4 => {
+                    run(db.create_branch(&new, &name)).unwrap();
+                    branches.insert(new, branches[&name].clone());
+                }
+                2 if name != MAIN_BRANCH => {
+                    run(db.delete_branch(&name)).unwrap();
+                    branches.remove(&name);
+                }
+                3 | 4 => {
+                    run(db.flush()).unwrap();
+                    changed = false;
+                }
+                5 | 20 | 21 => {
+                    run(collect_garbage(db)).unwrap();
+                    changed = false;
+                }
+                6 => {
+                    drop(store.take());
+                    store = Some(open());
+                    changed = false;
+                }
+                7..=10 => {
+                    let index = random.below(history.len());
+                    let (since, then) = history[index].clone();
+                    // Up to just before the next change.
+                    let end = history.get(index + 1).map_or(time, |(next, _)| *next);
+                    let at = since + random.below((end - since).max(1) as usize) as u64;
+                    let restore = Restore {
+                        from: &name,
+                        time: at,
+                        to: match branches.len() < 4 {
+                            true => RestoreTo::New(&new),
+                            false => RestoreTo::Same { keeping: None },
+                        },
+                    };
+                    let result = run(db.restore(restore));
+                    let Some(records) = then.get(&name) else {
+                        assert!(
+                            matches!(result, Err(Error::BranchNotFound(_))),
+                            "seed {seed}"
+                        );
+                        continue;
+                    };
+                    assert_eq!(result.unwrap(), since, "seed {seed}, step {step}");
+                    restored += 1;
+                    went_back += usize::from(branches.get(&name) != Some(records));
+                    let target = if branches.len() < 4 { new } else { name };
+                    branches.insert(target, records.clone());
+                }
+                _ => {
+                    let records = branches.get_mut(&name).unwrap();
+                    let mut txn = run(WriteTxn::begin(db, &name)).unwrap();
+                    for _ in 0..=random.below(8) {
+                        let (key, value) = (random.bytes(4), random.bytes(3_000));
+                        run(txn.put(&key, &value)).unwrap();
+                        records.insert(key, value);
+                    }
+                    for _ in 0..random.below(8).min(records.len()) {
+                        let key = records.keys().nth(random.below(records.len())).unwrap();
+                        let key = key.clone();
+                        run(txn.delete(&key)).unwrap();
+                        records.remove(&key);
+                    }
+                    let before = *run(db.root(&name)).unwrap();
+                    // Nothing, if it deleted all that it put.
+                    changed = run(txn.commit()).unwrap() != before;
+                }
+            }
+            if changed {
+                history.push((time, branches.clone()));
+            }
+            let db = store.as_ref().unwrap();
+            db.check();
+            assert!(read_branches(db) == branches, "seed {seed}, step {step}");
+            if step % 25 == 0 {
+                run(db.flush()).unwrap();
+                assert!(
+                    read_branches(&elsewhere(&objects.objects)) == branches,
+                    "seed {seed}"
+                );
+            }
+        }
+    }
+    assert!(restored > 300 && went_back > 200, "{restored}, {went_back}");
+}
+
+/// The flush that a restore begins with must also upload its log.
+#[test]
+fn a_restore_is_exact_or_fails_if_the_log_cannot_be_uploaded() {
+    let directory = TemporaryDirectory::new("history-exact");
+    let objects = SimObjects::default();
+    set_minute(0);
+    let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+    change_each_minute(&store, 5, &[]);
+    set_minute(6);
+    objects.fail_puts_of("log/", Hold::BeforeArriving, 1);
+    assert_eq!(run(store.restore(to_new("old", 2))).unwrap(), at_minute(2));
+    assert_eq!(get(&store, "old", b"a"), Some(vec![2]));
+
+    set_minute(7);
+    put(&store, MAIN_BRANCH, b"a", &[7]).unwrap();
+    put(&store, MAIN_BRANCH, b"a", &[8]).unwrap();
+    set_minute(9);
+    // Both the flush and the restore try.
+    objects.fail_puts_of("log/", Hold::BeforeArriving, 2);
+    let error = run(store.restore(to_new("older", 7))).unwrap_err();
+    assert!(is_simulated(&error), "{error}");
+    assert_eq!(
+        run(store.restore(to_new("older", 7))).unwrap(),
+        at_minute(7)
+    );
+    assert_eq!(get(&store, "older", b"a"), Some(vec![8]));
+}
+
+/// GC must not forget the pages of a branch that a restore made and that no segment had yet:
+/// another restore can go back to when it was there. Also if a crash came in between, and the
+/// branch is gone again, so that nothing seems to be in the log.
+#[test]
+fn gc_keeps_what_a_branch_of_a_restore_had_before_the_next_flush() {
+    for (is_deleted, crashes) in [(false, false), (true, false), (false, true), (true, true)] {
+        let directory = TemporaryDirectory::new("history-gc");
+        let objects = MemoryObjects::new();
+        let open = || run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+        set_minute(0);
+        let mut store = open();
+        change_each_minute(&store, 2, &[1, 2]);
+        set_minute(4);
+        run(store.restore(to_new("old", 1))).unwrap();
+        set_minute(5);
+        if is_deleted {
+            run(store.delete_branch("old")).unwrap();
+        } else {
+            put(&store, "old", b"a", b"later").unwrap();
+        }
+        if crashes {
+            drop(store);
+            store = open();
+        }
+        set_minute(6);
+        run(collect_garbage(&store)).unwrap();
+        set_minute(7);
+        let again = Restore {
+            from: "old",
+            ..to_new("again", 4)
+        };
+        run(store.restore(again)).unwrap();
+        assert_eq!(get(&store, "again", b"a"), Some(vec![1]));
+        store.check();
+    }
+}
+
+/// In a directory, the log becomes an object without a copy, also while a snapshot reads it.
+#[test]
+fn a_restore_finds_every_commit_in_a_directory() {
+    let directory = TemporaryDirectory::new("history-directory");
+    let log = TemporaryDirectory::new("history-directory-log");
+    let objects = DirObjects::open(directory.path()).unwrap();
+    let open = || run(S3Store::open_with(objects.clone(), local(&log))).unwrap();
+    set_minute(0);
+    let store = open();
+    change_each_minute(&store, 6, &[2, 4]);
+    let snapshot = run(Snapshot::open(&store, MAIN_BRANCH)).unwrap();
+    set_minute(7);
+    check_each_minute(&store, 6);
+    assert_eq!(run(read_all(&snapshot)).unwrap()[b"a".as_slice()], [6]);
+    drop(snapshot);
+    drop(store);
+    let store = open();
+    set_minute(8);
+    run(store.restore(to_new("again", 3))).unwrap();
+    assert_eq!(get(&store, "again", b"a"), Some(vec![3]));
 }

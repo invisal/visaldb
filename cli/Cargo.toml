@@ -22,6 +22,8 @@ hyper = { version = "1.13.1", features = ["server", "http1"] }
 hyper-util = { version = "0.1.22", features = ["tokio", "service"] }
 # The built admin pages, with the feature admin-ui.
 include_dir = { version = "0.7.4", optional = true }
+# The same version as in rustyline. For the free space of a disk.
+nix = { version = "0.31", default-features = false, features = ["fs"] }
 pgwire = { version = "0.44.0", default-features = false, features = ["server-api-aws-lc-rs"] }
 # The same version as in pgwire, whose values have to be of its types.
 postgres-types = "0.2"

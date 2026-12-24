@@ -31,6 +31,8 @@ struct Faults {
     hold_next_put: Option<Hold>,
     /// The next PUT fails, after it arrived or not.
     fail_next_put: Option<Hold>,
+    /// So many of the next PUTs of keys with this prefix fail.
+    fail_puts_of: Option<(&'static str, Hold, usize)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +84,10 @@ impl SimObjects {
         self.lock().fail_next_put = Some(when);
     }
 
+    pub fn fail_puts_of(&self, prefix: &'static str, when: Hold, times: usize) {
+        self.lock().fail_puts_of = Some((prefix, when, times));
+    }
+
     /// Runs `work` without faults.
     pub fn without_faults<T>(&self, work: impl FnOnce() -> T) -> T {
         self.lock().paused = true;
@@ -130,7 +136,17 @@ impl ObjectStore for SimObjects {
             wait().await;
         }
         // A variable, because in the `match` the lock would be held during `self.fault`.
-        let fail_next = self.lock().fail_next_put.take();
+        let fail_next = {
+            let mut faults = self.lock();
+            let of = match &mut faults.fail_puts_of {
+                Some((prefix, when, times)) if *times > 0 && key.starts_with(*prefix) => {
+                    *times -= 1;
+                    Some(*when)
+                }
+                _ => None,
+            };
+            faults.fail_next_put.take().or(of)
+        };
         let fault = match fail_next {
             Some(Hold::BeforeArriving) => Fault::Before,
             Some(Hold::AfterArriving) => Fault::After,

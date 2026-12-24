@@ -16,7 +16,7 @@ back in time too, see [In a directory](#in-a-directory). The code is in `src/sto
 | **Segment** | An object with the pages of one flush. It is created once and never changed |
 | **Local log** | A file on a local disk with the commits that are not in a segment yet |
 | **Flush** | Uploading everything in the local log as the next segment |
-| **Page map** | In memory: where each live page is, as a segment and a slot in it |
+| **Page map** | In memory: where each live page is, as a segment, where it starts there, and its length |
 | **Checkpoint** | An object with the whole page map at one segment, so that opening is fast |
 | **Page GC** | Finds the pages that nothing needs any more, and removes them from the page map. Only memory changes |
 | **Compaction** | Copies the live pages of sparse or small segments into a new one |
@@ -30,6 +30,7 @@ moved the pages that are still live, and reclaim deletes the whole segment.
 ```text
 <prefix><name>/<id>/segment/00000000000000000042
 <prefix><name>/<id>/checkpoint/00000000000000000400
+<prefix><name>/<id>/log/00000000000000000042
 ```
 
 Sequence numbers have 20 digits, so that listing returns them in order.
@@ -46,7 +47,7 @@ A header, padded with zeros to a multiple of 4096 bytes, and then the pages.
 | Field | Size | Description |
 |---|---|---|
 | Magic | 8 | `vdbsegm` and a zero byte |
-| Format version | 4 | Always 1 |
+| Format version | 4 | Always 2 |
 | Header length | 4 | Without the padding |
 | Database ID | 16 | Random, made with the database |
 | Sequence | 8 | The number of this segment |
@@ -59,7 +60,7 @@ A header, padded with zeros to a multiple of 4096 bytes, and then the pages.
 | Sections | varies | Each has its kind (4), its length (4) and its content |
 | Checksum | 4 | CRC-32 of everything above |
 | Padding | varies | Zeros |
-| Page slots | 4096 each | The pages, sorted by ID |
+| Pages | varies | One after the other, sorted by ID |
 
 The branches are a count (4), then for each:
 
@@ -71,22 +72,31 @@ The branches are a count (4), then for each:
 | Has a root | 1 | 0 if the branch is empty |
 | Root page ID | 8 | Only if it has a root |
 
-There are two kinds of sections:
+There are three kinds of sections:
 
 | Kind | Content |
 |---|---|
-| 1 | The ID of the page in each slot |
+| 1 | The ID of each page |
 | 2 | Pages of older segments that a [restore](#restore) brings back, and where they are. Only if there are any |
+| 3 | The length of each page (varints) |
 
-- Slot `i` is at `padded header length + i × 4096`, so reading a page needs no lookup.
-- Pages have a [checksum](02-pages-and-rows.md#page-header) already, so slots have none.
+- **Each page is compressed on its own**: a byte that says how, which is always 1 for LZ4, and the
+  LZ4 block. A page that would not get shorter is there as it is, with a length of 4096. So
+  reading one page needs only that page. Larger blocks were measured: 16 KB or 1 MB save at most
+  2 percent more, and take 4 to 200 times as long to read one page.
+- A page starts where the one before ends. The page map has the start and the length, so reading
+  a page needs no lookup.
+- Before a segment is sent, each page is decompressed and compared. If it is not the same, it is
+  written as it is.
+- Pages have a [checksum](02-pages-and-rows.md#page-header) already, with their ID in it, so one
+  that is read from the wrong place is found.
+- Version 1 had no lengths, and every page was as it is, 4096 bytes. Such segments can still be
+  read, and restored from. Compaction writes what it moves in the new format.
 - The header has the root of every branch, so a segment stands alone.
 - The database ID is in every segment, checkpoint and cache path. Page IDs start from the same
   numbers in every database, so a page of a database that was created again would otherwise pass
   its checksum.
 - A section of a kind that this version does not know is an error, not ignored.
-- There is no compression. If it comes later, it is per 1 MB piece, so that reading a part of a
-  segment still works.
 
 ### Checkpoint
 
@@ -96,19 +106,21 @@ encoding](02-pages-and-rows.md#row-encoding).
 | Field | Size | Description |
 |---|---|---|
 | Magic | 8 | `vdbchkp` and a zero byte |
-| Format version | 4 | Always 1 |
+| Format version | 4 | Always 2 |
 | Database ID | 16 | |
 | Sequence | 8 | The last segment that it covers |
 | Log | 8 | As in that segment |
 | Time | 8 | When it was made |
 | Next page ID | 8 | |
 | Branches | varies | As in a segment |
-| Segments | varints | For each that is kept: its sequence, its time, its number of slots, the length of its header in pages, and when it died |
-| Page map | varints | For each live page: its ID, its segment and its slot |
+| Segments | varints | For each that is kept: its sequence, its time, its number of pages, the length of its header in units of 4096 bytes, the length of its pages, and when it died |
+| Page map | varints | For each live page: its ID, its segment, where it starts, and its length |
 | Checksum | 4 | CRC-32 of everything above |
 
 - Both lists are sorted, and most numbers are stored as the difference from the one before. So
-  the page map of 1 GB of pages takes about 1 to 1.5 MB.
+  the page map of 1 GB of pages takes about 1 to 2 MB.
+- Version 1 had the slot of a page instead of where it starts and its length. It can still be
+  read.
 - How many pages of a segment are live is not stored. The page map already says it, and two
   answers could disagree.
 - A checkpoint has nothing that the segments do not have. It only saves reading them all. One is
@@ -173,25 +185,84 @@ file is its **base**, and each one after it is a **change**:
 |---|---|---|
 | Kind | 1 | 0 |
 | Magic | 8 | `vdblog` and two zero bytes |
-| Format version | 4 | Always 1 |
+| Format version | 4 | Always 3 |
 | Database ID | 16 | |
+| Time | 8 | When the file began, in milliseconds since 1970 |
 | Branches | varies | As in a segment, when the file began |
 
 | Field of a change | Size | Description |
 |---|---|---|
 | Kind | 1 | 1 |
+| Time | 8 | Of the change, in milliseconds since 1970 |
+| Replaced | varies | 0 if it was not a commit. Otherwise 1, a count, and the IDs of the pages it replaced, in increasing order, each as the difference to the one before (varints) |
 | Branches | varies | After the change |
 | Next page ID | 8 | |
 | Page count | 4 | |
-| Pages | 4104 each | The ID (8) and the page (4096) |
+| Pages | varies | The ID (8), the kind (1), and what the kind says |
+
+A change of one row makes a new page of every page from the row to the root, and most of them
+differ from the older page in a few bytes. So the log saves only what is new in a page:
+
+| Kind | Content |
+|---|---|
+| 0, whole | The page (4096), if it cannot be compressed |
+| 1, compressed | CRC-32 of the page (4), length (2), the page as an LZ4 block |
+| 2, changed | Number of the base (4), and then as in 1, with the base as the dictionary |
+
+Every page of kind 0 or 1 is a **base**. They are numbered from 0 in each file. A changed page is
+the difference to a base, never to another changed page, so reading any page takes at most two
+reads. If the difference is more than 1 KB, the page is written as a new base.
+
+**The base is always in a record before, in the same file.** So a file can be read without the
+ones before it: with what was flushed before it began, it has every state that the database went
+through after that, and the time of each. Which page a new one was made from is a hint from the
+tree (`Commit::made_from`), and the difference is to what the log itself has saved, so a wrong
+hint only takes more space. Up to 32 MB of the bases of a file are kept in memory to write
+differences. The others are read again.
+
+Before a page is written, it is put together again and compared, and written whole if that is not
+the same page. After a crash, the CRC of each page is checked too, before anything is uploaded.
+The CRC of the record finds damage, and this one a mistake of ours.
+
+Version 1 had no times, and only whole pages without a kind. Version 2 did not say what a commit
+replaced. Such logs can still be read, and as opening always begins a new file, nothing is ever
+added to them. An older program refuses a log of a newer version.
 
 A length of zero is where the records end, as a file is filled with zeros ahead of them.
 
-`flush` writes everything that the log has into one segment. It begins a new log file first, so
-changes go on while its PUT is on the way, and once the segment is in S3, the files before are
-deleted. If the PUT may not have arrived, the next segment sends the same bytes again, like any
+`flush` writes what the log has into one segment, but not old copies (see below). It begins a new
+log file first, so changes go on while its PUT is on the way. Once the segment is in S3, the files before are
+uploaded too, as history for restores, and then deleted. If the PUT of the segment may not have
+arrived, the next segment sends the same bytes again, like any
 other. The server calls `flush_if_due` every second or so: it flushes after `flush_interval`
 (10 s) or `flush_size` (16 MB).
+
+**The log is kept as history.** Its files go to `log/<sequence>`, with the number of the segment
+that has their changes: only the records, one file after the other. A segment has the state at
+its flush, and the log has every state between two of them. This is a second PUT for each flush.
+In a
+directory it is no second copy: the file of the log gets a second name there, a hard link. Writing
+it again would make every commit wait for the disk, and `tpcc` was almost half as fast with that.
+It comes after the segment, so it can never be about a segment that does not exist. If it fails,
+nothing is wrong for the database: the files stay on the disk, and go with those of the next
+flush. A flush also runs if only the log has something new, such as a branch that was created and
+dropped again. If the disk is lost between the two PUTs, that part of the history is lost, and a
+restore to it finds the flush before.
+
+**A flush leaves out pages that were replaced since the last one.** Every commit makes a new root
+page, but a segment only needs the last of them, as the log has the others. In `tpcc`,
+two thirds of the pages are such old copies. A page is left out only if it was made and replaced
+by commits since the last flush began, and nothing but commits came in between: a new branch, a
+restore or a deleted branch in between keeps every page that was there. A commit says which pages
+it replaced (`Commit::replaced`). Old overflow pages of large values are not left out yet.
+
+A snapshot or a transaction can still need such a page, so it can be read from the log until
+none does, although the file is deleted by then. Whatever needs one has pinned a root that the
+same flush left out, so it is enough to look whether any of its pages is pinned. This does not
+wait for GC, which can be hours away, as each of these files stays open.
+
+Old copies still count for `flush_size`. Without them, there would be fewer flushes, and so more
+to replay for a restore.
 
 On start, the branches in S3 are one of the states that the log went through: the base of its
 first file, or the state after one of its records. The records after that state are not in S3
@@ -221,6 +292,13 @@ Every page has one place, so the store knows how many pages of each segment are 
 counts are not saved: opening counts them from the page map. A segment whose last page dies
 gets `died_at`, the sequence of the segment that made it dead, and that is saved in
 checkpoints, as reclaim needs it.
+
+With a local log, GC flushes first if something else than a commit is only in the log, such as a
+restore. A branch that a restore made can have old pages that no branch of the newest segment
+has. If GC forgot those before the next segment, the next checkpoint would lack them, and another
+restore to that time would not find them. Commits cannot do this: their trees come from the
+branches of the newest segment, whose pages GC keeps. See
+[GC forgot what only the history needs](../lessons/history-between-segments.md).
 
 Compaction runs after GC, as that is when pages die. It copies the live pages of:
 
@@ -262,6 +340,9 @@ all after it, so that a restore within the retention finds one before its time. 
 the newest checkpoint. If a dead segment is old enough but no checkpoint covers it, reclaim writes
 one first.
 
+It deletes the logs whose segment is older than the retention: a restore needs the first log
+*after* its time. The first reclaim after opening lists them.
+
 GC runs reclaim, after compaction. A database that changes rarely does not run GC, so the server
 also calls `reclaim` every few minutes.
 
@@ -300,23 +381,26 @@ DROP BRANCH fix;
 
 Times are in UTC, unless they end with a time zone such as `+07`. Without `FROM`, a new branch
 comes from the branch of the connection. The first and the third return
-`last_change`: the time of the newest change that the state has. Restores are as precise as
-segments, which are flushes, so the state can lack up to `flush_interval` of changes before the
-time.
+`last_change`: the time of the newest change that the state has. A restore finds the state after
+the last commit at or before the time, to the millisecond. What was flushed by a version without
+history only has the states at its flushes.
 
 A segment header has the roots of every branch at that flush, and a root with its pages is a
-whole database. So a restore reads no pages:
+whole database. So a restore reads no pages, but the log of one flush:
 
 1. Flush the local log, so that a time just now finds what was just before.
 2. Find the last segment at or before the time, in the table of segments.
 3. Build the page map of that time: the checkpoint before it, and the headers after that one.
-4. Bring back the entries that the page map of today lacks: in memory, and in a segment that
+4. Read the first log after that segment, and replay it up to the time: that gives the roots, and
+   the pages that were made since the segment, without those that were replaced by then. Those
+   that no segment has now are written again, with step 6.
+5. Bring back the entries that the page map of today lacks: in memory, and in a segment that
    changes no branch. Segments that they need are live again, so their `died_at` is cleared.
    If the restore fails after this, they are only garbage.
-5. Create the branch, or replace it, like any other change. This is the commit point.
+6. Create the branch, or replace it, like any other change. This is the commit point.
 
-Reclaim does not run during a restore. GC can: the old root is pinned, the pages count as new
-for a GC that began before, and GC also keeps the root of a change that may have arrived.
+Reclaim does not run during a restore. GC can: the pages are protected until the end, and count
+as new for a GC that runs then, and GC also keeps the root of a change that may have arrived.
 `RESTORE` waits for its turn to change the branch, and transactions that are open then get a
 conflict, as it is not known which keys it changed.
 
@@ -325,8 +409,8 @@ was made longer does not bring back what was deleted before: then the restore sa
 
 ## Disk cache
 
-Pieces of 1 MB of segments, at `<cache>/<database id>/<segment>-<piece>`, up to a fixed size
-such as 128 MB, evicted with CLOCK. One cache is shared by all databases of a server, so its
+Pieces of 1 MB of segments, at `<cache>/<database id>/<segment>-<piece>`, up to a fixed size,
+evicted with CLOCK. One cache is shared by all databases of a server, so its
 size does not grow with their number; the random database ID keeps their pieces apart.
 
 - A read that misses fetches the whole pieces around what it needs, with one GET for pieces
@@ -343,6 +427,13 @@ size does not grow with their number; the random database ID keeps their pieces 
   files of writes that a crash interrupted, and evicts down to the size.
 - A lock file stops two processes from using the same directory.
 - The local log is never in the cache.
+- **The size is 10 GB, but at most half of the free space**, unless `local_disk_cache` says
+  another one. The local log is on the same disk, and if that is full, no commit works. What is
+  in the cache already counts as free, or it would shrink with each start. It is never below
+  128 MB. The space is only looked at when the server starts.
+- **It should have room for all data that is in use.** A miss reads 1 MB, also for one page. With
+  128 MB, loading `tpcc` with 4 warehouses read more than 500 GB from S3 and did not end in 5
+  minutes. With room for everything, it took 34 seconds and read 0.5 GB.
 
 ## In a directory
 
@@ -394,7 +485,7 @@ restore.
     "prefix": "visaldb/",
     "region": "ap-southeast-1",
     "local_path": "/var/lib/visaldb",
-    "local_disk_cache": "128MB",
+    "local_disk_cache": "10GB",
     "flush_interval": "10s",
     "flush_size": "16MB",
     "retention": "7d"
@@ -470,7 +561,8 @@ computer, the same way: see [In a directory](#in-a-directory).
 
 A PUT costs $0.005 per 1000 on S3 Standard. At most one flush per `flush_interval` is about
 $1.30 a month for 10 s, $0.22 for 1 minute and $0.04 for 5 minutes, for each database.
-Compaction rides along with flushes, and DELETE is free. What does cost: reading from outside
+The log of each flush is a second PUT, so this doubles. Compaction rides along with flushes, and
+DELETE is free. What does cost: reading from outside
 the region of the bucket ($0.09 per GB), and the garbage that PITR keeps.
 
 ## Trade-offs
@@ -489,13 +581,6 @@ There is one writer, and whoever opens a database last has it. There are no read
 
 **Mitigation:** none for now. The other server at least notices within about 10 seconds that it
 was replaced, and stops.
-
-### Every version of a page is uploaded
-
-If several commits of one flush change the same page, all of its versions are in the segment,
-unless GC ran in between.
-
-**Mitigation:** none yet, see [Not now](#not-now).
 
 ### History takes space
 

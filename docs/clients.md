@@ -11,6 +11,9 @@ PostgreSQL about itself. visaldb answers those questions from its own definition
 - psql: `\d`, `\d+` of a table, a view, an index or a sequence, `\dt`, `\di`, `\dv`, `\ds`,
   `\dn`, `\du`, `\l`, `\df`, `\dp`, and the other lists, which are empty.
 
+- JDBC (pgjdbc 42.7), the driver of Java programs: schemas, tables, columns, primary keys,
+  indexes and foreign keys, as `DatabaseMetaData` returns them.
+
 - Drizzle (drizzle-orm 0.45, drizzle-kit 0.31), with `pg` and with `postgres`:
   `drizzle-kit push` applies a schema, and then finds no changes. `drizzle-kit generate` and
   `migrate()` work with `migrationsSchema: "public"`, as there are no other schemas. Queries,

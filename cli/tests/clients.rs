@@ -226,3 +226,8 @@ fn dbeaver_can_show_the_tables() {
 fn psql_can_describe_the_tables() {
     check("psql.json");
 }
+
+#[test]
+fn jdbc_can_describe_the_tables() {
+    check("jdbc.json");
+}

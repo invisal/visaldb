@@ -340,7 +340,13 @@ impl Simulation {
         let moved = open.moved();
         let result = run(collect_garbage(open)).map(|_| ());
         let moved = open.moved() - moved;
+        // GC flushes if a restore was only in the log.
+        let is_flushed = open.is_flushed();
         self.counts.moved += moved;
+        if is_flushed {
+            self.flushable = vec![self.model.done.clone()];
+            self.model.history.flushed(self.clock);
+        }
         Operation {
             branch,
             change: Change::Nothing,
