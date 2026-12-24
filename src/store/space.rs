@@ -230,6 +230,13 @@ impl Space {
         // `state` is unlocked before `_gc` is dropped, which locks it again.
     }
 
+    /// Whether a pinned root is among `pages`, or a GC runs, which may still read a root whose
+    /// pin is gone by now.
+    pub fn may_need<T>(&self, pages: &HashMap<PageId, T>) -> bool {
+        let state = self.lock();
+        state.committed_during_gc.is_some() || state.pins.keys().any(|id| pages.contains_key(id))
+    }
+
     pub fn free_ids(&self) -> Vec<PageId> {
         let state = self.lock();
         let runs = state.free.iter();

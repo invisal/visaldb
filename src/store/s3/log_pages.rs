@@ -64,15 +64,10 @@ struct Base {
     number: u32,
     /// Of its bytes, or of what they were packed to if that is shorter.
     place: Place,
-    /// Up to [`MOST_IN_MEMORY`] in all.
-    in_memory: Option<Page>,
 }
 
 impl Base {
     fn page(&self) -> Result<Page> {
-        if let Some(page) = &self.in_memory {
-            return Ok(page.clone());
-        }
         let bytes = self.place.read(&self.file)?;
         match bytes.as_slice().try_into() {
             Ok(page) => Ok(Page::new(page)),
@@ -100,7 +95,6 @@ impl LogPage {
             file,
             number: 0,
             place,
-            in_memory: None,
         };
         Self {
             base: Arc::new(base),
@@ -123,19 +117,35 @@ struct Totals {
     memory: usize,
 }
 
-/// The pages of one file.
+/// A base, and its page if there was memory for it.
+#[derive(Clone)]
+struct Known {
+    base: Arc<Base>,
+    in_memory: Option<Page>,
+}
+
+impl Known {
+    fn page(&self) -> Result<Page> {
+        match &self.in_memory {
+            Some(page) => Ok(page.clone()),
+            None => self.base.page(),
+        }
+    }
+}
+
+/// The pages of one file, while it is written or read.
 pub(super) struct LogPages {
     file: Arc<File>,
     /// The base of each page. If an ID was used again, of the newest page.
-    bases: HashMap<PageId, Arc<Base>>,
+    bases: HashMap<PageId, Known>,
     /// How many bases the file has, and how much memory they may still take.
     totals: Totals,
     /// The same, with the record that is being written.
     new_totals: Totals,
     /// The bases of the pages in the record that is being written.
-    new: Vec<(PageId, Arc<Base>)>,
+    new: Vec<(PageId, Known)>,
     /// Only while reading a file: its bases, by their number.
-    read: Vec<Arc<Base>>,
+    read: Vec<Known>,
 }
 
 impl LogPages {
@@ -163,21 +173,16 @@ impl LogPages {
         self.totals = self.new_totals;
     }
 
-    fn add_base(&mut self, id: PageId, page: &Page, place: Place) -> LogPage {
+    fn add_base(&mut self, page: &Page, place: Place) -> Known {
         let in_memory = (self.new_totals.memory >= PAGE_SIZE).then(|| page.clone());
         self.new_totals.memory -= in_memory.as_ref().map_or(0, |_| PAGE_SIZE);
         let base = Arc::new(Base {
             file: self.file.clone(),
             number: self.new_totals.count,
             place,
-            in_memory,
         });
         self.new_totals.count += 1;
-        self.new.push((id, base.clone()));
-        LogPage {
-            base,
-            changed: None,
-        }
+        Known { base, in_memory }
     }
 
     /// Writes a page. `older` is the ID of the page that it was made from. It is only a hint:
@@ -196,16 +201,16 @@ impl LogPages {
             offset: start + (writer.0.len() - length) as u64,
             length,
         };
-        if let Some(base) = older.and_then(|id| self.bases.get(&id)) {
-            let older = base.page()?;
+        if let Some(known) = older.and_then(|id| self.bases.get(&id)) {
+            let older = known.page()?;
             let packed = pack(page, Some(&older));
             if let Some(packed) = packed.filter(|packed| packed.len() <= MOST_CHANGED) {
                 writer.u8(CHANGED);
-                writer.u32(base.number);
+                writer.u32(known.base.number);
                 writer.bytes(&packed);
                 let changed = Some(place(writer, packed.len()));
-                let base = base.clone();
-                self.new.push((id, base.clone()));
+                let base = known.base.clone();
+                self.new.push((id, known.clone()));
                 return Ok(LogPage { base, changed });
             }
         }
@@ -222,7 +227,13 @@ impl LogPages {
             }
         };
         let place = place(writer, length);
-        Ok(self.add_base(id, page, place))
+        let known = self.add_base(page, place);
+        let base = known.base.clone();
+        self.new.push((id, known));
+        Ok(LogPage {
+            base,
+            changed: None,
+        })
     }
 
     /// Reads what [`write`](Self::write) wrote, and checks it. `end` is where the file has the
@@ -248,19 +259,24 @@ impl LogPages {
         };
         let bytes = reader.bytes(length)?;
         let place = Place { offset, length };
-        if let Some(base) = base {
-            unpack(bytes, Some(&base.page()?))?;
-            let changed = Some(place);
-            return Ok(LogPage { base, changed });
+        if let Some(known) = base {
+            unpack(bytes, Some(&known.page()?))?;
+            return Ok(LogPage {
+                base: known.base,
+                changed: Some(place),
+            });
         }
         let page = match kind {
             WHOLE => Page::new(bytes.try_into().expect("the size of a page")),
             _ => unpack(bytes, None)?,
         };
-        let read = self.add_base(PageId(0), &page, place);
-        self.new.clear();
-        self.read.push(read.base.clone());
-        Ok(read)
+        let known = self.add_base(&page, place);
+        let base = known.base.clone();
+        self.read.push(known);
+        Ok(LogPage {
+            base,
+            changed: None,
+        })
     }
 }
 

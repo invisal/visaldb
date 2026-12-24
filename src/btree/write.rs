@@ -501,11 +501,14 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
                 .store(node, &mut ids, &mut pages, &mut made_from);
             root = Some(stored.page);
         }
+        // The only place in the tree where each of these was has its copy now, or nothing.
+        let replaced = self.changes.made_from.values().copied().collect();
         let commit = Commit {
             base: *self.base,
             root,
             pages,
             made_from,
+            replaced,
         };
         self.store.commit(&self.branch, commit).await
     }

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     future::poll_fn,
     pin::{Pin, pin},
     sync::{Arc, Mutex},
@@ -1397,4 +1397,164 @@ fn a_segment_that_arrives_during_opening_is_read() {
         let store = run(S3Store::open(slow.objects)).unwrap();
         assert_eq!(get(&store, MAIN_BRANCH, &[4]), Some(b"value".to_vec()));
     }
+}
+
+/// The database as another machine finds it, which has nothing but the objects.
+fn elsewhere(objects: &MemoryObjects) -> S3Store<MemoryObjects> {
+    let store = run(S3Store::open(objects.copy())).unwrap();
+    store.check();
+    store
+}
+
+#[test]
+fn a_flush_leaves_out_what_was_replaced_since_the_last_one() {
+    let directory = TemporaryDirectory::new("log-replaced");
+    let objects = MemoryObjects::new();
+    let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+    for i in 0..100u8 {
+        put(&store, MAIN_BRANCH, b"a", &[i; 100]).unwrap();
+    }
+    assert!(run(store.flush()).unwrap());
+    // Nothing needs the others, so they do not wait for GC.
+    assert_eq!(store.flushed(), (1, 0));
+    assert_eq!(run(store.used_pages()).unwrap(), 1);
+    // The newest one is in a segment now, so this flush must not look for it.
+    put(&store, MAIN_BRANCH, b"b", b"1").unwrap();
+    put(&store, MAIN_BRANCH, b"b", b"2").unwrap();
+    assert!(run(store.flush()).unwrap());
+    assert_eq!(store.flushed().0, 1);
+    store.check();
+    let other = elsewhere(&objects);
+    assert_eq!(get(&other, MAIN_BRANCH, b"a"), Some(vec![99; 100]));
+    assert_eq!(get(&other, MAIN_BRANCH, b"b"), Some(b"2".to_vec()));
+}
+
+/// Not replaced as far as the new branch is concerned.
+#[test]
+fn a_flush_has_the_pages_of_a_branch_that_was_made_in_between() {
+    let directory = TemporaryDirectory::new("log-replaced-branch");
+    let objects = MemoryObjects::new();
+    let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+    put(&store, MAIN_BRANCH, b"a", b"old").unwrap();
+    run(store.create_branch("dev", MAIN_BRANCH)).unwrap();
+    put(&store, MAIN_BRANCH, b"a", b"new").unwrap();
+    run(store.flush()).unwrap();
+    let other = elsewhere(&objects);
+    assert_eq!(get(&other, "dev", b"a"), Some(b"old".to_vec()));
+    assert_eq!(get(&other, MAIN_BRANCH, b"a"), Some(b"new".to_vec()));
+}
+
+#[test]
+fn a_snapshot_can_read_what_a_flush_left_out() {
+    let directory = TemporaryDirectory::new("log-replaced-snapshot");
+    let store = run(S3Store::open_with(MemoryObjects::new(), local(&directory))).unwrap();
+    put(&store, MAIN_BRANCH, b"a", b"0").unwrap();
+    let old = run(Snapshot::open(&store, MAIN_BRANCH)).unwrap();
+    for i in 1..5u8 {
+        put(&store, MAIN_BRANCH, b"a", &[i]).unwrap();
+        // The snapshot only keeps what the first of these left out.
+        run(store.flush()).unwrap();
+        run(collect_garbage(&store)).unwrap();
+        store.check();
+        assert_eq!(store.flushed().1, 1);
+        assert_eq!(run(read_all(&old)).unwrap()[b"a".as_slice()], b"0");
+    }
+    drop(old);
+    assert!(!run(store.flush_if_due()).unwrap());
+    assert_eq!(store.flushed().1, 0);
+}
+
+/// A GC reads the roots that were pinned when it began, also once their pins are gone.
+#[test]
+fn a_gc_can_read_what_a_flush_left_out() {
+    let directory = TemporaryDirectory::new("log-replaced-gc");
+    let store = run(S3Store::open_with(MemoryObjects::new(), local(&directory))).unwrap();
+    put(&store, MAIN_BRANCH, b"a", b"old").unwrap();
+    let old = run(store.root(MAIN_BRANCH)).unwrap();
+    let page = old.page.unwrap();
+    put(&store, MAIN_BRANCH, b"a", b"new").unwrap();
+    let gc = run(store.begin_gc()).unwrap();
+    assert!(gc.roots.contains(&page));
+    drop(old);
+    run(store.flush()).unwrap();
+    assert!(run(store.read(&[page])).is_ok());
+    drop(gc);
+    run(store.flush_if_due()).unwrap();
+    assert!(matches!(
+        run(store.read(&[page])),
+        Err(Error::PageNotFound(_))
+    ));
+}
+
+/// Random commits with splits, merges and large values, and branches, flushes, GCs and
+/// snapshots in between. After each flush, the objects alone must have every branch.
+#[test]
+fn the_objects_have_everything_after_each_flush() {
+    let mut left_out_and_needed = 0;
+    for seed in 0..25 {
+        let mut random = Random::from_seed(seed);
+        let directory = TemporaryDirectory::new("log-replaced-random");
+        let objects = MemoryObjects::new();
+        let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+        type Records = BTreeMap<Vec<u8>, Vec<u8>>;
+        let mut branches = BTreeMap::from([(MAIN_BRANCH.to_owned(), Records::new())]);
+        let mut snapshots = Vec::new();
+        for step in 0..120 {
+            let index = random.below(branches.len());
+            let name = branches.keys().nth(index).unwrap().clone();
+            match random.below(20) {
+                0 | 1 if branches.len() < 4 => {
+                    let new = format!("branch{step}");
+                    run(store.create_branch(&new, &name)).unwrap();
+                    branches.insert(new, branches[&name].clone());
+                }
+                2 if name != MAIN_BRANCH => {
+                    run(store.delete_branch(&name)).unwrap();
+                    branches.remove(&name);
+                }
+                3..=5 => {
+                    run(store.flush()).unwrap();
+                    left_out_and_needed += store.flushed().1;
+                    let other = elsewhere(&objects);
+                    for (name, records) in &branches {
+                        let snapshot = run(Snapshot::open(&other, name)).unwrap();
+                        assert!(run(read_all(&snapshot)).unwrap() == *records, "seed {seed}");
+                    }
+                }
+                6 => {
+                    run(collect_garbage(&store)).unwrap();
+                }
+                7 | 8 => {
+                    let snapshot = run(Snapshot::open(&store, &name)).unwrap();
+                    snapshots.push((snapshot, branches[&name].clone()));
+                }
+                9 if !snapshots.is_empty() => {
+                    drop(snapshots.swap_remove(random.below(snapshots.len())));
+                }
+                _ => {
+                    let records = branches.get_mut(&name).unwrap();
+                    let mut txn = run(WriteTxn::begin(&store, &name)).unwrap();
+                    for _ in 0..random.below(12) {
+                        let (key, value) = (random.bytes(4), random.bytes(3_000));
+                        run(txn.put(&key, &value)).unwrap();
+                        records.insert(key, value);
+                    }
+                    let few = random.below(3) == 0;
+                    while !records.is_empty() && (few && records.len() > 3 || random.below(3) == 0)
+                    {
+                        let key = records.keys().nth(random.below(records.len())).unwrap();
+                        let key = key.clone();
+                        run(txn.delete(&key)).unwrap();
+                        records.remove(&key);
+                    }
+                    run(txn.commit()).unwrap();
+                }
+            }
+            store.check();
+            for (snapshot, records) in &snapshots {
+                assert!(run(read_all(snapshot)).unwrap() == *records, "seed {seed}");
+            }
+        }
+    }
+    assert!(left_out_and_needed > 20, "{left_out_and_needed}");
 }

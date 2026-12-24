@@ -132,6 +132,7 @@ mod tests {
             root: pages.last().map(|(id, _)| *id),
             pages,
             made_from: Default::default(),
+            replaced: Vec::new(),
         };
         run(store.commit(MAIN_BRANCH, commit)).unwrap();
     }

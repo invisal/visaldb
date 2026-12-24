@@ -54,6 +54,9 @@ pub struct Commit {
     /// The page that a new one was made from, if any. Only a hint: a store can save the
     /// difference to it. The new page is on the left.
     pub made_from: HashMap<PageId, PageId>,
+    /// Pages of the tree of `base` that the new tree does not have. This is not a hint: a store
+    /// may stop saving them. Some can be left out.
+    pub replaced: Vec<PageId>,
 }
 
 /// Goes back to an earlier state of a branch.

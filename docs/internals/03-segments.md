@@ -217,11 +217,26 @@ version 2.
 
 A length of zero is where the records end, as a file is filled with zeros ahead of them.
 
-`flush` writes everything that the log has into one segment. It begins a new log file first, so
+`flush` writes what the log has into one segment, but not old copies (see below). It begins a new log file first, so
 changes go on while its PUT is on the way, and once the segment is in S3, the files before are
 deleted. If the PUT may not have arrived, the next segment sends the same bytes again, like any
 other. The server calls `flush_if_due` every second or so: it flushes after `flush_interval`
 (10 s) or `flush_size` (16 MB).
+
+**A flush leaves out pages that were replaced since the last one.** Every commit makes a new root
+page, but S3 only needs the last of them, as a restore can only go back to a flush. In `tpcc`,
+two thirds of the pages are such old copies. A page is left out only if it was made and replaced
+by commits since the last flush began, and nothing but commits came in between: a new branch, a
+restore or a deleted branch in between keeps every page that was there. A commit says which pages
+it replaced (`Commit::replaced`). Old overflow pages of large values are not left out yet.
+
+A snapshot or a transaction can still need such a page, so it can be read from the log until
+none does, although the file is deleted by then. Whatever needs one has pinned a root that the
+same flush left out, so it is enough to look whether any of its pages is pinned. This does not
+wait for GC, which can be hours away, as each of these files stays open.
+
+Old copies still count for `flush_size`. Without them, there would be fewer flushes, and so fewer
+times that a restore can go back to.
 
 On start, the branches in S3 are one of the states that the log went through: the base of its
 first file, or the state after one of its records. The records after that state are not in S3

@@ -258,8 +258,16 @@ enum Kind {
 struct Local {
     /// After all of them.
     branches: BTreeMap<String, Root>,
-    /// Their pages, in memory or in the log.
+    /// Their pages, which are read from the log.
     pages: HashMap<PageId, LogPage>,
+    /// Those of `pages` that only one branch can have: they were made by a commit since the
+    /// last flush began, and nothing but commits came after it.
+    fresh: HashSet<PageId>,
+    /// Those of `pages` that no branch has any more. The next flush leaves them out.
+    replaced: HashSet<PageId>,
+    /// The pages that each flush left out, while a snapshot or a transaction can still need
+    /// them. After a restart there is none.
+    left_out: Vec<HashMap<PageId, LogPage>>,
     /// When the oldest of them that the next flush takes was made.
     since: Option<Moment>,
     /// Writing to the log failed. What it has is unknown, so it is not written to any more.
@@ -271,13 +279,72 @@ impl Local {
         Self {
             branches,
             pages: HashMap::new(),
+            fresh: HashSet::new(),
+            replaced: HashSet::new(),
+            left_out: Vec::new(),
             since: None,
             failed: false,
         }
     }
 
+    /// Also of the pages that the next flush leaves out, so that they do not make the flushes
+    /// fewer: a restore can only go back to one.
     fn bytes(&self) -> u64 {
         (self.pages.len() * PAGE_SIZE) as u64
+    }
+
+    fn page(&self, id: PageId) -> Option<&LogPage> {
+        let mut left_out = self.left_out.iter();
+        let page = self.pages.get(&id);
+        page.or_else(|| left_out.find_map(|pages| pages.get(&id)))
+    }
+
+    fn page_count(&self) -> usize {
+        self.pages.len() + self.left_out.iter().map(HashMap::len).sum::<usize>()
+    }
+
+    fn page_ids(&self) -> impl Iterator<Item = &PageId> {
+        let left_out = self.left_out.iter().flat_map(HashMap::keys);
+        self.pages.keys().chain(left_out)
+    }
+
+    /// Takes the pages of a change. `replaced` is `None` if it was not a commit.
+    fn add(&mut self, pages: Vec<(PageId, LogPage)>, replaced: Option<&[PageId]>) {
+        let Some(replaced) = replaced else {
+            // A new branch can have any page of an older one from now on.
+            self.fresh.clear();
+            self.pages.extend(pages);
+            return;
+        };
+        for id in replaced {
+            if self.fresh.remove(id) {
+                self.replaced.insert(*id);
+            }
+        }
+        self.fresh.extend(pages.iter().map(|(id, _)| *id));
+        self.pages.extend(pages);
+    }
+
+    /// Sets the pages aside that no branch has any more. What is left is for the flush that
+    /// begins, so none of it can be left out after that.
+    fn leave_out_replaced(&mut self) {
+        self.fresh.clear();
+        // GC can have forgotten some already.
+        let replaced = self.replaced.drain();
+        let left_out = replaced.filter_map(|id| Some((id, self.pages.remove(&id)?)));
+        self.left_out.push(left_out.collect());
+    }
+
+    /// Forgets the pages that a flush left out once nothing can need them, as they keep a file
+    /// of the log open that is deleted already.
+    ///
+    /// Whatever still needs one has pinned an old root that has it in its tree. The commit that
+    /// made that root came after the page was made, and before it was replaced, and the next
+    /// commit replaced the root. Between those two there was no flush and nothing but commits,
+    /// or the page would not have been left out. So the root was left out too, by the same
+    /// flush. No new pin can come to it, as no branch has it.
+    fn forget_left_out(&mut self, space: &Space) {
+        self.left_out.retain(|pages| space.may_need(pages));
     }
 }
 
@@ -290,7 +357,7 @@ impl State {
     }
 
     fn has_page(&self, id: PageId) -> bool {
-        let in_log = |local: &Local| local.pages.contains_key(&id);
+        let in_log = |local: &Local| local.page(id).is_some();
         self.pages.contains_key(&id) || self.local.as_ref().is_some_and(in_log)
     }
 
@@ -365,6 +432,9 @@ impl State {
                 self.lose(location.segment, at);
             } else if let Some(local) = &mut self.local {
                 local.pages.remove(id);
+                for pages in &mut local.left_out {
+                    pages.remove(id);
+                }
             }
         }
     }
@@ -486,7 +556,7 @@ impl State {
             *live.entry(location.segment).or_default() += 1;
         }
         if let Some(local) = &self.local {
-            let both = local.pages.keys().find(|id| self.pages.contains_key(id));
+            let both = local.page_ids().find(|id| self.pages.contains_key(id));
             assert!(both.is_none(), "a page both in a segment and in the log");
         }
         for (sequence, segment) in &self.segments {
@@ -547,6 +617,8 @@ struct Change {
     pages: Vec<(PageId, Page)>,
     /// See `Commit::made_from`.
     made_from: HashMap<PageId, PageId>,
+    /// See `Commit::replaced`. `None` if this is not a commit.
+    replaced: Option<Vec<PageId>>,
     /// Only for `Kind::Restored`.
     restored: Vec<(PageId, Location)>,
     kind: Kind,
@@ -560,6 +632,7 @@ impl Change {
             branches: branches.clone(),
             pages: Vec::new(),
             made_from: HashMap::new(),
+            replaced: None,
             restored: Vec::new(),
             kind: Kind::Change,
             nothing: false,
@@ -662,6 +735,15 @@ impl<O: ObjectStore> S3Store<O> {
         self.state().local.as_ref().map_or(0, Local::bytes)
     }
 
+    /// How many pages the newest segment has, and how many flushes left pages out that are
+    /// still there, for tests.
+    #[cfg(test)]
+    fn flushed(&self) -> (u32, usize) {
+        let state = self.state();
+        let left_out = state.local.as_ref().map_or(0, |local| local.left_out.len());
+        (state.segments[&state.sequence].info.slots, left_out)
+    }
+
     /// The segment of the unsure change, for tests.
     #[cfg(test)]
     fn unsure_sequence(&self) -> Option<u64> {
@@ -732,7 +814,7 @@ impl<O: ObjectStore> S3Store<O> {
             let mut state = self.state_mut();
             let local = state.local.as_mut().expect("a log");
             local.branches = change.branches;
-            local.pages.extend(logged);
+            local.add(logged, change.replaced.as_deref());
             local.since.get_or_insert_with(Moment::now);
         }
         // Only after the pages can be found, so that a GC that begins now keeps them.
@@ -763,7 +845,8 @@ impl<O: ObjectStore> S3Store<O> {
                 if local.pages.is_empty() && local.branches == state.branches {
                     return Ok(false);
                 }
-                let mut ids: Vec<_> = local.pages.keys().copied().collect();
+                let is_needed = |id: &&PageId| !local.replaced.contains(id);
+                let mut ids: Vec<_> = local.pages.keys().filter(is_needed).copied().collect();
                 ids.sort_unstable();
                 let at: Vec<_> = ids.iter().map(|id| local.pages[id].clone()).collect();
                 (ids, at, local.branches.clone())
@@ -771,7 +854,12 @@ impl<O: ObjectStore> S3Store<O> {
             // Changes from now on go into a new file, which this flush does not need.
             let database = self.state().database;
             let through = self.log().begin(&branches, database, time)?;
-            self.state_mut().local.as_mut().expect("a log").since = None;
+            let mut state = self.state_mut();
+            let local = state.local.as_mut().expect("a log");
+            local.leave_out_replaced();
+            local.forget_left_out(&self.space);
+            local.since = None;
+            drop(state);
             (ids, at, branches, through, time)
         };
         let pages = at.iter().map(|page| page.read());
@@ -807,12 +895,12 @@ impl<O: ObjectStore> S3Store<O> {
             return Ok(false);
         };
         let due = {
-            let state = self.state();
-            let local = state.local.as_ref().expect("a log");
+            let mut state = self.state_mut();
+            let local = state.local.as_mut().expect("a log");
+            local.forget_left_out(&self.space);
             let is_old = |since: Moment| since.elapsed() >= options.flush_interval;
-            state.unsure.is_some()
-                || local.bytes() >= options.flush_size
-                || local.since.is_some_and(is_old)
+            let is_due = local.bytes() >= options.flush_size || local.since.is_some_and(is_old);
+            is_due || state.unsure.is_some()
         };
         if !due {
             return Ok(false);
@@ -1116,8 +1204,8 @@ impl<O: ObjectStore> S3Store<O> {
         let logged: Vec<_> = {
             let state = self.state();
             let local = state.local.as_ref();
-            let at = |id| local.and_then(|local: &Local| local.pages.get(id).cloned());
-            ids.iter().map(at).collect()
+            let at = |id| local.and_then(|local: &Local| local.page(id).cloned());
+            ids.iter().copied().map(at).collect()
         };
         if logged.iter().all(Option::is_none) {
             return self.read_segments(ids).await;
@@ -1524,6 +1612,7 @@ impl<O: ObjectStore> PageStore for S3Store<O> {
             change.branches.insert(branch.to_owned(), root);
             change.pages = commit.pages;
             change.made_from = commit.made_from;
+            change.replaced = Some(commit.replaced);
             Ok((change, root))
         })
         .await
@@ -1531,7 +1620,7 @@ impl<O: ObjectStore> PageStore for S3Store<O> {
 
     async fn used_pages(&self) -> Result<u64> {
         let state = self.state();
-        let local = state.local.as_ref().map_or(0, |local| local.pages.len());
+        let local = state.local.as_ref().map_or(0, Local::page_count);
         Ok((state.pages.len() + local) as u64)
     }
 
@@ -1556,10 +1645,7 @@ impl<O: ObjectStore> PageStore for S3Store<O> {
     async fn finish_gc(&self, gc: Gc, live: &HashSet<PageId>) -> Result<u64> {
         let dead = {
             let mut state = self.state_mut();
-            let local = state
-                .local
-                .as_ref()
-                .map(|local| local.pages.keys().copied());
+            let local = state.local.as_ref().map(|local| local.page_ids().copied());
             let stored = state
                 .pages
                 .keys()

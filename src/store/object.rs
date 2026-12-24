@@ -88,6 +88,14 @@ impl MemoryObjects {
         self.state().objects.keys().cloned().collect()
     }
 
+    /// Other objects, with what these have now.
+    #[cfg(test)]
+    pub fn copy(&self) -> Self {
+        let objects = self.state().objects.clone();
+        let requests = Requests::default();
+        Self(Arc::new(Mutex::new(State { objects, requests })))
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
