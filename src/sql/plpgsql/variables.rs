@@ -3,18 +3,18 @@
 //! An expression finds them by name, like columns, but they have a value when the statement is
 //! planned. So `WHERE id = NEW.id` can use an index, as `WHERE id = 5` can.
 
-use std::sync::Arc;
+use std::{fmt::Write, sync::Arc};
 
 use super::{Rows, Target};
 use crate::{
     Error, Result,
     relational::{
-        Column, DefaultValue, Event, Numbering, Size, Table, Timing, Trigger, Type, UnknownFields,
-        Value,
+        Column, DefaultValue, Event, Json, Jsonb, Numbering, Size, Table, Timing, Trigger, Type,
+        UnknownFields, Value,
     },
     sql::{
         bind::expect_type_of,
-        expression::{Expression, can_cast},
+        expression::{Expression, as_text, can_cast},
         pg::catalog::table_oid,
     },
 };
@@ -63,6 +63,21 @@ pub fn distinct_name(one: &str, other: &str) -> String {
     format!("{one} is distinct from {other}").to_ascii_lowercase()
 }
 
+/// The functions that make JSON of a row.
+const JSON_FUNCTIONS: [(&str, Type); 3] = [
+    ("to_jsonb", Type::Jsonb),
+    ("to_json", Type::Json),
+    ("row_to_json", Type::Json),
+];
+
+/// The name of the variable for a function that makes JSON of a row, such as `to_jsonb(NEW)`.
+/// `None` if it is another function.
+pub fn json_name(function: &str, row: &str) -> Option<String> {
+    let mut functions = JSON_FUNCTIONS.iter();
+    let (name, _) = functions.find(|(name, _)| name.eq_ignore_ascii_case(function))?;
+    Some(format!("{name}({})", row.to_ascii_lowercase()))
+}
+
 impl<'a> Variables<'a> {
     pub fn new(about: &'a About<'a>, rows: Rows) -> Self {
         let record = |name, row| Record::of_table(name, about.table.clone(), row);
@@ -106,7 +121,10 @@ impl<'a> Variables<'a> {
             let mut values = self.values.iter();
             return Ok(match values.find(|(column, _)| column.is_called(name)) {
                 Some((column, value)) => Some((value.clone(), Some(column.column_type))),
-                None => self.find_special(name),
+                None => match self.find_json(name)? {
+                    Some(found) => Some(found),
+                    None => self.find_special(name),
+                },
             });
         };
         let Some(row) = self.rows.iter().find(|each| each.is_called(row)) else {
@@ -116,6 +134,29 @@ impl<'a> Variables<'a> {
             return Ok(None);
         };
         Ok(Some((row.value(position), value_type)))
+    }
+
+    /// Finds what `json_name` has named.
+    fn find_json(&self, name: &str) -> Result<Option<(Value, Option<Type>)>> {
+        let parts = name.strip_suffix(')').and_then(|name| name.split_once('('));
+        let Some((function, row)) = parts else {
+            return Ok(None);
+        };
+        let function = JSON_FUNCTIONS.iter().find(|(name, _)| *name == function);
+        let row = self.rows.iter().find(|each| each.is_called(row));
+        let (Some((_, json_type)), Some(row)) = (function, row) else {
+            return Ok(None);
+        };
+        let Some(text) = row.json()? else {
+            return Ok(Some((Value::Null, Some(*json_type))));
+        };
+        let value = match json_type {
+            Type::Jsonb => Jsonb::parse(&text).map(Value::Jsonb),
+            _ => Json::parse(text).map(Value::Json),
+        };
+        // Such as a text with \0, or JSON that is nested too deeply with one more level.
+        let reason = || Error::InvalidQuery(format!("row {:?} cannot be JSON", row.name));
+        Ok(Some((value.ok_or_else(reason)?, Some(*json_type))))
     }
 
     /// Finds those that each function has.
@@ -333,6 +374,25 @@ impl Record {
         Ok(())
     }
 
+    /// Returns the row as a JSON object, as `row_to_json` writes it, or `None` if it is NULL.
+    fn json(&self) -> Result<Option<String>> {
+        let columns = self.columns()?;
+        let Some(values) = &self.values else {
+            return Ok(None);
+        };
+        let mut json = String::from("{");
+        for ((name, _), value) in columns.iter().zip(values) {
+            if json.len() > 1 {
+                json.push(',');
+            }
+            write_json_text(&mut json, name);
+            json.push(':');
+            write_json(&mut json, value);
+        }
+        json.push('}');
+        Ok(Some(json))
+    }
+
     /// NULL is like any other value here.
     fn is_distinct_from(&self, other: &Self) -> bool {
         match (&self.values, &other.values) {
@@ -345,6 +405,44 @@ impl Record {
             (own, others) => own.is_some() || others.is_some(),
         }
     }
+}
+
+/// Writes a value as `to_json` of PostgreSQL does.
+fn write_json(json: &mut String, value: &Value) {
+    let text = as_text(value).unwrap_or_default();
+    match value {
+        Value::Null => json.push_str("null"),
+        Value::Boolean(value) => json.push_str(if *value { "true" } else { "false" }),
+        // NaN and infinity are no numbers in JSON.
+        Value::Real(value) if !value.is_finite() => write_json_text(json, &text),
+        Value::Integer(_) | Value::Real(_) | Value::Decimal(_) => json.push_str(&text),
+        Value::Json(_) | Value::Jsonb(_) => json.push_str(&text),
+        Value::Timestamp(_) => write_json_text(json, &text.replacen(' ', "T", 1)),
+        Value::Instant(_) => write_json_text(json, &(text.replacen(' ', "T", 1) + ":00")),
+        Value::Date(_) | Value::Uuid(_) | Value::Text(_) | Value::Blob(_) => {
+            write_json_text(json, &text);
+        }
+    }
+}
+
+fn write_json_text(json: &mut String, text: &str) {
+    json.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => json.push_str("\\\""),
+            '\\' => json.push_str("\\\\"),
+            '\n' => json.push_str("\\n"),
+            '\r' => json.push_str("\\r"),
+            '\t' => json.push_str("\\t"),
+            '\u{8}' => json.push_str("\\b"),
+            '\u{c}' => json.push_str("\\f"),
+            '\0'..' ' => {
+                let _ = write!(json, "\\u{:04x}", u32::from(character));
+            }
+            _ => json.push(character),
+        }
+    }
+    json.push('"');
 }
 
 /// Returns the value for a variable, which can be NOT NULL.

@@ -13,7 +13,7 @@ use sqlparser::{
 use super::{
     Body, Calculation, Declaration, Into, Kind, Raise, RaiseOption, Returned, Step, Target,
     Targets, codes,
-    variables::{argument_name, distinct_name},
+    variables::{argument_name, distinct_name, json_name},
 };
 use crate::{
     Error, Result, Severity,
@@ -292,6 +292,16 @@ impl Parser<'_> {
                 };
                 replaced = Some(format!("\"{}\"", argument_name(number)));
                 last = position + 3;
+            } else if is_first
+                && let Token::Word(function) = &place.token
+                && is_token(position + 1, &Token::LParen)
+                && let Some(row) = row(position + 2)
+                && let Some(next) = end_of_row(position + 2)
+                && is_token(next, &Token::RParen)
+                && let Some(name) = json_name(&function.value, row)
+            {
+                replaced = Some(format!("\"{name}\""));
+                last = next;
             } else if is_first
                 && let Some(one) = row(position)
                 && let Some(next) = end_of_row(position)

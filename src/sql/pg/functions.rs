@@ -310,9 +310,10 @@ impl PgFunction {
                 Value::Text(name)
             }
             PgFunction::FunctionResult | PgFunction::FunctionArguments => {
-                let is_known = match oid(first) {
-                    Some(found) => catalog()?.function(found).is_some(),
-                    None => false,
+                let is_known = match (oid(first), first) {
+                    (Some(found), _) => catalog()?.function(found).is_some(),
+                    (None, Value::Text(name)) => catalog()?.function_oid(name).is_some(),
+                    _ => false,
                 };
                 let shown = match self {
                     PgFunction::FunctionResult => "trigger",

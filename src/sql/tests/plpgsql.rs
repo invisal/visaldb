@@ -224,9 +224,9 @@ fn variables_have_the_type_of_their_declaration() {
             "abcde2.00",
         ),
         ("a t%ROWTYPE;", "a.name", "<NULL>"),
-        ("a CHAR(5) := 'x';", "a = 'x  '", "true"),
+        ("a CHAR(5) := 'x';", "a = 'x  '", "t"),
         ("a TEXT := 'x'; DECLARE b TEXT := 'y';", "a || b", "xy"),
-        ("a INT;", "a IS NULL AND NOT FOUND", "true"),
+        ("a INT;", "a IS NULL AND NOT FOUND", "t"),
         ("\"A b\" INT := 1;", "\"A b\"", "1"),
         (
             "a VARCHAR(2) := 'abc';",
@@ -267,11 +267,11 @@ fn a_function_knows_why_it_runs() {
         ("TG_ARGV[2]", "<NULL>"),
         (
             "TG_RELID = (SELECT oid FROM pg_class WHERE relname = 't')",
-            "true",
+            "t",
         ),
         (
             "TG_OP IN ('INSERT', 'UPDATE') AND NEW.name <> OLD.name",
-            "true",
+            "t",
         ),
         ("current_user", "visaldb"),
     ] {
@@ -283,13 +283,13 @@ fn a_function_knows_why_it_runs() {
 fn whole_rows_can_be_compared() {
     let db = tables();
     for (expression, expected) in [
-        ("NEW IS DISTINCT FROM OLD", "true"),
-        ("OLD.* IS DISTINCT FROM NEW.*", "true"),
-        ("NEW.* IS NOT DISTINCT FROM old.* OR false", "false"),
-        ("NOT NEW.* IS DISTINCT FROM NEW.*", "true"),
-        ("NEW.name IS DISTINCT FROM OLD.name", "true"),
-        ("NEW.at IS DISTINCT FROM OLD.at", "false"),
-        ("NEW.at IS NOT DISTINCT FROM NULL", "true"),
+        ("NEW IS DISTINCT FROM OLD", "t"),
+        ("OLD.* IS DISTINCT FROM NEW.*", "t"),
+        ("NEW.* IS NOT DISTINCT FROM old.* OR false", "f"),
+        ("NOT NEW.* IS DISTINCT FROM NEW.*", "t"),
+        ("NEW.name IS DISTINCT FROM OLD.name", "t"),
+        ("NEW.at IS DISTINCT FROM OLD.at", "f"),
+        ("NEW.at IS NOT DISTINCT FROM NULL", "t"),
     ] {
         assert_eq!(value(&db, "", expression), expected, "{expression}");
     }
@@ -360,7 +360,7 @@ fn queries_store_their_result() {
             "a INT := 1;",
             "SELECT total INTO a FROM u WHERE id = 9",
             "a IS NULL AND NOT FOUND",
-            "true",
+            "t",
         ),
         ("a INT;", "SELECT count(*) FROM u INTO STRICT a", "a", "3"),
         (
@@ -407,13 +407,8 @@ fn queries_store_their_result() {
             "a",
             "30",
         ),
-        (
-            "a INT;",
-            "PERFORM 1 FROM u WHERE id = OLD.id",
-            "FOUND",
-            "true",
-        ),
-        ("a INT;", "PERFORM 1 FROM u WHERE false", "FOUND", "false"),
+        ("a INT;", "PERFORM 1 FROM u WHERE id = OLD.id", "FOUND", "t"),
+        ("a INT;", "PERFORM 1 FROM u WHERE false", "FOUND", "f"),
         // A view does not know the variables, and has names of its own.
         (
             "total INT := 1; b INT;",
@@ -662,7 +657,7 @@ fn what_could_not_run_is_refused_when_the_function_is_created() {
         ("BEGIN PERFORM ?; END", "no parameters"),
         ("BEGIN PERFORM lead(1) OVER (); END", "not supported"),
         (
-            "BEGIN PERFORM to_jsonb(NEW); END",
+            "BEGIN PERFORM hstore(NEW); END",
             "not supported: the whole row NEW",
         ),
         ("BEGIN PERFORM TG_ARGV[a]; END", "not supported: TG_ARGV"),

@@ -351,6 +351,10 @@ fn the_catalog_shows_triggers_and_functions() {
     ] {
         assert_eq!(rows(&db, sql), function, "{sql}");
     }
+    assert_eq!(
+        rows(&db, "SELECT pg_get_function_result('f'::regproc)"),
+        "trigger"
+    );
     run(&db, function).unwrap();
     assert_eq!(
         rows(

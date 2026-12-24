@@ -336,7 +336,11 @@ impl Body {
         let mut values = Vec::new();
         for value in &raise.values {
             let value = self.calculate(txn, value, None, variables, given).await?;
-            values.push(as_text(&value).unwrap_or_else(|| "<NULL>".into()));
+            values.push(match value {
+                // Not as in a cast, but as PostgreSQL shows it.
+                Value::Boolean(value) => if value { "t" } else { "f" }.to_owned(),
+                value => as_text(&value).unwrap_or_else(|| "<NULL>".into()),
+            });
         }
         let mut message = raise.message.as_ref().map(|parts| {
             let mut values = values.into_iter();

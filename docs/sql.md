@@ -382,8 +382,10 @@ END
   `TG_ARGV[0]`. A row that is not there, such as `OLD` of an `INSERT`, has only NULL.
 - A name that can be a variable or a column is an error, as in PostgreSQL. Write `t.a` for the
   column.
-- Rows can be compared with `NEW IS DISTINCT FROM OLD`, and inserted with `SELECT NEW.*`. Other
-  uses of a whole row, such as `to_jsonb(NEW)`, are not supported.
+- Rows can be compared with `NEW IS DISTINCT FROM OLD`, inserted with `SELECT NEW.*`, and made
+  JSON with `to_jsonb(NEW)`, `to_json(NEW)` and `row_to_json(NEW)`, which return NULL for a row
+  that is not there. Other uses of a whole row are not supported, and neither are these three
+  functions for anything else than a row, or in `WHEN`.
 - What is not supported, and mistakes in the text, are an error of `CREATE FUNCTION`. A table or a
   column that is not there is an error when the function runs, as in PostgreSQL.
 

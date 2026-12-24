@@ -748,3 +748,72 @@ fn totals_and_histories_stay_right() {
     );
     is_fine(&db);
 }
+
+/// The expected texts are what PostgreSQL returns.
+#[test]
+fn rows_become_json() {
+    let db = with(&[
+        r#"CREATE TABLE t (id INT PRIMARY KEY, "Two words" TEXT, d DECIMAL(6, 2), r REAL, b BOOLEAN,
+             day DATE, at TIMESTAMP, zoned TIMESTAMPTZ, u UUID, j JSON, jb JSONB, bytes BYTEA)"#,
+        "CREATE TABLE audit (n INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, op TEXT,
+             old_row JSONB, new_row JSONB, plain JSON)",
+    ]);
+    trigger(
+        &db,
+        "f",
+        "AFTER INSERT OR UPDATE OR DELETE ON t FOR EACH ROW",
+        "DECLARE id TEXT := to_jsonb(NEW) ->> 'id';
+         BEGIN
+             INSERT INTO audit (op, old_row, new_row, plain)
+                 VALUES (TG_OP || coalesce(id, ''), to_jsonb(OLD), to_jsonb(NEW.*), row_to_json(NEW));
+             RETURN NULL;
+         END",
+    );
+    run(
+        &db,
+        r#"INSERT INTO t VALUES (1, 'a "b" \ c
+', 1.50, CAST('NaN' AS REAL), true, '2024-01-02', '2024-01-02 03:04:05.6', '2024-01-02 03:04:05+00',
+           '11111111-2222-3333-4444-555555555555', '{"z" :1}', '{"z" :1}', '\x00ff')"#,
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&db, "SELECT op, old_row IS NULL, plain FROM audit"),
+        r#"INSERT1|true|{"id":1,"Two words":"a \"b\" \\ c\n","d":1.50,"r":"NaN","b":true,"day":"2024-01-02","at":"2024-01-02T03:04:05.6","zoned":"2024-01-02T03:04:05+00:00","u":"11111111-2222-3333-4444-555555555555","j":{"z" :1},"jb":{"z": 1},"bytes":"\\x00ff"}"#
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT new_row ->> 'Two words', new_row -> 'j', new_row ->> 'day' FROM audit"
+        ),
+        "a \"b\" \\ c\n|{\"z\": 1}|2024-01-02"
+    );
+    run(&db, "DELETE FROM audit").unwrap();
+    run(&db, "UPDATE t SET id = 2, r = 1e20, \"Two words\" = NULL").unwrap();
+    run(&db, "DELETE FROM t").unwrap();
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT op, old_row ->> 'id', new_row ->> 'id', new_row ->> 'r', \
+             new_row -> 'Two words', plain IS NULL FROM audit ORDER BY n"
+        ),
+        "UPDATE2|1|2|100000000000000000000|null|false, DELETE|2|NULL|NULL|NULL|true"
+    );
+
+    // A RECORD, and what is still refused.
+    trigger(
+        &db,
+        "g",
+        "BEFORE INSERT ON t FOR EACH ROW",
+        "DECLARE r RECORD;
+         BEGIN
+             SELECT 5 AS five, 'x' AS x INTO r;
+             RAISE EXCEPTION '% % %', to_json(r), to_jsonb(r), r.five = 5;
+         END",
+    );
+    assert_eq!(
+        error(&db, "INSERT INTO t (id) VALUES (9)"),
+        r#"{"five":5,"x":"x"} {"x": "x", "five": 5} t"#
+    );
+    let other = function("h", "BEGIN RAISE NOTICE '%', hstore(NEW); RETURN NEW; END");
+    assert!(error(&db, &other).contains("the whole row NEW"));
+}
