@@ -19,6 +19,7 @@ still hold.
 | [A deleted object frees its name](deleted-name.md) | A fence made of names stops working where names are deleted |
 | [GC for the copy that survives](gc-for-the-copy-that-survives.md) | Keep what every copy that can come back needs |
 | [Dead but needed](dead-but-needed.md) | Data can be garbage while what is next to it is not |
+| [GC forgot what only the history needs](history-between-segments.md) | When more of the past can be reached, look again at everything that deletes |
 | [Two looks at a moving end](two-looks-at-a-moving-end.md) | What two requests say can differ because time passed |
 | [A test that only proved itself](test-that-proves-itself.md) | Check for damage, not for our own rule |
 | [A test that did almost nothing](test-that-does-nothing.md) | Count what a random test really does |

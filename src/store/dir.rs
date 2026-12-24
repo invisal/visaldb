@@ -18,7 +18,7 @@ use std::{
     sync::Arc,
 };
 
-use super::{Error, ObjectStore, Put, Result};
+use super::{Error, ObjectStore, Put, Result, object::read_start};
 
 const LOCK: &str = ".lock";
 const TEMPORARY_END: &str = ".tmp";
@@ -184,17 +184,43 @@ impl DirObjects {
         }
         let linked = fs::hard_link(&temporary, &path);
         let _ = fs::remove_file(&temporary);
+        Self::finish_put(&path, linked)
+    }
+
+    /// Gives the file a second name, instead of writing it again: a large write to the disk
+    /// that also has the local log makes every commit wait.
+    fn put_file_now(&self, key: &str, from: &Path, length: u64) -> Result<Put> {
+        let path = self.path(key)?;
+        let link = || {
+            let file = OpenOptions::new().write(true).open(from)?;
+            // Only the end can be missing on the disk, as the rest was synced.
+            file.set_len(length)?;
+            file.sync_all()?;
+            create_directories(parent(&path))?;
+            fs::hard_link(from, &path)
+        };
+        match link() {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                // Such as a file on another disk.
+                self.put_new_now(key, &read_start(from, length)?)
+            }
+            linked => Self::finish_put(&path, linked),
+        }
+    }
+
+    /// `linked` says whether the object got its name.
+    fn finish_put(path: &Path, linked: io::Result<()>) -> Result<Put> {
         match linked {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(Put::Exists),
             Err(error) => return Err(error.into()),
         }
-        if let Err(error) = sync_directory(directory) {
+        if let Err(error) = sync_directory(parent(path)) {
             // The name may be on the disk or not, and a later sync would not tell (see
             // `docs/lessons/failed-sync.md`). Without it, the store sends the same bytes again,
             // which then are synced. It may still come back after a power failure: then it
             // arrived, as a request to S3 can.
-            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(path);
             return Err(error.into());
         }
         Ok(Put::Created)
@@ -270,6 +296,10 @@ fn random_bytes() -> io::Result<[u8; 8]> {
 impl ObjectStore for DirObjects {
     async fn put_new(&self, key: &str, bytes: Vec<u8>) -> Result<Put> {
         self.put_new_now(key, &bytes)
+    }
+
+    async fn put_file(&self, key: &str, path: &Path, length: u64) -> Result<Put> {
+        self.put_file_now(key, path, length)
     }
 
     async fn get_range(&self, key: &str, start: u64, length: u64) -> Result<Option<Vec<u8>>> {
@@ -381,5 +411,32 @@ mod tests {
         fs::write(&left, b"half").unwrap();
         DirObjects::open(directory.path()).unwrap();
         assert!(!left.exists());
+    }
+
+    /// The file has more than the object should have, as a log does.
+    #[test]
+    fn a_file_becomes_an_object_without_a_copy() {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = TemporaryDirectory::new("put-file");
+        let objects = DirObjects::open(directory.path().join("objects")).unwrap();
+        let path = directory.path().join("file");
+        fs::write(&path, b"content and zeros").unwrap();
+        assert_eq!(
+            objects.put_file_now("log/1", &path, 7).unwrap(),
+            Put::Created
+        );
+        assert_eq!(run(objects.get("log/1")).unwrap().unwrap(), b"content");
+        let object = directory.path().join("objects/log/1");
+        let inode = |path| fs::metadata(path).unwrap().ino();
+        assert_eq!(inode(&object), inode(&path));
+
+        // Trying again, and the file being deleted, do not change the object.
+        assert_eq!(
+            objects.put_file_now("log/1", &path, 7).unwrap(),
+            Put::Exists
+        );
+        fs::remove_file(&path).unwrap();
+        assert_eq!(run(objects.get("log/1")).unwrap().unwrap(), b"content");
     }
 }

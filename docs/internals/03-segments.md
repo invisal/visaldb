@@ -30,6 +30,7 @@ moved the pages that are still live, and reclaim deletes the whole segment.
 ```text
 <prefix><name>/<id>/segment/00000000000000000042
 <prefix><name>/<id>/checkpoint/00000000000000000400
+<prefix><name>/<id>/log/00000000000000000042
 ```
 
 Sequence numbers have 20 digits, so that listing returns them in order.
@@ -173,7 +174,7 @@ file is its **base**, and each one after it is a **change**:
 |---|---|---|
 | Kind | 1 | 0 |
 | Magic | 8 | `vdblog` and two zero bytes |
-| Format version | 4 | Always 2 |
+| Format version | 4 | Always 3 |
 | Database ID | 16 | |
 | Time | 8 | When the file began, in milliseconds since 1970 |
 | Branches | varies | As in a segment, when the file began |
@@ -182,6 +183,7 @@ file is its **base**, and each one after it is a **change**:
 |---|---|---|
 | Kind | 1 | 1 |
 | Time | 8 | Of the change, in milliseconds since 1970 |
+| Replaced | varies | 0 if it was not a commit. Otherwise 1, a count, and the IDs of the pages it replaced, in increasing order, each as the difference to the one before (varints) |
 | Branches | varies | After the change |
 | Next page ID | 8 | |
 | Page count | 4 | |
@@ -211,20 +213,33 @@ Before a page is written, it is put together again and compared, and written who
 the same page. After a crash, the CRC of each page is checked too, before anything is uploaded.
 The CRC of the record finds damage, and this one a mistake of ours.
 
-Version 1 had no times, and only whole pages without a kind. Such a log can still be read, and as
-opening always begins a new file, nothing is ever added to it. An older program refuses a log of
-version 2.
+Version 1 had no times, and only whole pages without a kind. Version 2 did not say what a commit
+replaced. Such logs can still be read, and as opening always begins a new file, nothing is ever
+added to them. An older program refuses a log of a newer version.
 
 A length of zero is where the records end, as a file is filled with zeros ahead of them.
 
-`flush` writes what the log has into one segment, but not old copies (see below). It begins a new log file first, so
-changes go on while its PUT is on the way, and once the segment is in S3, the files before are
-deleted. If the PUT may not have arrived, the next segment sends the same bytes again, like any
+`flush` writes what the log has into one segment, but not old copies (see below). It begins a new
+log file first, so changes go on while its PUT is on the way. Once the segment is in S3, the files before are
+uploaded too, as history for restores, and then deleted. If the PUT of the segment may not have
+arrived, the next segment sends the same bytes again, like any
 other. The server calls `flush_if_due` every second or so: it flushes after `flush_interval`
 (10 s) or `flush_size` (16 MB).
 
+**The log is kept as history.** Its files go to `log/<sequence>`, with the number of the segment
+that has their changes: only the records, one file after the other. A segment has the state at
+its flush, and the log has every state between two of them. This is a second PUT for each flush.
+In a
+directory it is no second copy: the file of the log gets a second name there, a hard link. Writing
+it again would make every commit wait for the disk, and `tpcc` was almost half as fast with that.
+It comes after the segment, so it can never be about a segment that does not exist. If it fails,
+nothing is wrong for the database: the files stay on the disk, and go with those of the next
+flush. A flush also runs if only the log has something new, such as a branch that was created and
+dropped again. If the disk is lost between the two PUTs, that part of the history is lost, and a
+restore to it finds the flush before.
+
 **A flush leaves out pages that were replaced since the last one.** Every commit makes a new root
-page, but S3 only needs the last of them, as a restore can only go back to a flush. In `tpcc`,
+page, but a segment only needs the last of them, as the log has the others. In `tpcc`,
 two thirds of the pages are such old copies. A page is left out only if it was made and replaced
 by commits since the last flush began, and nothing but commits came in between: a new branch, a
 restore or a deleted branch in between keeps every page that was there. A commit says which pages
@@ -235,8 +250,8 @@ none does, although the file is deleted by then. Whatever needs one has pinned a
 same flush left out, so it is enough to look whether any of its pages is pinned. This does not
 wait for GC, which can be hours away, as each of these files stays open.
 
-Old copies still count for `flush_size`. Without them, there would be fewer flushes, and so fewer
-times that a restore can go back to.
+Old copies still count for `flush_size`. Without them, there would be fewer flushes, and so more
+to replay for a restore.
 
 On start, the branches in S3 are one of the states that the log went through: the base of its
 first file, or the state after one of its records. The records after that state are not in S3
@@ -266,6 +281,13 @@ Every page has one place, so the store knows how many pages of each segment are 
 counts are not saved: opening counts them from the page map. A segment whose last page dies
 gets `died_at`, the sequence of the segment that made it dead, and that is saved in
 checkpoints, as reclaim needs it.
+
+With a local log, GC flushes first if something else than a commit is only in the log, such as a
+restore. A branch that a restore made can have old pages that no branch of the newest segment
+has. If GC forgot those before the next segment, the next checkpoint would lack them, and another
+restore to that time would not find them. Commits cannot do this: their trees come from the
+branches of the newest segment, whose pages GC keeps. See
+[GC forgot what only the history needs](../lessons/history-between-segments.md).
 
 Compaction runs after GC, as that is when pages die. It copies the live pages of:
 
@@ -307,6 +329,9 @@ all after it, so that a restore within the retention finds one before its time. 
 the newest checkpoint. If a dead segment is old enough but no checkpoint covers it, reclaim writes
 one first.
 
+It deletes the logs whose segment is older than the retention: a restore needs the first log
+*after* its time. The first reclaim after opening lists them.
+
 GC runs reclaim, after compaction. A database that changes rarely does not run GC, so the server
 also calls `reclaim` every few minutes.
 
@@ -345,23 +370,26 @@ DROP BRANCH fix;
 
 Times are in UTC, unless they end with a time zone such as `+07`. Without `FROM`, a new branch
 comes from the branch of the connection. The first and the third return
-`last_change`: the time of the newest change that the state has. Restores are as precise as
-segments, which are flushes, so the state can lack up to `flush_interval` of changes before the
-time.
+`last_change`: the time of the newest change that the state has. A restore finds the state after
+the last commit at or before the time, to the millisecond. What was flushed by a version without
+history only has the states at its flushes.
 
 A segment header has the roots of every branch at that flush, and a root with its pages is a
-whole database. So a restore reads no pages:
+whole database. So a restore reads no pages, but the log of one flush:
 
 1. Flush the local log, so that a time just now finds what was just before.
 2. Find the last segment at or before the time, in the table of segments.
 3. Build the page map of that time: the checkpoint before it, and the headers after that one.
-4. Bring back the entries that the page map of today lacks: in memory, and in a segment that
+4. Read the first log after that segment, and replay it up to the time: that gives the roots, and
+   the pages that were made since the segment, without those that were replaced by then. Those
+   that no segment has now are written again, with step 6.
+5. Bring back the entries that the page map of today lacks: in memory, and in a segment that
    changes no branch. Segments that they need are live again, so their `died_at` is cleared.
    If the restore fails after this, they are only garbage.
-5. Create the branch, or replace it, like any other change. This is the commit point.
+6. Create the branch, or replace it, like any other change. This is the commit point.
 
-Reclaim does not run during a restore. GC can: the old root is pinned, the pages count as new
-for a GC that began before, and GC also keeps the root of a change that may have arrived.
+Reclaim does not run during a restore. GC can: the pages are protected until the end, and count
+as new for a GC that runs then, and GC also keeps the root of a change that may have arrived.
 `RESTORE` waits for its turn to change the branch, and transactions that are open then get a
 conflict, as it is not known which keys it changed.
 
@@ -515,7 +543,8 @@ computer, the same way: see [In a directory](#in-a-directory).
 
 A PUT costs $0.005 per 1000 on S3 Standard. At most one flush per `flush_interval` is about
 $1.30 a month for 10 s, $0.22 for 1 minute and $0.04 for 5 minutes, for each database.
-Compaction rides along with flushes, and DELETE is free. What does cost: reading from outside
+The log of each flush is a second PUT, so this doubles. Compaction rides along with flushes, and
+DELETE is free. What does cost: reading from outside
 the region of the bucket ($0.09 per GB), and the garbage that PITR keeps.
 
 ## Trade-offs
@@ -534,13 +563,6 @@ There is one writer, and whoever opens a database last has it. There are no read
 
 **Mitigation:** none for now. The other server at least notices within about 10 seconds that it
 was replaced, and stops.
-
-### Every version of a page is uploaded
-
-If several commits of one flush change the same page, all of its versions are in the segment,
-unless GC ran in between.
-
-**Mitigation:** none yet, see [Not now](#not-now).
 
 ### History takes space
 

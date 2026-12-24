@@ -42,6 +42,14 @@ pub(super) const MOST_IN_MEMORY: usize = 32 << 20;
 
 const DAMAGED: Error = Error::CorruptObject("a page of the local log is damaged");
 
+/// Where a log is read from.
+#[derive(Clone)]
+pub(super) enum Source {
+    File(Arc<File>),
+    /// One that was uploaded.
+    Object(Arc<Vec<u8>>),
+}
+
 /// Where bytes are in a file.
 #[derive(Clone, Copy)]
 struct Place {
@@ -50,16 +58,25 @@ struct Place {
 }
 
 impl Place {
-    fn read(self, file: &File) -> io::Result<Vec<u8>> {
-        let mut bytes = vec![0; self.length];
-        file.read_exact_at(&mut bytes, self.offset)?;
-        Ok(bytes)
+    fn read(self, source: &Source) -> io::Result<Vec<u8>> {
+        match source {
+            Source::File(file) => {
+                let mut bytes = vec![0; self.length];
+                file.read_exact_at(&mut bytes, self.offset)?;
+                Ok(bytes)
+            }
+            Source::Object(bytes) => {
+                let start = self.offset as usize;
+                let bytes = bytes.get(start..start + self.length);
+                Ok(bytes.ok_or(io::ErrorKind::UnexpectedEof)?.to_vec())
+            }
+        }
     }
 }
 
 /// A page that others can be the difference to.
 struct Base {
-    file: Arc<File>,
+    source: Source,
     /// Counted from 0 in each file.
     number: u32,
     /// Of its bytes, or of what they were packed to if that is shorter.
@@ -68,7 +85,7 @@ struct Base {
 
 impl Base {
     fn page(&self) -> Result<Page> {
-        let bytes = self.place.read(&self.file)?;
+        let bytes = self.place.read(&self.source)?;
         match bytes.as_slice().try_into() {
             Ok(page) => Ok(Page::new(page)),
             Err(_) => unpack(&bytes, None),
@@ -86,13 +103,13 @@ pub(super) struct LogPage {
 
 impl LogPage {
     /// All bytes of the page are at `offset`.
-    pub fn whole(file: Arc<File>, offset: u64) -> Self {
+    pub fn whole(source: Source, offset: u64) -> Self {
         let place = Place {
             offset,
             length: PAGE_SIZE,
         };
         let base = Base {
-            file,
+            source,
             number: 0,
             place,
         };
@@ -105,7 +122,7 @@ impl LogPage {
     pub fn read(&self) -> Result<Page> {
         let base = self.base.page()?;
         match self.changed {
-            Some(place) => unpack(&place.read(&self.base.file)?, Some(&base)),
+            Some(place) => unpack(&place.read(&self.base.source)?, Some(&base)),
             None => Ok(base),
         }
     }
@@ -135,7 +152,7 @@ impl Known {
 
 /// The pages of one file, while it is written or read.
 pub(super) struct LogPages {
-    file: Arc<File>,
+    source: Source,
     /// The base of each page. If an ID was used again, of the newest page.
     bases: HashMap<PageId, Known>,
     /// How many bases the file has, and how much memory they may still take.
@@ -149,10 +166,10 @@ pub(super) struct LogPages {
 }
 
 impl LogPages {
-    pub fn new(file: Arc<File>, memory: usize) -> Self {
+    pub fn new(source: Source, memory: usize) -> Self {
         let totals = Totals { count: 0, memory };
         Self {
-            file,
+            source,
             bases: HashMap::new(),
             totals,
             new_totals: totals,
@@ -177,7 +194,7 @@ impl LogPages {
         let in_memory = (self.new_totals.memory >= PAGE_SIZE).then(|| page.clone());
         self.new_totals.memory -= in_memory.as_ref().map_or(0, |_| PAGE_SIZE);
         let base = Arc::new(Base {
-            file: self.file.clone(),
+            source: self.source.clone(),
             number: self.new_totals.count,
             place,
         });
@@ -339,7 +356,7 @@ mod tests {
     fn written(old: &Bytes, new: &Page, older: Option<PageId>, memory: usize) -> [Vec<u8>; 2] {
         let directory = TemporaryDirectory::new("log-pages");
         let file = file_with(&directory, &[]);
-        let mut pages = LogPages::new(file.clone(), memory);
+        let mut pages = LogPages::new(Source::File(file.clone()), memory);
         let mut writer = Writer::default();
         let old = Page::new(old);
         pages.write(&mut writer, 0, OLD, &old, None).unwrap();
@@ -356,7 +373,7 @@ mod tests {
     /// Reads all pages, and returns the last one.
     fn read(bytes: &[u8]) -> Result<Page> {
         let directory = TemporaryDirectory::new("log-pages-read");
-        let mut pages = LogPages::new(file_with(&directory, bytes), 0);
+        let mut pages = LogPages::new(Source::File(file_with(&directory, bytes)), 0);
         let mut reader = Reader(bytes);
         loop {
             let page = pages.read(&mut reader, bytes.len() as u64)?;
@@ -425,7 +442,7 @@ mod tests {
     fn a_record_that_was_not_written_leaves_nothing() {
         let directory = TemporaryDirectory::new("log-pages-failed");
         let file = file_with(&directory, &[]);
-        let mut pages = LogPages::new(file.clone(), 2 * PAGE_SIZE);
+        let mut pages = LogPages::new(Source::File(file.clone()), 2 * PAGE_SIZE);
         let mut random = Random::from_seed(5);
         let [failed, old] = [(); 2].map(|_| Page::new(&noise(&mut random)));
         let mut unused = Writer::default();

@@ -6,12 +6,13 @@
 //! <directory>/<database id>/<number>.log
 //!   records: length of the content (u32), content, CRC-32 of the content
 //!   the first record of a file is its base: the time and the branches when the file began
-//!   then one record for each change: its time, the branches after it, the next page ID, its
-//!   pages, as `log_pages.rs` writes them
+//!   then one record for each change: its time, what it replaced, the branches after it, the
+//!   next page ID, its pages, as `log_pages.rs` writes them
 //! ```
 //!
 //! A file can be read without the ones before it: with what was flushed before it began, it
-//! has every state that the database went through after that, and when.
+//! has every state that the database went through after that, and when. So once its changes are
+//! in a segment, the store uploads it, for restores to a time between two segments.
 //!
 //! Every record is synced before the change is visible. A flush begins a new file, so once its
 //! segment is in the objects, all files before can be deleted. Only the end of the newest file
@@ -44,12 +45,13 @@ use std::{
 
 use super::encoding::{DatabaseId, Reader, Writer};
 pub(super) use super::log_pages::LogPage;
-use super::log_pages::{LogPages, MOST_IN_MEMORY};
+use super::log_pages::{LogPages, MOST_IN_MEMORY, Source};
 use crate::store::{Error, PAGE_SIZE, Page, PageId, Result, Root};
 
 const MAGIC: &[u8; 8] = b"vdblog\0\0";
 /// Version 1 had no times, and only whole pages, without their kind. It can still be read.
-const FORMAT_VERSION: u32 = 2;
+/// Version 2 did not say which pages a change replaced.
+const FORMAT_VERSION: u32 = 3;
 const BASE: u8 = 0;
 const CHANGE: u8 = 1;
 
@@ -69,13 +71,24 @@ pub(super) struct Entry<'a> {
     pub pages: &'a [(PageId, Page)],
     /// See `Commit::made_from`.
     pub made_from: &'a HashMap<PageId, PageId>,
+    /// See `Commit::replaced`. `None` if it is not a commit.
+    pub replaced: Option<&'a [PageId]>,
 }
 
-/// A change that the log has.
-pub(super) struct Logged {
+/// A state that the database went through.
+pub(super) struct LoggedState {
+    /// When it began, or 0 in a log of version 1.
+    pub time: u64,
     pub branches: BTreeMap<String, Root>,
+    /// What made it, or `None` for the base of a file.
+    pub change: Option<LoggedChange>,
+}
+
+pub(super) struct LoggedChange {
     pub next_page_id: u64,
     pub pages: Vec<(PageId, LogPage)>,
+    /// See `Commit::replaced`. `None` if it was not a commit, or that is not known.
+    pub replaced: Option<Vec<PageId>>,
 }
 
 /// What the log had when it was opened.
@@ -84,13 +97,30 @@ pub(super) struct Recovered {
     pub id: u64,
     /// The states that the log went through, oldest first: the base of each file, and the
     /// change after which it is.
-    pub states: Vec<(BTreeMap<String, Root>, Option<Logged>)>,
+    pub states: Vec<LoggedState>,
+}
+
+/// What [`Log::history_before`] returns.
+pub(super) enum History {
+    /// So many bytes of this file.
+    File(PathBuf, u64),
+    /// The records of several files, one after the other.
+    Several(Vec<u8>),
+}
+
+struct LogFile {
+    file: Arc<File>,
+    /// Where its records end. Only known for the last one once the next begins: until then, it
+    /// is `Log::end`.
+    end: u64,
+    /// Whether another machine can use it for a restore: it has a change, and times.
+    is_history: bool,
 }
 
 pub(super) struct Log {
     directory: PathBuf,
     /// The files, by number. The last one is written to.
-    files: BTreeMap<u64, Arc<File>>,
+    files: BTreeMap<u64, LogFile>,
     /// Where the next record goes in the last file.
     end: u64,
     /// How long the last file is, with the zeros after its records.
@@ -156,7 +186,10 @@ impl Log {
             let path = log.path(*number);
             let file = File::options().read(true).write(true).open(&path)?;
             let file = Arc::new(file);
-            let (read, end, only_zeros_after) = read_file(&file, database)?;
+            let mut bytes = Vec::new();
+            file.as_ref().read_to_end(&mut bytes)?;
+            let (read, end) = read_records(&bytes, &Source::File(file.clone()), database)?;
+            let only_zeros_after = bytes[end as usize..].iter().all(|byte| *byte == 0);
             let mut length = file.metadata()?.len();
             if !only_zeros_after {
                 if !is_last {
@@ -174,7 +207,14 @@ impl Log {
                 fs::remove_file(&path)?;
                 continue;
             }
+            let is_history = read.iter().any(|state| state.change.is_some())
+                && read.iter().all(|state| state.time > 0);
             states.extend(read);
+            let file = LogFile {
+                file,
+                end,
+                is_history,
+            };
             log.files.insert(*number, file);
             log.end = end;
             log.allocated = length;
@@ -217,7 +257,16 @@ impl Log {
         // So that the file is there after a crash.
         File::open(&self.directory)?.sync_all()?;
         let file = Arc::new(file);
-        self.pages = Some(LogPages::new(file.clone(), self.most_in_memory));
+        let source = Source::File(file.clone());
+        self.pages = Some(LogPages::new(source, self.most_in_memory));
+        if let Some(mut last) = self.files.last_entry() {
+            last.get_mut().end = self.end;
+        }
+        let file = LogFile {
+            file,
+            end: record.len() as u64,
+            is_history: false,
+        };
         self.files.insert(number, file);
         self.end = record.len() as u64;
         self.allocated = allocated;
@@ -227,15 +276,13 @@ impl Log {
 
     /// Adds a change, and returns where its pages are once it is safe on the disk.
     pub fn append(&mut self, entry: &Entry) -> Result<Vec<(PageId, LogPage)>> {
-        let file = self
-            .files
-            .values()
-            .next_back()
-            .expect("a file to write to")
-            .clone();
+        let mut last = self.files.last_entry().expect("a file to write to");
+        let file = last.get().file.clone();
+        last.get_mut().is_history = true;
         let mut writer = Writer::default();
         writer.u8(CHANGE);
         writer.u64(entry.time);
+        write_replaced(&mut writer, entry.replaced);
         writer.branches(entry.branches)?;
         writer.u64(entry.next_page_id);
         writer.u32(entry.pages.len() as u32);
@@ -268,6 +315,28 @@ impl Log {
         self.end += record.len() as u64;
         log_pages.saved();
         Ok(logged)
+    }
+
+    /// Whether a restore can need something of it: the database can be what it was before, and
+    /// still have been something else in between.
+    pub fn has_history(&self) -> bool {
+        self.files.values().any(|file| file.is_history)
+    }
+
+    /// The records of the files before `number`, if a restore can use them.
+    pub fn history_before(&self, number: u64) -> Result<Option<History>> {
+        let files = self.files.range(..number);
+        let files: Vec<_> = files.filter(|(_, file)| file.is_history).collect();
+        if let [(number, file)] = files[..] {
+            return Ok(Some(History::File(self.path(*number), file.end)));
+        }
+        let mut bytes = Vec::with_capacity(files.iter().map(|(_, file)| file.end as usize).sum());
+        for (_, file) in &files {
+            let start = bytes.len();
+            bytes.resize(start + file.end as usize, 0);
+            file.file.read_exact_at(&mut bytes[start..], 0)?;
+        }
+        Ok((!files.is_empty()).then_some(History::Several(bytes)))
     }
 
     /// Deletes the files before `number`, whose changes are in a segment.
@@ -344,28 +413,67 @@ fn frame(content: Vec<u8>) -> Result<Vec<u8>> {
     Ok(record)
 }
 
-type States = Vec<(BTreeMap<String, Root>, Option<Logged>)>;
+/// Which pages a change replaced, in increasing order: 0 if it was not a commit, or 1, how many,
+/// and the difference of each to the one before.
+fn write_replaced(writer: &mut Writer, replaced: Option<&[PageId]>) {
+    writer.u8(replaced.is_some().into());
+    let Some(replaced) = replaced else { return };
+    let mut ids: Vec<_> = replaced.iter().map(|id| id.0).collect();
+    ids.sort_unstable();
+    writer.varint(ids.len() as u64);
+    let mut last = 0;
+    for id in ids {
+        writer.varint(id - last);
+        last = id;
+    }
+}
 
-/// Reads the records of a file, until the first that is not whole. Returns them, where they
-/// end, and whether only zeros come after them.
-fn read_file(file: &Arc<File>, database: DatabaseId) -> Result<(States, u64, bool)> {
-    let mut bytes = Vec::new();
-    file.as_ref().read_to_end(&mut bytes)?;
+fn read_replaced(reader: &mut Reader) -> Result<Option<Vec<PageId>>> {
+    if reader.u8()? == 0 {
+        return Ok(None);
+    }
+    let mut last = 0;
+    let ids = (0..reader.count()?).map(|_| {
+        let malformed = Error::CorruptObject("a record of the local log is malformed");
+        last = reader.varint()?.checked_add(last).ok_or(malformed)?;
+        Ok(PageId(last))
+    });
+    ids.collect::<Result<Vec<_>>>().map(Some)
+}
+
+/// Reads what [`Log::history_before`] returned: every state, oldest first.
+pub(super) fn read_history(bytes: Vec<u8>, database: DatabaseId) -> Result<Vec<LoggedState>> {
+    let bytes = Arc::new(bytes);
+    let (states, end) = read_records(&bytes, &Source::Object(bytes.clone()), database)?;
+    if end != bytes.len() as u64 {
+        return Err(Error::CorruptObject("a log that was uploaded is damaged"));
+    }
+    Ok(states)
+}
+
+/// Reads the records of a file, or of several after each other, until the first that is not
+/// whole. Returns the states, and where the records end.
+fn read_records(
+    bytes: &[u8],
+    source: &Source,
+    database: DatabaseId,
+) -> Result<(Vec<LoggedState>, u64)> {
     let mut states = Vec::new();
-    let mut log_pages = LogPages::new(file.clone(), MOST_IN_MEMORY);
+    let mut log_pages = LogPages::new(source.clone(), MOST_IN_MEMORY);
     let mut version = FORMAT_VERSION;
     let mut at = 0;
     loop {
-        let Some(content) = record_at(&bytes, at) else {
-            let only_zeros = bytes[at..].iter().all(|byte| *byte == 0);
-            return Ok((states, at as u64, only_zeros));
+        let Some(content) = record_at(bytes, at) else {
+            return Ok((states, at as u64));
         };
         let content_at = at + 4;
         at += content.len() + 8;
         let mut reader = Reader(content);
         let malformed = Error::CorruptObject("a record of the local log is malformed");
         match (reader.u8()?, states.is_empty()) {
-            (BASE, true) => {
+            (BASE, _) => {
+                // Its pages need none of the file before.
+                log_pages = LogPages::new(source.clone(), MOST_IN_MEMORY);
                 let is_log = reader.bytes(MAGIC.len())? == MAGIC;
                 version = reader.u32()?;
                 if !is_log || !(1..=FORMAT_VERSION).contains(&version) {
@@ -375,15 +483,19 @@ fn read_file(file: &Arc<File>, database: DatabaseId) -> Result<(States, u64, boo
                 if DatabaseId(reader.array()?) != database {
                     return Err(Error::CorruptObject("the local log is of another database"));
                 }
-                if version > 1 {
-                    let _time = reader.u64()?;
-                }
-                states.push((reader.branches()?, None));
+                let time = if version > 1 { reader.u64()? } else { 0 };
+                states.push(LoggedState {
+                    time,
+                    branches: reader.branches()?,
+                    change: None,
+                });
             }
             (CHANGE, false) => {
-                if version > 1 {
-                    let _time = reader.u64()?;
-                }
+                let time = if version > 1 { reader.u64()? } else { 0 };
+                let replaced = match version {
+                    1 | 2 => None,
+                    _ => read_replaced(&mut reader)?,
+                };
                 let branches = reader.branches()?;
                 let next_page_id = reader.u64()?;
                 let count = reader.u32()? as usize;
@@ -395,16 +507,19 @@ fn read_file(file: &Arc<File>, database: DatabaseId) -> Result<(States, u64, boo
                     } else {
                         reader.bytes(PAGE_SIZE)?;
                         let end = content_at + content.len() - reader.0.len();
-                        LogPage::whole(file.clone(), (end - PAGE_SIZE) as u64)
+                        LogPage::whole(source.clone(), (end - PAGE_SIZE) as u64)
                     };
                     pages.push((id, page));
                 }
-                let logged = Logged {
-                    branches: branches.clone(),
-                    next_page_id,
-                    pages,
-                };
-                states.push((branches, Some(logged)));
+                states.push(LoggedState {
+                    time,
+                    branches,
+                    change: Some(LoggedChange {
+                        next_page_id,
+                        pages,
+                        replaced,
+                    }),
+                });
             }
             _ => return Err(malformed),
         }
@@ -457,6 +572,7 @@ mod tests {
             next_page_id: 99,
             pages,
             made_from,
+            replaced: None,
         }
     }
 
@@ -465,15 +581,13 @@ mod tests {
 
     /// The changes that the log has.
     fn changes(recovered: Recovered) -> Vec<Saved> {
-        let logged = recovered
-            .states
-            .into_iter()
-            .filter_map(|(_, logged)| logged);
+        let logged = recovered.states.into_iter();
+        let logged = logged.filter_map(|state| Some((state.branches, state.change?)));
         let read = |(id, page): (PageId, LogPage)| (id, page.read().unwrap());
         logged
-            .map(|logged| {
-                let pages = logged.pages.into_iter().map(read).collect();
-                (logged.branches, pages)
+            .map(|(branches, change)| {
+                let pages = change.pages.into_iter().map(read).collect();
+                (branches, pages)
             })
             .collect()
     }
@@ -665,7 +779,7 @@ mod tests {
         assert!(changes(recovered) == [(branches(1), pages.to_vec())]);
 
         // A version that does not exist yet is refused, and not taken for a torn end.
-        bytes[13..17].copy_from_slice(&3_u32.to_le_bytes());
+        bytes[13..17].copy_from_slice(&4_u32.to_le_bytes());
         let length = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
         let checksum = crc32fast::hash(&bytes[4..4 + length]).to_le_bytes();
         bytes[4 + length..8 + length].copy_from_slice(&checksum);

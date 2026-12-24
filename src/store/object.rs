@@ -5,7 +5,10 @@
 
 use std::{
     collections::BTreeMap,
+    fs::File,
     future::Future,
+    io::{self, Read as _},
+    path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
@@ -28,6 +31,18 @@ pub enum Put {
 pub trait ObjectStore: Send + Sync {
     /// Creates the object, but only if there is none with this key (`If-None-Match: *`).
     fn put_new(&self, key: &str, bytes: Vec<u8>) -> impl Future<Output = Result<Put>> + Send;
+
+    /// Like `put_new`, with the first `length` bytes of a file, which nobody writes to any more.
+    /// What comes after them can be cut off, and the object can be the same file, so that it
+    /// is not written to the disk again.
+    fn put_file(
+        &self,
+        key: &str,
+        path: &Path,
+        length: u64,
+    ) -> impl Future<Output = Result<Put>> + Send {
+        async move { self.put_new(key, read_start(path, length)?).await }
+    }
 
     /// Returns up to `length` bytes from `start` on, fewer at the end of the object, and none
     /// if `start` is at or after its end. Returns `None` if there is no such object.
@@ -52,6 +67,12 @@ pub trait ObjectStore: Send + Sync {
 
     /// Deletes the objects. Keys that do not exist are no error.
     fn delete(&self, keys: &[String]) -> impl Future<Output = Result<()>> + Send;
+}
+
+pub(super) fn read_start(path: &Path, length: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0; usize::try_from(length).map_err(io::Error::other)?];
+    File::open(path)?.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// How many requests of each kind were made, which is what S3 charges for.

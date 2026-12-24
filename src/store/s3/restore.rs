@@ -11,20 +11,32 @@
 //!    changes no branch, so if the restore fails after it, this is only garbage.
 //! 4. Point a branch to the old root, like any other change.
 //!
-//! Reclaim waits meanwhile. A GC keeps the pages, as the old root is pinned.
+//! With a local log, the state between two segments is known too: the log of each flush is
+//! uploaded, and has every change since the flush before, with its time and its pages. So a
+//! restore continues from the last segment with the first log after it, up to the time. The
+//! pages that this needs and that no segment has are written again.
+//!
+//! Reclaim waits meanwhile, and a GC keeps the pages, as they are protected until a branch has
+//! them.
 
-use super::*;
-use crate::store::{Restore, RestoreTo};
+use super::{log::read_history, *};
+use crate::store::{Restore, RestoreTo, space::Protected};
 
 /// Most page map entries in one segment, so that its header does not get too large.
 const MOST_ENTRIES: usize = 1 << 20;
 
-/// The database as it was after one segment.
+/// How many segments before the one that was found can have the log with the newest change. One
+/// request lists 1000 names, and the first log after the segment should be among them.
+const LOOK_BACK: u64 = 500;
+
+/// The database as it was at some time.
 struct Past {
     branches: BTreeMap<String, Root>,
+    /// Of the last segment before.
     pages: HashMap<PageId, Location>,
-    /// The time of the segment that brought the branches to what they are. In a segment after
-    /// it, they did not change.
+    /// Made after that segment. A later one can have them too.
+    logged: Vec<(PageId, Page)>,
+    /// The time of the change that brought the branches to what they are.
     changed: u64,
 }
 
@@ -94,22 +106,29 @@ impl<O: ObjectStore> S3Store<O> {
         let _reclaim_turn = self.reclaim_turns.take().await;
         // So that a time just now finds the changes of just before.
         self.flush().await?;
-        if self.log.is_none() {
+        {
             let _turn = self.turns.take().await;
             self.settle().await?;
+            if self.log.is_some() {
+                // If that failed, better no restore than one that is less exact.
+                self.upload_log().await?;
+            }
         }
 
-        let past = self.past(restore.time).await?;
+        let mut past = self.past(restore.time).await?;
         let root = past.branches.get(restore.from).copied();
         let root = root.ok_or_else(|| Error::BranchNotFound(restore.from.to_owned()))?;
-        if root
-            .page
-            .is_some_and(|page| !past.pages.contains_key(&page))
+        let logged = std::mem::take(&mut past.logged);
+        let is_logged = |page| logged.iter().any(|(id, _)| *id == page);
+        if let Some(page) = root.page
+            && !past.pages.contains_key(&page)
+            && !is_logged(page)
         {
             return Err(Error::CorruptObject("an old root is in no segment"));
         }
         // Until the end, as the branch is what keeps the pages after that.
-        let (_pin, mut missing) = self.bring_back(root, past.pages)?;
+        let logged_ids = logged.iter().map(|(id, _)| *id);
+        let (_protected, mut missing) = self.bring_back(logged_ids, past.pages)?;
         missing.sort_unstable();
         for ids in missing.chunks(MOST_ENTRIES) {
             // If this is unsure, nothing has changed, so whoever asked can try again.
@@ -121,6 +140,9 @@ impl<O: ObjectStore> S3Store<O> {
             let branches = state.current();
             check_names(branches, &restore)?;
             let mut change = Change::of(branches);
+            // No GC can forget one that is there now.
+            change.pages = logged;
+            change.pages.retain(|(id, _)| !state.is_kept(*id));
             match restore.to {
                 RestoreTo::New(name) => {
                     change.branches.insert(name.to_owned(), root);
@@ -150,6 +172,7 @@ impl<O: ObjectStore> S3Store<O> {
         let mut past = Past {
             branches: BTreeMap::new(),
             pages: HashMap::new(),
+            logged: Vec::new(),
             changed: 0,
         };
         if base > 0 {
@@ -184,7 +207,59 @@ impl<O: ObjectStore> S3Store<O> {
             }
             past.pages.extend(header.restored);
         }
+        self.continue_with_log(&mut past, found, time).await?;
         Ok(past)
+    }
+
+    /// Goes on from the state of segment `found` to that of `time`, with the first log after
+    /// it. That one has every change since then: a flush whose log was not uploaded leaves it to
+    /// the next. If there is none, the database had no local log, or the disk was lost.
+    async fn continue_with_log(&self, past: &mut Past, found: u64, time: u64) -> Result<()> {
+        let last_change = |states: &[LoggedState]| {
+            let mut changes = states.iter().filter(|state| state.change.is_some());
+            changes.next_back().map(|state| state.time)
+        };
+        // Also some before it, as the last of those has the newest change before the segment.
+        let start = found.saturating_sub(LOOK_BACK);
+        let keys = self.objects.list("log/", Some(&log_key(start))).await?;
+        let before = keys.partition_point(|key| *key <= log_key(found));
+        let mut states = match keys.get(before) {
+            Some(key) => self.history(key).await?.ok_or_else(deleted)?,
+            None => Vec::new(),
+        };
+        // It can also begin before the segment. Then all that is before it is there already.
+        let until = states.iter().rposition(|state| state.time <= time);
+        states.truncate(until.map_or(0, |last| last + 1));
+        if let Some(changed) = last_change(&states) {
+            past.changed = changed;
+        } else if let Some(key) = keys[..before].last()
+            && let Some(states) = self.history(key).await?
+        {
+            // A segment only knows when it was flushed.
+            past.changed = last_change(&states).unwrap_or(past.changed);
+        }
+        if states.is_empty() {
+            return Ok(());
+        }
+        let mut local = Local::new(BTreeMap::new());
+        for state in states {
+            local.replay(state);
+        }
+        past.branches = std::mem::take(&mut local.branches);
+        for (id, page) in &local.pages {
+            if !local.replaced.contains(id) && !past.pages.contains_key(id) {
+                past.logged.push((*id, page.read()?));
+            }
+        }
+        past.logged.sort_unstable_by_key(|(id, _)| *id);
+        Ok(())
+    }
+
+    /// Every state in an uploaded log, or `None` if it does not exist.
+    async fn history(&self, key: &str) -> Result<Option<Vec<LoggedState>>> {
+        let database = self.state().database;
+        let bytes = self.objects.get(key).await?;
+        bytes.map(|bytes| read_history(bytes, database)).transpose()
     }
 
     /// The error when an old object is gone. After opening, segments that were deleted after
@@ -197,12 +272,15 @@ impl<O: ObjectStore> S3Store<O> {
     }
 
     /// Adds the pages that GC has forgotten since to the page map, and returns them. No GC
-    /// forgets any of `pages` until the returned pin is dropped.
+    /// forgets any of `pages` or `logged` until what this returns is dropped.
     fn bring_back(
         &self,
-        root: Root,
+        logged: impl Iterator<Item = PageId>,
         pages: HashMap<PageId, Location>,
-    ) -> Result<(PinnedRoot, Vec<PageId>)> {
+    ) -> Result<(Protected, Vec<PageId>)> {
+        // Before looking, so that no GC forgets one after that.
+        let ids = pages.keys().copied().chain(logged).collect();
+        let protected = self.space.protect(ids);
         let mut state = self.state_mut();
         let missing: Vec<_> = pages
             .iter()
@@ -219,11 +297,7 @@ impl<O: ObjectStore> S3Store<O> {
         for (id, location) in &missing {
             state.bring_back(*id, *location, at);
         }
-        // For a GC that began before, which does not know this root. One that begins later
-        // finds the pin. Both need the state, so neither can be in between.
-        self.space.committed(pages.into_keys());
-        let pin = self.space.pin(root);
-        Ok((pin, missing.into_iter().map(|(id, _)| id).collect()))
+        Ok((protected, missing.into_iter().map(|(id, _)| id).collect()))
     }
 }
 

@@ -161,7 +161,7 @@ fn open(path: &str) -> Result<Database<Cache<Storage>>, Failure> {
         .into());
     }
     // Not a directory that has something else, such as the home directory.
-    let is_ours = |name: &str| matches!(name, "segment" | "checkpoint" | ".lock" | LOG);
+    let is_ours = |name: &str| matches!(name, "segment" | "checkpoint" | "log" | ".lock" | LOG);
     match std::fs::read_dir(path) {
         Ok(entries) => {
             let mut names = entries.filter_map(|entry| entry.ok()?.file_name().into_string().ok());

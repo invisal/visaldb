@@ -54,6 +54,10 @@ impl ObjectStore for Objects {
         forward!(self.put_new(key, bytes))
     }
 
+    async fn put_file(&self, key: &str, path: &Path, length: u64) -> Result<Put> {
+        forward!(self.put_file(key, path, length))
+    }
+
     async fn get_range(&self, key: &str, start: u64, length: u64) -> Result<Option<Vec<u8>>> {
         forward!(self.get_range(key, start, length))
     }

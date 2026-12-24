@@ -552,7 +552,8 @@ impl Home {
             let mut keys = objects.list("", None).await?;
             if id.is_empty() {
                 // Under `<name>/`, which also has the folders of newer databases.
-                keys.retain(|key| key.starts_with("segment/") || key.starts_with("checkpoint/"));
+                let kinds = ["segment/", "checkpoint/", "log/"];
+                keys.retain(|key| kinds.iter().any(|kind| key.starts_with(kind)));
             }
             objects.delete(&keys).await
         });

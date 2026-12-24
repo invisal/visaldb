@@ -268,14 +268,13 @@ fn a_database_in_files_goes_back_in_time() {
     let directory = Directory::new("files-restore");
     let config = directory.write(
         r#"{ "listen": "127.0.0.1:0",
-             "files": { "path": "data", "retention": "7d", "flush_interval": "1s" } }"#,
+             "files": { "path": "data", "retention": "7d" } }"#,
     );
     let server = Server::start(&config);
     let mut client = server.connect("postgres");
     client.batch_execute(CREATE).unwrap();
-    // A restore finds the state of a flush, and the server looks every second whether one is
-    // due.
-    thread::sleep(Duration::from_millis(2500));
+    // Without a flush in between, which would come after 10 seconds.
+    thread::sleep(Duration::from_millis(50));
     let before = value(&mut client, "SELECT now()").unwrap();
     thread::sleep(Duration::from_millis(50));
     client.batch_execute("DELETE FROM t").unwrap();

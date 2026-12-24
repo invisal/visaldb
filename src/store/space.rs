@@ -31,6 +31,8 @@ struct State {
     committed_during_gc: Option<HashSet<PageId>>,
     /// Root pages in use by snapshots and transactions, with the number of uses.
     pins: HashMap<PageId, usize>,
+    /// Pages that each restore needs. No branch has them yet.
+    protected: Vec<Arc<HashSet<PageId>>>,
 }
 
 /// A root whose pages GC does not free while this, or a clone of it, exists.
@@ -61,6 +63,24 @@ impl Drop for Pin {
             if *count == 0 {
                 state.pins.remove(&self.page);
             }
+        }
+    }
+}
+
+/// Pages that no GC frees while this exists, and neither one that runs when it is dropped.
+pub struct Protected {
+    space: Space,
+    pages: Arc<HashSet<PageId>>,
+}
+
+impl Drop for Protected {
+    fn drop(&mut self) {
+        let mut state = self.space.lock();
+        let is_other = |pages: &Arc<_>| !Arc::ptr_eq(pages, &self.pages);
+        state.protected.retain(is_other);
+        // It may have looked at the branches before one of them got these pages.
+        if let Some(committed) = &mut state.committed_during_gc {
+            committed.extend(self.pages.iter());
         }
     }
 }
@@ -100,6 +120,7 @@ impl Space {
             uncommitted: HashSet::new(),
             committed_during_gc: None,
             pins: HashMap::new(),
+            protected: Vec::new(),
         })))
     }
 
@@ -173,6 +194,14 @@ impl Space {
             Arc::new(Pin { space, page })
         });
         PinnedRoot { root, _pin: pin }
+    }
+
+    /// Keeps pages that need not exist yet, unlike [`Self::pin`], whose tree a GC reads.
+    pub fn protect(&self, pages: HashSet<PageId>) -> Protected {
+        let pages = Arc::new(pages);
+        self.lock().protected.push(pages.clone());
+        let space = self.clone();
+        Protected { space, pages }
     }
 
     /// Begins a GC that keeps pinned roots. The caller must add the roots of
@@ -278,6 +307,7 @@ impl State {
         let committed = self.committed_during_gc.as_ref();
         live.contains(&id)
             || self.uncommitted.contains(&id)
+            || self.protected.iter().any(|pages| pages.contains(&id))
             || committed.is_some_and(|committed| committed.contains(&id))
     }
 }
