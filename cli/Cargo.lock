@@ -2928,6 +2928,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "include_dir",
+ "nix",
  "pgwire",
  "postgres",
  "postgres-types",

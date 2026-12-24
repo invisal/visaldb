@@ -8,7 +8,7 @@ use std::{
     collections::BTreeMap,
     io::Write as _,
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -401,6 +401,11 @@ struct Home {
     retention: Duration,
 }
 
+/// A read that misses the disk cache gets 1 MB from S3, also for one page. If the data that is in
+/// use does not fit, almost every read does, so this should be large.
+const MOST_DISK_CACHE: u64 = 10 << 30;
+const LEAST_DISK_CACHE: u64 = 128 << 20;
+
 enum Where {
     Files { directory: PathBuf, flush: Flush },
     S3 { config: Box<S3>, cache: DiskCache },
@@ -419,7 +424,10 @@ impl Home {
             }),
             Place::S3(config) => {
                 let cache = config.local_path.join("cache");
-                let cache = DiskCache::open(&cache, config.disk_cache)
+                let size = config
+                    .disk_cache
+                    .unwrap_or_else(|| default_disk_cache(&cache));
+                let cache = DiskCache::open(&cache, size)
                     .map_err(|error| format!("cannot use {}: {error}", cache.display()))?;
                 let objects = block_on(S3Objects::connect(config.options.clone()))?;
                 Ok(Self {
@@ -567,6 +575,41 @@ impl Home {
     }
 }
 
+/// The size of the disk cache if the config has none.
+fn default_disk_cache(directory: &Path) -> u64 {
+    // It can not exist yet. The disk is that of the first directory above it that does.
+    let free = directory.ancestors().find_map(|path| {
+        let path = if path.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            path
+        };
+        let disk = nix::sys::statvfs::statvfs(path).ok()?;
+        // Their types differ between systems.
+        #[allow(clippy::unnecessary_cast)]
+        Some((disk.blocks_available() as u64).saturating_mul(disk.fragment_size() as u64))
+    });
+    share_of_disk(free.unwrap_or(0), size_of_files(directory))
+}
+
+/// At most half of what the disk has for it, as the local log is on the same disk: if that is
+/// full, no commit works. `cached` is what the cache has already, so that it does not get
+/// smaller with each start.
+fn share_of_disk(free: u64, cached: u64) -> u64 {
+    (free.saturating_add(cached) / 2).clamp(LEAST_DISK_CACHE, MOST_DISK_CACHE)
+}
+
+/// Of all files in the directory, and in those in it. What cannot be read counts as nothing.
+fn size_of_files(directory: &Path) -> u64 {
+    let entries = std::fs::read_dir(directory).into_iter().flatten().flatten();
+    let sizes = entries.map(|entry| match entry.metadata() {
+        Ok(metadata) if metadata.is_dir() => size_of_files(&entry.path()),
+        Ok(metadata) => metadata.len(),
+        Err(_) => 0,
+    });
+    sizes.sum()
+}
+
 /// Where the objects of a database are, by the ID in its marker.
 fn folder(name: &str, id: &str) -> String {
     match id.is_empty() {
@@ -616,5 +659,31 @@ fn look_after(served: &Served, ended: &Receiver<()>) {
             _ => {}
         }
         is_failing = result.is_err();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_disk_cache_leaves_half_of_the_disk() {
+        const GB: u64 = 1 << 30;
+        assert_eq!(share_of_disk(500 * GB, 0), 10 * GB);
+        assert_eq!(share_of_disk(8 * GB, 0), 4 * GB);
+        // The same after a restart, when the cache is full.
+        assert_eq!(share_of_disk(4 * GB, 4 * GB), 4 * GB);
+        assert_eq!(share_of_disk(0, 0), 128 << 20);
+    }
+
+    #[test]
+    fn the_free_space_is_found_before_the_directory_exists() {
+        let missing = std::env::temp_dir().join("visaldb-no-such-directory/data/cache");
+        let sizes = LEAST_DISK_CACHE..=MOST_DISK_CACHE;
+        assert!(sizes.contains(&default_disk_cache(&missing)));
+        // That of the source has files, and those in directories count too.
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        assert!(size_of_files(&source) > size_of_files(&source.join("serve")));
+        assert_eq!(size_of_files(&missing), 0);
     }
 }

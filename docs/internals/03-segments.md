@@ -398,8 +398,8 @@ was made longer does not bring back what was deleted before: then the restore sa
 
 ## Disk cache
 
-Pieces of 1 MB of segments, at `<cache>/<database id>/<segment>-<piece>`, up to a fixed size
-such as 128 MB, evicted with CLOCK. One cache is shared by all databases of a server, so its
+Pieces of 1 MB of segments, at `<cache>/<database id>/<segment>-<piece>`, up to a fixed size,
+evicted with CLOCK. One cache is shared by all databases of a server, so its
 size does not grow with their number; the random database ID keeps their pieces apart.
 
 - A read that misses fetches the whole pieces around what it needs, with one GET for pieces
@@ -416,6 +416,13 @@ size does not grow with their number; the random database ID keeps their pieces 
   files of writes that a crash interrupted, and evicts down to the size.
 - A lock file stops two processes from using the same directory.
 - The local log is never in the cache.
+- **The size is 10 GB, but at most half of the free space**, unless `local_disk_cache` says
+  another one. The local log is on the same disk, and if that is full, no commit works. What is
+  in the cache already counts as free, or it would shrink with each start. It is never below
+  128 MB. The space is only looked at when the server starts.
+- **It should have room for all data that is in use.** A miss reads 1 MB, also for one page. With
+  128 MB, loading `tpcc` with 4 warehouses read more than 500 GB from S3 and did not end in 5
+  minutes. With room for everything, it took 34 seconds and read 0.5 GB.
 
 ## In a directory
 
@@ -467,7 +474,7 @@ restore.
     "prefix": "visaldb/",
     "region": "ap-southeast-1",
     "local_path": "/var/lib/visaldb",
-    "local_disk_cache": "128MB",
+    "local_disk_cache": "10GB",
     "flush_interval": "10s",
     "flush_size": "16MB",
     "retention": "7d"

@@ -24,7 +24,6 @@ use crate::{
 };
 
 const MEMORY_CACHE: u64 = 256 << 20;
-const DISK_CACHE: u64 = 128 << 20;
 
 /// Where the admin pages are when the config does not say.
 pub const ADMIN_PORT: u16 = 5480;
@@ -90,7 +89,8 @@ pub struct S3 {
     pub options: visaldb_s3::Options,
     /// Has the log of commits that are not in S3 yet, and the disk cache.
     pub local_path: PathBuf,
-    pub disk_cache: u64,
+    /// `None` if the config does not say: then it depends on the free space.
+    pub disk_cache: Option<u64>,
     /// When to flush the log into S3. A commit is safe once it is in the log.
     pub flush: Flush,
     /// How far back a database can go.
@@ -427,7 +427,7 @@ fn read_s3(object: &Object, directory: &Path) -> Option<S3> {
             None
         }
     };
-    let disk_cache = object.parsed("local_disk_cache", "\"128MB\"", size);
+    let disk_cache = object.parsed("local_disk_cache", "\"10GB\"", size);
     // There was a choice to wait for S3 on every commit. A PUT for each commit costs too
     // much, so a commit is always safe once it is in the local log.
     if object.has("durability") {
@@ -448,7 +448,7 @@ fn read_s3(object: &Object, directory: &Path) -> Option<S3> {
             keys,
         },
         local_path: directory.join(local_path?),
-        disk_cache: disk_cache.unwrap_or(DISK_CACHE),
+        disk_cache,
         flush,
         retention: retention?,
     })
@@ -555,7 +555,7 @@ mod tests {
         };
         assert_eq!(s3.options.prefix, "p/");
         assert_eq!(s3.local_path, Path::new("/etc/data"));
-        assert_eq!(s3.disk_cache, 512 << 20);
+        assert_eq!(s3.disk_cache, Some(512 << 20));
         let flush = Flush {
             interval: Duration::from_secs(60),
             size: 16 << 20,
