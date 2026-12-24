@@ -356,6 +356,11 @@ impl<'a, S: PageStore> Connection<'a, S> {
         matches!(self.transaction, Transaction::Failed(Some(_)))
     }
 
+    /// Returns whether a transaction has failed, and was not ended yet.
+    pub fn has_failed(&self) -> bool {
+        matches!(self.transaction, Transaction::Failed(_))
+    }
+
     /// Returns whether a transaction was started and not ended yet, also if it failed.
     pub fn in_transaction(&self) -> bool {
         !matches!(self.transaction, Transaction::None)

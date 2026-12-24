@@ -547,6 +547,8 @@ computer, the same way: see [In a directory](#in-a-directory).
   `"admin": { "listen": "..." }` puts them somewhere else. They have the users and the TLS of the
   server, and what is said about `listen` below is true for them too. If another program has the
   default port, the server starts without them.
+  Any user can end any connection there. A statement that runs is not interrupted, except one
+  that waits for an advisory lock.
 - `users` are the same for every database, and each may use all of them. Without `users`,
   everyone who can connect may. If other computers can connect, the config must say so with
   `"dangerous_allow_no_password": true`.

@@ -12,7 +12,7 @@ use std::{
     net::{IpAddr, TcpListener},
     sync::{Arc, Mutex, PoisonError},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use axum::{
@@ -154,6 +154,8 @@ fn router(web: Arc<Web>) -> Router {
         .route("/me", get(me))
         .route("/server", get(server))
         .route("/usage", get(usage))
+        .route("/connections", get(connections))
+        .route("/connections/{pid}", delete(end_connection))
         .route("/databases", get(databases).post(create_database))
         .route("/databases/{name}", delete(drop_database))
         .route("/databases/{name}/query", post(run_query))
@@ -335,6 +337,39 @@ async fn server(State(web): State<Arc<Web>>) -> Json<Value> {
 /// How full the caches and the disk are now.
 async fn usage(State(web): State<Arc<Web>>) -> Json<Value> {
     Json(web.server.usage())
+}
+
+/// The PostgreSQL clients that are connected now. How long something takes is counted here, as
+/// the clock of the browser can be another.
+async fn connections(State(web): State<Arc<Web>>) -> Json<Value> {
+    let now = SystemTime::now();
+    let since = |time: SystemTime| now.duration_since(time).unwrap_or_default().as_secs_f64();
+    let all = web.server.clients.list().into_iter();
+    let all = all.map(|(client, is_ending)| {
+        json!({
+            "pid": client.pid,
+            "database": client.database,
+            "user": client.user,
+            "application": client.application,
+            "address": client.address.to_string(),
+            "state": client.state.name(),
+            "statement": client.statement,
+            "connected_seconds": since(client.connected),
+            "transaction_seconds": client.transaction.map(since),
+            "state_seconds": since(client.changed),
+            "ending": is_ending,
+        })
+    });
+    Json(Value::Array(all.collect()))
+}
+
+/// Ends a connection. Its open transaction is rolled back. A statement that runs ends first:
+/// `waits` says whether one does.
+async fn end_connection(State(web): State<Arc<Web>>, Path(pid): Path<i32>) -> Response {
+    match web.server.clients.end(pid) {
+        Some(is_now) => Json(json!({ "waits": !is_now })).into_response(),
+        None => failure(StatusCode::NOT_FOUND, "this connection has ended already"),
+    }
 }
 
 async fn databases(State(web): State<Arc<Web>>) -> Json<Value> {

@@ -7,10 +7,13 @@ use std::{
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::Arc,
+    thread,
+    time::Duration,
 };
 
 use rcgen::{CertificateParams, KeyPair};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned, crypto::aws_lc_rs};
+use serde_json::Value as Json;
 
 /// A directory that is deleted at the end.
 struct Directory(PathBuf);
@@ -41,6 +44,8 @@ impl Drop for Directory {
 /// A running server, which is killed at the end.
 struct Server {
     process: Child,
+    /// Where PostgreSQL clients connect.
+    port: u16,
     /// Where the admin pages are, such as `http://127.0.0.1:5480`.
     admin: Option<String>,
     tls: Option<Arc<ClientConfig>>,
@@ -54,7 +59,8 @@ impl Server {
         let output = BufReader::new(process.stdout.take().unwrap());
         let mut lines = output.lines().map(Result::unwrap);
         let listening = lines.find(|line| line.starts_with("listening on"));
-        listening.expect("the server did not start");
+        let listening = listening.expect("the server did not start");
+        let port = listening.rsplit(':').next().unwrap().parse().unwrap();
         let next = if has_pages { lines.next() } else { None };
         let admin = next
             .as_ref()
@@ -62,6 +68,7 @@ impl Server {
         assert_eq!(admin.is_some(), has_pages, "{next:?}");
         Self {
             process,
+            port,
             admin,
             tls: None,
         }
@@ -498,6 +505,139 @@ fn sql_can_use_a_branch() {
     );
     let branches = server.sql("postgres", None, "SHOW BRANCHES");
     assert!(branches.to_string().contains("\"fix\""), "{branches}");
+}
+
+/// The connections, once `is_ready` says so. What a client does shows a moment later here.
+fn connections(server: &Server, is_ready: impl Fn(&[Json]) -> bool) -> Vec<Json> {
+    for _ in 0..500 {
+        let list = server.get("/api/connections", &[API]);
+        assert_eq!(list.status, 200, "{}", list.body);
+        let list: Vec<Json> = serde_json::from_str(&list.body).unwrap();
+        if is_ready(&list) {
+            return list;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("{}", server.get("/api/connections", &[API]).body);
+}
+
+fn connect(server: &Server, name: &str) -> postgres::Client {
+    let port = server.port;
+    let text =
+        format!("host=127.0.0.1 port={port} user=app dbname=postgres application_name={name}");
+    postgres::Client::connect(&text, postgres::NoTls).unwrap()
+}
+
+fn end(server: &Server, connection: &Json) -> Answer {
+    let path = format!("/api/connections/{}", connection["pid"]);
+    server.request("DELETE", &path, &[API], "")
+}
+
+#[test]
+fn connections_are_listed_and_ended() {
+    let directory = Directory::new("connections");
+    let server = open_server(&directory);
+    assert!(connections(&server, |_| true).is_empty());
+    let mut client = connect(&server, "first");
+    let mut other = connect(&server, "second");
+    client
+        .batch_execute("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1)")
+        .unwrap();
+    client.batch_execute("BEGIN").unwrap();
+    client.execute("INSERT INTO t VALUES ($1)", &[&2]).unwrap();
+    let is_ready = |list: &[Json]| list.len() == 2 && list[0]["state"] == "idle in transaction";
+    let list = connections(&server, is_ready);
+    assert_eq!(list[0]["application"], "first");
+    assert_eq!(list[0]["user"], "app");
+    assert_eq!(list[0]["database"], "postgres");
+    assert_eq!(list[0]["statement"], "INSERT INTO t VALUES ($1)");
+    assert!(list[0]["transaction_seconds"].is_f64(), "{}", list[0]);
+    assert_eq!(list[1]["state"], "idle");
+    assert!(list[1]["transaction_seconds"].is_null(), "{}", list[1]);
+    // The same as in SQL, also from the admin pages.
+    let sql = "SELECT pid, application_name, state, client_addr FROM pg_stat_activity \
+               WHERE pid <> pg_backend_pid() ORDER BY pid";
+    let rows = server.sql("postgres", None, sql);
+    let rows = &rows["results"][0]["rows"];
+    assert_eq!(rows[0][0], list[0]["pid"], "{rows}");
+    assert_eq!(rows[0][2], "idle in transaction");
+    assert_eq!(
+        (&rows[1][1], &rows[1][3]),
+        (&"second".into(), &"127.0.0.1".into())
+    );
+    let own = "SELECT pid, state, query FROM pg_stat_activity WHERE pid = pg_backend_pid()";
+    let own = other.query_one(own, &[]).unwrap();
+    assert_eq!(list[1]["pid"], own.get::<_, i32>(0));
+    assert_eq!(own.get::<_, &str>(1), "active");
+    assert!(own.get::<_, &str>(2).starts_with("SELECT pid, state"));
+
+    // The one with the open transaction, whose changes are gone.
+    let ended = end(&server, &list[0]);
+    assert_eq!((ended.status, &*ended.body), (200, r#"{"waits":false}"#));
+    let left = connections(&server, |list| list.len() == 1);
+    assert_eq!(left[0]["application"], "second");
+    assert!(client.batch_execute("COMMIT").is_err());
+    let count = other.query_one("SELECT count(*) FROM t", &[]).unwrap();
+    assert_eq!(count.get::<_, i64>(0), 1);
+    assert_eq!(end(&server, &list[0]).status, 404);
+}
+
+/// One that waits for a lock of another client would otherwise never end.
+#[test]
+fn a_connection_that_waits_for_a_lock_can_be_ended() {
+    let directory = Directory::new("connections-lock");
+    let server = open_server(&directory);
+    let mut first = connect(&server, "first");
+    first.batch_execute("SELECT pg_advisory_lock(7)").unwrap();
+    // Not with the client library, which only says "closed" when the reason and the end of the
+    // connection arrive together.
+    let mut second = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    let send = |socket: &mut TcpStream, kind: &[u8], content: &[u8]| {
+        let length = (content.len() as u32 + 4).to_be_bytes();
+        socket
+            .write_all(&[kind, &length, content].concat())
+            .unwrap();
+    };
+    let login = b"\x00\x03\x00\x00user\0app\0database\0postgres\0\0";
+    send(&mut second, b"", login);
+    connections(&server, |list| list.len() == 2);
+    send(&mut second, b"Q", b"SELECT pg_advisory_lock(7)\0");
+    let is_ready = |list: &[Json]| list.len() == 2 && list[1]["state"] == "active";
+    let list = connections(&server, is_ready);
+    assert_eq!(end(&server, &list[1]).status, 200);
+    let mut answer = Vec::new();
+    second.read_to_end(&mut answer).unwrap();
+    let answer = String::from_utf8_lossy(&answer);
+    assert!(answer.contains("FATAL\0C57P01\0"), "{answer:?}");
+    connections(&server, |list| list.len() == 1);
+    // It is not left behind with the lock.
+    first.batch_execute("SELECT pg_advisory_unlock(7)").unwrap();
+    let mut third = connect(&server, "third");
+    let row = third
+        .query_one("SELECT pg_try_advisory_lock(7)", &[])
+        .unwrap();
+    assert!(row.get::<_, bool>(0));
+}
+
+/// A statement that runs is not interrupted, and its answer still arrives.
+#[test]
+fn a_connection_ends_after_its_statement() {
+    let directory = Directory::new("connections-busy");
+    let server = open_server(&directory);
+    let mut client = connect(&server, "busy");
+    client
+        .batch_execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    let insert = "INSERT INTO t SELECT * FROM generate_series(1, 200000)";
+    let busy = thread::spawn(move || (client.execute(insert, &[]), client));
+    let list = connections(&server, |list| {
+        list[0]["state"] == "active" && list[0]["statement"] == insert
+    });
+    assert_eq!(end(&server, &list[0]).body, r#"{"waits":true}"#);
+    let (inserted, mut client) = busy.join().unwrap();
+    assert_eq!(inserted.unwrap(), 200_000);
+    connections(&server, <[Json]>::is_empty);
+    assert!(client.batch_execute("SELECT 1").is_err());
 }
 
 #[test]

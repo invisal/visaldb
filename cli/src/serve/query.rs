@@ -98,6 +98,8 @@ async fn run_all(server: &'static Server, query: Query) -> Result<Json, Refused>
     connection.set_session(visaldb::sql::pg::Session {
         database: name.clone(),
         user: query.user.clone(),
+        activities: Some(&server.clients),
+        ..Default::default()
     });
 
     let mut results = Vec::new();

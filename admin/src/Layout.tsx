@@ -13,18 +13,19 @@ const RouterLink = forwardRef<HTMLAnchorElement, LinkComponentProps>(
   ({ href, to, ...rest }, ref) => <Link ref={ref} to={href ?? to ?? ""} {...rest} />,
 );
 
-/** Where the page is: home, then the database if one is open. */
+/** Where the page is: home, then the database or the page that is open. */
 function Trail() {
   const database = useMatch("/databases/:name/*")?.params.name;
+  const page = useMatch("/connections") ? "Connections" : database;
   return (
     <Breadcrumbs>
-      {database === undefined ? (
+      {page === undefined ? (
         <Breadcrumbs.Current>Home</Breadcrumbs.Current>
       ) : (
         <>
           <Breadcrumbs.Link href="/">Home</Breadcrumbs.Link>
           <Breadcrumbs.Separator />
-          <Breadcrumbs.Current>{database}</Breadcrumbs.Current>
+          <Breadcrumbs.Current>{page}</Breadcrumbs.Current>
         </>
       )}
     </Breadcrumbs>
@@ -72,6 +73,11 @@ export function Layout() {
           </div>
           <div className="w-px bg-kumo-hairline" />
           <Trail />
+          <nav className="ml-auto flex items-center">
+            <Link to="/connections" className="text-kumo-subtle hover:text-kumo-default">
+              Connections
+            </Link>
+          </nav>
         </header>
         {/* The full width and the rest of the height: a page scrolls in it, or in its own panes. */}
         <main className="flex min-h-0 flex-1 flex-col overflow-auto">

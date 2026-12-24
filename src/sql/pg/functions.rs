@@ -14,6 +14,8 @@ use crate::{
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PgFunction {
+    /// `pg_backend_pid()`.
+    BackendPid,
     /// `format_type(type, modifier)`.
     FormatType,
     /// `oid::regclass`: the name of a table, view, sequence or index.
@@ -144,7 +146,7 @@ pub fn find(name: &str) -> Option<Found> {
         | "has_any_column_privilege" => yes(),
         "pg_relation_is_publishable" | "pg_is_in_recovery" => Constant(Value::Boolean(false)),
         "pg_stat_get_numscans" => Constant(Value::Integer(0)),
-        "pg_backend_pid" => Constant(Value::Integer(1)),
+        "pg_backend_pid" => Function(PgFunction::BackendPid),
         "pg_get_partkeydef"
         | "obj_description"
         | "col_description"
@@ -176,6 +178,7 @@ impl PgFunction {
             | PgFunction::SerialSequence => (2, 2),
             // pg_get_indexdef(oid, column, pretty), and the others with `pretty`.
             PgFunction::Definition => (1, 3),
+            PgFunction::BackendPid => (0, 0),
             PgFunction::Database | PgFunction::User => (0, 1),
             PgFunction::Setting => (1, 2),
             _ => (1, 1),
@@ -184,7 +187,7 @@ impl PgFunction {
 
     pub fn result_type(self) -> Type {
         match self {
-            PgFunction::RelationOid => Type::Int32,
+            PgFunction::RelationOid | PgFunction::BackendPid => Type::Int32,
             PgFunction::ArrayLength
             | PgFunction::ArrayUpper
             | PgFunction::ArrayLower
@@ -422,7 +425,7 @@ impl PgFunction {
                 Value::Boolean(elements_or_null(array).contains(&Some(wanted)))
             }
             // The binder makes these constants.
-            PgFunction::Database | PgFunction::User => Value::Null,
+            PgFunction::Database | PgFunction::User | PgFunction::BackendPid => Value::Null,
             PgFunction::Setting => {
                 let Value::Text(name) = first else {
                     return Ok(Value::Null);

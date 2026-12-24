@@ -1,0 +1,303 @@
+//! The clients that are connected now: who they are, what they do, and how one is ended. The
+//! admin pages show them, and `pg_stat_activity`.
+//!
+//! Each statement writes here when it begins and when it ends, so this must cost next to
+//! nothing: the lock is only waited for while someone looks, and the text of a statement goes
+//! where the one before was.
+
+use std::{
+    collections::BTreeMap,
+    future::poll_fn,
+    net::SocketAddr,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicI32, Ordering},
+    },
+    task::Poll,
+    time::{Duration, SystemTime},
+};
+
+use tokio::sync::watch;
+use visaldb::sql::pg::{Activity, ActivityState};
+
+/// How much of a statement is kept, as in PostgreSQL.
+const MOST_TEXT: usize = 1024;
+
+/// How long the answer to the last statement has to go out before a client is ended.
+const LAST_ANSWER: Duration = Duration::from_millis(100);
+
+/// What `pg_backend_pid()` is in the admin pages, whose requests are not clients.
+const ADMIN_PID: i32 = 1;
+
+#[derive(Debug)]
+pub struct Clients {
+    all: Mutex<BTreeMap<i32, Arc<Client>>>,
+    last: AtomicI32,
+}
+
+impl Default for Clients {
+    fn default() -> Self {
+        Self {
+            all: Mutex::default(),
+            last: AtomicI32::new(ADMIN_PID),
+        }
+    }
+}
+
+/// One connection.
+#[derive(Debug)]
+pub struct Client {
+    /// Not of a process, as each client has a thread. It is what PostgreSQL calls it.
+    pub pid: i32,
+    address: SocketAddr,
+    started: SystemTime,
+    /// Someone asked for its end.
+    ending: watch::Sender<bool>,
+    /// A statement runs, which must not be interrupted.
+    is_running: AtomicBool,
+    now: Mutex<Now>,
+}
+
+#[derive(Debug)]
+struct Now {
+    database: String,
+    user: String,
+    application: String,
+    state: ActivityState,
+    /// Since when it is in this state.
+    changed: SystemTime,
+    transaction: Option<SystemTime>,
+    /// The statement that runs, or the last one.
+    statement: String,
+    /// When that began.
+    began: Option<SystemTime>,
+}
+
+/// That a client is in the list, until it is dropped.
+pub struct Listed {
+    clients: &'static Clients,
+    pid: i32,
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        lock(&self.clients.all).remove(&self.pid);
+    }
+}
+
+impl Clients {
+    /// A client that has not logged in yet, so it is not in the list.
+    pub fn connect(&self, address: SocketAddr) -> Arc<Client> {
+        let now = SystemTime::now();
+        let next = |last: i32| Some(last.checked_add(1).unwrap_or(ADMIN_PID + 1));
+        let order = Ordering::Relaxed;
+        let last = self.last.try_update(order, order, next);
+        let pid = last.ok().and_then(next).expect("there is always a next");
+        Arc::new(Client {
+            pid,
+            address,
+            started: now,
+            ending: watch::Sender::new(false),
+            is_running: AtomicBool::new(false),
+            now: Mutex::new(Now {
+                database: String::new(),
+                user: String::new(),
+                application: String::new(),
+                state: ActivityState::Idle,
+                changed: now,
+                transaction: None,
+                statement: String::new(),
+                began: None,
+            }),
+        })
+    }
+
+    /// Adds a client that has logged in.
+    pub fn add(&'static self, client: &Arc<Client>, database: &str, user: &str) -> Listed {
+        {
+            let mut now = lock(&client.now);
+            now.database = database.to_owned();
+            now.user = user.to_owned();
+            now.changed = SystemTime::now();
+        }
+        lock(&self.all).insert(client.pid, client.clone());
+        Listed {
+            clients: self,
+            pid: client.pid,
+        }
+    }
+
+    /// All of them, by their number, and whether each was asked to end.
+    pub fn list(&self) -> Vec<(Activity, bool)> {
+        // Not locked while looking at each.
+        let all: Vec<_> = lock(&self.all).values().cloned().collect();
+        let describe = |client: &Arc<Client>| (client.describe(), client.is_ending());
+        all.iter().map(describe).collect()
+    }
+
+    /// Asks for the end of a client. Returns `None` if there is none with this number, or
+    /// else whether it can end at once: a statement that runs is not interrupted, and the
+    /// client ends after it.
+    pub fn end(&self, pid: i32) -> Option<bool> {
+        let client = lock(&self.all).get(&pid).cloned()?;
+        client.ending.send_replace(true);
+        Some(!client.is_running.load(Ordering::SeqCst))
+    }
+}
+
+impl visaldb::sql::pg::Activities for Clients {
+    fn list(&self) -> Vec<Activity> {
+        self.list().into_iter().map(|(client, _)| client).collect()
+    }
+}
+
+impl Client {
+    pub fn set_application(&self, name: &str) {
+        name.clone_into(&mut lock(&self.now).application);
+    }
+
+    /// A statement begins.
+    pub fn begin(&self, sql: &str) {
+        let at = SystemTime::now();
+        let now = &mut *lock(&self.now);
+        now.state = ActivityState::Active;
+        now.changed = at;
+        now.transaction.get_or_insert(at);
+        now.began = Some(at);
+        shorten(sql).clone_into(&mut now.statement);
+    }
+
+    /// What the client does after a statement, or after a part of one. Nothing changes if
+    /// that is what it did before.
+    pub fn settle(&self, state: ActivityState) {
+        let now = &mut *lock(&self.now);
+        if now.state == state {
+            return;
+        }
+        now.state = state;
+        now.changed = SystemTime::now();
+        if state == ActivityState::Idle {
+            now.transaction = None;
+        }
+    }
+
+    pub fn set_running(&self, is_running: bool) {
+        self.is_running.store(is_running, Ordering::SeqCst);
+    }
+
+    pub fn is_ending(&self) -> bool {
+        *self.ending.borrow()
+    }
+
+    /// Returns once someone asked for the end, also while a statement runs.
+    pub async fn asked_to_end(&self) {
+        // Only fails without a sender, which this has.
+        let _ = self.ending.subscribe().wait_for(|ending| *ending).await;
+    }
+
+    /// Returns once the client can be ended: someone asked for it, no statement runs, and there
+    /// was time to send the answer of the last one.
+    ///
+    /// Must be polled by the task that runs the statements, after them. Nothing else wakes it
+    /// when a statement ends.
+    pub async fn ended(&self) {
+        self.asked_to_end().await;
+        poll_fn(|_| match self.is_running.load(Ordering::SeqCst) {
+            true => Poll::Pending,
+            false => Poll::Ready(()),
+        })
+        .await;
+        // Sending can take more than one turn of the task. No other statement begins meanwhile.
+        tokio::time::sleep(LAST_ANSWER).await;
+    }
+
+    fn describe(&self) -> Activity {
+        let now = lock(&self.now);
+        Activity {
+            pid: self.pid,
+            database: now.database.clone(),
+            user: now.user.clone(),
+            application: now.application.clone(),
+            address: self.address,
+            state: now.state,
+            statement: now.statement.clone(),
+            connected: self.started,
+            transaction: now.transaction,
+            began: now.began,
+            changed: now.changed,
+        }
+    }
+}
+
+/// The part of a statement that is kept.
+pub fn shorten(sql: &str) -> &str {
+    &sql[..sql.floor_char_boundary(MOST_TEXT)]
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::pin;
+
+    use super::*;
+
+    fn client() -> (&'static Clients, Arc<Client>) {
+        let clients: &'static _ = Box::leak(Box::new(Clients::default()));
+        (clients, clients.connect(([127, 0, 0, 1], 5000).into()))
+    }
+
+    #[test]
+    fn a_client_is_listed_from_its_login_to_its_end() {
+        let (clients, client) = client();
+        assert!(clients.list().is_empty());
+        assert_eq!(clients.end(client.pid), None);
+        let listed = clients.add(&client, "shop", "app");
+        client.begin("SELECT 1");
+        let (activity, ending) = clients.list().remove(0);
+        assert_eq!((&*activity.database, &*activity.user), ("shop", "app"));
+        assert_eq!(activity.state, ActivityState::Active);
+        assert_eq!(activity.statement, "SELECT 1");
+        assert!(activity.transaction.is_some() && !ending);
+        client.settle(ActivityState::Idle);
+        let (activity, _) = clients.list().remove(0);
+        assert_eq!(activity.statement, "SELECT 1");
+        assert_eq!(activity.transaction, None);
+        drop(listed);
+        assert!(clients.list().is_empty());
+        assert_ne!(clients.connect(client.address).pid, client.pid);
+    }
+
+    #[test]
+    fn a_long_statement_is_cut_between_characters() {
+        let sql = format!("{}é", "x".repeat(MOST_TEXT - 1));
+        assert_eq!(shorten(&sql).len(), MOST_TEXT - 1);
+        assert_eq!(shorten("é"), "é");
+    }
+
+    #[test]
+    fn a_client_ends_only_between_statements() {
+        let (clients, client) = client();
+        let _listed = clients.add(&client, "shop", "app");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build();
+        runtime.unwrap().block_on(async {
+            let mut ended = pin!(client.ended());
+            // Whether it ends within twice the time that it needs.
+            let mut is_ended = async || {
+                tokio::time::timeout(LAST_ANSWER * 2, &mut ended)
+                    .await
+                    .is_ok()
+            };
+            assert!(!is_ended().await);
+            client.set_running(true);
+            assert_eq!(clients.end(client.pid), Some(false));
+            assert!(!is_ended().await);
+            client.set_running(false);
+            assert!(is_ended().await);
+        });
+    }
+}

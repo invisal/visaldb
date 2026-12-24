@@ -12,7 +12,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useId, useState } from "react";
 import { Link } from "react-router";
 import { createDatabase, type Database, dropDatabase, getDatabaseSize, getDatabases } from "../api";
-import { formatBytes } from "../catalog";
+import { formatAge, formatBytes } from "../catalog";
 import { RowMenu } from "../components/RowMenu";
 import { ServerPanel } from "../components/ServerPanel";
 
@@ -115,9 +115,11 @@ export function Dashboard() {
                     </td>
                     <td className="border-b border-kumo-hairline px-4 py-2">
                       {database.sessions > 0 ? (
-                        <Badge variant="success" appearance="dot">
-                          {database.sessions} open
-                        </Badge>
+                        <Link to={`/connections?database=${encodeURIComponent(database.name)}`}>
+                          <Badge variant="success" appearance="dot">
+                            {database.sessions} open
+                          </Badge>
+                        </Link>
                       ) : (
                         <Badge variant="neutral" appearance="dot">
                           idle
@@ -182,14 +184,6 @@ function Waiting({ database }: { database: Database }) {
       <span className="text-kumo-subtle">for {formatAge(database.waiting_seconds)}</span>
     </>
   );
-}
-
-/** About how long, such as `8 s` or `3 min`. */
-function formatAge(seconds: number): string {
-  if (seconds < 60) {
-    return `${Math.floor(seconds)} s`;
-  }
-  return seconds < 3600 ? `${Math.floor(seconds / 60)} min` : `${Math.floor(seconds / 3600)} h`;
 }
 
 /** What someone has to look at, as commits are at risk, or not possible. */

@@ -1132,17 +1132,21 @@ impl Scope<'_> {
         if !(fewest..=most).contains(&arguments.len()) {
             return invalid("a function has the wrong number of arguments");
         }
-        if let PgFunction::Database | PgFunction::User = function {
+        if let PgFunction::Database | PgFunction::User | PgFunction::BackendPid = function {
             let Parameters::Values(inputs) = self.parameters else {
-                return Ok((Expression::Constant(Value::Null), Some(Type::Text)));
+                return Ok((
+                    Expression::Constant(Value::Null),
+                    Some(function.result_type()),
+                ));
             };
             let session = inputs.context.map(|context| context.session);
             let session = session.cloned().unwrap_or_default();
             let value = match function {
-                PgFunction::Database => session.database,
-                _ => session.user,
+                PgFunction::Database => Value::Text(session.database),
+                PgFunction::BackendPid => Value::Integer(session.pid.into()),
+                _ => Value::Text(session.user),
             };
-            return Ok(constant(&Value::Text(value)));
+            return Ok((Expression::Constant(value), Some(function.result_type())));
         }
         let mut bound = Vec::with_capacity(arguments.len());
         // An array in `= ANY($1)` has elements of the type of the value.

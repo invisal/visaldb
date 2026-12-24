@@ -152,7 +152,7 @@ Tools such as psql and DBeaver call these. [clients.md](clients.md) says more ab
 | `current_schemas(...)` | `{pg_catalog,public}` |
 | `version()` | `PostgreSQL 17.6 (visaldb <version>)` |
 | `pg_encoding_to_char(...)` | `UTF8` |
-| `pg_backend_pid()` | 1 |
+| `pg_backend_pid()` | The number of the connection, as in `pg_stat_activity`. Each has a new one. 1 in the admin pages |
 | `pg_has_role`, `has_*_privilege`, `*_is_visible` | Always true. There is one role, which may do everything |
 | `pg_is_in_recovery()`, `pg_relation_is_publishable(...)` | False |
 | `pg_stat_get_numscans(...)` | 0 |
@@ -165,7 +165,8 @@ Tools such as psql and DBeaver call these. [clients.md](clients.md) says more ab
 
 Casts to `regclass`, `regtype`, `regnamespace`, `regproc`, `oid`, `name`, `int2vector` and
 `oidvector` work as in PostgreSQL. The tables of `pg_catalog` are those of PostgreSQL 17,
-with the same columns. Each column of an index has the default operator class of its type in
+with the same columns. `pg_stat_activity` has who is connected to the server, to any of its
+databases, but not the requests of the admin pages. Each column of an index has the default operator class of its type in
 `pg_opclass`. The index that visaldb makes for a foreign key is not in the catalog, as
 PostgreSQL has none. Of `information_schema`, there are `columns`, `sequences`, `triggers`,
 `table_constraints`, `constraint_column_usage` and `key_column_usage`, which Prisma and Drizzle

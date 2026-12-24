@@ -123,6 +123,33 @@ export type Usage = {
 
 export const getUsage = () => api<Usage>("/usage");
 
+/** A PostgreSQL client that is connected. */
+export type Connection = {
+  /** As in `pg_stat_activity`. No other connection had it before. */
+  pid: number;
+  database: string;
+  user: string;
+  /** What the client calls itself, which can be empty. */
+  application: string;
+  address: string;
+  state: "active" | "idle" | "idle in transaction" | "idle in transaction (aborted)";
+  /** The start of the one that runs, or of the last one. */
+  statement: string;
+  connected_seconds: number;
+  /** How long its transaction is open, if one is. */
+  transaction_seconds: number | null;
+  /** How long it is in this state. */
+  state_seconds: number;
+  /** Someone has ended it, and it goes once its statement is done. */
+  ending: boolean;
+};
+
+export const getConnections = () => api<Connection[]>("/connections");
+
+/** Rolls back what it has open. A statement that runs is done first, and then it `waits`. */
+export const endConnection = (pid: number) =>
+  api<{ waits: boolean }>(`/connections/${pid}`, { method: "DELETE" });
+
 /** The same as CREATE DATABASE. */
 export const createDatabase = (name: string) =>
   api<void>("/databases", { method: "POST", body: JSON.stringify({ name }) });

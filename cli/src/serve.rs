@@ -4,6 +4,7 @@
 //! and this way only the client that needs it has to wait.
 
 mod admin;
+mod clients;
 mod locks;
 mod pages;
 mod query;
@@ -30,7 +31,8 @@ use futures::{Sink, SinkExt, stream};
 use pgwire::{
     api::{
         ClientInfo, ClientPortalStore, DEFAULT_NAME, ErrorHandler, METADATA_DATABASE,
-        METADATA_USER, PgWireServerHandlers, Type as PgType,
+        METADATA_USER, PgWireServerHandlers, PidSecretKeyGenerator, RandomPidSecretKeyGenerator,
+        Type as PgType,
         auth::{
             AuthDriver, DefaultServerParameterProvider, StartupHandler, driver::AuthOutcome,
             mechanism::AuthMechanismFactory, protocol_negotiation, sasl::scram::ScramAuth,
@@ -58,6 +60,7 @@ use pgwire::{
         },
         response::TransactionStatus,
         simplequery::Query,
+        startup::SecretKey,
     },
     tokio::process_socket,
 };
@@ -65,11 +68,12 @@ use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard};
 use visaldb::{
     Error, Raised, Severity,
     relational::{Type, Value},
-    sql::{Connection, Description, Prepared, QueryResult, statement_end},
+    sql::{Connection, Description, Prepared, QueryResult, pg::ActivityState, statement_end},
     store::MAIN_BRANCH,
 };
 
 use admin::Admin;
+use clients::{Client, Listed};
 use server::{Attached, Refusal, Running, Served, Server, Store};
 use settings::{Request, Settings};
 use tls::Tls;
@@ -186,6 +190,7 @@ fn end_on_signal(server: &'static Server) -> std::io::Result<()> {
 }
 
 fn serve(server: &'static Server, socket: TcpStream) -> std::io::Result<()> {
+    let client = server.clients.connect(socket.peer_addr()?);
     socket.set_nonblocking(true)?;
     socket.set_nodelay(true)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -196,11 +201,17 @@ fn serve(server: &'static Server, socket: TcpStream) -> std::io::Result<()> {
     let session = Arc::new(Session {
         server,
         binding: binding.flatten(),
+        client: client.clone(),
         state: Arc::new(Mutex::new(None)),
     });
     let serve = async {
         let socket = tokio::net::TcpStream::from_std(socket)?;
-        process_socket(socket, acceptor, Handlers(session)).await
+        // In this order, so that the answer to a statement is on its way before the end.
+        tokio::select! {
+            biased;
+            done = process_socket(socket, acceptor, Handlers(session)) => done,
+            () = client.ended() => Ok(()),
+        }
     };
     // At the end, this drops the connection, which rolls back an open transaction.
     runtime.block_on(serve)
@@ -236,6 +247,7 @@ struct Session {
     server: &'static Server,
     /// The certificate that this connection has, if it uses TLS and a login can be bound to it.
     binding: Option<Arc<[u8]>>,
+    client: Arc<Client>,
     /// `None` until the client has logged in. Never locked by two at the same time, as a
     /// client sends one query at a time.
     state: Arc<Mutex<Option<State>>>,
@@ -261,6 +273,10 @@ impl Session {
         let state = MutexGuard::try_map(self.state.lock().await, Option::as_mut);
         let state = state.map_err(|_| fatal("08P01", "not logged in"))?;
         check_owner(state.served)?;
+        if state.client.is_ending() {
+            return Err(ended());
+        }
+        state.client.set_running(true);
         Ok(Active {
             state,
             _running: running,
@@ -288,6 +304,21 @@ impl DerefMut for Active<'_> {
     }
 }
 
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.state.settle();
+        self.state.client.set_running(false);
+    }
+}
+
+/// What a client gets that someone ended, as in PostgreSQL.
+fn ended() -> PgWireError {
+    fatal(
+        "57P01",
+        "terminating connection due to administrator command",
+    )
+}
+
 /// Fails if another server has the database, as what this one reads is old.
 fn check_owner(served: &Served) -> PgWireResult<()> {
     if served.database.store().store().is_taken_over() {
@@ -304,6 +335,9 @@ struct State {
     /// Keeps the database from being dropped while the session uses it.
     _attached: Attached,
     connection: Connection<'static, Store>,
+    client: Arc<Client>,
+    /// Keeps it in the list of clients.
+    _listed: Listed,
     settings: Settings,
     /// Names of the prepared statements that the client has not closed.
     prepared: HashSet<String>,
@@ -317,6 +351,24 @@ struct State {
 }
 
 impl State {
+    /// Says what the client does now, after a statement or a part of one.
+    fn settle(&self) {
+        self.client.settle(match &self.connection {
+            // The statement goes on with its rows.
+            _ if self.copy.is_some() => ActivityState::Active,
+            connection if connection.has_failed() => ActivityState::InFailedTransaction,
+            connection if connection.in_transaction() => ActivityState::InTransaction,
+            _ => ActivityState::Idle,
+        });
+    }
+
+    fn set(&mut self, name: &'static str, value: &str) {
+        self.settings.set(name, value);
+        if name == "application_name" {
+            self.client.set_application(value);
+        }
+    }
+
     /// Must be called after each statement, as the next one forgets what this one said.
     fn keep_notices(&mut self) {
         let level = self
@@ -363,6 +415,8 @@ const MAX_COPY: usize = 256 << 20;
 /// A statement that the client has prepared.
 struct Statement {
     command: Command,
+    /// The start of its text, for the list of clients.
+    sql: String,
     description: Description,
     /// The type of each parameter: what the client has chosen, or else what we tell it.
     parameters: Vec<PgType>,
@@ -391,6 +445,7 @@ impl StartupHandler for Session {
         // As SHOW says. Django calls set_config at each connection if this is another name.
         parameters.time_zone = "UTC".to_owned();
         let driver: AuthDriver<_> = AuthDriver::new(parameters);
+        let driver = driver.with_pid_secret_key_generator(Arc::new(Pid(self.client.pid)));
         let last = match message {
             PgWireFrontendMessage::Startup(startup) => {
                 protocol_negotiation(client, &startup).await?;
@@ -437,24 +492,45 @@ impl StartupHandler for Session {
         let served = attached.0;
         let mut connection = served.database.connect(MAIN_BRANCH);
         let user = client.metadata().get(METADATA_USER);
+        let user = user.cloned().unwrap_or_default();
+        let listed = self.server.clients.add(&self.client, &name, &user);
         connection.set_session(visaldb::sql::pg::Session {
             // A server of one file serves it by any name.
             database: name,
-            user: user.cloned().unwrap_or_default(),
+            user,
+            pid: self.client.pid,
+            activities: Some(&self.server.clients),
         });
-        *self.state.lock().await = Some(State {
+        let mut state = State {
             server: self.server,
             served,
             _attached: attached,
             connection,
+            client: self.client.clone(),
+            _listed: listed,
             settings: Settings::default(),
             prepared: HashSet::new(),
             closed: Vec::new(),
             copy: None,
             locks: locks::Held::default(),
             notices: Vec::new(),
-        });
+        };
+        // Most clients say it when they connect, and not with SET.
+        if let Some(name) = client.metadata().get("application_name") {
+            state.set("application_name", name);
+        }
+        *self.state.lock().await = Some(state);
         driver.complete_authentication(client, last).await
+    }
+}
+
+/// The number of a client, which it also gets when it connects.
+struct Pid(i32);
+
+impl PidSecretKeyGenerator for Pid {
+    fn generate(&self, client: &dyn ClientInfo) -> (i32, SecretKey) {
+        let (_, key) = RandomPidSecretKeyGenerator::default().generate(client);
+        (self.0, key)
     }
 }
 
@@ -485,6 +561,7 @@ impl ErrorHandler for Session {
         {
             state.connection.fail();
             state.copy = None;
+            state.settle();
         }
     }
 }
@@ -510,6 +587,7 @@ impl SimpleQueryHandler for Session {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let state = &mut *self.state().await?;
+        state.client.begin(query.trim_start());
         let mut responses = Vec::new();
         let ran = run_all(state, query, &mut responses).await;
         state.send_notices(client).await?;
@@ -670,6 +748,7 @@ impl ExtendedQueryHandler for Session {
         let statement = &*portal.statement.statement;
         let parameters = read_parameters(portal)?;
         let state = &mut *self.state().await?;
+        state.client.begin(&statement.sql);
         let result = run_command(
             state,
             &statement.command,
@@ -735,6 +814,7 @@ impl QueryParser for Session {
         });
         Ok(Some(Arc::new(Statement {
             command,
+            sql: clients::shorten(sql).to_owned(),
             parameters: parameters.collect(),
             description,
         })))
@@ -950,7 +1030,7 @@ async fn run_command(
             return Ok(Response::Execution(Tag::new(admin.command())));
         }
         Command::Setting(Request::Set(name, value)) => {
-            state.settings.set(name, value);
+            state.set(name, value);
             return Ok(Response::Execution(Tag::new("SET")));
         }
         Command::Setting(Request::Deallocate(None)) => {
@@ -974,12 +1054,17 @@ async fn run_command(
             let (value, tag) = match request {
                 Request::Show(name) => (Value::Text(state.settings.get(name)), "SHOW"),
                 Request::SetConfig(name, value) => {
-                    state.settings.set(name, value);
+                    state.set(name, value);
                     (Value::Text(value.clone()), "SELECT")
                 }
                 Request::Lock { key, wait } => {
                     let served = state.served;
-                    let taken = state.locks.take(&served.locks, *key, *wait).await;
+                    // It can wait for as long as another client wants, and nothing is lost if
+                    // it stops.
+                    let taken = tokio::select! {
+                        taken = state.locks.take(&served.locks, *key, *wait) => taken,
+                        () = state.client.asked_to_end() => return Err(ended()),
+                    };
                     match wait {
                         true => (Value::Text(String::new()), "SELECT"),
                         false => (Value::Boolean(taken), "SELECT"),

@@ -11,6 +11,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, LazyLock},
+    time::SystemTime,
 };
 
 use super::{Session, types};
@@ -197,6 +198,10 @@ fn text(text: impl Into<String>) -> Value {
 
 fn int(value: i32) -> Value {
     Value::Integer(value.into())
+}
+
+fn instant(time: SystemTime) -> Value {
+    Value::Instant(time.into())
 }
 
 fn yes(value: bool) -> Value {
@@ -822,6 +827,33 @@ impl Snapshot {
                 ("datcollate", text("C.UTF-8")),
                 ("datctype", text("C.UTF-8")),
             ]),
+            "pg_stat_activity" => {
+                let all = session.activities.map(super::Activities::list);
+                for client in all.unwrap_or_default() {
+                    let time = |time: Option<SystemTime>| time.map_or(Value::Null, instant);
+                    rows.add(&[
+                        ("datid", int(oid_of_name("database", &client.database))),
+                        ("datname", text(client.database)),
+                        ("pid", int(client.pid)),
+                        ("leader_pid", Value::Null),
+                        ("usesysid", int(ROLE)),
+                        ("usename", text(client.user)),
+                        ("application_name", text(client.application)),
+                        ("client_addr", text(client.address.ip().to_string())),
+                        ("client_port", int(client.address.port().into())),
+                        ("backend_start", instant(client.connected)),
+                        ("xact_start", time(client.transaction)),
+                        ("query_start", time(client.began)),
+                        ("state_change", instant(client.changed)),
+                        ("state", text(client.state.name())),
+                        ("backend_xid", Value::Null),
+                        ("backend_xmin", Value::Null),
+                        ("query_id", Value::Null),
+                        ("query", text(client.statement)),
+                        ("backend_type", text("client backend")),
+                    ]);
+                }
+            }
             "pg_roles" | "pg_authid" | "pg_user" => {
                 let user = text(&session.user);
                 rows.add(&match name {

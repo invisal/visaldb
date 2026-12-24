@@ -27,7 +27,7 @@ use visaldb::{
 };
 use visaldb_s3::S3Objects;
 
-use super::tls::Tls;
+use super::{clients::Clients, tls::Tls};
 use crate::{
     Failure, block_on,
     config::{Config, Flush, NAME_RULE, Place, S3, is_name},
@@ -123,6 +123,7 @@ pub struct Server {
     databases: RwLock<BTreeMap<String, &'static Served>>,
     home: Home,
     pool: Arc<Pool>,
+    pub clients: Clients,
     /// Without any, everyone may use every database.
     pub users: Option<Arc<Users>>,
     pub tls: Option<Tls>,
@@ -150,6 +151,7 @@ impl Server {
             databases: RwLock::default(),
             home,
             pool,
+            clients: Clients::default(),
             users,
             tls,
             listen: SocketAddr::from(([127, 0, 0, 1], 0)),

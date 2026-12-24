@@ -12,6 +12,7 @@ import {
 } from "react-router";
 import { isUnauthorized } from "./api";
 import { Layout } from "./Layout";
+import { Connections } from "./pages/Connections";
 import { Dashboard } from "./pages/Dashboard";
 import { Database } from "./pages/Database";
 import { Login } from "./pages/Login";
@@ -59,6 +60,7 @@ const router = createBrowserRouter([
     hydrateFallbackElement: <Waiting />,
     children: [
       { index: true, element: <Dashboard /> },
+      { path: "connections", element: <Connections /> },
       { path: "databases/:name", element: <Database /> },
       { path: "databases/:name/*", element: <ToDatabase /> },
     ],

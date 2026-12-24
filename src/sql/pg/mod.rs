@@ -5,6 +5,8 @@
 //! into a [`catalog::Snapshot`], as the size functions do. Its tables and functions are made
 //! from that.
 
+use std::{fmt::Debug, net::SocketAddr, time::SystemTime};
+
 pub mod catalog;
 pub mod functions;
 pub mod types;
@@ -23,6 +25,58 @@ pub const SERVER_VERSION_NUMBER: &str = "170006";
 pub struct Session {
     pub database: String,
     pub user: String,
+    /// What `pg_backend_pid()` returns.
+    pub pid: i32,
+    /// Everyone who is connected, for `pg_stat_activity`. Without it, that has no rows.
+    pub activities: Option<&'static dyn Activities>,
+}
+
+/// Who is connected to a server.
+pub trait Activities: Debug + Send + Sync {
+    fn list(&self) -> Vec<Activity>;
+}
+
+/// What one client of a server does.
+#[derive(Clone, Debug)]
+pub struct Activity {
+    pub pid: i32,
+    pub database: String,
+    pub user: String,
+    pub application: String,
+    pub address: SocketAddr,
+    pub state: ActivityState,
+    /// The one that runs, or the last one.
+    pub statement: String,
+    pub connected: SystemTime,
+    /// When the open transaction began.
+    pub transaction: Option<SystemTime>,
+    /// When the statement began.
+    pub began: Option<SystemTime>,
+    /// Since when it is in this state.
+    pub changed: SystemTime,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivityState {
+    /// A statement runs.
+    Active,
+    Idle,
+    /// A transaction is open, and no statement runs.
+    InTransaction,
+    /// The same, but it has failed.
+    InFailedTransaction,
+}
+
+impl ActivityState {
+    /// As PostgreSQL calls it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Idle => "idle",
+            Self::InTransaction => "idle in transaction",
+            Self::InFailedTransaction => "idle in transaction (aborted)",
+        }
+    }
 }
 
 impl Default for Session {
@@ -30,6 +84,8 @@ impl Default for Session {
         Self {
             database: "visaldb".to_owned(),
             user: "visaldb".to_owned(),
+            pid: 1,
+            activities: None,
         }
     }
 }
