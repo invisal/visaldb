@@ -156,6 +156,7 @@ fn router(web: Arc<Web>) -> Router {
         .route("/usage", get(usage))
         .route("/connections", get(connections))
         .route("/connections/{pid}", delete(end_connection))
+        .route("/connections/{pid}/cancel", post(cancel_statement))
         .route("/databases", get(databases).post(create_database))
         .route("/databases/{name}", delete(drop_database))
         .route("/databases/{name}/query", post(run_query))
@@ -363,11 +364,20 @@ async fn connections(State(web): State<Arc<Web>>) -> Json<Value> {
     Json(Value::Array(all.collect()))
 }
 
-/// Ends a connection. Its open transaction is rolled back. A statement that runs ends first:
-/// `waits` says whether one does.
+/// Ends a connection. The statement that it runs is stopped, and its open transaction is
+/// rolled back. This can take a moment after the answer.
 async fn end_connection(State(web): State<Arc<Web>>, Path(pid): Path<i32>) -> Response {
     match web.server.clients.end(pid) {
-        Some(is_now) => Json(json!({ "waits": !is_now })).into_response(),
+        true => StatusCode::NO_CONTENT.into_response(),
+        false => failure(StatusCode::NOT_FOUND, "this connection has ended already"),
+    }
+}
+
+/// Stops the statement that a connection runs, and nothing else.
+async fn cancel_statement(State(web): State<Arc<Web>>, Path(pid): Path<i32>) -> Response {
+    match web.server.clients.cancel(pid) {
+        Some(true) => StatusCode::NO_CONTENT.into_response(),
+        Some(false) => failure(StatusCode::CONFLICT, "the statement has ended already"),
         None => failure(StatusCode::NOT_FOUND, "this connection has ended already"),
     }
 }

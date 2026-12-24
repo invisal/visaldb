@@ -34,6 +34,10 @@ pub struct Session {
 /// Who is connected to a server.
 pub trait Activities: Debug + Send + Sync {
     fn list(&self) -> Vec<Activity>;
+
+    /// Stops the statement that a client runs, and with `ends` also ends the client. Returns
+    /// false if there is no such client. It can take a moment after this returns.
+    fn stop(&self, pid: i32, ends: bool) -> bool;
 }
 
 /// What one client of a server does.

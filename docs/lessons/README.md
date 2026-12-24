@@ -25,6 +25,7 @@ still hold.
 | [A test that did almost nothing](test-that-does-nothing.md) | Count what a random test really does |
 | [The parser can drop words without an error](parser-drops-words.md) | Try each optional part: it must work or be refused |
 | [A new kind of value in keys](two-ways-through-a-key.md) | The compiler does not find places that know a kind by its byte |
+| [A function that was called while planning](called-while-planning.md) | A function that does something is not folded |
 | [A function in an index can never change](functions-in-indexes.md) | What is in a key must be the same when we calculate it again |
 | [A benchmark that ran in memory](benchmark-in-memory.md) | Both sides of a comparison must write to the same disk |
 | [A step chosen before the change that settled](settled-before-the-step.md) | When a simulation fails, find out first whether the store or the model is wrong |

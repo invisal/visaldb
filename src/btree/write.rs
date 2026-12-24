@@ -15,6 +15,7 @@ use super::{
     track::{Keys, Tracked, Tracker},
 };
 use crate::{
+    interrupt,
     numbers::Numbers,
     store::{Commit, Error, PAGE_SIZE, Page, PageId, PageStore, PinnedRoot, Result, Root},
 };
@@ -248,7 +249,9 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
         self.changes.nodes.len() * PAGE_SIZE
     }
 
+    /// Fails if the transaction must not go on.
     fn check_time(&self) -> Result<()> {
+        interrupt::check()?;
         self.tracker.as_ref().map_or(Ok(()), Tracker::check_time)
     }
 

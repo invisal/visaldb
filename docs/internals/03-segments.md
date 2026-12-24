@@ -547,8 +547,13 @@ computer, the same way: see [In a directory](#in-a-directory).
   `"admin": { "listen": "..." }` puts them somewhere else. They have the users and the TLS of the
   server, and what is said about `listen` below is true for them too. If another program has the
   default port, the server starts without them.
-  Any user can end any connection there. A statement that runs is not interrupted, except one
-  that waits for an advisory lock.
+  Any user can end any connection there, or stop the statement that it runs.
+- To **stop a statement**, each connection has an `Interrupt` (`src/interrupt.rs`). Work that
+  calculates looks at it for each page that it reads, each row that it changes and every 256
+  rows that it joins, and work that waits is dropped. The thread knows its `Interrupt` while it
+  polls the work, so it is not passed around. New code with a long loop that reads no pages must
+  call `interrupt::check()`. Whatever saves runs in `interrupt::shield`, as nobody would know
+  what is saved if it was stopped. A sort is not stopped, only what comes before and after it.
 - `users` are the same for every database, and each may use all of them. Without `users`,
   everyone who can connect may. If other computers can connect, the config must say so with
   `"dangerous_allow_no_password": true`.

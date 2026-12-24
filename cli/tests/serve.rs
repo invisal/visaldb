@@ -1188,3 +1188,145 @@ fn a_trigger_that_runs_itself_ends_with_an_error() {
     assert_eq!(error.code().unwrap().code(), "54001");
     assert_eq!(client.query("SELECT * FROM t", &[]).unwrap().len(), 0);
 }
+
+/// It would take minutes, and all it needs is in memory, so it never waits.
+const SLOW: &str = "SELECT count(*) FROM many x JOIN many y ON x.same = y.same";
+
+fn with_many_rows(name: &str) -> Server {
+    let server = Server::start(name);
+    let sql = "CREATE TABLE many (id INTEGER PRIMARY KEY, same INTEGER);
+         INSERT INTO many SELECT i, 1 FROM generate_series(1, 50000) AS g(i)";
+    server.connect().batch_execute(sql).unwrap();
+    server
+}
+
+/// Waits until a client runs a statement that begins with `start`, and returns its number.
+fn running(client: &mut Client, start: &str) -> i32 {
+    let sql = "SELECT pid FROM pg_stat_activity
+         WHERE state = 'active' AND query LIKE $1 || '%' AND pid <> pg_backend_pid()";
+    for _ in 0..1000 {
+        if let Some(row) = client.query_opt(sql, &[&start]).unwrap() {
+            return row.get(0);
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    panic!("{start} does not run");
+}
+
+fn message_of(error: &postgres::Error) -> (&str, &str) {
+    let error = error.as_db_error().unwrap_or_else(|| panic!("{error}"));
+    (error.code().code(), error.message())
+}
+
+const BY_REQUEST: (&str, &str) = ("57014", "canceling statement due to user request");
+const BY_TIMEOUT: (&str, &str) = ("57014", "canceling statement due to statement timeout");
+
+/// What Ctrl-C in psql does.
+#[test]
+fn a_client_can_stop_its_statement() {
+    let server = with_many_rows("cancel");
+    let mut client = server.connect();
+    let mut other = server.connect();
+    let token = client.cancel_token();
+    // Without a statement, it does nothing to the next one.
+    token.cancel_query(NoTls).unwrap();
+    // The library does not wait until the server has read it.
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(query(&mut client, "SELECT 1"), "1 (1)");
+    let busy = thread::spawn(move || {
+        client.batch_execute("BEGIN").unwrap();
+        let prepared = client.query(SLOW, &[]).unwrap_err();
+        client.batch_execute("ROLLBACK; BEGIN").unwrap();
+        let simple = client.simple_query(SLOW).unwrap_err();
+        (prepared, simple, client)
+    });
+    for _ in 0..2 {
+        running(&mut other, SLOW);
+        token.cancel_query(NoTls).unwrap();
+        // Until the first one has ended.
+        thread::sleep(Duration::from_millis(300));
+    }
+    let (prepared, simple, mut client) = busy.join().unwrap();
+    assert_eq!(message_of(&prepared), BY_REQUEST);
+    assert_eq!(message_of(&simple), BY_REQUEST);
+    assert_eq!(error(&mut client, "SELECT 1").code(), "25P02");
+    client.batch_execute("ROLLBACK").unwrap();
+    assert_eq!(query(&mut client, "SELECT count(*) FROM many"), "50000 (1)");
+}
+
+/// Someone who guesses the number of a client cannot stop it.
+#[test]
+fn a_cancel_needs_the_key() {
+    let server = with_many_rows("cancel-key");
+    let mut client = server.connect();
+    let mut other = server.connect();
+    client
+        .batch_execute("SET statement_timeout = 1000")
+        .unwrap();
+    let busy = thread::spawn(move || client.query(SLOW, &[]).unwrap_err());
+    let pid = running(&mut other, SLOW);
+    let mut socket = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    let request = [16, 80_877_102, pid, 12345].map(i32::to_be_bytes);
+    socket.write_all(&request.concat()).unwrap();
+    // The server closes it, so it has been read.
+    let _ = socket.read_to_end(&mut Vec::new());
+    assert_eq!(message_of(&busy.join().unwrap()), BY_TIMEOUT);
+}
+
+#[test]
+fn functions_stop_and_end_others() {
+    let server = with_many_rows("cancel-sql");
+    let mut client = server.connect();
+    let mut other = server.connect();
+    let busy = thread::spawn(move || (client.query(SLOW, &[]).unwrap_err(), client));
+    let pid = running(&mut other, SLOW);
+    // Neither of these calls it, although its value could be known before there are rows.
+    let end = format!("SELECT pg_terminate_backend({pid})");
+    other.batch_execute(&format!("EXPLAIN {end}")).unwrap();
+    assert_eq!(query(&mut other, &format!("{end} WHERE 1 = 2")), "(0)");
+    assert_eq!(running(&mut other, SLOW), pid);
+    let cancel = other.prepare("SELECT pg_cancel_backend($1)").unwrap();
+    assert!(other.query_one(&cancel, &[&pid]).unwrap().get::<_, bool>(0));
+    let (stopped, mut client) = busy.join().unwrap();
+    assert_eq!(message_of(&stopped), BY_REQUEST);
+    assert_eq!(query(&mut client, "SELECT 1"), "1 (1)");
+    let busy = thread::spawn(move || {
+        let is_ended = client.query(SLOW, &[]).is_err();
+        (is_ended, client.simple_query("SELECT 1").is_err())
+    });
+    running(&mut other, SLOW);
+    let end = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+         WHERE pid <> pg_backend_pid() AND state = 'active'";
+    assert_eq!(query(&mut other, end), "t (1)");
+    assert_eq!(busy.join().unwrap(), (true, true));
+    let gone = format!("SELECT pg_cancel_backend({pid}), pg_terminate_backend({pid})");
+    assert_eq!(query(&mut other, &gone), "f|f (1)");
+}
+
+#[test]
+fn statements_have_a_time_limit() {
+    let server = with_many_rows("timeout");
+    let mut client = server.connect();
+    client
+        .batch_execute("SET statement_timeout = '200ms'")
+        .unwrap();
+    assert_eq!(query(&mut client, "SHOW statement_timeout"), "200ms (1)");
+    let begun = Instant::now();
+    assert_eq!(
+        message_of(&client.query(SLOW, &[]).unwrap_err()),
+        BY_TIMEOUT
+    );
+    let took = begun.elapsed();
+    assert!(took >= Duration::from_millis(200), "{took:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    // The limit is for each statement, and one that waits also has it.
+    assert_eq!(query(&mut client, "SELECT 1"), "1 (1)");
+    let mut other = server.connect();
+    other.batch_execute("SELECT pg_advisory_lock(1)").unwrap();
+    let waits = client.batch_execute("SELECT pg_advisory_lock(1)");
+    assert_eq!(message_of(&waits.unwrap_err()), BY_TIMEOUT);
+    client
+        .batch_execute("SET statement_timeout = DEFAULT")
+        .unwrap();
+    assert_eq!(query(&mut client, "SHOW statement_timeout"), "0 (1)");
+}

@@ -9,7 +9,10 @@ use super::{
     track::{Tracker, next_key, normalize},
     write::Changes,
 };
-use crate::store::{PageId, PageStore, PinnedRoot, Result};
+use crate::{
+    interrupt,
+    store::{PageId, PageStore, PinnedRoot, Result},
+};
 
 /// The order in which to read records.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -305,6 +308,8 @@ impl<'a, S: PageStore> Cursor<'a, S> {
         if let Some(scan) = &self.scan {
             scan.tracker.check_time()?;
         }
+        // The next leaf can be one that the transaction has changed, which is not loaded.
+        interrupt::check()?;
         let mut skipped = 0;
         loop {
             if let Some(leaf) = &self.leaf {

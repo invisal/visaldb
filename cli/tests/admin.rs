@@ -533,6 +533,11 @@ fn end(server: &Server, connection: &Json) -> Answer {
     server.request("DELETE", &path, &[API], "")
 }
 
+fn cancel(server: &Server, connection: &Json) -> Answer {
+    let path = format!("/api/connections/{}/cancel", connection["pid"]);
+    server.request("POST", &path, &[API], "")
+}
+
 #[test]
 fn connections_are_listed_and_ended() {
     let directory = Directory::new("connections");
@@ -572,14 +577,15 @@ fn connections_are_listed_and_ended() {
     assert!(own.get::<_, &str>(2).starts_with("SELECT pid, state"));
 
     // The one with the open transaction, whose changes are gone.
-    let ended = end(&server, &list[0]);
-    assert_eq!((ended.status, &*ended.body), (200, r#"{"waits":false}"#));
+    assert_eq!(cancel(&server, &list[0]).status, 409);
+    assert_eq!(end(&server, &list[0]).status, 204);
     let left = connections(&server, |list| list.len() == 1);
     assert_eq!(left[0]["application"], "second");
     assert!(client.batch_execute("COMMIT").is_err());
     let count = other.query_one("SELECT count(*) FROM t", &[]).unwrap();
     assert_eq!(count.get::<_, i64>(0), 1);
     assert_eq!(end(&server, &list[0]).status, 404);
+    assert_eq!(cancel(&server, &list[0]).status, 404);
 }
 
 /// One that waits for a lock of another client would otherwise never end.
@@ -604,7 +610,7 @@ fn a_connection_that_waits_for_a_lock_can_be_ended() {
     send(&mut second, b"Q", b"SELECT pg_advisory_lock(7)\0");
     let is_ready = |list: &[Json]| list.len() == 2 && list[1]["state"] == "active";
     let list = connections(&server, is_ready);
-    assert_eq!(end(&server, &list[1]).status, 200);
+    assert_eq!(end(&server, &list[1]).status, 204);
     let mut answer = Vec::new();
     second.read_to_end(&mut answer).unwrap();
     let answer = String::from_utf8_lossy(&answer);
@@ -619,25 +625,48 @@ fn a_connection_that_waits_for_a_lock_can_be_ended() {
     assert!(row.get::<_, bool>(0));
 }
 
-/// A statement that runs is not interrupted, and its answer still arrives.
+/// The first statement is cancelled, and the connection goes on. With the second one, it ends.
 #[test]
-fn a_connection_ends_after_its_statement() {
+fn a_statement_that_runs_is_stopped() {
     let directory = Directory::new("connections-busy");
     let server = open_server(&directory);
     let mut client = connect(&server, "busy");
     client
-        .batch_execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        .batch_execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, same INTEGER);
+             INSERT INTO t SELECT i, 1 FROM generate_series(1, 50000) AS g(i)",
+        )
         .unwrap();
-    let insert = "INSERT INTO t SELECT * FROM generate_series(1, 200000)";
-    let busy = thread::spawn(move || (client.execute(insert, &[]), client));
-    let list = connections(&server, |list| {
-        list[0]["state"] == "active" && list[0]["statement"] == insert
+    // It would take minutes, and all it needs is in memory, so it never waits.
+    let slow = "SELECT count(*) FROM t x JOIN t y ON x.same = y.same";
+    let busy = thread::spawn(move || {
+        let canceled = client.query_one(slow, &[]).unwrap_err();
+        let count = client.query_one("SELECT count(*) FROM t", &[]).unwrap();
+        let ended = client.query_one(slow, &[]).unwrap_err();
+        let is_closed = client.batch_execute("SELECT 1").is_err();
+        (canceled, count.get::<_, i64>(0), ended, is_closed)
     });
-    assert_eq!(end(&server, &list[0]).body, r#"{"waits":true}"#);
-    let (inserted, mut client) = busy.join().unwrap();
-    assert_eq!(inserted.unwrap(), 200_000);
+    let is_busy = |list: &[Json]| list[0]["state"] == "active" && list[0]["statement"] == slow;
+    let list = connections(&server, is_busy);
+    assert_eq!(cancel(&server, &list[0]).status, 204);
+    // The same statement again, which began later.
+    let before = list[0]["state_seconds"].as_f64().unwrap();
+    thread::sleep(Duration::from_secs_f64(before) + Duration::from_millis(300));
+    let list = connections(&server, is_busy);
+    assert_eq!(end(&server, &list[0]).status, 204);
     connections(&server, <[Json]>::is_empty);
-    assert!(client.batch_execute("SELECT 1").is_err());
+    let (canceled, count, ended, is_closed) = busy.join().unwrap();
+    let canceled = canceled.as_db_error().unwrap();
+    assert_eq!(canceled.code().code(), "57014");
+    assert_eq!(
+        canceled.message(),
+        "canceling statement due to user request"
+    );
+    assert_eq!(count, 50_000);
+    // The reason can get lost in the client library, but not that it has ended.
+    let code = ended.code().map(|code| code.code());
+    assert!(matches!(code, None | Some("57P01")), "{ended}");
+    assert!(is_closed);
 }
 
 #[test]

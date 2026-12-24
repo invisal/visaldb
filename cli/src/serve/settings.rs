@@ -1,12 +1,24 @@
 //! Statements about the connection and not the data, above all for the settings of
 //! PostgreSQL. Clients change some when they connect, so those statements have to work. But a value that would need us to do something else is an error.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use pgwire::error::PgWireResult;
 use visaldb::{relational::Type, sql::Description};
 
 use super::failure;
+
+/// How long a statement may take. 0 is without a limit.
+pub const STATEMENT_TIMEOUT: &str = "statement_timeout";
+
+/// The units of a time, in milliseconds, from the largest.
+const UNITS: &[(&str, u64)] = &[
+    ("d", 24 * 60 * 60 * 1000),
+    ("h", 60 * 60 * 1000),
+    ("min", 60 * 1000),
+    ("s", 1000),
+    ("ms", 1),
+];
 
 /// Transactions are always serializable, which is more than any other level asks for.
 const ISOLATION: &str = "transaction_isolation";
@@ -40,7 +52,7 @@ const KNOWN: &[(&str, &str, &[&str])] = &[
     ("idle_in_transaction_session_timeout", "0", &["0"]),
     ("lock_timeout", "0", &["0"]),
     ("row_security", "on", &[]),
-    ("statement_timeout", "0", &["0"]),
+    (STATEMENT_TIMEOUT, "0", &[]),
     ("transaction_timeout", "0", &["0"]),
     // PostgreSQL has no default schema with "". Names without one then mean `public` here.
     (
@@ -84,6 +96,12 @@ pub enum Request {
 }
 
 impl Settings {
+    pub fn statement_timeout(&self) -> Option<Duration> {
+        // Most clients never set it.
+        let limit = milliseconds(self.0.get(STATEMENT_TIMEOUT)?)?;
+        (limit > 0).then(|| Duration::from_millis(limit))
+    }
+
     pub fn get(&self, name: &str) -> String {
         let start = KNOWN.iter().find(|known| known.0 == name);
         let start = start.map_or("", |known| known.1);
@@ -246,7 +264,38 @@ fn set(words: &[&str]) -> PgWireResult<Request> {
     if !values.is_empty() && !values.iter().any(is_same) && !is_same(&start) {
         return Err(failure("0A000", format!("not supported: {name} = {value}")));
     }
+    let value = match name {
+        STATEMENT_TIMEOUT => duration(name, &value)?,
+        _ => value,
+    };
     Ok(Request::Set(name, value))
+}
+
+/// Reads a time such as `1500`, in milliseconds, or `2s`, and writes it as PostgreSQL does.
+pub fn duration(name: &str, value: &str) -> PgWireResult<String> {
+    // As much as PostgreSQL has.
+    let time = milliseconds(value).filter(|time| *time <= i32::MAX as u64);
+    let time = time.ok_or_else(|| {
+        let reason = format!("invalid value for {name}: {value:?}, which needs a time such as 5s");
+        failure("22023", reason)
+    })?;
+    if time == 0 {
+        return Ok("0".to_owned());
+    }
+    let unit = UNITS.iter().find(|(_, each)| time.is_multiple_of(*each));
+    let (unit, each) = unit.expect("all are a multiple of 1 ms");
+    Ok(format!("{}{unit}", time / each))
+}
+
+fn milliseconds(value: &str) -> Option<u64> {
+    let value = value.trim();
+    let end = value.find(|c: char| !c.is_ascii_digit());
+    let (number, unit) = value.split_at(end.unwrap_or(value.len()));
+    let unit = match unit.trim() {
+        "" => 1,
+        unit => UNITS.iter().find(|(name, _)| *name == unit)?.1,
+    };
+    number.parse::<u64>().ok()?.checked_mul(unit)
 }
 
 fn isolation(name: &'static str, modes: &[&str]) -> PgWireResult<Request> {
@@ -431,7 +480,11 @@ mod tests {
             ("SET missing = 1", "42704"),
             ("SHOW missing", "42704"),
             ("SET client_encoding = 'LATIN1'", "0A000"),
-            ("SET statement_timeout = 100", "0A000"),
+            ("SET lock_timeout = 100", "0A000"),
+            ("SET statement_timeout = soon", "22023"),
+            ("SET statement_timeout = -1", "22023"),
+            ("SET statement_timeout = '5 parsecs'", "22023"),
+            ("SET statement_timeout = '25d'", "22023"),
             ("SET synchronous_commit = off", "0A000"),
             ("SET default_tablespace = fast", "0A000"),
             ("SET default_with_oids = true", "0A000"),
@@ -455,6 +508,33 @@ mod tests {
         ] {
             assert_eq!(code(sql), expected, "{sql}");
         }
+    }
+
+    #[test]
+    fn times_have_units() {
+        for (sql, shown, limit) in [
+            ("SET statement_timeout = 1500", "1500ms", Some(1500)),
+            ("SET statement_timeout TO '5s'", "5s", Some(5000)),
+            ("SET statement_timeout = '120 s'", "2min", Some(120_000)),
+            ("SET SESSION statement_timeout = 0", "0", None),
+            ("SET statement_timeout = DEFAULT", "0", None),
+            (
+                "SELECT set_config('statement_timeout', '1000', false)",
+                "1s",
+                Some(1000),
+            ),
+        ] {
+            let request = Request::parse(sql).unwrap().unwrap();
+            let (Request::Set(name, value) | Request::SetConfig(name, value)) = request else {
+                panic!("{sql}");
+            };
+            let mut settings = Settings::default();
+            settings.set(name, &value);
+            assert_eq!(settings.get(STATEMENT_TIMEOUT), shown, "{sql}");
+            let limit = limit.map(Duration::from_millis);
+            assert_eq!(settings.statement_timeout(), limit, "{sql}");
+        }
+        assert_eq!(Settings::default().statement_timeout(), None);
     }
 
     #[test]

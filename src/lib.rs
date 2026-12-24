@@ -2,6 +2,7 @@ mod branches;
 pub mod btree;
 mod database;
 mod error;
+pub mod interrupt;
 mod numbers;
 pub mod relational;
 pub mod sql;

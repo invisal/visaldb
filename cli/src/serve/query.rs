@@ -4,16 +4,23 @@
 //! back, and `USE BRANCH` lasts until the end of the request. It runs on a thread of its own,
 //! as a session does, so that a slow statement does not hold up the other pages.
 
-use std::{thread, time::Duration};
+use std::{
+    pin::pin,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use pgwire::error::PgWireError;
 use serde_json::{Map, Value as Json, json};
-use visaldb::{Error, Raised, relational::Value, sql::QueryResult, store::MAIN_BRANCH};
+use visaldb::{
+    Error, Raised, interrupt::Interrupt, relational::Value, sql::QueryResult, store::MAIN_BRANCH,
+};
 
 use super::{
     STACK_BYTES,
     admin::Admin,
-    error_code,
+    clients, error_code,
     server::{Refusal, Server},
     settings::Request,
     split,
@@ -53,17 +60,7 @@ pub async fn run(server: &'static Server, query: Query) -> Result<Json, Refused>
             .enable_all()
             .build();
         let result = match runtime {
-            Ok(runtime) => runtime.block_on(async {
-                let ran = tokio::time::timeout(TIME_LIMIT, run_all(server, query)).await;
-                ran.unwrap_or_else(|_| {
-                    // Dropping it ends what runs: nothing of an unfinished commit is kept.
-                    let seconds = TIME_LIMIT.as_secs();
-                    Err(refused(
-                        408,
-                        format!("the statements took more than {seconds}s"),
-                    ))
-                })
-            }),
+            Ok(runtime) => runtime.block_on(run_all(server, query)),
             Err(error) => Err(refused(500, error.to_string())),
         };
         let _ = answer.send(result);
@@ -102,6 +99,8 @@ async fn run_all(server: &'static Server, query: Query) -> Result<Json, Refused>
         ..Default::default()
     });
 
+    let started = Instant::now();
+    let interrupt = Arc::new(Interrupt::default());
     let mut results = Vec::new();
     let mut notices = Vec::new();
     let mut error = Json::Null;
@@ -115,7 +114,14 @@ async fn run_all(server: &'static Server, query: Query) -> Result<Json, Refused>
         } else {
             match connection.prepare(statement) {
                 Ok(prepared) => {
-                    let result = connection.run(&prepared, &[]).await;
+                    let limit = TIME_LIMIT.saturating_sub(started.elapsed());
+                    let work = connection.run(&prepared, &[]);
+                    let result = clients::run(&interrupt, Some(limit), pin!(work)).await;
+                    if let Err(Error::Canceled(_)) = result {
+                        let seconds = TIME_LIMIT.as_secs();
+                        let reason = format!("the statements took more than {seconds}s");
+                        return Err(refused(408, reason));
+                    }
                     notices.extend(connection.take_messages().iter().map(notice));
                     match result {
                         Ok(result) => Ok(answer(prepared.command(), &result)),

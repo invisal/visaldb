@@ -14,7 +14,7 @@ use std::{
     time::SystemTime,
 };
 
-use super::{Session, types};
+use super::{Activities, Session, types};
 use crate::{
     Error, Result,
     btree::{Order, Reader},
@@ -235,6 +235,8 @@ pub struct Snapshot {
     view_columns: Vec<Vec<(String, Option<Type>)>>,
     sequences: Vec<Sequence>,
     functions: Vec<Function>,
+    /// Who is connected, for the functions that end them.
+    pub activities: Option<&'static dyn Activities>,
 }
 
 /// A constraint as `pg_constraint` has it.
@@ -459,7 +461,7 @@ fn array(values: impl IntoIterator<Item = impl ToString>) -> Value {
 }
 
 impl Snapshot {
-    pub async fn read(reader: &impl Reader) -> Result<Self> {
+    pub async fn read(reader: &impl Reader, session: &Session) -> Result<Self> {
         let views = list_views(reader).await?;
         let mut view_columns = Vec::with_capacity(views.len());
         for view in &views {
@@ -482,6 +484,7 @@ impl Snapshot {
             view_columns,
             sequences: list_sequences(reader).await?,
             functions: list_functions(reader).await?,
+            activities: session.activities,
         })
     }
 
@@ -828,7 +831,7 @@ impl Snapshot {
                 ("datctype", text("C.UTF-8")),
             ]),
             "pg_stat_activity" => {
-                let all = session.activities.map(super::Activities::list);
+                let all = session.activities.map(Activities::list);
                 for client in all.unwrap_or_default() {
                     let time = |time: Option<SystemTime>| time.map_or(Value::Null, instant);
                     rows.add(&[

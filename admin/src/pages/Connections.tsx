@@ -10,7 +10,7 @@ import { PlugsIcon, WarningIcon } from "@phosphor-icons/react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Link, useSearchParams } from "react-router";
-import { type Connection, endConnection, getConnections } from "../api";
+import { type Connection, cancelStatement, endConnection, getConnections } from "../api";
 import { formatAge } from "../catalog";
 
 const HEAD = "border-b border-kumo-hairline px-4 py-2 font-medium";
@@ -23,6 +23,11 @@ export function Connections() {
     queryKey: ["connections"],
     queryFn: getConnections,
     refetchInterval: 2000,
+  });
+  const queryClient = useQueryClient();
+  const cancel = useMutation({
+    mutationFn: cancelStatement,
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ["connections"] }),
   });
   const [ending, setEnding] = useState<Connection | null>(null);
   const shown = connections.data?.filter((each) => !database || each.database === database);
@@ -49,6 +54,14 @@ export function Connections() {
           size="sm"
           icon={<WarningIcon weight="fill" />}
           description={connections.error.message}
+        />
+      )}
+      {cancel.isError && (
+        <Banner
+          variant="error"
+          size="sm"
+          icon={<WarningIcon weight="fill" />}
+          description={`Connection ${cancel.variables}: ${cancel.error.message}`}
         />
       )}
       <LayerCard className="overflow-x-auto p-0">
@@ -98,15 +111,28 @@ export function Connections() {
                   <td className={`${CELL} whitespace-nowrap tabular-nums`}>
                     {formatAge(each.connected_seconds)}
                   </td>
-                  <td className={`${CELL} text-right`}>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      disabled={each.ending}
-                      onClick={() => setEnding(each)}
-                    >
-                      {each.ending ? "Ending" : "End"}
-                    </Button>
+                  <td className={CELL}>
+                    <div className="flex justify-end gap-2">
+                      {each.state === "active" && !each.ending && (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          title="Stop the statement and keep the connection"
+                          loading={cancel.isPending && cancel.variables === each.pid}
+                          onClick={() => cancel.mutate(each.pid)}
+                        >
+                          Cancel
+                        </Button>
+                      )}
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={each.ending}
+                        onClick={() => setEnding(each)}
+                      >
+                        {each.ending ? "Ending" : "End"}
+                      </Button>
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -157,8 +183,8 @@ function EndConnection({ connection, onDone }: { connection: Connection; onDone:
       <LayerDialog.Content>
         <LayerDialog.Title>End connection {connection.pid}?</LayerDialog.Title>
         <LayerDialog.Description>
-          What its open transaction changed is rolled back. A statement that runs is not
-          interrupted: the connection ends after it. The client can connect again.
+          The statement that it runs is stopped, and what its open transaction changed is rolled
+          back. The client can connect again.
         </LayerDialog.Description>
         <LayerDialog.Body>
           {end.isError && (

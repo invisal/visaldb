@@ -146,9 +146,13 @@ export type Connection = {
 
 export const getConnections = () => api<Connection[]>("/connections");
 
-/** Rolls back what it has open. A statement that runs is done first, and then it `waits`. */
+/** Stops the statement that it runs, and rolls back what it has open. */
 export const endConnection = (pid: number) =>
-  api<{ waits: boolean }>(`/connections/${pid}`, { method: "DELETE" });
+  api<void>(`/connections/${pid}`, { method: "DELETE" });
+
+/** Stops the statement that it runs, and nothing else. Fails if it runs none. */
+export const cancelStatement = (pid: number) =>
+  api<void>(`/connections/${pid}/cancel`, { method: "POST" });
 
 /** The same as CREATE DATABASE. */
 export const createDatabase = (name: string) =>

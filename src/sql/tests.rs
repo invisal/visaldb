@@ -9,6 +9,7 @@ use crate::{
 mod alter;
 mod firing;
 mod frameworks;
+mod interrupt;
 mod plpgsql;
 mod triggers;
 

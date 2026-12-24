@@ -22,6 +22,7 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     ops::{Deref, DerefMut},
     path::Path,
+    pin::pin,
     sync::Arc,
     thread,
 };
@@ -38,6 +39,7 @@ use pgwire::{
             mechanism::AuthMechanismFactory, protocol_negotiation, sasl::scram::ScramAuth,
             save_startup_parameters_to_metadata,
         },
+        cancel::CancelHandler,
         copy::CopyHandler,
         portal::{Format, Portal},
         query::{
@@ -52,6 +54,7 @@ use pgwire::{
     error::{ErrorInfo, PgWireError, PgWireResult},
     messages::{
         PgWireBackendMessage, PgWireFrontendMessage,
+        cancel::CancelRequest,
         copy::{CopyData, CopyDone, CopyFail},
         data::{NoData, ParameterDescription},
         extendedquery::{
@@ -75,7 +78,7 @@ use visaldb::{
 use admin::Admin;
 use clients::{Client, Listed};
 use server::{Attached, Refusal, Running, Served, Server, Store};
-use settings::{Request, Settings};
+use settings::{Request, STATEMENT_TIMEOUT, Settings};
 use tls::Tls;
 pub use tls::TlsFiles;
 use together::Together;
@@ -239,6 +242,10 @@ impl PgWireServerHandlers for Handlers {
     fn error_handler(&self) -> Arc<impl ErrorHandler> {
         self.0.clone()
     }
+
+    fn cancel_handler(&self) -> Arc<impl CancelHandler> {
+        self.0.clone()
+    }
 }
 
 /// One client.
@@ -273,6 +280,10 @@ impl Session {
         let state = MutexGuard::try_map(self.state.lock().await, Option::as_mut);
         let state = state.map_err(|_| fatal("08P01", "not logged in"))?;
         check_owner(state.served)?;
+        // A COPY goes on, so it is not too late to stop it.
+        if state.copy.is_none() {
+            state.client.forget_cancel();
+        }
         if state.client.is_ending() {
             return Err(ended());
         }
@@ -362,6 +373,14 @@ impl State {
         });
     }
 
+    /// What the client gets for an error of a statement.
+    fn failure(&self, error: &Error) -> PgWireError {
+        match error {
+            Error::Canceled(_) if self.client.is_ending() => ended(),
+            error => sql_failure(error),
+        }
+    }
+
     fn set(&mut self, name: &'static str, value: &str) {
         self.settings.set(name, value);
         if name == "application_name" {
@@ -445,7 +464,7 @@ impl StartupHandler for Session {
         // As SHOW says. Django calls set_config at each connection if this is another name.
         parameters.time_zone = "UTC".to_owned();
         let driver: AuthDriver<_> = AuthDriver::new(parameters);
-        let driver = driver.with_pid_secret_key_generator(Arc::new(Pid(self.client.pid)));
+        let driver = driver.with_pid_secret_key_generator(Arc::new(Pid(self.client.clone())));
         let last = match message {
             PgWireFrontendMessage::Startup(startup) => {
                 protocol_negotiation(client, &startup).await?;
@@ -519,18 +538,34 @@ impl StartupHandler for Session {
         if let Some(name) = client.metadata().get("application_name") {
             state.set("application_name", name);
         }
+        // Such as node-postgres, with the setting of the same name.
+        if let Some(limit) = client.metadata().get(STATEMENT_TIMEOUT) {
+            let limit = settings::duration(STATEMENT_TIMEOUT, limit);
+            let limit = limit.map_err(|error| fatal("22023", error.to_string()))?;
+            state.set(STATEMENT_TIMEOUT, &limit);
+        }
         *self.state.lock().await = Some(state);
         driver.complete_authentication(client, last).await
     }
 }
 
 /// The number of a client, which it also gets when it connects.
-struct Pid(i32);
+struct Pid(Arc<Client>);
 
 impl PidSecretKeyGenerator for Pid {
     fn generate(&self, client: &dyn ClientInfo) -> (i32, SecretKey) {
         let (_, key) = RandomPidSecretKeyGenerator::default().generate(client);
-        (self.0, key)
+        self.0.set_key(key.clone());
+        (self.0.pid, key)
+    }
+}
+
+/// From a connection that does nothing else, and that needs no login.
+#[async_trait]
+impl CancelHandler for Session {
+    async fn on_cancel_request(&self, request: CancelRequest) {
+        let clients = &self.server.clients;
+        clients.cancel_with_key(request.pid, &request.secret_key);
     }
 }
 
@@ -876,6 +911,8 @@ impl CopyHandler for Session {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let state = &mut *self.state().await?;
+        let stopped = state.client.check_cancel();
+        stopped.map_err(|error| state.failure(&error))?;
         let Some(Incoming { data, .. }) = &mut state.copy else {
             return Err(failure("08P01", "data without COPY"));
         };
@@ -901,10 +938,12 @@ impl CopyHandler for Session {
             let Some(Incoming { prepared, data }) = state.copy.take() else {
                 return Err(failure("08P01", "the end of data without COPY"));
             };
-            let count = state.connection.copy(&prepared, &data).await;
+            let limit = state.settings.statement_timeout();
+            let copy = state.connection.copy(&prepared, &data);
+            let count = state.client.run(limit, pin!(copy)).await;
             state.keep_notices();
             state.send_notices(client).await?;
-            count.map_err(|error| sql_failure(&error))?
+            count.map_err(|error| state.failure(&error))?
         };
         send_execution_response(client, Tag::new("COPY").with_rows(count as usize)).await
     }
@@ -1061,10 +1100,11 @@ async fn run_command(
                     let served = state.served;
                     // It can wait for as long as another client wants, and nothing is lost if
                     // it stops.
-                    let taken = tokio::select! {
-                        taken = state.locks.take(&served.locks, *key, *wait) => taken,
-                        () = state.client.asked_to_end() => return Err(ended()),
-                    };
+                    let limit = state.settings.statement_timeout();
+                    let locks = &mut state.locks;
+                    let take = async { Ok(locks.take(&served.locks, *key, *wait).await) };
+                    let taken = state.client.run(limit, take).await;
+                    let taken = taken.map_err(|error| state.failure(&error))?;
                     match wait {
                         true => (Value::Text(String::new()), "SELECT"),
                         false => (Value::Boolean(taken), "SELECT"),
@@ -1102,7 +1142,11 @@ async fn run_command(
             stream::empty(),
         )));
     }
-    let result = state.connection.run(prepared, parameters).await;
+    let limit = state.settings.statement_timeout();
+    // Pinned here, as it is large, and each function that it is passed to would copy it to its
+    // own part of the stack.
+    let work = state.connection.run(prepared, parameters);
+    let result = state.client.run(limit, pin!(work)).await;
     state.keep_notices();
     let result = match (command, result) {
         // PostgreSQL only warns about these.
@@ -1110,7 +1154,7 @@ async fn run_command(
         ("COMMIT", Err(Error::TransactionFailed)) => {
             return Ok(Response::TransactionEnd(Tag::new("ROLLBACK")));
         }
-        (_, result) => result.map_err(|error| sql_failure(&error))?,
+        (_, result) => result.map_err(|error| state.failure(&error))?,
     };
     let changes = Tag::new(command).with_rows(result.changes as usize);
     Ok(match command {
@@ -1280,6 +1324,7 @@ fn error_code(error: &Error) -> &str {
         Error::BranchExists(_) => "42710",
         Error::DeleteMainBranch => "2BP01",
         Error::CommitUnknown => "08007",
+        Error::Canceled(_) => "57014",
         // As when the server shuts down, so that clients connect again.
         Error::TakenOver => "57P01",
         Error::PageNotFound(_)

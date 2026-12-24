@@ -131,9 +131,13 @@ async fn run_limited<S: PageStore>(
 }
 
 fn in_line(line: u64, error: Error) -> Error {
-    Error::InCopy {
-        line,
-        error: Box::new(error),
+    match error {
+        // The line has nothing to do with it.
+        Error::Canceled(_) => error,
+        error => Error::InCopy {
+            line,
+            error: Box::new(error),
+        },
     }
 }
 

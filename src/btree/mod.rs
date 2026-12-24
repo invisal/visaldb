@@ -20,7 +20,10 @@ pub use write::{Saved, WriteTxn};
 
 use std::{borrow::Cow, ops::Bound};
 
-use crate::store::{Error, PAGE_SIZE, PageId, PageStore, Result};
+use crate::{
+    interrupt,
+    store::{Error, PAGE_SIZE, PageId, PageStore, Result},
+};
 use node::{Leaf, Node, OVERFLOW_CAPACITY, Overflow, ValueRef, open_overflow};
 
 /// Reads a node. `level` is the level its parent expects, or `None` for a root.
@@ -28,6 +31,8 @@ use node::{Leaf, Node, OVERFLOW_CAPACITY, Overflow, ValueRef, open_overflow};
 /// Checking that each step goes down exactly one level also guarantees that a
 /// damaged tree cannot send us around in circles.
 async fn load<S: PageStore>(store: &S, id: PageId, level: Option<u8>) -> Result<Node> {
+    // Whatever reads a lot comes by here.
+    interrupt::check()?;
     let node = Node::open(id, store.read_one(id).await?)?;
     if level.is_some_and(|level| level != node.level()) {
         return Err(Error::CorruptPage("child is at the wrong level"));
@@ -261,6 +266,7 @@ async fn load_overflow<S: PageStore>(store: &S, overflow: Overflow) -> Result<Ve
     let end = overflow.first.0 + overflow.page_count();
     let mut next = overflow.first.0;
     while next < end {
+        interrupt::check()?;
         let batch_end = end.min(next + OVERFLOW_BATCH);
         let ids: Vec<_> = (next..batch_end).map(PageId).collect();
         for (id, page) in ids.iter().zip(store.read(&ids).await?) {

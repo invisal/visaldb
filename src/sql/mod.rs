@@ -30,7 +30,7 @@ mod view;
 mod words;
 
 use crate::{
-    Database, Result,
+    Database, Result, interrupt,
     relational::{Type, Value},
     store::PageStore,
 };
@@ -99,7 +99,10 @@ impl<S: PageStore> Database<S> {
     ) -> Result<QueryResult> {
         prepared.check(given.parameters)?;
         match &prepared.parsed.statement {
-            Statement::Branch(statement) => branch::run(self, branch, statement).await,
+            // It changes the store at once, without a transaction.
+            Statement::Branch(statement) => {
+                interrupt::shield(branch::run(self, branch, statement)).await
+            }
             Statement::Select(_) | Statement::Explain(_) => {
                 let snapshot = self.read(branch).await?;
                 execute::run_read_only(&snapshot, prepared, given).await

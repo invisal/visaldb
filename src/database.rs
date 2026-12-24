@@ -11,6 +11,7 @@ use crate::{
     Error, Result,
     branches::{Branches, Offer, Registration, Turn},
     btree::{Keys, Snapshot, Tracked, WriteTxn, collect_and_count_live},
+    interrupt,
     numbers::Numbers,
     relational::catalog::check_format,
     store::{PageStore, Restore, RestoreTo, Root},
@@ -270,7 +271,13 @@ impl<S: PageStore> Writer<'_, S> {
     ///
     /// Transactions that commit at the same time are saved together, and then get the same
     /// version. If the future is dropped, the changes may be saved or not.
+    ///
+    /// An [`Interrupt`](crate::interrupt::Interrupt) does not stop this once it has begun.
     pub async fn commit(self) -> Result<Root> {
+        interrupt::shield(self.commit_now()).await
+    }
+
+    async fn commit_now(self) -> Result<Root> {
         let database = self.database;
         let root = self.save().await?;
         // The changes are saved, so an error here must not look like a failed

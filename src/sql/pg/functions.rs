@@ -16,6 +16,10 @@ use crate::{
 pub enum PgFunction {
     /// `pg_backend_pid()`.
     BackendPid,
+    /// `pg_cancel_backend(pid)` and `pg_terminate_backend(pid)`.
+    StopBackend {
+        ends: bool,
+    },
     /// `format_type(type, modifier)`.
     FormatType,
     /// `oid::regclass`: the name of a table, view, sequence or index.
@@ -147,6 +151,8 @@ pub fn find(name: &str) -> Option<Found> {
         "pg_relation_is_publishable" | "pg_is_in_recovery" => Constant(Value::Boolean(false)),
         "pg_stat_get_numscans" => Constant(Value::Integer(0)),
         "pg_backend_pid" => Function(PgFunction::BackendPid),
+        "pg_cancel_backend" => Function(PgFunction::StopBackend { ends: false }),
+        "pg_terminate_backend" => Function(PgFunction::StopBackend { ends: true }),
         "pg_get_partkeydef"
         | "obj_description"
         | "col_description"
@@ -196,7 +202,9 @@ impl PgFunction {
             | PgFunction::ExpandedElement
             | PgFunction::ExpandedPosition
             | PgFunction::SeriesBound => Type::Int32,
-            PgFunction::ArrayContains | PgFunction::Match { .. } => Type::Boolean,
+            PgFunction::ArrayContains
+            | PgFunction::Match { .. }
+            | PgFunction::StopBackend { .. } => Type::Boolean,
             _ => Type::Text,
         }
     }
@@ -212,6 +220,7 @@ impl PgFunction {
                 | PgFunction::FunctionResult
                 | PgFunction::FunctionArguments
                 | PgFunction::SerialSequence
+                | PgFunction::StopBackend { .. }
         )
     }
 
@@ -426,6 +435,15 @@ impl PgFunction {
             }
             // The binder makes these constants.
             PgFunction::Database | PgFunction::User | PgFunction::BackendPid => Value::Null,
+            PgFunction::StopBackend { ends } => {
+                let Value::Integer(pid) = first else {
+                    return Ok(Value::Null);
+                };
+                let activities = catalog()?.activities;
+                let pid = i32::try_from(*pid).ok();
+                let stop = activities.zip(pid).map(|(all, pid)| all.stop(pid, ends));
+                Value::Boolean(stop.unwrap_or(false))
+            }
             PgFunction::Setting => {
                 let Value::Text(name) = first else {
                     return Ok(Value::Null);

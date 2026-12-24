@@ -1,4 +1,4 @@
-use crate::relational::Type;
+use crate::{interrupt::Cause, relational::Type};
 use std::{fmt, io};
 
 use crate::store::{PageId, Version};
@@ -159,6 +159,8 @@ pub enum Error {
     Io(io::Error),
     /// Whoever saved this change together with others was interrupted. It may be saved or not.
     CommitUnknown,
+    /// The statement was stopped before its end, so it changed nothing.
+    Canceled(Cause),
     /// Another server has opened the database since, and only it can change it now.
     TakenOver,
     /// A setting that the store cannot work with.
@@ -360,6 +362,12 @@ impl fmt::Display for Error {
                 write!(f, "expected {expected} parameters, found {found}")
             }
             Error::Io(error) => write!(f, "I/O error: {error}"),
+            Error::Canceled(Cause::Request) => {
+                f.write_str("canceling statement due to user request")
+            }
+            Error::Canceled(Cause::Timeout) => {
+                f.write_str("canceling statement due to statement timeout")
+            }
             Error::TakenOver => {
                 f.write_str("another server has taken over this database, so it cannot change here")
             }

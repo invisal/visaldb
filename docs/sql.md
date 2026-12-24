@@ -153,6 +153,8 @@ Tools such as psql and DBeaver call these. [clients.md](clients.md) says more ab
 | `version()` | `PostgreSQL 17.6 (visaldb <version>)` |
 | `pg_encoding_to_char(...)` | `UTF8` |
 | `pg_backend_pid()` | The number of the connection, as in `pg_stat_activity`. Each has a new one. 1 in the admin pages |
+| `pg_cancel_backend(pid)` | Stops the statement that a connection runs, as `Ctrl-C` in `psql` does. False if there is no such connection |
+| `pg_terminate_backend(pid)` | Also ends the connection, which rolls back its open transaction. Any user can end any connection |
 | `pg_has_role`, `has_*_privilege`, `*_is_visible` | Always true. There is one role, which may do everything |
 | `pg_is_in_recovery()`, `pg_relation_is_publishable(...)` | False |
 | `pg_stat_get_numscans(...)` | 0 |
@@ -184,7 +186,16 @@ PostgreSQL would name it, such as `users_id_seq`, but not in `pg_class`.
 server (`cli/src/serve/settings.rs`), not by the database. It knows the settings that clients
 change when they connect, such as `client_encoding`, `datestyle`, `search_path`,
 `timezone` and `extra_float_digits`. A value that would ask for something we do not do, such
-as `statement_timeout` other than 0, is an error.
+as `lock_timeout` other than 0, is an error.
+
+`statement_timeout` is how long a statement may take, such as `1500` (in milliseconds), `'5s'`
+or `'2min'`. After that it fails with `57014`. 0, which is the default, means no limit. A client
+can also send it when it connects. The time of a `COPY` counts from when all of its data is
+here.
+
+A statement that was stopped, by this or by someone, has changed nothing. If it is in a
+transaction, that has failed, as after any other error. A `COMMIT` that has begun to save is not
+stopped, so what a client is told about it is true.
 
 The server also has the advisory locks of a session, which Prisma takes during migrations:
 `pg_advisory_lock(key)`, `pg_try_advisory_lock(key)`, `pg_advisory_unlock(key)` and

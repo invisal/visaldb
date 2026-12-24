@@ -498,6 +498,8 @@ impl Expression {
                 | Expression::Subquery(_)
                 | Expression::Outer(_)
                 | Expression::RowNumber(_)
+                // It does something, which must not happen while planning, such as in EXPLAIN.
+                | Expression::Pg(PgFunction::StopBackend { .. }, ..)
         );
         self.for_each_part(&mut |part| can_fold &= matches!(part, Expression::Constant(_)));
         let value = match can_fold {

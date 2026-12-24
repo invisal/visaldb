@@ -7,18 +7,23 @@
 
 use std::{
     collections::BTreeMap,
-    future::poll_fn,
+    future::{pending, poll_fn},
     net::SocketAddr,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicI32, Ordering},
     },
     task::Poll,
     time::{Duration, SystemTime},
 };
 
+use pgwire::messages::startup::SecretKey;
 use tokio::sync::watch;
-use visaldb::sql::pg::{Activity, ActivityState};
+use visaldb::{
+    Result,
+    interrupt::{Cause, Interrupt},
+    sql::pg::{Activity, ActivityState},
+};
 
 /// How much of a statement is kept, as in PostgreSQL.
 const MOST_TEXT: usize = 1024;
@@ -51,10 +56,14 @@ pub struct Client {
     pub pid: i32,
     address: SocketAddr,
     started: SystemTime,
+    /// What it must show to stop its statement from another connection, as Ctrl-C of psql does.
+    key: OnceLock<SecretKey>,
     /// Someone asked for its end.
     ending: watch::Sender<bool>,
-    /// A statement runs, which must not be interrupted.
+    /// A statement runs. It is stopped with `interrupt`, and the client must not be ended
+    /// before that.
     is_running: AtomicBool,
+    interrupt: Arc<Interrupt>,
     now: Mutex<Now>,
 }
 
@@ -97,8 +106,10 @@ impl Clients {
             pid,
             address,
             started: now,
+            key: OnceLock::new(),
             ending: watch::Sender::new(false),
             is_running: AtomicBool::new(false),
+            interrupt: Arc::default(),
             now: Mutex::new(Now {
                 database: String::new(),
                 user: String::new(),
@@ -135,19 +146,53 @@ impl Clients {
         all.iter().map(describe).collect()
     }
 
-    /// Asks for the end of a client. Returns `None` if there is none with this number, or
-    /// else whether it can end at once: a statement that runs is not interrupted, and the
-    /// client ends after it.
-    pub fn end(&self, pid: i32) -> Option<bool> {
-        let client = lock(&self.all).get(&pid).cloned()?;
+    fn get(&self, pid: i32) -> Option<Arc<Client>> {
+        lock(&self.all).get(&pid).cloned()
+    }
+
+    /// Asks for the end of a client, and stops the statement that it runs. Returns false if
+    /// there is none with this number.
+    pub fn end(&self, pid: i32) -> bool {
+        let Some(client) = self.get(pid) else {
+            return false;
+        };
+        // In this order, so that a statement that begins now sees one of them.
         client.ending.send_replace(true);
-        Some(!client.is_running.load(Ordering::SeqCst))
+        client.interrupt.ask(Cause::Request);
+        true
+    }
+
+    /// Stops the statement that a client runs, if it runs one. Returns `None` if there is no
+    /// client with this number, or else whether it runs one.
+    pub fn cancel(&self, pid: i32) -> Option<bool> {
+        let client = self.get(pid)?;
+        // Between statements this does nothing, as the next one forgets it.
+        client.interrupt.ask(Cause::Request);
+        // A COPY that waits for its data also runs.
+        let is_active = client.describe().state == ActivityState::Active;
+        Some(is_active || client.is_running.load(Ordering::SeqCst))
+    }
+
+    /// Like `cancel`, for someone who has not logged in, but who knows the key of the client.
+    pub fn cancel_with_key(&self, pid: i32, key: &SecretKey) {
+        let client = self.get(pid);
+        let known = client.as_ref().and_then(|client| client.key.get());
+        if known.is_some_and(|known| known.eq_value(key)) {
+            self.cancel(pid);
+        }
     }
 }
 
 impl visaldb::sql::pg::Activities for Clients {
     fn list(&self) -> Vec<Activity> {
         self.list().into_iter().map(|(client, _)| client).collect()
+    }
+
+    fn stop(&self, pid: i32, ends: bool) -> bool {
+        match ends {
+            true => self.end(pid),
+            false => self.cancel(pid).is_some(),
+        }
     }
 }
 
@@ -185,12 +230,37 @@ impl Client {
         self.is_running.store(is_running, Ordering::SeqCst);
     }
 
+    /// Must be called before asking `is_ending`: whoever ends the client sets that first, and
+    /// then stops the statement.
+    pub fn forget_cancel(&self) {
+        self.interrupt.reset();
+    }
+
+    /// Fails if someone stopped the statement, for one that is not in `run` now.
+    pub fn check_cancel(&self) -> Result<()> {
+        self.interrupt.check()
+    }
+
+    /// Runs a part of a statement that can be stopped.
+    pub async fn run<T>(
+        &self,
+        limit: Option<Duration>,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        run(&self.interrupt, limit, work).await
+    }
+
+    /// Only the first key counts, as there is one login.
+    pub fn set_key(&self, key: SecretKey) {
+        let _ = self.key.set(key);
+    }
+
     pub fn is_ending(&self) -> bool {
         *self.ending.borrow()
     }
 
     /// Returns once someone asked for the end, also while a statement runs.
-    pub async fn asked_to_end(&self) {
+    async fn asked_to_end(&self) {
         // Only fails without a sender, which this has.
         let _ = self.ending.subscribe().wait_for(|ending| *ending).await;
     }
@@ -229,6 +299,29 @@ impl Client {
     }
 }
 
+/// Runs `work` until it ends, someone stops it, or it takes longer than `limit`.
+pub async fn run<T>(
+    interrupt: &Arc<Interrupt>,
+    limit: Option<Duration>,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let work = interrupt.run(limit, work);
+    let Some(limit) = limit else {
+        return work.await;
+    };
+    // Work that calculates looks at the clock itself. This is for work that waits.
+    let timer = async {
+        tokio::time::sleep(limit).await;
+        interrupt.ask(Cause::Timeout);
+        pending().await
+    };
+    tokio::select! {
+        biased;
+        result = work => result,
+        result = timer => result,
+    }
+}
+
 /// The part of a statement that is kept.
 pub fn shorten(sql: &str) -> &str {
     &sql[..sql.floor_char_boundary(MOST_TEXT)]
@@ -253,7 +346,8 @@ mod tests {
     fn a_client_is_listed_from_its_login_to_its_end() {
         let (clients, client) = client();
         assert!(clients.list().is_empty());
-        assert_eq!(clients.end(client.pid), None);
+        assert!(!clients.end(client.pid));
+        assert_eq!(clients.cancel(client.pid), None);
         let listed = clients.add(&client, "shop", "app");
         client.begin("SELECT 1");
         let (activity, ending) = clients.list().remove(0);
@@ -278,6 +372,23 @@ mod tests {
     }
 
     #[test]
+    fn only_the_key_of_a_client_stops_it() {
+        let (clients, client) = client();
+        let _listed = clients.add(&client, "shop", "app");
+        // Before it has one.
+        clients.cancel_with_key(client.pid, &SecretKey::default());
+        client.check_cancel().unwrap();
+        client.set_key(SecretKey::I32(7));
+        clients.cancel_with_key(client.pid, &SecretKey::I32(8));
+        clients.cancel_with_key(client.pid + 1, &SecretKey::I32(7));
+        client.check_cancel().unwrap();
+        clients.cancel_with_key(client.pid, &SecretKey::I32(7));
+        assert!(client.check_cancel().is_err());
+        client.forget_cancel();
+        client.check_cancel().unwrap();
+    }
+
+    #[test]
     fn a_client_ends_only_between_statements() {
         let (clients, client) = client();
         let _listed = clients.add(&client, "shop", "app");
@@ -294,7 +405,7 @@ mod tests {
             };
             assert!(!is_ended().await);
             client.set_running(true);
-            assert_eq!(clients.end(client.pid), Some(false));
+            assert!(clients.end(client.pid));
             assert!(!is_ended().await);
             client.set_running(false);
             assert!(is_ended().await);

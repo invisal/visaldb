@@ -38,6 +38,7 @@ use triggers::{Firing, Messages};
 use crate::{
     Error, Result,
     btree::{Order, Reader, WriteTxn},
+    interrupt,
     relational::{
         self, Column, DefaultValue, Defaults, Event, KeyPart, NewForeignKey, Type, Value,
         encode_equal,
@@ -100,7 +101,7 @@ async fn run_parsed<S: PageStore>(
     // These are all read before the statement changes anything.
     let infos = analyze_subqueries(txn, parsed, known, given).await?;
     let sizes = measure(txn, parsed).await?;
-    let catalog = read_catalog(txn, parsed).await?;
+    let catalog = read_catalog(txn, parsed, given.session).await?;
     let context = Context {
         catalog: catalog.as_ref(),
         session: given.session,
@@ -214,7 +215,7 @@ async fn read_parsed(
 ) -> Result<QueryResult> {
     let infos = analyze_subqueries(reader, parsed, known, given).await?;
     let sizes = measure(reader, parsed).await?;
-    let catalog = read_catalog(reader, parsed).await?;
+    let catalog = read_catalog(reader, parsed, given.session).await?;
     let context = Context {
         catalog: catalog.as_ref(),
         session: given.session,
@@ -263,9 +264,12 @@ async fn measure(reader: &impl Reader, parsed: &Parsed) -> Result<Option<Sizes>>
 async fn read_catalog(
     reader: &impl Reader,
     parsed: &Parsed,
+    session: &Session,
 ) -> Result<Option<std::sync::Arc<Snapshot>>> {
     match parsed.uses_catalog {
-        true => Ok(Some(std::sync::Arc::new(Snapshot::read(reader).await?))),
+        true => Ok(Some(std::sync::Arc::new(
+            Snapshot::read(reader, session).await?,
+        ))),
         false => Ok(None),
     }
 }
@@ -407,6 +411,7 @@ pub async fn run_select(
             read(reader, plan, inputs, &mut groups).await?;
         }
         for row in groups.finish() {
+            interrupt::check()?;
             let mut row = row?;
             let having = group.having.as_ref();
             if having.map_or(Ok(Some(true)), |having| having.is_true(&row))? == Some(true) {
@@ -419,6 +424,8 @@ pub async fn run_select(
     } else {
         read(reader, plan, inputs, &mut output).await?;
     }
+    // Sorting is not interrupted, so at least it does not begin.
+    interrupt::check()?;
     let columns = &plan.outputs[..plan.width];
     Ok(QueryResult {
         columns: columns.iter().map(|output| output.name.clone()).collect(),
@@ -514,6 +521,7 @@ async fn read_source(
         // Without ranges, the condition is never true.
         let is_possible = parts.iter().any(|part| !part.access.ranges.is_empty());
         for found in rows.iter().filter(|_| is_possible) {
+            interrupt::check()?;
             if !matches(filter, found)? {
                 continue;
             }

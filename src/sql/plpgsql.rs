@@ -30,6 +30,7 @@ use super::{
 use crate::{
     Error, Raised, Result, Severity,
     btree::WriteTxn,
+    interrupt,
     relational::{Size, Table, Type, Value},
     store::PageStore,
 };
@@ -160,6 +161,7 @@ impl Body {
                 open.pop();
                 continue;
             };
+            interrupt::check()?;
             match step {
                 Step::Nothing => {}
                 Step::If {

@@ -10,6 +10,7 @@ use super::{Target, matches, read_source, subquery::ApplyStage};
 use crate::{
     Result,
     btree::{Order, Reader},
+    interrupt::{self, Sometimes},
     relational::{
         Decimal, Value, encode_equal,
         rows::{self, find_match},
@@ -155,6 +156,7 @@ fn join<'a, R: Reader, T: Target + Send>(
             Stage::Apply(stage) => {
                 stage.run(reader, rows, width).await?;
                 for row in rows.chunks_exact_mut(width) {
+                    interrupt::check()?;
                     if matches(stage.apply.filter.as_ref(), row)? {
                         next.add(row)?;
                     }
@@ -171,7 +173,10 @@ fn join<'a, R: Reader, T: Target + Send>(
         let table = &join.source.table;
         let mut found = vec![Value::Null; table.columns.len()];
         let mut key = Vec::new();
+        let mut sometimes = Sometimes::default();
         for row in rows.chunks_exact_mut(width) {
+            // Each lookup also checks, as it reads a page.
+            sometimes.check()?;
             let mut has_match = false;
             match (&join.method, hash_table) {
                 (Method::Lookup(lookup), _) => {
@@ -219,6 +224,7 @@ fn join<'a, R: Reader, T: Target + Send>(
                 (Method::Hash { keys, .. }, Some(table)) => {
                     let mut position = table.first(keys, row, &mut key)?;
                     while let Some(current) = position {
+                        sometimes.check()?;
                         for (column, value) in join.columns.iter().zip(table.row(current)) {
                             row[join.start + column].clone_from(value);
                         }
