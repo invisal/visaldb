@@ -88,7 +88,7 @@ class Visaldb:
 class Postgres:
     name = "PostgreSQL"
 
-    def __init__(self, directory):
+    def __init__(self, directory, *settings):
         self.port = free_port()
         self.container = f"visaldb-benchbase-{self.port}"
         self.log = directory / "server.txt"
@@ -100,6 +100,7 @@ class Postgres:
             "-e", "POSTGRES_DB=postgres", POSTGRES,
             "-c", "listen_addresses=127.0.0.1", "-c", f"port={self.port}",
             "-c", f"shared_buffers={CACHE}",
+            *(part for setting in settings for part in ("-c", setting)),
         ], check=True, stdout=subprocess.DEVNULL)
 
     def is_ready(self):
@@ -224,12 +225,15 @@ def cpu():
     return f"{os.cpu_count()} CPUs, {found[1] if found else 'unknown'}"
 
 
-def report(all_results, options):
-    commit = subprocess.run(
+def commit():
+    return subprocess.run(
         ["git", "describe", "--always", "--dirty"], cwd=ROOT, capture_output=True, text=True
     ).stdout.strip()
+
+
+def report(all_results, options):
     lines = [
-        f"### BenchBase: visaldb `{commit}` and PostgreSQL {POSTGRES.split(':')[1]}",
+        f"### BenchBase: visaldb `{commit()}` and PostgreSQL {POSTGRES.split(':')[1]}",
         "",
         f"{cpu()}. {options.terminals} clients on the same computer, {options.seconds} seconds "
         f"after {options.warmup} to warm up, scale {options.scale} (tpcc: "

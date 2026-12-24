@@ -3,3 +3,4 @@ admin/node_modules
 admin/dist
 admin/*.tsbuildinfo
 .claude/
+__pycache__/
