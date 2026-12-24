@@ -1,4 +1,4 @@
-# Compares the database with SQLite, and each kind of statement with PostgreSQL and SQLite, on
+# Compares the database with SQLite, and each kind of statement with PostgreSQL, on
 # the same machine and disk. bench/statements.py is the second part. Only runs when someone starts
 # it: Actions, Benchmark, Run workflow. Or:
 #

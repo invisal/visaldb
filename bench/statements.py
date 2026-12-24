@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-"""Times one kind of statement after the other on visaldb, PostgreSQL and SQLite, and writes a
-report.
+"""Times one kind of statement after the other on visaldb and PostgreSQL, and writes a report.
 
     python3 bench/statements.py --terminals 8 --seconds 1 --rounds 3
 
-benchbase.py says how fast whole transactions are. This says which statements are slow. All run
-on this computer and its disk, one database after the other, with prepared statements. visaldb
-and PostgreSQL are servers, with pgbench as the client. SQLite is a library, so nothing goes to a
-server and back: src/bin/sqlite.rs calls it.
+benchbase.py says how fast whole transactions are. This says which statements are slow. Both
+run on this computer and its disk, one after the other, with prepared statements and pgbench as
+the client. SQLite is not here, as it is a library and nothing goes to a server and back:
+src/main.rs compares with it, without our server.
 
 PostgreSQL has its default isolation level, read committed, as most people use it. visaldb is
-always serializable, which promises more, and so is SQLite.
+always serializable, which promises more.
 
-It needs Docker, for PostgreSQL and pgbench, and Rust, for the others. The report goes to
+It needs Docker, for PostgreSQL and pgbench, and Rust, to build visaldb. The report goes to
 bench/target/statements.
 """
 
@@ -27,7 +26,6 @@ import benchbase
 from benchbase import CACHE, POSTGRES, ROOT, Failed, commit, cpu, wait_until
 
 WORK = ROOT / "bench/target/statements"
-SQLITE = ROOT / "bench/target/release/sqlite"
 # How often the small statements run in each transaction, so that BEGIN and COMMIT hardly matter.
 REPEAT = 10
 CUSTOMERS = 100_000
@@ -35,7 +33,7 @@ ORDERS = 20_000
 LINES = 10
 DOCUMENTS = 2_000
 
-# A small shop. SERIES(n, 5) has the numbers 1 to 5 in the column n.
+# A small shop.
 TABLES = f"""
 CREATE TABLE customers (
     area integer NOT NULL, id integer NOT NULL, name varchar(20) NOT NULL,
@@ -61,14 +59,14 @@ CREATE TABLE visits (customer integer PRIMARY KEY, visits integer NOT NULL);
 INSERT INTO customers SELECT id % 10, id, 'name' || (id % ({CUSTOMERS} / 5)),
     'user' || id || '@example.com', 'A street, number ' || id, 'City ' || (id % 100), 10, 0,
     TIMESTAMP '2026-01-01 00:00:00', '{"some data " * 30}'
-    FROM SERIES(id, {CUSTOMERS});
+    FROM generate_series(1, {CUSTOMERS}) AS sid (id);
 INSERT INTO orders SELECT o, 1 + o % ({ORDERS} / 10), (o * 37) % 365, 'status' || (o % 4), o % 1000
-    FROM SERIES(o, {ORDERS});
+    FROM generate_series(1, {ORDERS}) AS so (o);
 INSERT INTO lines SELECT o, n, (o * 7 + n * 13) % 1000, n, n * 1.5, 'information of a line'
-    FROM SERIES(o, {ORDERS}), SERIES(n, {LINES});
+    FROM generate_series(1, {ORDERS}) AS so (o), generate_series(1, {LINES}) AS sn (n);
 INSERT INTO documents SELECT d, 1, ('{{"kind": "k' || (d % 10) || '", "tags": ["a", "b"], "size": '
     || d || '}}')::jsonb, d || '{"A long text. " * 700}'
-    FROM SERIES(d, {DOCUMENTS});
+    FROM generate_series(1, {DOCUMENTS}) AS sd (d);
 CREATE UNIQUE INDEX customers_by_email ON customers (email);
 CREATE INDEX customers_by_name ON customers (area, name);
 CREATE INDEX orders_by_customer ON orders (customer, day);
@@ -91,7 +89,7 @@ INSERT_MANY = (
 
 # The title of each group, how often its statements run in a transaction, and the statements: the
 # name, the ID, and the SQL, with each statement in a line. `:area` and `:name` are those of the
-# customer `:id`. An UPDATE must change the row each time, as SQLite does not write it otherwise.
+# customer `:id`.
 GROUPS = [
     ("Find a few rows", REPEAT, [
         ("SELECT 1, without a table", NONE, "SELECT 1;"),
@@ -220,50 +218,11 @@ class Visaldb(benchbase.Visaldb):
 class Postgres(benchbase.Postgres):
     def load(self):
         load_server(self)
-        # The others have nothing like this to do.
+        # visaldb has nothing like this to do.
         psql(self, "VACUUM ANALYZE;\nCHECKPOINT;")
 
     def rate(self, *arguments):
         return pgbench(self, *arguments)
-
-
-class Sqlite:
-    name = "SQLite"
-
-    def __init__(self, directory):
-        (directory / "data").mkdir()
-        self.file = directory / "data/sqlite.db"
-
-    def is_ready(self):
-        return True
-
-    def stop(self):
-        pass
-
-    def load(self):
-        series = (
-            r"(WITH RECURSIVE s (\1) AS (SELECT 1 UNION ALL SELECT \1 + 1 FROM s WHERE \1 < \2) "
-            r"SELECT \1 FROM s)"
-        )
-        tables = re.sub(r"SERIES\((\w+), (\d+)\)", series, TABLES)
-        # It has no type for a time. And only an INTEGER can be the key of the table itself.
-        tables = tables.replace("TIMESTAMP '", "'").replace("BIGINT PRIMARY", "INTEGER PRIMARY")
-        # JSON is a text.
-        tables = tables.replace("::jsonb", "")
-        output(["cargo", "build", "--locked", "--release", "--bin", "sqlite"], cwd=ROOT / "bench")
-        output([SQLITE, self.file, "load"], tables + "ANALYZE;")
-
-    def rate(self, kind, clients, seconds, number):
-        _, highest, statements, repeat = kind
-        # Whoever writes has the whole database, so there is nothing for FOR UPDATE to lock. It
-        # must say so at the start, or it can fail later.
-        script = "NEXT\n" + statements.replace(" FOR UPDATE;", ";") + "\n"
-        if repeat > 1:
-            script = f"BEGIN;\n{script * repeat}COMMIT;\n"
-        if re.search("INSERT|UPDATE|DELETE", statements):
-            script = script.replace("BEGIN;", "BEGIN IMMEDIATE;")
-        numbers = [highest or 0, clients, seconds, number]
-        return float(output([SQLITE, self.file, "run", *map(str, numbers)], script))
 
 
 def output(command, text="", **options):
@@ -287,7 +246,7 @@ def psql(server, text):
 
 
 def load_server(server):
-    psql(server, re.sub(r"SERIES\((\w+), (\d+)\)", r"generate_series(1, \2) AS s\1 (\1)", TABLES))
+    psql(server, TABLES)
 
 
 def pgbench(server, kind, clients, seconds, number):
@@ -371,12 +330,12 @@ def run(database, options):
 def report(results, options):
     many = options.terminals
     lines = [
-        f"### Statements: visaldb `{commit()}`, PostgreSQL {POSTGRES.split(':')[1]} and SQLite",
+        f"### Statements: visaldb `{commit()}` and PostgreSQL {POSTGRES.split(':')[1]}",
         "",
-        f"{cpu()}. The median of {options.rounds} x {options.seconds} s for each number. All "
+        f"{cpu()}. The median of {options.rounds} x {options.seconds} s for each number. Both "
         f"wait for the disk at each commit, and have {CACHE} for pages. PostgreSQL has its default "
-        f"isolation level. SQLite is a library in the program, so nothing goes to a server and "
-        f"back: `SELECT 1` shows how much that is. `2.00x` is twice as fast as PostgreSQL.",
+        f"isolation level. The last column is the speed of visaldb next to PostgreSQL: `2.00x` is "
+        f"twice as fast, `0.50x` half as fast.",
     ]
     for clients, show, title in [
         (1, microseconds, "1 client: the time of a statement, so less is better"),
@@ -386,11 +345,11 @@ def report(results, options):
             "",
             f"**{title}**",
             "",
-            "| Statement | " + " | ".join(results) + " |",
-            "|---" + "|--:" * len(results) + "|",
+            "| Statement | " + " | ".join(results) + " | Speed |",
+            "|---" + "|--:" * len(results) + "|:--|",
         ]
         for group, kinds in groups(options.only):
-            lines.append(f"| **{group}** |" + " |" * len(results))
+            lines.append(f"| **{group}** |" + " |" * (len(results) + 1))
             for name, *_ in kinds:
                 rates = {
                     database: rate[group, name, clients] for database, rate in results.items()
@@ -406,14 +365,19 @@ def report(results, options):
 
 
 def cells(rates, show):
-    """The rate of each database, and for visaldb how that is next to PostgreSQL."""
-    for database, rate in rates.items():
-        if isinstance(rate, Failed):
-            yield "failed"
-        elif database == Visaldb.name and not isinstance(rates[Postgres.name], Failed):
-            yield f"{show(rate)} ({rate / rates[Postgres.name]:.2f}x)"
-        else:
-            yield show(rate)
+    """The rate of each database, and then how that of visaldb is next to PostgreSQL."""
+    for rate in rates.values():
+        yield "failed" if isinstance(rate, Failed) else show(rate)
+    if any(isinstance(rate, Failed) for rate in rates.values()):
+        yield ""
+    else:
+        yield speed(rates[Visaldb.name] / rates[Postgres.name])
+
+
+def speed(ratio):
+    # Less than 5% is not more than the noise.
+    word = "Same" if 0.95 < ratio < 1.05 else "Faster" if ratio > 1 else "**Slower**"
+    return f"{ratio:.2f}x {word}"
 
 
 def microseconds(rate):
@@ -440,7 +404,7 @@ def main():
     subprocess.run(["cargo", "build", "--locked", "--release"], cwd=ROOT / "cli", check=True)
     shutil.rmtree(WORK, ignore_errors=True)
     results = {}
-    for database in [Visaldb, Postgres, Sqlite]:
+    for database in [Visaldb, Postgres]:
         print(f"{database.name}...", flush=True)
         results[database.name] = run(database, options)
     text = report(results, options)
