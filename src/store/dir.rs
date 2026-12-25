@@ -217,7 +217,7 @@ impl DirObjects {
         }
         if let Err(error) = sync_directory(parent(path)) {
             // The name may be on the disk or not, and a later sync would not tell (see
-            // `docs/lessons/failed-sync.md`). Without it, the store sends the same bytes again,
+            // `docs/lessons/001-failed-sync.md`). Without it, the store sends the same bytes again,
             // which then are synced. It may still come back after a power failure: then it
             // arrived, as a request to S3 can.
             let _ = fs::remove_file(path);

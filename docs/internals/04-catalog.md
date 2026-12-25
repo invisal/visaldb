@@ -200,7 +200,7 @@ accepts in a definition, all later ones must accept, with the same meaning.
   unreadable, as `Table::decode` binds both. Even `DROP INDEX` and `DROP TABLE` fail. `CREATE
   INDEX` on every other table and all of `pg_catalog` fail too, as they read all definitions.
 - One that parses but gives another result is worse: the index silently has the wrong keys. See
-  [A function in an index can never change](../lessons/functions-in-indexes.md).
+  [A function in an index can never change](../lessons/015-functions-in-indexes.md).
 - A check that does not parse any more only stops writes to its table, and can be dropped.
 - A view that does not parse any more only stops statements that use it.
 
@@ -257,7 +257,7 @@ old way, and databases can have what is no longer wanted.
 
 1. **Refuse fields that are not known** (done). Fields have numbers, see
    [Definitions](#definitions). Why: [A new field at the end is not safe for older
-   versions](../lessons/fields-at-the-end.md).
+   versions](../lessons/029-fields-at-the-end.md).
 
 2. **Give the catalog a version** (done). `[1]["format"]`, see [Versions](#versions).
 

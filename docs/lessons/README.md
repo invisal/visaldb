@@ -8,41 +8,43 @@ steps there look unnecessary, and the damage only shows after a disk error, a lo
 crash. Some notes are about the store of one file, which was removed in December 2026; their rules
 still hold.
 
-| Note | Rule in one line |
-|---|---|
-| [A sync after a failed sync proves nothing](failed-sync.md) | Write it again before you sync it again |
-| [A crash while a file is created](unfinished-file.md) | Every step can be the last one, also the first |
-| [A rejected commit can come back](rejected-commit-comes-back.md) | What does not count has to be removed, not only skipped |
-| [Pages of a commit that failed](pages-of-a-failed-commit.md) | "Failed" can still mean that it is on the disk |
-| [Trying again what may be saved already](saved-twice.md) | Only try again what is certainly not saved |
-| [Knowing our own segment by its bytes](same-bytes.md) | What tells it is ours must be something only we could write |
-| [A deleted object frees its name](deleted-name.md) | A fence made of names stops working where names are deleted |
-| [GC for the copy that survives](gc-for-the-copy-that-survives.md) | Keep what every copy that can come back needs |
-| [Dead but needed](dead-but-needed.md) | Data can be garbage while what is next to it is not |
-| [GC forgot what only the history needs](history-between-segments.md) | When more of the past can be reached, look again at everything that deletes |
-| [Two looks at a moving end](two-looks-at-a-moving-end.md) | What two requests say can differ because time passed |
-| [A test that only proved itself](test-that-proves-itself.md) | Check for damage, not for our own rule |
-| [A test that did almost nothing](test-that-does-nothing.md) | Count what a random test really does |
-| [The parser can drop words without an error](parser-drops-words.md) | Try each optional part: it must work or be refused |
-| [A new kind of value in keys](two-ways-through-a-key.md) | The compiler does not find places that know a kind by its byte |
-| [A function that was called while planning](called-while-planning.md) | A function that does something is not folded |
-| [A function in an index can never change](functions-in-indexes.md) | What is in a key must be the same when we calculate it again |
-| [A benchmark that ran in memory](benchmark-in-memory.md) | Both sides of a comparison must write to the same disk |
-| [A step chosen before the change that settled](settled-before-the-step.md) | When a simulation fails, find out first whether the store or the model is wrong |
-| [A wake that was left over](a-wake-left-over.md) | Parking is shared by everything on the thread, `block_on` too |
-| [A part of a statement that is written and read again](text-read-twice.md) | What the parser returned is never written as text to be read again |
-| [Leftovers known by their name](leftovers-by-name.md) | Delete only what you can prove is not in use, and the proof must come first |
-| [The first line of the output](first-line-of-output.md) | Nothing after `listening on` may fail |
-| [A seed that ran two ways](a-seed-that-ran-two-ways.md) | What a seeded test depends on must not come in the order of a `HashMap` |
-| [A tool that opened the database without its log](a-tool-without-the-log.md) | Every program that opens a database must use the same log |
-| [A sync that also saves the size](a-sync-that-saves-the-size.md) | A file that is synced on every write should not grow on every write |
-| [The status of a failed transaction](status-of-a-failed-transaction.md) | Know who keeps a state, and change it before they read it |
-| [A tool that fails without a word](a-tool-that-fails-without-a-word.md) | Get the tool's own error before you guess |
-| [An operator that stands in for another](a-stand-in-operator.md) | Test the property it was chosen for at both of its edges |
-| [A new field at the end is not safe for older versions](fields-at-the-end.md) | What a program does not know, it must refuse or keep |
-| [Kumo's base size is only a token](kumo-base-size.md) | Tokens size what uses them: the base size must be on `body` |
+| # | Found | Note | Rule in one line |
+|---|---|---|---|
+| 001 | 2026-12-20 | [A sync after a failed sync proves nothing](001-failed-sync.md) | Write it again before you sync it again |
+| 002 | 2026-12-20 | [A crash while a file is created](002-unfinished-file.md) | Every step can be the last one, also the first |
+| 003 | 2026-12-20 | [Pages of a commit that failed](003-pages-of-a-failed-commit.md) | "Failed" can still mean that it is on the disk |
+| 004 | 2026-12-20 | [A test that only proved itself](004-test-that-proves-itself.md) | Check for damage, not for our own rule |
+| 005 | 2026-12-20 | [Trying again what may be saved already](005-saved-twice.md) | Only try again what is certainly not saved |
+| 006 | 2026-12-20 | [A test that did almost nothing](006-test-that-does-nothing.md) | Count what a random test really does |
+| 007 | 2026-12-20 | [The parser can drop words without an error](007-parser-drops-words.md) | Try each optional part: it must work or be refused |
+| 008 | 2026-12-20 | [Knowing our own segment by its bytes](008-same-bytes.md) | What tells it is ours must be something only we could write |
+| 009 | 2026-12-21 | [A deleted object frees its name](009-deleted-name.md) | A fence made of names stops working where names are deleted |
+| 010 | 2026-12-21 | [GC for the copy that survives](010-gc-for-the-copy-that-survives.md) | Keep what every copy that can come back needs |
+| 011 | 2026-12-21 | [Dead but needed](011-dead-but-needed.md) | Data can be garbage while what is next to it is not |
+| 012 | 2026-12-21 | [Two looks at a moving end](012-two-looks-at-a-moving-end.md) | What two requests say can differ because time passed |
+| 013 | 2026-12-21 | [A new kind of value in keys](013-two-ways-through-a-key.md) | The compiler does not find places that know a kind by its byte |
+| 014 | 2026-12-21 | [A rejected commit can come back](014-rejected-commit-comes-back.md) | What does not count has to be removed, not only skipped |
+| 015 | 2026-12-21 | [A function in an index can never change](015-functions-in-indexes.md) | What is in a key must be the same when we calculate it again |
+| 016 | 2026-12-21 | [A benchmark that ran in memory](016-benchmark-in-memory.md) | Both sides of a comparison must write to the same disk |
+| 017 | 2026-12-22 | [A step chosen before the change that settled](017-settled-before-the-step.md) | When a simulation fails, find out first whether the store or the model is wrong |
+| 018 | 2026-12-22 | [A wake that was left over](018-a-wake-left-over.md) | Parking is shared by everything on the thread, `block_on` too |
+| 019 | 2026-12-22 | [A part of a statement that is written and read again](019-text-read-twice.md) | What the parser returned is never written as text to be read again |
+| 020 | 2026-12-22 | [Leftovers known by their name](020-leftovers-by-name.md) | Delete only what you can prove is not in use, and the proof must come first |
+| 021 | 2026-12-22 | [The first line of the output](021-first-line-of-output.md) | Nothing after `listening on` may fail |
+| 022 | 2026-12-22 | [A seed that ran two ways](022-a-seed-that-ran-two-ways.md) | What a seeded test depends on must not come in the order of a `HashMap` |
+| 023 | 2026-12-22 | [A tool that opened the database without its log](023-a-tool-without-the-log.md) | Every program that opens a database must use the same log |
+| 024 | 2026-12-22 | [A sync that also saves the size](024-a-sync-that-saves-the-size.md) | A file that is synced on every write should not grow on every write |
+| 025 | 2026-12-22 | [Kumo's base size is only a token](025-kumo-base-size.md) | Tokens size what uses them: the base size must be on `body` |
+| 026 | 2026-12-22 | [The status of a failed transaction](026-status-of-a-failed-transaction.md) | Know who keeps a state, and change it before they read it |
+| 027 | 2026-12-22 | [A tool that fails without a word](027-a-tool-that-fails-without-a-word.md) | Get the tool's own error before you guess |
+| 028 | 2026-12-22 | [An operator that stands in for another](028-a-stand-in-operator.md) | Test the property it was chosen for at both of its edges |
+| 029 | 2026-12-23 | [A new field at the end is not safe for older versions](029-fields-at-the-end.md) | What a program does not know, it must refuse or keep |
+| 030 | 2026-12-24 | [GC forgot what only the history needs](030-history-between-segments.md) | When more of the past can be reached, look again at everything that deletes |
+| 031 | 2026-12-24 | [A function that was called while planning](031-called-while-planning.md) | A function that does something is not folded |
 
 ## Adding a note
 
 Add one when a bug surprised us, when a fix looks unnecessary, or when we believed something
-that was wrong. Use the same headings, keep it under a page, and add it to the table.
+that was wrong. Use the same headings, keep it under a page, and add it
+to the end of the table. Its file begins with the next number, so the numbers are the order in
+which we found them. A number never changes, also when the note is no longer about anything.

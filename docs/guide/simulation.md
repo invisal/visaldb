@@ -217,7 +217,7 @@ A test that never failed proves little:
 - **Look at the counts** that it prints, and let the test fail if they are too small. The first
   version of the queue had only 2 failed changes in 23,191 commits, as its rows were so small
   that nothing had to be read again. See
-  [A test that did almost nothing](../lessons/test-that-does-nothing.md).
+  [A test that did almost nothing](../lessons/006-test-that-does-nothing.md).
 - **Break something on purpose**, such as leaving out the `UPDATE` above, and see that the rule
   notices it. Then break the database itself where the workload should notice it.
 
@@ -225,7 +225,7 @@ A test that never failed proves little:
 
 - **Something random that is not from `client.random`**, such as the order of a `HashMap` or the
   time. Then a seed does not repeat. See
-  [A seed that ran two ways](../lessons/a-seed-that-ran-two-ways.md).
+  [A seed that ran two ways](../lessons/022-a-seed-that-ran-two-ways.md).
 - **A change in more than one transaction.** `change` can try again, and a crash can come
   between them. One `change` is one transaction.
 - **A change without `change`.** Nobody then knows whether it must be there, so

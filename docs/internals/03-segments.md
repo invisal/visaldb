@@ -284,7 +284,7 @@ saved that are lost. So a change of machine is like losing the disk: up to
 data: 64 KB in a new file, and twice as much each time after, up to 4 MB. Every flush begins a
 new file, so 4 MB at once would be 4 MB for each flush of a database that changed once. While
 each record made the file longer, the sync also had to save the new size, and a commit was half
-as fast: 1,900 a second (see `docs/lessons/a-sync-that-saves-the-size.md`).
+as fast: 1,900 a second (see `docs/lessons/024-a-sync-that-saves-the-size.md`).
 
 ## Compaction
 
@@ -298,7 +298,7 @@ restore. A branch that a restore made can have old pages that no branch of the n
 has. If GC forgot those before the next segment, the next checkpoint would lack them, and another
 restore to that time would not find them. Commits cannot do this: their trees come from the
 branches of the newest segment, whose pages GC keeps. See
-[GC forgot what only the history needs](../lessons/history-between-segments.md).
+[GC forgot what only the history needs](../lessons/030-history-between-segments.md).
 
 Compaction runs after GC, as that is when pages die. It copies the live pages of:
 
@@ -327,7 +327,7 @@ segment at which that became zero (`died_at`). Reclaim deletes a segment when:
 
 The oldest restore starts from the newest such checkpoint, so nothing after it is deleted, also
 no segment without pages: it can be the only one that knows what the branches were (see
-`docs/lessons/dead-but-needed.md`). This also means that opening never needs a deleted segment.
+`docs/lessons/011-dead-but-needed.md`). This also means that opening never needs a deleted segment.
 Checkpoints are deleted before segments, so that none is left whose pages are gone.
 
 It reads no roots. The retention is counted from when a segment died, not from when it was
@@ -455,7 +455,7 @@ restore.
   `If-None-Match: *`, and the object is complete before it has a name, so it is never torn. Then
   the directory is synced. If that sync fails, the link is removed and the put fails: the name
   may be on the disk or not, and a later sync would not tell (see
-  `docs/lessons/failed-sync.md`). The store sends the same bytes again, as after a lost answer
+  `docs/lessons/001-failed-sync.md`). The store sends the same bytes again, as after a lost answer
   from S3.
 - **Deleting** syncs the directories before it returns, as reclaim counts on checkpoints being
   gone before it deletes the segments that they need. Directories that become empty are
@@ -467,7 +467,7 @@ restore.
   of its database and can be copied while the server is stopped.
 - `visaldb query` and `visaldb check` open such a folder, with the same log. A tool that opened
   it without the log would write a segment, and the server would then set its log aside, with
-  the commits that are only there (see `docs/lessons/a-tool-without-the-log.md`).
+  the commits that are only there (see `docs/lessons/023-a-tool-without-the-log.md`).
 - **A commit is safe once it is in the log**, as in S3. One segment for each commit would need
   no log, but it is a new file and two syncs for each commit, and makes very many small files.
   Measured with `bench` on ext4 and NVMe, single-row commits per second: about 4,000 with the

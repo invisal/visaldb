@@ -20,4 +20,4 @@ simulations, so we removed the rule.
 If a test fails, look at which check failed before you call it a proof.
 
 Also break the code on purpose, once for each fix, and see whether a test notices. That showed us a
-real gap, described in [Pages of a commit that failed](pages-of-a-failed-commit.md).
+real gap, described in [Pages of a commit that failed](003-pages-of-a-failed-commit.md).

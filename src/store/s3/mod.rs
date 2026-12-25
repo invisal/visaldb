@@ -894,7 +894,7 @@ impl<O: ObjectStore> S3Store<O> {
         let logged = match appended {
             Ok(logged) => logged,
             // It may be on the disk or not, so it must not be tried again
-            // (see docs/lessons/saved-twice.md).
+            // (see docs/lessons/005-saved-twice.md).
             Err(Error::Io(_)) => {
                 let mut state = self.state_mut();
                 state.local.as_mut().expect("a log").failed = true;
@@ -1053,7 +1053,7 @@ impl<O: ObjectStore> S3Store<O> {
             // Someone else's segment is where this one should be, so it was not saved.
             Err(Error::TakenOver) => Err(Sent::No(Error::TakenOver)),
             // It may have arrived, and the next change saves it anyway. Whoever asked must not
-            // try again, as that could make it twice (see docs/lessons/saved-twice.md).
+            // try again, as that could make it twice (see docs/lessons/005-saved-twice.md).
             Err(error) => Err(Sent::Unsure(error)),
             Ok(()) => Ok(value),
         }
