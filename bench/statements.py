@@ -8,6 +8,9 @@ run on this computer and its disk, one after the other, with prepared statements
 the client. SQLite is not here, as it is a library and nothing goes to a server and back:
 src/main.rs compares with it, without our server.
 
+With --memory, it shows instead how much memory each statement of visaldb needs, and how many rows
+it reads. That needs no Docker, and takes a few seconds. Add --plans to see why.
+
 PostgreSQL has its default isolation level, read committed, as most people use it. visaldb is
 always serializable, which promises more.
 
@@ -21,6 +24,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+from pathlib import Path
 
 import benchbase
 from benchbase import CACHE, POSTGRES, ROOT, Failed, commit, cpu, wait_until
@@ -32,6 +36,17 @@ CUSTOMERS = 100_000
 ORDERS = 20_000
 LINES = 10
 DOCUMENTS = 2_000
+TEAMS = 200
+USERS = 10_000
+TICKETS = 100_000
+
+# When the ticket `t` was created: later for a higher number. Without functions for dates, as
+# visaldb has none.
+CREATED = (
+    "CAST('2026-' || right('0' || (1 + {t} / 10000), 2) || '-' "
+    "|| right('0' || (1 + {t} % 10000 / 400), 2) || ' ' || right('0' || ({t} % 400 / 20), 2) "
+    "|| ':' || right('0' || ({t} % 20), 2) || ':00' AS timestamp)"
+)
 
 # A small shop.
 TABLES = f"""
@@ -74,8 +89,52 @@ CREATE INDEX events_by_customer ON events (customer);
 CREATE INDEX events_by_kind ON events (kind, customer);
 """
 
+# A help desk that many teams use, for what the pages of an app ask all day. Of 100 tickets, 90
+# are closed, 6 open, 3 wait and 1 is new. One of 50 is deleted, which only sets a column.
+TABLES += f"""
+CREATE TABLE users (
+    id bigserial PRIMARY KEY, team integer NOT NULL, name varchar(40) NOT NULL,
+    email varchar(60) NOT NULL, created_at timestamp NOT NULL
+);
+CREATE TABLE tickets (
+    id bigserial PRIMARY KEY, team integer NOT NULL, author bigint NOT NULL, assignee bigint,
+    status varchar(10) NOT NULL, title varchar(100) NOT NULL, body text NOT NULL,
+    created_at timestamp NOT NULL, updated_at timestamp NOT NULL, deleted_at timestamp
+);
+CREATE TABLE comments (
+    id bigserial PRIMARY KEY, ticket bigint NOT NULL, author bigint NOT NULL,
+    body text NOT NULL, created_at timestamp NOT NULL
+);
+CREATE TABLE drafts (
+    id bigserial PRIMARY KEY, ticket bigint NOT NULL, author bigint NOT NULL,
+    body text NOT NULL, created_at timestamp NOT NULL
+);
+INSERT INTO users (team, name, email, created_at)
+    SELECT u % {TEAMS}, 'User ' || u, 'User' || u || '@Example.com', TIMESTAMP '2026-01-01'
+    FROM generate_series(1, {USERS}) AS su (u);
+INSERT INTO tickets (team, author, assignee, status, title, body, created_at, updated_at,
+    deleted_at)
+    SELECT t % {TEAMS}, 1 + t * 7 % {USERS}, CASE WHEN t % 3 = 0 THEN NULL ELSE 1 + t % 500 END,
+    CASE WHEN t / {TEAMS} % 100 < 90 THEN 'closed' WHEN t / {TEAMS} % 100 < 96 THEN 'open'
+    WHEN t / {TEAMS} % 100 < 99 THEN 'waiting' ELSE 'new' END,
+    'Problem ' || (t * 31 % 1000) || ' with the printer', '{"It does not print. " * 15}',
+    {CREATED.format(t="t")}, TIMESTAMP '2026-12-01', CASE WHEN t / {TEAMS} % 50 = 7 THEN
+    TIMESTAMP '2026-12-02' ELSE NULL END
+    FROM generate_series(1, {TICKETS}) AS st (t);
+INSERT INTO comments (ticket, author, body, created_at)
+    SELECT 1 + c * 7 % {TICKETS}, 1 + c % {USERS}, '{"Did you turn it on? " * 5}', TIMESTAMP '2026-12-01'
+    FROM generate_series(1, {2 * TICKETS}) AS sc (c);
+CREATE UNIQUE INDEX users_by_email ON users (lower(email));
+CREATE INDEX tickets_by_team ON tickets (team, created_at);
+CREATE INDEX tickets_by_status ON tickets (status);
+CREATE INDEX tickets_by_author ON tickets (author);
+CREATE INDEX comments_by_ticket ON comments (ticket, created_at);
+CREATE INDEX drafts_by_ticket ON drafts (ticket);
+"""
+
 # The highest random ID in a statement, or that each has a new one, or that it has none.
 ANY_CUSTOMER, ANY_ORDER, ANY_DOCUMENT, NEW, NONE = CUSTOMERS, ORDERS, DOCUMENTS, 0, None
+ANY_TEAM, ANY_USER, ANY_TICKET = TEAMS - 1, USERS, TICKETS - 1
 
 UPDATE = (
     "UPDATE customers SET balance = balance - 1.5, payments = payments + 1 "
@@ -86,6 +145,9 @@ INSERT_MANY = (
     "INSERT INTO history SELECT CAST(:id AS bigint) * 1000 + id, customer, 'many rows' "
     "FROM orders WHERE id <= 1000;"
 )
+
+TICKET_COLUMNS = "t.id, t.title, t.status, t.created_at"
+COMMENTS_OF_20 = ", ".join(f":id + {n * 11}" for n in range(20))
 
 # The title of each group, how often its statements run in a transaction, and the statements: the
 # name, the ID, and the SQL, with each statement in a line. `:area` and `:name` are those of the
@@ -174,6 +236,73 @@ GROUPS = [
          "SELECT o.status, sum(l.amount) FROM orders o JOIN lines l ON l.order_id = o.id "
          "GROUP BY o.status ORDER BY o.status;"),
     ]),
+    ("Pages of an app", REPEAT, [
+        ("Log in: a user by lower(email)", ANY_USER,
+         "SELECT id, team, name FROM users WHERE lower(email) = 'user' || :id || '@example.com';"),
+        ("The newest 20 tickets of a team", ANY_TEAM,
+         f"SELECT {TICKET_COLUMNS} FROM tickets t WHERE t.team = :id AND t.deleted_at IS NULL "
+         "ORDER BY t.created_at DESC, t.id DESC LIMIT 20;"),
+        ("The next 20 of the team, after a ticket", ANY_TICKET,
+         f"SELECT {TICKET_COLUMNS} FROM tickets t WHERE t.team = :id % {TEAMS} "
+         f"AND (t.created_at < {CREATED.format(t=':id')} "
+         f"OR t.created_at = {CREATED.format(t=':id')} AND t.id < :id) "
+         "ORDER BY t.created_at DESC, t.id DESC LIMIT 20;"),
+        ("Page 6 of the team, with OFFSET 100", ANY_TEAM,
+         f"SELECT {TICKET_COLUMNS} FROM tickets t WHERE t.team = :id AND t.deleted_at IS NULL "
+         "ORDER BY t.created_at DESC, t.id DESC LIMIT 20 OFFSET 100;"),
+        ("The newest 20 open tickets, with 2 users each", NONE,
+         f"SELECT {TICKET_COLUMNS}, a.name, b.name FROM tickets t JOIN users a ON a.id = t.author "
+         "LEFT JOIN users b ON b.id = t.assignee WHERE t.status = 'open' "
+         "ORDER BY t.id DESC LIMIT 20;"),
+        ("The newest 20 of a team, with their author", ANY_TEAM,
+         f"SELECT {TICKET_COLUMNS}, a.name FROM tickets t JOIN users a ON a.id = t.author "
+         "WHERE t.team = :id ORDER BY t.created_at DESC LIMIT 20;"),
+        ("The comments of 20 tickets, by a list", TICKETS - 300,
+         f"SELECT * FROM comments WHERE ticket IN ({COMMENTS_OF_20}) ORDER BY ticket, created_at;"),
+        ("How many tickets a team has, not deleted", ANY_TEAM,
+         "SELECT count(*) FROM tickets WHERE team = :id AND deleted_at IS NULL;"),
+        ("How many of a team in each status", ANY_TEAM,
+         "SELECT status, count(*) FROM tickets WHERE team = :id GROUP BY status;"),
+        ("Search the titles of a team, ILIKE", ANY_TEAM,
+         "SELECT id, title FROM tickets WHERE team = :id AND title ILIKE '%problem 12%' "
+         "ORDER BY created_at DESC LIMIT 20;"),
+        ("20 tickets with a count of comments", ANY_TEAM,
+         "SELECT t.id, t.title, count(c.id) FROM tickets t LEFT JOIN comments c "
+         "ON c.ticket = t.id WHERE t.team = :id GROUP BY t.id ORDER BY t.id DESC LIMIT 20;"),
+    ]),
+    ("Numbers for a dashboard", 1, [
+        ("How many tickets are open", NONE,
+         "SELECT count(*) FROM tickets WHERE status = 'open';"),
+        ("How many in each status, 100,000 rows", NONE,
+         "SELECT status, count(*) FROM tickets GROUP BY status;"),
+        ("Which statuses there are", NONE, "SELECT DISTINCT status FROM tickets;"),
+        ("The last ticket of each of 200 teams", NONE,
+         "SELECT team, max(created_at) FROM tickets GROUP BY team;"),
+        ("How many of each team, the 10 with the most", NONE,
+         "SELECT team, count(*) FROM tickets GROUP BY team ORDER BY count(*) DESC, team LIMIT 10;"),
+        ("The 10 authors with the most tickets", NONE,
+         "SELECT u.name, count(*) FROM tickets t JOIN users u ON u.id = t.author "
+         "GROUP BY u.id, u.name ORDER BY count(*) DESC, u.id LIMIT 10;"),
+        ("Tickets for each day of a month", NONE,
+         "SELECT CAST(created_at AS date), count(*) FROM tickets WHERE created_at >= '2026-05-01' "
+         "AND created_at < '2026-06-01' GROUP BY CAST(created_at AS date) ORDER BY 1;"),
+        ("Tickets of a team without a comment", ANY_TEAM,
+         "SELECT count(*) FROM tickets t WHERE t.team = :id "
+         "AND NOT EXISTS (SELECT 1 FROM comments c WHERE c.ticket = t.id);"),
+    ]),
+    # What these change is read by nothing above, as more runs of the faster database would then
+    # leave it with other rows to read.
+    ("Changes of an app, without their commit", REPEAT, [
+        ("INSERT, with RETURNING id", ANY_TICKET,
+         "INSERT INTO drafts (ticket, author, body, created_at) "
+         "VALUES (:id, 5, 'Now it works', now()) RETURNING id;"),
+        ("INSERT of 10 rows", ANY_TICKET,
+         "INSERT INTO drafts (ticket, author, body, created_at) VALUES "
+         + ", ".join(["(:id, 5, 'Now it works', now())"] * 10) + ";"),
+        ("UPDATE of 2 columns of a ticket, RETURNING", ANY_TICKET,
+         "UPDATE tickets SET body = 'It prints now', updated_at = now() WHERE id = :id "
+         "RETURNING id, status, updated_at;"),
+    ]),
     ("Write a row, without its commit", REPEAT, [
         ("INSERT", NEW, INSERT),
         ("INSERT, with 2 indexes", NEW,
@@ -214,6 +343,11 @@ class Visaldb(benchbase.Visaldb):
     def rate(self, *arguments):
         return pgbench(self, *arguments)
 
+    def memory(self):
+        """The bytes that are its own. What Linux keeps of files does not count, as it can go."""
+        status = Path(f"/proc/{self.process.pid}/status").read_text()
+        return int(re.search(r"^RssAnon:\s+(\d+) kB", status, re.M)[1]) * 1024
+
 
 class Postgres(benchbase.Postgres):
     def load(self):
@@ -223,6 +357,12 @@ class Postgres(benchbase.Postgres):
 
     def rate(self, *arguments):
         return pgbench(self, *arguments)
+
+    def memory(self):
+        """The same for all of its processes, with what they share."""
+        show = ["docker", "exec", self.container, "cat", "/sys/fs/cgroup/memory.stat"]
+        found = dict(line.split() for line in output(show).splitlines())
+        return int(found["anon"]) + int(found["shmem"])
 
 
 def output(command, text="", **options):
@@ -289,7 +429,7 @@ def groups(only):
 
 def run(database, options):
     """Returns the statements per second, by the group, the name of the kind and the number
-    of clients."""
+    of clients. And the memory of the server, with the data and at the end."""
     directory = WORK / database.name
     directory.mkdir(parents=True)
     server = database(directory)
@@ -297,6 +437,7 @@ def run(database, options):
     try:
         wait_until(server.is_ready, database.name)
         server.load()
+        used = [server.memory()]
         number = 0
         ways = [
             (title, kind, clients)
@@ -318,16 +459,41 @@ def run(database, options):
                 except Failed as error:
                     rates[title, kind[0], clients] = error
                     print(f"  {kind[0]}, {clients} clients: {error}", flush=True)
+        used.append(server.memory())
     finally:
         server.stop()
         shutil.rmtree(directory / "data", ignore_errors=True)
-    return {
+    rates = {
         key: found if isinstance(found, Failed) else statistics.median(found)
         for key, found in rates.items()
     }
+    return rates, used
 
 
-def report(results, options):
+def example(sql, highest):
+    """The statements with values in place of the variables, in the middle of what is there."""
+    number = 1_000_000_007 if highest == NEW else (highest or 2) // 2 + 1
+    values = {"id": number, "area": number % 10, "name": number % (CUSTOMERS // 5)}
+    return re.sub(r"(?<![:\w]):(id|area|name)\b", lambda found: str(values[found[1]]), sql)
+
+
+def memory(options):
+    """Runs each kind once in a process that counts what it allocates and reads."""
+    parts = [TABLES]
+    for title, kinds in groups(options.only):
+        parts.append(f"@{title}\n\n")
+        parts += [f"@{name}\n{example(sql, highest)}\n" for name, highest, sql, _ in kinds]
+    # The limit is so that a mistake cannot take the memory of the whole computer.
+    limit = "ulimit -v 4194304 && exec"
+    command = "cargo run --locked --release --quiet --bin memory --"
+    subprocess.run(
+        f"cargo build --locked --release --quiet --bin memory && {limit} "
+        f"{command} {'plans' if options.plans else ''}",
+        input="".join(parts), text=True, shell=True, cwd=ROOT / "bench", check=True,
+    )
+
+
+def report(results, used, options):
     many = options.terminals
     lines = [
         f"### Statements: visaldb `{commit()}` and PostgreSQL {POSTGRES.split(':')[1]}",
@@ -360,7 +526,15 @@ def report(results, options):
         "",
         f"The statements of {small} run {REPEAT} times in each transaction, so only a small part "
         f"of BEGIN and COMMIT is in their time. That part is larger for those that write.",
+        "",
+        "**Memory of the server, without what Linux keeps of its files**",
+        "",
+        "| | " + " | ".join(used) + " |",
+        "|---" + "|--:" * len(used) + "|",
     ]
+    for moment, bytes_used in zip(["With the data", "After all statements"], zip(*used.values())):
+        cells_of = " | ".join(f"{each / 2**20:,.0f} MB" for each in bytes_used)
+        lines.append(f"| {moment} | {cells_of} |")
     return "\n".join(lines) + "\n"
 
 
@@ -395,19 +569,25 @@ def main():
     parser.add_argument("--seconds", type=int, default=1, help="for each measurement")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--only", default="", help="those with this in the name, such as UPDATE")
+    parser.add_argument("--memory", action="store_true",
+                        help="instead, show the memory and the rows read for each, only visaldb")
+    parser.add_argument("--plans", action="store_true", help="with --memory: also the plans")
     options = parser.parse_args()
     if options.terminals < 2:
         parser.error("--terminals must be at least 2, as 1 is always measured")
     if not list(groups(options.only)):
         parser.error("--only fits no kind of statement")
+    if options.memory:
+        memory(options)
+        return 0
 
     subprocess.run(["cargo", "build", "--locked", "--release"], cwd=ROOT / "cli", check=True)
     shutil.rmtree(WORK, ignore_errors=True)
-    results = {}
+    results, used = {}, {}
     for database in [Visaldb, Postgres]:
         print(f"{database.name}...", flush=True)
-        results[database.name] = run(database, options)
-    text = report(results, options)
+        results[database.name], used[database.name] = run(database, options)
+    text = report(results, used, options)
     (WORK / "report.md").write_text(text)
     print("\n" + text)
     rates = [rate for database in results.values() for rate in database.values()]
