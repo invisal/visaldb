@@ -123,6 +123,9 @@ const SEEDS_THAT_FAILED: &[u64] = &[
     1798107022496844191,
     // After a crash, a page that a restore had written again was in a segment and in the log.
     1798107406587660323,
+    // After a crash, new pages got the IDs of pages of a branch that was deleted just before,
+    // which a restore then brought back.
+    1798154677694047423,
 ];
 
 #[test]

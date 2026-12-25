@@ -41,6 +41,7 @@ still hold.
 | 029 | 2026-12-23 | [A new field at the end is not safe for older versions](029-fields-at-the-end.md) | What a program does not know, it must refuse or keep |
 | 030 | 2026-12-24 | [GC forgot what only the history needs](030-history-between-segments.md) | When more of the past can be reached, look again at everything that deletes |
 | 031 | 2026-12-24 | [A function that was called while planning](031-called-while-planning.md) | A function that does something is not folded |
+| 032 | 2026-12-25 | [Page IDs in the history that was skipped](032-page-ids-in-skipped-history.md) | What is undone still used something up |
 
 ## Adding a note
 
@@ -48,3 +49,12 @@ Add one when a bug surprised us, when a fix looks unnecessary, or when we believ
 that was wrong. Use the same headings, keep it under a page, and add it
 to the end of the table. Its file begins with the next number, so the numbers are the order in
 which we found them. A number never changes, also when the note is no longer about anything.
+
+Say under **Impact** how bad it was, so that nobody has to work it out again. Begin with one of:
+
+- **Serious:** data lost or wrong, or someone saw what they must not.
+- **Moderate:** something failed, stopped or was slow, but the data was right.
+- **Minor:** only looks, tests or our own time.
+
+Then who it could happen to, what had to happen for it, whether it can be repaired, and since
+when. If it was found before anyone could have it, say so.

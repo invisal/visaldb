@@ -1729,10 +1729,17 @@ fn recover(directory: &Path, loaded: &mut Loaded) -> Result<Log> {
         let found = recovered.states.iter().rposition(is_newest);
         match found.filter(|_| state.newest_log == recovered.id) {
             Some(index) => {
+                // Also of the changes that the newest state undid, such as those of a branch that
+                // was deleted again: a restore finds their pages, so no others can have the
+                // same IDs.
+                for change in recovered
+                    .states
+                    .iter()
+                    .filter_map(|state| state.change.as_ref())
+                {
+                    loaded.next_page_id = loaded.next_page_id.max(change.next_page_id);
+                }
                 for logged in recovered.states.into_iter().skip(index + 1) {
-                    if let Some(change) = &logged.change {
-                        loaded.next_page_id = loaded.next_page_id.max(change.next_page_id);
-                    }
                     local.replay(logged);
                 }
                 // GC had forgotten these, and then a restore wrote them again. An old checkpoint

@@ -1698,6 +1698,43 @@ fn a_restore_finds_the_commits_from_before_a_crash() {
 }
 
 /// A flush whose log did not arrive leaves it to the next one.
+/// After it is deleted, the branches are what the last flush has, so opening finds nothing to
+/// do in the log. But its pages are in the history, so nothing else can have their IDs.
+#[test]
+fn a_restore_finds_a_branch_that_was_deleted_before_a_crash() {
+    let directory = TemporaryDirectory::new("log-deleted-branch");
+    let objects = MemoryObjects::new();
+    set_minute(0);
+    {
+        let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+        put(&store, MAIN_BRANCH, b"a", b"main").unwrap();
+        run(store.flush()).unwrap();
+        set_minute(5);
+        run(store.create_branch("dev", MAIN_BRANCH)).unwrap();
+        put(&store, "dev", b"a", b"dev").unwrap();
+        set_minute(10);
+        run(store.delete_branch("dev")).unwrap();
+        // A crash: no flush.
+    }
+    let store = run(S3Store::open_with(objects, local(&directory))).unwrap();
+    set_minute(15);
+    put(&store, MAIN_BRANCH, b"a", b"after").unwrap();
+    let restore = Restore {
+        from: "dev",
+        time: at_minute(7),
+        to: RestoreTo::New("back"),
+    };
+    run(store.restore(restore)).unwrap();
+    store.check();
+    assert_eq!(get(&store, "back", b"a"), Some(b"dev".to_vec()));
+    assert_eq!(get(&store, MAIN_BRANCH, b"a"), Some(b"after".to_vec()));
+    // Nor does what comes after it write over it.
+    put(&store, MAIN_BRANCH, b"a", b"later").unwrap();
+    run(store.flush()).unwrap();
+    store.check();
+    assert_eq!(get(&store, "back", b"a"), Some(b"dev".to_vec()));
+}
+
 #[test]
 fn a_log_that_could_not_be_uploaded_is_uploaded_later() {
     let directory = TemporaryDirectory::new("history-failed");
