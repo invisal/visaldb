@@ -77,10 +77,19 @@ export function CodeEditor({ value, onChange, onRun, schema, dark }: Props) {
               latest.current.onChange(update.state.doc.toString());
             }
           }),
-          EditorView.theme({
-            "&": { height: "100%", fontSize: "13px" },
-            ".cm-scroller": { fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace" },
-          }),
+          // Over the colors of One Dark, so that the editor is part of the page.
+          Prec.highest(
+            EditorView.theme({
+              "&": { height: "100%", fontSize: "13px", backgroundColor: "transparent" },
+              "&.cm-focused": { outline: "none" },
+              ".cm-scroller": { fontFamily: "var(--font-mono)" },
+              ".cm-gutters": {
+                backgroundColor: "transparent",
+                borderRight: "none",
+                color: "var(--text-muted)",
+              },
+            }),
+          ),
         ],
       }),
     });

@@ -1,13 +1,13 @@
-import { Button } from "@cloudflare/kumo/components/button";
-import { Loader } from "@cloudflare/kumo/components/loader";
-import { Text } from "@cloudflare/kumo/components/text";
-import { PlayIcon } from "@phosphor-icons/react";
+import { Play16Filled } from "@fluentui/react-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Button, LayoutBody, LayoutHeader } from "@visaldb/design";
 import { useState } from "react";
 import { useParams } from "react-router";
 import { getSchema, type QueryResponse, runQuery } from "../api";
 import { useBranch } from "../branch";
 import { CodeEditor } from "../components/CodeEditor";
+import { Loading } from "../components/Loading";
+import { Notice } from "../components/Notice";
 import { type Bounds, ResizeHandle, useStoredSize } from "../components/ResizeHandle";
 import { Results } from "../components/Results";
 import { useDark } from "../theme";
@@ -59,11 +59,8 @@ export function QueryTab({ tab }: { tab: Extract<Tab, { kind: "query" }> }) {
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <div
-        className="relative shrink-0 border-kumo-hairline border-b bg-kumo-base"
-        style={{ height }}
-      >
+    <>
+      <div className="relative shrink-0 border-line border-b" style={{ height }}>
         <CodeEditor
           value={tab.text}
           onChange={(text) => dispatch({ type: "setText", id: tab.id, text })}
@@ -72,35 +69,34 @@ export function QueryTab({ tab }: { tab: Extract<Tab, { kind: "query" }> }) {
           dark={dark}
         />
         <ResizeHandle
-          axis="y"
           label="Resize the editor"
           size={height}
           bounds={EDITOR}
           onChange={setHeight}
         />
       </div>
-      <div className="flex shrink-0 items-center gap-3 border-kumo-hairline border-b px-4 py-2">
+      <LayoutHeader>
         <Button
           variant="primary"
           size="sm"
-          icon={<PlayIcon weight="fill" />}
-          loading={run.isPending}
+          disabled={run.isPending}
           onClick={() => start(tab.text)}
         >
+          <Play16Filled />
           Run
         </Button>
-        <Text variant="secondary" size="sm" as="span">
+        <span className="truncate text-text-muted text-xs">
           {isMac ? "⌘" : "Ctrl"}+Enter runs the selection, or everything
-        </Text>
-      </div>
-      <div className="min-h-0 flex-1 overflow-auto p-4">
-        {run.isPending && <Loader />}
-        {run.isError && <Text variant="error">{run.error.message}</Text>}
+        </span>
+      </LayoutHeader>
+      <LayoutBody className="p-4">
+        {run.isPending && <Loading />}
+        {run.isError && <Notice>{run.error.message}</Notice>}
         {answer && !run.isPending && <Results response={answer.response} took={answer.took} />}
         {!answer && !run.isPending && !run.isError && (
-          <Text variant="secondary">What a run gives shows here.</Text>
+          <p className="text-text-muted">What a run gives shows here.</p>
         )}
-      </div>
-    </div>
+      </LayoutBody>
+    </>
   );
 }

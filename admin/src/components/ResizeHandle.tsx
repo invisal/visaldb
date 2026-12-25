@@ -19,35 +19,30 @@ export function useStoredSize(key: string, bounds: Bounds) {
 }
 
 /**
- * The edge of a pane, to drag: the right edge of a sidebar (`x`), or the bottom of a pane above
- * another (`y`). It lies over the border, a little wider than it so that it is easy to catch.
+ * The bottom edge of a pane above another, to drag. For panes side by side, the design system
+ * has SplitView. It lies over the border, a little wider than it so that it is easy to catch.
  * The arrow keys move it too, and a double click puts it back. The pane must be `relative`.
  */
 export function ResizeHandle({
-  axis,
   label,
   size,
   bounds,
   onChange,
 }: {
-  axis: "x" | "y";
   label: string;
   size: number;
   bounds: Bounds;
   onChange: (size: number) => void;
 }) {
   const [dragging, setDragging] = useState(false);
-  const isX = axis === "x";
 
   const start = (event: React.PointerEvent<HTMLDivElement>) => {
     event.preventDefault();
-    const at = (pointer: { clientX: number; clientY: number }) =>
-      isX ? pointer.clientX : pointer.clientY;
-    const from = at(event) - size;
+    const from = event.clientY - size;
     const handle = event.currentTarget;
     handle.setPointerCapture(event.pointerId);
     setDragging(true);
-    const move = (moved: PointerEvent) => onChange(at(moved) - from);
+    const move = (moved: PointerEvent) => onChange(moved.clientY - from);
     const end = () => {
       setDragging(false);
       handle.removeEventListener("pointermove", move);
@@ -59,12 +54,11 @@ export function ResizeHandle({
     handle.addEventListener("pointercancel", end);
   };
 
-  const [less, more] = isX ? ["ArrowLeft", "ArrowRight"] : ["ArrowUp", "ArrowDown"];
   return (
     // biome-ignore lint/a11y/useSemanticElements: an <hr> cannot be dragged or focused
     <div
       role="separator"
-      aria-orientation={isX ? "vertical" : "horizontal"}
+      aria-orientation="horizontal"
       aria-label={label}
       aria-valuenow={size}
       aria-valuemin={bounds.min}
@@ -74,22 +68,19 @@ export function ResizeHandle({
       onDoubleClick={() => onChange(bounds.initial)}
       onKeyDown={(event) => {
         const step = event.shiftKey ? 64 : 16;
-        if (event.key === less) {
+        if (event.key === "ArrowUp") {
           onChange(size - step);
-        } else if (event.key === more) {
+        } else if (event.key === "ArrowDown") {
           onChange(size + step);
         }
       }}
-      className={`group absolute z-10 touch-none outline-none ${
-        isX
-          ? "inset-y-0 -right-1.5 w-3 cursor-col-resize"
-          : "inset-x-0 -bottom-1.5 flex h-3 cursor-row-resize items-center"
-      }`}
+      className="group absolute inset-x-0 -bottom-1.5 z-10 flex h-3 cursor-row-resize touch-none items-center outline-none"
     >
+      {/* The colors of the handle of SplitView. */}
       <div
-        className={`transition-colors group-hover:bg-kumo-brand group-focus-visible:bg-kumo-brand ${
-          isX ? "mx-auto h-full w-0.5" : "h-0.5 w-full"
-        } ${dragging ? "bg-kumo-brand" : ""}`}
+        className={`h-0.75 w-full transition-colors group-focus-visible:bg-accent ${
+          dragging ? "bg-text/40" : "group-hover:bg-text/20"
+        }`}
       />
     </div>
   );

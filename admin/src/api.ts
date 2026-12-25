@@ -27,13 +27,16 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     }
     throw new ApiError(response.status, message);
   }
-  if (response.status === 204) {
-    return undefined as T;
-  }
-  return response.json() as Promise<T>;
+  // Some answers have no body, such as the 201 of a new database.
+  const text = await response.text();
+  return (text ? JSON.parse(text) : undefined) as T;
 }
 
 export const isUnauthorized = (error: unknown) => error instanceof ApiError && error.status === 401;
+
+/** What to show of an error, which has no text when the server gave none. */
+export const messageOf = (error: unknown) =>
+  (error instanceof Error && error.message) || "Something went wrong. Try again.";
 
 export type Me = {
   /** `null` when the server has no users. */
@@ -122,6 +125,35 @@ export type Usage = {
 };
 
 export const getUsage = () => api<Usage>("/usage");
+
+/** The start of a minute in milliseconds since 1970. The CPU and the memory are at their highest
+ * in it, the rest is all of it. */
+export type LoadMinute = [
+  time: number,
+  own: number,
+  other: number,
+  memory: number,
+  /** Of the memory cache. */
+  hits: number,
+  misses: number,
+  /** Of PostgreSQL clients, not of these pages. */
+  queries: number,
+  rows_read: number,
+  rows_written: number,
+  /** Of the disk cache, so what had to come from S3. */
+  disk_misses: number,
+];
+
+export type Load = {
+  /** In percent of all cores together. */
+  cpu: { own: number; other: number };
+  memory: { own: number; computer_used: number; computer_total: number };
+  /** At most the last day, without those in which the server did not run. */
+  minutes: LoadMinute[];
+};
+
+/** `null` where the server cannot measure it, such as on macOS. */
+export const getLoad = (since: number) => api<Load | null>(`/load?since=${since}`);
 
 /** A PostgreSQL client that is connected. */
 export type Connection = {

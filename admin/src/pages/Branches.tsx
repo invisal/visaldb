@@ -1,25 +1,29 @@
-import { Badge } from "@cloudflare/kumo/components/badge";
-import { Banner } from "@cloudflare/kumo/components/banner";
-import { Button } from "@cloudflare/kumo/components/button";
-import { Checkbox } from "@cloudflare/kumo/components/checkbox";
-import { Input } from "@cloudflare/kumo/components/input";
-import { LayerDialog } from "@cloudflare/kumo/components/layer-dialog";
-import { Loader } from "@cloudflare/kumo/components/loader";
-import { Select } from "@cloudflare/kumo/components/select";
-import { Text } from "@cloudflare/kumo/components/text";
 import {
-  ArrowCounterClockwiseIcon,
-  CheckIcon,
-  GitBranchIcon,
-  PlusIcon,
-  WarningIcon,
-} from "@phosphor-icons/react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type FormEvent, type ReactNode, useId, useState } from "react";
-import { useParams, useSearchParams } from "react-router";
-import { ApiError, getBranches, getDatabases, runQuery } from "../api";
+  Add16Regular,
+  ArrowCounterclockwise16Regular,
+  Branch16Regular,
+  Branch20Filled,
+  Branch20Regular,
+} from "@fluentui/react-icons";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  Button,
+  Checkbox,
+  Dialog,
+  Field,
+  Input,
+  Select,
+  SidebarItem,
+  SidebarScroll,
+  SidebarSkeleton,
+} from "@visaldb/design";
+import { useState } from "react";
+import { Link, useNavigate, useParams } from "react-router";
+import { getBranches, getDatabases, messageOf, runQuery } from "../api";
 import { useBranch } from "../branch";
 import { ident, literal } from "../catalog";
+import { DropDialog } from "../components/DropDialog";
+import { Notice } from "../components/Notice";
 import { RowMenu } from "../components/RowMenu";
 
 /** How far back the server keeps history, or `null` until it is known. */
@@ -28,12 +32,17 @@ function useRetention() {
   return databases.data?.retention_seconds ?? null;
 }
 
+/** The address of the page with another branch. main has none. */
+const toBranch = (branch: string) => ({
+  search: branch === "main" ? "" : `?${new URLSearchParams({ branch })}`,
+});
+
 /** The branches of a database: one is chosen for the tabs, and each can be branched from,
  * restored, or dropped. */
 export function BranchesPanel() {
   const { name = "" } = useParams();
   const current = useBranch();
-  const [search, setSearch] = useSearchParams();
+  const navigate = useNavigate();
   const branches = useQuery({ queryKey: ["branches", name], queryFn: () => getBranches(name) });
   const [dialog, setDialog] = useState<
     | { kind: "create"; from: string }
@@ -42,127 +51,112 @@ export function BranchesPanel() {
     | null
   >(null);
   const close = () => setDialog(null);
-  const choose = (branch: string) => {
-    const next = new URLSearchParams(search);
-    if (branch === "main") {
-      next.delete("branch");
-    } else {
-      next.set("branch", branch);
-    }
-    setSearch(next);
-  };
 
   return (
-    <div className="flex flex-col gap-3 p-3">
-      <Button
-        icon={<PlusIcon />}
-        size="sm"
-        onClick={() => setDialog({ kind: "create", from: current })}
-      >
+    <>
+      <Button onClick={() => setDialog({ kind: "create", from: current })}>
+        <Add16Regular />
         New branch
       </Button>
-      {branches.isPending && <Loader />}
-      {branches.isError && <Text variant="error">{branches.error.message}</Text>}
-      {branches.data && (
-        <nav className="-mx-1 flex flex-col">
-          {branches.data.map((branch) => {
-            const isCurrent = branch.name === current;
-            return (
-              <div
-                key={branch.name}
-                className={`group flex items-center rounded-md pr-1 hover:bg-kumo-tint ${
-                  isCurrent ? "bg-kumo-tint" : ""
-                }`}
-              >
-                <button
-                  type="button"
-                  aria-current={isCurrent ? "true" : undefined}
-                  onClick={() => choose(branch.name)}
-                  className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left"
-                >
-                  <GitBranchIcon className="shrink-0 text-kumo-subtle" />
-                  <span className={`truncate font-mono ${isCurrent ? "font-medium" : ""}`}>
-                    {branch.name}
-                  </span>
-                  {branch.name === "main" && <Badge variant="neutral">default</Badge>}
-                  {isCurrent && <CheckIcon className="ml-auto shrink-0 text-kumo-brand" />}
-                </button>
-                <RowMenu
-                  name={branch.name}
-                  dropLabel="Drop branch"
-                  blocked={
-                    branch.name === "main"
-                      ? "main is the default branch: it cannot be dropped."
-                      : null
-                  }
-                  onDrop={() => setDialog({ kind: "drop", branch: branch.name })}
-                  actions={[
-                    {
-                      label: "Branch from here…",
-                      icon: <GitBranchIcon />,
-                      onClick: () => setDialog({ kind: "create", from: branch.name }),
-                    },
-                    {
-                      label: "Restore…",
-                      icon: <ArrowCounterClockwiseIcon />,
-                      onClick: () => setDialog({ kind: "restore", branch: branch.name }),
-                    },
-                  ]}
-                />
-              </div>
-            );
-          })}
-        </nav>
+      {branches.isPending && <SidebarSkeleton rows={2} />}
+      {branches.isError && (
+        <p role="alert" className="break-words px-2 text-danger-text">
+          {branches.error.message}
+        </p>
       )}
-      <Text variant="secondary" size="xs">
+      {branches.data && (
+        <SidebarScroll>
+          <nav aria-label="Branches" className="flex flex-col gap-0.5">
+            {branches.data.map((branch) => (
+              // The menu is beside the link and not in it, as a link cannot hold a button.
+              <div key={branch.name} className="relative">
+                <SidebarItem
+                  render={<Link to={toBranch(branch.name)} />}
+                  className="pr-9"
+                  title={branch.name}
+                  icon={<Branch20Regular />}
+                  activeIcon={<Branch20Filled />}
+                  label={branch.name}
+                  trailing={branch.name === "main" ? "default" : undefined}
+                  active={branch.name === current}
+                />
+                <div className="absolute inset-y-0 right-0.5 flex items-center">
+                  <RowMenu
+                    name={branch.name}
+                    dropLabel="Drop branch"
+                    blocked={
+                      branch.name === "main"
+                        ? "main is the default branch: it cannot be dropped."
+                        : null
+                    }
+                    onDrop={() => setDialog({ kind: "drop", branch: branch.name })}
+                    actions={[
+                      {
+                        label: "Branch from here…",
+                        icon: <Branch16Regular />,
+                        onClick: () => setDialog({ kind: "create", from: branch.name }),
+                      },
+                      {
+                        label: "Restore…",
+                        icon: <ArrowCounterclockwise16Regular />,
+                        onClick: () => setDialog({ kind: "restore", branch: branch.name }),
+                      },
+                    ]}
+                  />
+                </div>
+              </div>
+            ))}
+          </nav>
+        </SidebarScroll>
+      )}
+      <p className="px-2 text-text-muted text-xs">
         A branch is a copy of the database that changes on its own, made at once whatever the size.
-      </Text>
+      </p>
       {/* Each is made when it opens, so that it starts empty. */}
       {dialog?.kind === "create" && (
         <CreateBranch
           database={name}
           from={dialog.from}
           branches={(branches.data ?? []).map((branch) => branch.name)}
-          onDone={close}
+          onClosed={close}
         />
       )}
       {dialog?.kind === "restore" && (
-        <RestoreBranch database={name} branch={dialog.branch} onDone={close} />
+        <RestoreBranch database={name} branch={dialog.branch} onClosed={close} />
       )}
       {dialog?.kind === "drop" && (
         <DropBranch
           database={name}
           branch={dialog.branch}
-          onDone={() => {
+          onDropped={() => {
             // The branch that was chosen is gone: back to main.
             if (dialog.branch === current) {
-              choose("main");
+              navigate(toBranch("main"));
             }
-            close();
           }}
+          onClosed={close}
         />
       )}
-    </div>
+    </>
   );
 }
 
-/** Runs one statement of the dialogs, and refreshes what it changes. */
-function useStatement(database: string, onDone: () => void) {
+/** Runs one statement of the dialogs, and refreshes what it changes. Gives back what went wrong. */
+function useStatement(database: string) {
   const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async (sql: string) => {
+  return async (sql: string) => {
+    try {
       const response = await runQuery(database, sql);
       if (response.error) {
-        throw new ApiError(400, response.error.message);
+        return response.error.message;
       }
-    },
-    onSuccess: () => {
-      for (const key of ["branches", "tables", "table", "rows", "schema", "size"]) {
-        queryClient.invalidateQueries({ queryKey: [key, database] });
-      }
-      onDone();
-    },
-  });
+    } catch (error) {
+      return messageOf(error);
+    }
+    for (const key of ["branches", "tables", "table", "rows", "schema", "size"]) {
+      queryClient.invalidateQueries({ queryKey: [key, database] });
+    }
+  };
 }
 
 /** The value of an input of a date and time, in this browser's time, as UTC for SQL. */
@@ -188,22 +182,24 @@ function PointInTime({
   const now = new Date();
   const earliest = retention === null ? undefined : new Date(now.getTime() - retention * 1000);
   return (
-    <Input
-      label="Point in time"
-      type="datetime-local"
-      // To the second: just before a mistake.
-      step={1}
-      value={value}
-      min={earliest && toLocalInput(earliest)}
-      max={toLocalInput(now)}
-      onChange={(event) => onChange(event.target.value)}
-      description={
-        value
+    <Field.Root name="at">
+      <Field.Label>Point in time</Field.Label>
+      <Input
+        type="datetime-local"
+        // To the second: just before a mistake.
+        step={1}
+        value={value}
+        min={earliest && toLocalInput(earliest)}
+        max={toLocalInput(now)}
+        onChange={(event) => onChange(event.target.value)}
+        required
+      />
+      <Field.Description>
+        {value
           ? `Your time. Sent as ${toUtc(value)} UTC.`
-          : earliest && `Back to ${earliest.toLocaleString()}.`
-      }
-      required
-    />
+          : earliest && `Back to ${earliest.toLocaleString()}.`}
+      </Field.Description>
+    </Field.Root>
   );
 }
 
@@ -211,217 +207,154 @@ function CreateBranch({
   database,
   from,
   branches,
-  onDone,
+  onClosed,
 }: {
   database: string;
   from: string;
   branches: string[];
-  onDone: () => void;
+  onClosed: () => void;
 }) {
   const retention = useRetention();
-  const [name, setName] = useState("");
+  const [open, setOpen] = useState(true);
   const [source, setSource] = useState(from);
   const [inThePast, setInThePast] = useState(false);
   const [at, setAt] = useState("");
-  const create = useStatement(database, onDone);
-  const form = useId();
-  const submit = (event: FormEvent) => {
-    event.preventDefault();
-    const when = inThePast && at ? ` AT ${literal(toUtc(at))}` : "";
-    create.mutate(`CREATE BRANCH ${ident(name)} FROM ${ident(source)}${when}`);
-  };
+  const run = useStatement(database);
 
   return (
-    <Layer onDone={onDone} pending={create.isPending}>
-      <LayerDialog.Title>New branch</LayerDialog.Title>
-      <LayerDialog.Description>
-        A copy that changes on its own. It is made at once, whatever the size.
-      </LayerDialog.Description>
-      <LayerDialog.Body>
-        <form id={form} className="flex flex-col gap-4" onSubmit={submit}>
-          <Input
-            label="Name"
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-            required
-            autoFocus
-          />
-          <Select
-            label="From"
-            value={source}
-            items={Object.fromEntries(branches.map((branch) => [branch, branch]))}
-            onValueChange={(value) => setSource(String(value ?? "main"))}
-          />
-          <Checkbox
-            label="As it was at a point in time"
-            checked={inThePast}
-            onCheckedChange={(checked) => setInThePast(checked === true)}
-          />
+    <Dialog.Root
+      open={open}
+      onOpenChange={setOpen}
+      onClosed={onClosed}
+      onAction={(data) => {
+        const when = inThePast ? ` AT ${literal(toUtc(at))}` : "";
+        return run(`CREATE BRANCH ${ident(String(data.get("name")))} FROM ${ident(source)}${when}`);
+      }}
+    >
+      <Dialog.Content>
+        <Dialog.Title>New branch</Dialog.Title>
+        <Dialog.Body>
+          <Dialog.Description>
+            A copy that changes on its own. It is made at once, whatever the size.
+          </Dialog.Description>
+          <Field.Root name="name">
+            <Field.Label>Name</Field.Label>
+            <Input autoComplete="off" required />
+          </Field.Root>
+          <Field.Root>
+            <Field.Label>From</Field.Label>
+            <Select
+              options={branches.map((branch) => ({ value: branch, label: branch }))}
+              value={source}
+              onValueChange={setSource}
+            />
+          </Field.Root>
+          <Checkbox checked={inThePast} onCheckedChange={setInThePast}>
+            As it was at a point in time
+          </Checkbox>
           {inThePast && <PointInTime value={at} onChange={setAt} retention={retention} />}
-          {create.isError && <ErrorBanner message={create.error.message} />}
-        </form>
-      </LayerDialog.Body>
-      <LayerDialog.Actions dismissLabel="Cancel">
-        <LayerDialog.Action
-          form={form}
-          type="submit"
-          variant={"primary"}
-          loading={create.isPending}
-        >
-          Create branch
-        </LayerDialog.Action>
-      </LayerDialog.Actions>
-    </Layer>
+        </Dialog.Body>
+        <Dialog.Footer>
+          <Dialog.Close>Cancel</Dialog.Close>
+          <Dialog.Submit>Create branch</Dialog.Submit>
+        </Dialog.Footer>
+      </Dialog.Content>
+    </Dialog.Root>
   );
 }
 
 function RestoreBranch({
   database,
   branch,
-  onDone,
+  onClosed,
 }: {
   database: string;
   branch: string;
-  onDone: () => void;
+  onClosed: () => void;
 }) {
   const retention = useRetention();
+  const [open, setOpen] = useState(true);
   const [at, setAt] = useState("");
   const [keep, setKeep] = useState(true);
-  const stamp = new Date().toISOString().slice(0, 16).replace(/[-:]/g, "").replace("T", "_");
-  const [kept, setKept] = useState(`${branch}_before_${stamp}`);
-  const restore = useStatement(database, onDone);
-  const form = useId();
-  const submit = (event: FormEvent) => {
-    event.preventDefault();
-    const keeping = keep ? ` KEEPING ${ident(kept)}` : "";
-    restore.mutate(`RESTORE ${ident(branch)} TO ${literal(toUtc(at))}${keeping}`);
-  };
+  const [kept, setKept] = useState(() => {
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[-:]/g, "").replace("T", "_");
+    return `${branch}_before_${stamp}`;
+  });
+  const run = useStatement(database);
 
   return (
-    <Layer onDone={onDone} pending={restore.isPending}>
-      <LayerDialog.Title>
-        Restore <span className="font-mono">{branch}</span>
-      </LayerDialog.Title>
-      <LayerDialog.Description>
-        The branch goes back to how it was at this time. What was written since is lost, unless a
-        copy is kept.
-      </LayerDialog.Description>
-      <LayerDialog.Body>
-        <form id={form} className="flex flex-col gap-4" onSubmit={submit}>
+    <Dialog.Root
+      open={open}
+      onOpenChange={setOpen}
+      onClosed={onClosed}
+      onAction={() => {
+        const keeping = keep ? ` KEEPING ${ident(kept)}` : "";
+        return run(`RESTORE ${ident(branch)} TO ${literal(toUtc(at))}${keeping}`);
+      }}
+    >
+      <Dialog.Content>
+        <Dialog.Title>
+          Restore <span className="font-mono">{branch}</span>
+        </Dialog.Title>
+        <Dialog.Body>
+          <Dialog.Description>
+            The branch goes back to how it was at this time. What was written since is lost, unless
+            a copy is kept.
+          </Dialog.Description>
           <PointInTime value={at} onChange={setAt} retention={retention} />
-          <Checkbox
-            label="Keep how it is now as a branch"
-            checked={keep}
-            onCheckedChange={(checked) => setKeep(checked === true)}
-          />
+          <Checkbox checked={keep} onCheckedChange={setKeep}>
+            Keep how it is now as a branch
+          </Checkbox>
           {keep ? (
-            <Input
-              label="Name of the copy"
-              value={kept}
-              onChange={(event) => setKept(event.target.value)}
-              required
-            />
+            <Field.Root name="kept">
+              <Field.Label>Name of the copy</Field.Label>
+              <Input
+                value={kept}
+                onChange={(event) => setKept(event.target.value)}
+                autoComplete="off"
+                required
+              />
+            </Field.Root>
           ) : (
-            <Banner
-              variant="alert"
-              size="sm"
-              icon={<WarningIcon weight="fill" />}
-              description="Without a copy, the changes since then cannot be had back."
-            />
+            <Notice kind="warning">
+              Without a copy, the changes since then cannot be had back.
+            </Notice>
           )}
-          {restore.isError && <ErrorBanner message={restore.error.message} />}
-        </form>
-      </LayerDialog.Body>
-      <LayerDialog.Actions dismissLabel="Cancel">
-        <LayerDialog.Action
-          form={form}
-          type="submit"
-          variant={!keep ? "destructive" : "primary"}
-          loading={restore.isPending}
-        >
-          Restore
-        </LayerDialog.Action>
-      </LayerDialog.Actions>
-    </Layer>
+        </Dialog.Body>
+        <Dialog.Footer>
+          <Dialog.Close>Cancel</Dialog.Close>
+          <Dialog.Submit variant={keep ? "primary" : "danger"}>Restore</Dialog.Submit>
+        </Dialog.Footer>
+      </Dialog.Content>
+    </Dialog.Root>
   );
 }
 
 function DropBranch({
   database,
   branch,
-  onDone,
+  onDropped,
+  onClosed,
 }: {
   database: string;
   branch: string;
-  onDone: () => void;
+  onDropped: () => void;
+  onClosed: () => void;
 }) {
-  const drop = useStatement(database, onDone);
-  const [typed, setTyped] = useState("");
+  const run = useStatement(database);
   return (
-    // An alert: a click beside it does not close it.
-    <LayerDialog.Alert
-      open
-      onOpenChange={(open) => !open && onDone()}
-      dismissDisabled={drop.isPending}
-    >
-      <LayerDialog.Content>
-        <LayerDialog.Title>
-          Drop <span className="font-mono">{branch}</span>?
-        </LayerDialog.Title>
-        <LayerDialog.Description>
-          The branch and what was written on it are gone, and cannot be had back. Other branches
-          keep what they have.
-        </LayerDialog.Description>
-        <LayerDialog.Body>
-          <div className="flex flex-col gap-4">
-            <Input
-              label={
-                <>
-                  Type <span className="font-mono font-semibold">{branch}</span> to confirm
-                </>
-              }
-              value={typed}
-              onChange={(event) => setTyped(event.target.value)}
-              placeholder={branch}
-              autoFocus
-            />
-            {drop.isError && <ErrorBanner message={drop.error.message} />}
-          </div>
-        </LayerDialog.Body>
-        <LayerDialog.Actions>
-          <LayerDialog.Action
-            variant="destructive"
-            disabled={typed !== branch}
-            loading={drop.isPending}
-            onClick={() => drop.mutate(`DROP BRANCH ${ident(branch)}`)}
-          >
-            Drop branch
-          </LayerDialog.Action>
-        </LayerDialog.Actions>
-      </LayerDialog.Content>
-    </LayerDialog.Alert>
-  );
-}
-
-function ErrorBanner({ message }: { message: string }) {
-  return (
-    <Banner variant="error" size="sm" icon={<WarningIcon weight="fill" />} description={message} />
-  );
-}
-
-/** An open dialog, which cannot be closed while its statement runs. */
-function Layer({
-  onDone,
-  pending,
-  children,
-}: {
-  onDone: () => void;
-  pending: boolean;
-  children: ReactNode;
-}) {
-  return (
-    <LayerDialog.Root open onOpenChange={(open) => !open && onDone()} dismissDisabled={pending}>
-      <LayerDialog.Content size="lg">{children}</LayerDialog.Content>
-    </LayerDialog.Root>
+    <DropDialog
+      name={branch}
+      action="Drop branch"
+      description="The branch and what was written on it are gone, and cannot be had back. Other branches keep what they have."
+      onDrop={async () => {
+        const problem = await run(`DROP BRANCH ${ident(branch)}`);
+        if (problem === undefined) {
+          onDropped();
+        }
+        return problem;
+      }}
+      onClosed={onClosed}
+    />
   );
 }

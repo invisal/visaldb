@@ -1,82 +1,50 @@
-import { Banner } from "@cloudflare/kumo/components/banner";
-import { Button } from "@cloudflare/kumo/components/button";
-import { Input } from "@cloudflare/kumo/components/input";
-import { LayerCard } from "@cloudflare/kumo/components/layer-card";
-import { Text } from "@cloudflare/kumo/components/text";
-import { DatabaseIcon, WarningIcon } from "@phosphor-icons/react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type FormEvent, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Field, Form, Input } from "@visaldb/design";
 import { Navigate, useNavigate } from "react-router";
-import { getMe, login } from "../api";
+import { getMe, login, messageOf } from "../api";
 
 /** The user and the password are those of the config, the same as for PostgreSQL clients. */
 export function Login() {
-  const [user, setUser] = useState("");
-  const [password, setPassword] = useState("");
   const me = useQuery({ queryKey: ["me"], queryFn: getMe, retry: false });
   const queryClient = useQueryClient();
   const navigate = useNavigate();
-  const signIn = useMutation({
-    mutationFn: () => login(user, password),
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["me"] });
-      navigate("/", { replace: true });
-    },
-  });
 
   // Logged in already, or a server without users, which has no login.
   if (me.data) {
     return <Navigate to="/" replace />;
   }
 
-  const submit = (event: FormEvent) => {
-    event.preventDefault();
-    signIn.mutate();
+  const signIn = async (data: FormData) => {
+    try {
+      await login(String(data.get("username")), String(data.get("password")));
+    } catch (error) {
+      return messageOf(error);
+    }
+    await queryClient.invalidateQueries({ queryKey: ["me"] });
+    navigate("/", { replace: true });
   };
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-kumo-recessed p-6">
-      <LayerCard className="w-full max-w-sm">
-        <LayerCard.Secondary className="flex items-center gap-2">
-          <DatabaseIcon size={18} weight="duotone" />
-          <Text variant="heading" as="h1">
-            VisalDB
-          </Text>
-        </LayerCard.Secondary>
-        <LayerCard.Primary>
-          <form className="flex flex-col gap-4" onSubmit={submit}>
-            {signIn.isError && (
-              <Banner
-                variant="error"
-                size="sm"
-                icon={<WarningIcon weight="fill" />}
-                description={signIn.error.message}
-              />
-            )}
-            <Input
-              label="User"
-              name="username"
-              autoComplete="username"
-              value={user}
-              onChange={(event) => setUser(event.target.value)}
-              required
-              autoFocus
-            />
-            <Input
-              label="Password"
-              name="password"
-              type="password"
-              autoComplete="current-password"
-              value={password}
-              onChange={(event) => setPassword(event.target.value)}
-              required
-            />
-            <Button type="submit" variant="primary" loading={signIn.isPending}>
-              Log in
-            </Button>
-          </form>
-        </LayerCard.Primary>
-      </LayerCard>
-    </div>
+    <main className="grid min-h-dvh place-items-center p-6">
+      <div className="flex w-full max-w-sm flex-col gap-5 rounded-xl border border-line bg-content p-6">
+        <h1 className="flex items-center gap-2.5 font-semibold text-base">
+          <img src="/favicon.svg" alt="" className="size-5" />
+          VisalDB
+        </h1>
+        <Form.Root onAction={signIn}>
+          <Field.Root name="username">
+            <Field.Label>User</Field.Label>
+            <Input autoComplete="username" required autoFocus />
+          </Field.Root>
+          <Field.Root name="password">
+            <Field.Label>Password</Field.Label>
+            <Input type="password" autoComplete="current-password" required />
+          </Field.Root>
+          <Form.Footer>
+            <Form.Submit className="flex-1">Log in</Form.Submit>
+          </Form.Footer>
+        </Form.Root>
+      </div>
+    </main>
   );
 }

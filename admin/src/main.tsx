@@ -1,5 +1,3 @@
-import { Loader } from "@cloudflare/kumo/components/loader";
-import { TooltipProvider } from "@cloudflare/kumo/components/tooltip";
 import { QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
@@ -11,12 +9,12 @@ import {
   useParams,
 } from "react-router";
 import { isUnauthorized } from "./api";
+import { Loading } from "./components/Loading";
 import { Layout } from "./Layout";
 import { Connections } from "./pages/Connections";
 import { Dashboard } from "./pages/Dashboard";
 import { Database } from "./pages/Database";
 import { Login } from "./pages/Login";
-import { startTheme } from "./theme";
 import "./index.css";
 
 const queryClient: QueryClient = new QueryClient({
@@ -36,14 +34,6 @@ const queryClient: QueryClient = new QueryClient({
   },
 });
 
-function Waiting() {
-  return (
-    <div className="flex min-h-screen items-center justify-center">
-      <Loader size="lg" />
-    </div>
-  );
-}
-
 /** The pages a database had before its tabs, such as `/databases/shop/sql`: to the database,
  * with the branch that was chosen. */
 function ToDatabase() {
@@ -57,7 +47,7 @@ const router = createBrowserRouter([
   {
     element: <Layout />,
     // While the code of a page that comes later is on its way.
-    hydrateFallbackElement: <Waiting />,
+    hydrateFallbackElement: <Loading className="grid h-dvh place-items-center" />,
     children: [
       { index: true, element: <Dashboard /> },
       { path: "connections", element: <Connections /> },
@@ -67,8 +57,6 @@ const router = createBrowserRouter([
   },
 ]);
 
-startTheme();
-
 const root = document.getElementById("root");
 if (!root) {
   throw new Error("index.html has no #root");
@@ -76,9 +64,7 @@ if (!root) {
 createRoot(root).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
-      <TooltipProvider>
-        <RouterProvider router={router} />
-      </TooltipProvider>
+      <RouterProvider router={router} />
     </QueryClientProvider>
   </StrictMode>,
 );

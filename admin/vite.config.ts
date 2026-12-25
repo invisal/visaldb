@@ -9,10 +9,14 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   build: {
     // Served from the binary of the server, on a page that is opened now and then: about 260 kB
-    // gzipped, mostly React and Kumo, is fine. CodeMirror is a chunk of its own.
+    // gzipped, mostly React and Base UI, is fine. CodeMirror is a chunk of its own.
     chunkSizeWarningLimit: 900,
   },
+  // TODO: only while @visaldb/design is linked from ../design-system. A linked package has its
+  // own React, and its files are outside of this folder.
+  resolve: { dedupe: ["react", "react-dom"] },
   server: {
+    fs: { allow: [".", "../../design-system"] },
     proxy: { "/api": server },
   },
 });

@@ -40,7 +40,7 @@ still hold.
 | [A tool that fails without a word](a-tool-that-fails-without-a-word.md) | Get the tool's own error before you guess |
 | [An operator that stands in for another](a-stand-in-operator.md) | Test the property it was chosen for at both of its edges |
 | [A new field at the end is not safe for older versions](fields-at-the-end.md) | What a program does not know, it must refuse or keep |
-| [Kumo's base size is only a token](kumo-base-size.md) | Tokens size what uses them: set the base size on `body` yourself |
+| [Kumo's base size is only a token](kumo-base-size.md) | Tokens size what uses them: the base size must be on `body` |
 
 ## Adding a note
 

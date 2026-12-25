@@ -1,10 +1,9 @@
-import { Loader } from "@cloudflare/kumo/components/loader";
-import { Text } from "@cloudflare/kumo/components/text";
-import { CaretDownIcon, CloudIcon, HardDrivesIcon } from "@phosphor-icons/react";
+import { ChevronDown16Regular, Cloud16Regular, HardDrive16Regular } from "@fluentui/react-icons";
 import { useQuery } from "@tanstack/react-query";
 import { type ReactNode, useId, useState } from "react";
 import { type CacheUsage, getServer, getUsage, type ServerInfo } from "../api";
 import { formatBytes } from "../catalog";
+import { Loading } from "./Loading";
 import { MiddleTruncate } from "./MiddleTruncate";
 
 /** What the config of the server says: where the databases are, and how they are kept. It has
@@ -22,23 +21,22 @@ export function ServerPanel() {
     <div>
       <button
         type="button"
-        className="flex w-full items-center gap-2 px-5 py-3 text-left lg:hidden"
+        className="flex w-full items-center gap-2 px-6 py-3 text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent xl:hidden"
         aria-expanded={open}
         aria-controls={panel}
         onClick={() => setOpen(!open)}
       >
         <span className="font-medium">Server</span>
         {server.data && (
-          <span className="min-w-0 truncate text-kumo-subtle">{summary(server.data)}</span>
+          <span className="min-w-0 truncate text-text-muted">{summary(server.data)}</span>
         )}
-        <CaretDownIcon
-          size={14}
-          className={`ml-auto shrink-0 text-kumo-subtle transition-transform ${open ? "rotate-180" : ""}`}
+        <ChevronDown16Regular
+          className={`ml-auto shrink-0 text-text-muted transition-transform ${open ? "rotate-180" : ""}`}
         />
       </button>
       <div
         id={panel}
-        className={`${open ? "border-kumo-hairline border-t" : "hidden"} lg:block lg:border-t-0`}
+        className={`${open ? "border-line border-t" : "hidden"} xl:block xl:border-t-0`}
       >
         <Body server={server} />
       </div>
@@ -56,12 +54,10 @@ function Body({ server }: { server: ReturnType<typeof useServer> }) {
   return (
     <>
       {server.isPending ? (
-        <div className="flex justify-center p-6">
-          <Loader />
-        </div>
+        <Loading className="px-6 py-4" />
       ) : server.isError ? (
         <div className="p-4">
-          <Text variant="error">{server.error.message}</Text>
+          <p className="text-danger-text">{server.error.message}</p>
         </div>
       ) : (
         <Details server={server.data} />
@@ -73,13 +69,13 @@ function Body({ server }: { server: ReturnType<typeof useServer> }) {
 function Details({ server }: { server: ServerInfo }) {
   const { storage } = server;
   return (
-    <div className="flex flex-col divide-y divide-kumo-hairline">
+    <div className="flex flex-col divide-y divide-line">
       <Section title="Storage">
         {storage.kind === "s3" ? (
           <>
             <Row label="Kind">
-              <span className="inline-flex items-center gap-1.5">
-                <CloudIcon size={14} weight="duotone" /> S3
+              <span className="inline-flex items-baseline gap-1.5 [&>svg]:self-center">
+                <Cloud16Regular /> S3
               </span>
             </Row>
             <Row label="Bucket" mono>
@@ -107,8 +103,8 @@ function Details({ server }: { server: ServerInfo }) {
         ) : (
           <>
             <Row label="Kind">
-              <span className="inline-flex items-center gap-1.5">
-                <HardDrivesIcon size={14} weight="duotone" /> Files
+              <span className="inline-flex items-baseline gap-1.5 [&>svg]:self-center">
+                <HardDrive16Regular /> Files
               </span>
             </Row>
             <Row label="Path" mono>
@@ -145,7 +141,7 @@ function UsageSection() {
   if (!usage.data) {
     return usage.isError ? (
       <Section title="Usage">
-        <Text variant="error">{usage.error.message}</Text>
+        <p className="text-danger-text">{usage.error.message}</p>
       </Section>
     ) : null;
   }
@@ -156,7 +152,7 @@ function UsageSection() {
       {disk_cache && <CacheRow label="Disk cache" usage={disk_cache} />}
       {disk && (
         <Row label="Free disk space">
-          <span className={disk.free < disk.total * LEAST_FREE ? "text-kumo-danger" : ""}>
+          <span className={disk.free < disk.total * LEAST_FREE ? "text-danger-text" : ""}>
             {formatBytes(disk.free)} of {formatBytes(disk.total)}
           </span>
         </Row>
@@ -174,7 +170,7 @@ function CacheRow({ label, usage }: { label: string; usage: CacheUsage }) {
           {formatBytes(usage.bytes)} of {formatBytes(usage.capacity)}
         </span>
         {reads > 0 && (
-          <span className="text-kumo-subtle">
+          <span className="text-text-muted">
             {/* Rounded down, so that 100% means every one. */}
             {Math.floor((usage.hits / reads) * 1000) / 10}% of reads found
           </span>
@@ -186,10 +182,8 @@ function CacheRow({ label, usage }: { label: string; usage: CacheUsage }) {
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <section className="px-5 py-4">
-      <div className="mb-2 font-medium text-kumo-subtle text-xs uppercase tracking-wide">
-        {title}
-      </div>
+    <section className="px-6 py-4">
+      <div className="mb-2 font-medium">{title}</div>
       <dl className="flex flex-col gap-1.5">{children}</dl>
     </section>
   );
@@ -198,7 +192,7 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 function Row({ label, mono, children }: { label: string; mono?: boolean; children: ReactNode }) {
   return (
     <div className="flex items-baseline justify-between gap-4">
-      <dt className="shrink-0 text-kumo-subtle">{label}</dt>
+      <dt className="shrink-0 text-text-muted">{label}</dt>
       <dd className={`flex min-w-0 justify-end text-right ${mono ? "font-mono" : ""}`}>
         {children}
       </dd>

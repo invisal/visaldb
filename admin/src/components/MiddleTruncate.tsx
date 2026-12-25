@@ -1,7 +1,7 @@
 /**
  * Text cut in the middle when it does not fit, such as `/home/me/…/data`: the end of a path or
- * an address says the most. Kumo's Text only cuts at the end. The start shrinks with an
- * ellipsis, and the end always shows; the whole text is in the title.
+ * an address says the most. The start shrinks with an ellipsis, and the end always shows; the
+ * whole text is in the title.
  */
 export function MiddleTruncate({ text, className = "" }: { text: string; className?: string }) {
   const split = text.length - tailLength(text);

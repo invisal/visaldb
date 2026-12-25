@@ -1,8 +1,8 @@
 # Admin pages
 
 The pages that the server shows in a browser, at http://127.0.0.1:5480 by default. A
-single-page app: React, React Router in the browser only, Tailwind, Kumo and TanStack Query.
-It only talks to the API of the server under `/api`, which `cli/src/serve/web.rs` serves.
+single-page app: React, React Router in the browser only, Tailwind, our design system
+[`@visaldb/design`](https://www.npmjs.com/package/@visaldb/design) and TanStack Query. It only talks to the API of the server under `/api`, which `cli/src/serve/web.rs` serves.
 
 ```sh
 pnpm install
@@ -21,6 +21,16 @@ sends it to another server. Start one with a config, such as:
 
 Every request to `/api` must carry the header `X-VisalDB`, which `src/api.ts` adds.
 
+## The design
+
+Components, colors and sizes come from `@visaldb/design`, which has its own repository; its example
+at `/database` is what these pages follow. Icons are from `@fluentui/react-icons`: 20px in
+navigation, 16px in buttons. `src/components` has only what the design system does not, such as
+`Notice`, `Status` and `Segmented`, made with its colors.
+
+pnpm refuses versions that are very new, so `pnpm-workspace.yaml` names the version of the design
+system that may be used at once. Change it there too when you upgrade right after publishing.
+
 ## In the binary
 
 `cargo build --features admin-ui` in `cli` puts `admin/dist` in the binary, so run `pnpm build`
@@ -35,6 +45,8 @@ All under `/api`, with the header `X-VisalDB`, and the cookie of a login if the 
 | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | `POST /login`, `POST /logout`, `GET /me`      | `{ user, password }`; who is logged in, and whether the server has users                                                  |
 | `GET /server`                                 | `{ version, listen, tls, users, retention_seconds, storage }`: `storage` has `kind`, `flush`, and the path, or the bucket |
+| `GET /usage`                                  | `{ memory_cache, disk_cache, disk }`: how full they are                                                                   |
+| `GET /load?since=`                            | `{ cpu, memory, minutes }`: now, and each minute of the last day from `since` on. `null` if not on Linux                  |
 | `GET /databases`                              | `{ storage, databases: [{ name, sessions }] }`: `storage` is `file`, `files` or `s3`, and only `s3` can go back in time   |
 | `POST /databases`, `DELETE /databases/{name}` | `{ name }`; the same as CREATE and DROP DATABASE                                                                          |
 | `POST /databases/{name}/query`                | `{ sql, branch? }`, any number of statements. Returns `{ results, notices, error, rolled_back }`                          |

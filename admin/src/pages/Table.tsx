@@ -1,17 +1,31 @@
-import { Badge } from "@cloudflare/kumo/components/badge";
-import { Button } from "@cloudflare/kumo/components/button";
-import { Loader } from "@cloudflare/kumo/components/loader";
-import { Tabs } from "@cloudflare/kumo/components/tabs";
-import { Text } from "@cloudflare/kumo/components/text";
-import { CaretLeftIcon, CaretRightIcon, CodeIcon } from "@phosphor-icons/react";
+import { ChevronLeft16Regular, ChevronRight16Regular, Code16Regular } from "@fluentui/react-icons";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import {
+  Button,
+  LayoutBody,
+  LayoutFooter,
+  LayoutHeader,
+  Table,
+  TableCell,
+  TableFrame,
+  TableHead,
+  TableRow,
+} from "@visaldb/design";
+import { type ReactNode, useState } from "react";
 import { useParams } from "react-router";
 import { useBranch } from "../branch";
 import { formatBytes, getRows, getTable, ident, PAGE_SIZE, type TableDetails } from "../catalog";
+import { Loading } from "../components/Loading";
+import { Notice } from "../components/Notice";
 import { Grid } from "../components/Results";
-import { type Tab, type TableView, useWorkspace } from "../workspace";
+import { Segmented } from "../components/Segmented";
+import { type Tab, useWorkspace } from "../workspace";
 import { useTables } from "./Tables";
+
+const VIEWS = [
+  { value: "data", label: "Data" },
+  { value: "structure", label: "Structure" },
+] as const;
 
 /** One table, in a tab: its rows, or how it is made. */
 export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
@@ -26,50 +40,46 @@ export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
   });
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <div className="flex shrink-0 flex-wrap items-center gap-3 border-kumo-hairline border-b px-4 py-2">
-        <Tabs
-          variant="segmented"
-          size="sm"
+    <>
+      <LayoutHeader>
+        <Segmented
+          label="View"
+          options={VIEWS}
           value={view}
-          tabs={[
-            { value: "data", label: "Data" },
-            { value: "structure", label: "Structure" },
-          ]}
-          onValueChange={(value) =>
-            dispatch({ type: "setView", id: tab.id, view: value as TableView })
-          }
+          onChange={(value) => dispatch({ type: "setView", id: tab.id, view: value })}
         />
-        {kind === "view" && <Badge variant="neutral">view</Badge>}
+        {kind === "view" && <Tag>view</Tag>}
         {details.data && (
-          <Text variant="secondary" size="sm" as="span">
+          <span className="truncate text-text-muted text-xs">
             {details.data.rows.toLocaleString()} rows
             {details.data.size && ` · ${formatBytes(details.data.size.total)}`}
-          </Text>
+          </span>
         )}
         <Button
           size="sm"
           variant="ghost"
-          icon={<CodeIcon />}
           className="ml-auto"
           onClick={() =>
             dispatch({ type: "newQuery", text: `SELECT * FROM ${ident(table)} LIMIT 100;` })
           }
         >
+          <Code16Regular />
           Open in a query
         </Button>
-      </div>
-      <div className="min-h-0 flex-1 overflow-auto p-4">
-        {details.isPending && <Loader />}
-        {details.isError && <Text variant="error">{details.error.message}</Text>}
-        {details.data &&
-          (view === "data" ? (
-            <Data table={table} details={details.data} />
-          ) : (
-            <Structure details={details.data} />
-          ))}
-      </div>
-    </div>
+      </LayoutHeader>
+      {details.data ? (
+        view === "data" ? (
+          <Data table={table} details={details.data} />
+        ) : (
+          <Structure details={details.data} />
+        )
+      ) : (
+        <LayoutBody className="p-4">
+          {details.isPending && <Loading />}
+          {details.isError && <Notice>{details.error.message}</Notice>}
+        </LayoutBody>
+      )}
+    </>
   );
 }
 
@@ -88,60 +98,68 @@ function Data({ table, details }: { table: string; details: TableDetails }) {
     queryFn: () => getRows(name, table, branch, orderBy, page),
     placeholderData: keepPreviousData,
   });
-  const go = setPage;
   const first = details.rows === 0 ? 0 : page * PAGE_SIZE + 1;
   const last = Math.min(details.rows, (page + 1) * PAGE_SIZE);
 
   return (
-    <div className="flex flex-col gap-2">
-      {rows.isError && <Text variant="error">{rows.error.message}</Text>}
-      {rows.data && <Grid result={rows.data} />}
-      <div className="flex items-center gap-2">
+    <>
+      <LayoutBody>
+        {rows.isPending && <Loading className="p-4" />}
+        {rows.isError && (
+          <div className="p-4">
+            <Notice>{rows.error.message}</Notice>
+          </div>
+        )}
+        {rows.data && <Grid result={rows.data} />}
+      </LayoutBody>
+      <LayoutFooter>
         <Button
-          size="sm"
-          shape="square"
+          size="icon-sm"
+          variant="ghost"
           aria-label="Previous page"
-          icon={<CaretLeftIcon />}
           disabled={page === 0}
-          onClick={() => go(page - 1)}
-        />
+          onClick={() => setPage(page - 1)}
+        >
+          <ChevronLeft16Regular />
+        </Button>
         <Button
-          size="sm"
-          shape="square"
+          size="icon-sm"
+          variant="ghost"
           aria-label="Next page"
-          icon={<CaretRightIcon />}
           disabled={page + 1 >= pages}
-          onClick={() => go(page + 1)}
-        />
-        <Text variant="secondary" size="sm" as="span">
-          {first}–{last} of {details.rows.toLocaleString()}
+          onClick={() => setPage(page + 1)}
+        >
+          <ChevronRight16Regular />
+        </Button>
+        <span className="truncate tabular-nums">
+          {first.toLocaleString()}–{last.toLocaleString()} of {details.rows.toLocaleString()}
           {orderBy.length > 0 ? `, by ${orderBy.join(", ")}` : ""}
-        </Text>
-        {rows.isFetching && <Loader size="sm" />}
-      </div>
-    </div>
+        </span>
+        {rows.isPlaceholderData && <Loading />}
+      </LayoutFooter>
+    </>
   );
 }
 
 function Structure({ details }: { details: TableDetails }) {
   return (
-    <div className="flex flex-col gap-6">
+    <LayoutBody className="flex flex-col gap-6 p-4">
       <Section title="Columns">
         <SimpleTable
           head={["Name", "Type", "Null", "Default", ""]}
           rows={details.columns.map((column) => [
-            <span key="n" className="font-mono">
+            <span key="n" className="font-mono text-[13px]">
               {column.name}
             </span>,
-            <span key="t" className="font-mono text-kumo-subtle">
+            <span key="t" className="font-mono text-[13px] text-text-muted">
               {column.type}
             </span>,
             column.notNull ? "not null" : "",
-            <span key="d" className="font-mono">
+            <span key="d" className="font-mono text-[13px]">
               {column.default ?? ""}
             </span>,
-            <span key="k" className="flex gap-1">
-              {column.primaryKey && <Badge variant="orange">primary key</Badge>}
+            <span key="k" className="flex items-center gap-2">
+              {column.primaryKey && <Tag>primary key</Tag>}
               {column.references && <Reference target={column.references} />}
             </span>,
           ])}
@@ -151,11 +169,11 @@ function Structure({ details }: { details: TableDetails }) {
         <SimpleTable
           head={["Name", "", "Definition"]}
           rows={details.indexes.map((index) => [
-            <span key="n" className="font-mono">
+            <span key="n" className="font-mono text-[13px]">
               {index.name}
             </span>,
             index.primary ? "primary" : index.unique ? "unique" : "",
-            <span key="d" className="font-mono text-kumo-subtle">
+            <span key="d" className="font-mono text-[13px] text-text-muted">
               {index.definition}
             </span>,
           ])}
@@ -166,11 +184,11 @@ function Structure({ details }: { details: TableDetails }) {
         <SimpleTable
           head={["Name", "Kind", "Definition"]}
           rows={details.constraints.map((constraint) => [
-            <span key="n" className="font-mono">
+            <span key="n" className="font-mono text-[13px]">
               {constraint.name}
             </span>,
             constraint.kind,
-            <span key="d" className="font-mono text-kumo-subtle">
+            <span key="d" className="font-mono text-[13px] text-text-muted">
               {constraint.definition}
             </span>,
           ])}
@@ -178,11 +196,11 @@ function Structure({ details }: { details: TableDetails }) {
         />
       </Section>
       {details.size && (
-        <Text variant="secondary" size="sm">
+        <p className="text-text-muted">
           Rows {formatBytes(details.size.table)}, indexes {formatBytes(details.size.indexes)}
-        </Text>
+        </p>
       )}
-    </div>
+    </LayoutBody>
   );
 }
 
@@ -191,20 +209,26 @@ function Reference({ target }: { target: string }) {
   const dispatch = useWorkspace();
   const table = target.split("(")[0]?.replace(/^"(.*)"$/, "$1") ?? target;
   return (
-    <button type="button" onClick={() => dispatch({ type: "openTable", table, view: "structure" })}>
-      <Badge variant="blue">→ {target}</Badge>
+    <button
+      type="button"
+      className="rounded-sm text-accent hover:underline focus-visible:outline-2 focus-visible:outline-accent"
+      onClick={() => dispatch({ type: "openTable", table, view: "structure" })}
+    >
+      → {target}
     </button>
   );
 }
 
-function Section({ title, children }: { title: string; children: React.ReactNode }) {
+function Tag({ children }: { children: ReactNode }) {
+  return <span className="rounded-sm bg-text/7 px-1.5 py-0.5 text-xs">{children}</span>;
+}
+
+function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <div className="flex flex-col gap-2">
-      <Text bold as="h4">
-        {title}
-      </Text>
+    <section className="flex flex-col gap-2">
+      <h2 className="font-medium">{title}</h2>
       {children}
-    </div>
+    </section>
   );
 }
 
@@ -214,43 +238,35 @@ function SimpleTable({
   empty = "",
 }: {
   head: string[];
-  rows: React.ReactNode[][];
+  rows: ReactNode[][];
   empty?: string;
 }) {
   if (rows.length === 0) {
-    return (
-      <Text variant="secondary" size="sm">
-        {empty}
-      </Text>
-    );
+    return <p className="text-text-muted">{empty}</p>;
   }
   return (
-    <div className="overflow-auto rounded-lg border border-kumo-hairline bg-kumo-base">
-      <table className="min-w-full border-collapse">
-        <thead className="bg-kumo-elevated">
+    <TableFrame>
+      <Table>
+        <thead>
           <tr>
             {head.map((label, i) => (
               // biome-ignore lint/suspicious/noArrayIndexKey: some are empty
-              <th key={i} className="border-b border-kumo-hairline px-3 py-1.5 text-left">
-                {label}
-              </th>
+              <TableHead key={i}>{label}</TableHead>
             ))}
           </tr>
         </thead>
         <tbody>
           {rows.map((cells, r) => (
             // biome-ignore lint/suspicious/noArrayIndexKey: the rows are in a fixed order
-            <tr key={r}>
+            <TableRow key={r}>
               {cells.map((cell, c) => (
                 // biome-ignore lint/suspicious/noArrayIndexKey: see above
-                <td key={c} className="border-b border-kumo-hairline px-3 py-1.5 align-top">
-                  {cell}
-                </td>
+                <TableCell key={c}>{cell}</TableCell>
               ))}
-            </tr>
+            </TableRow>
           ))}
         </tbody>
-      </table>
-    </div>
+      </Table>
+    </TableFrame>
   );
 }

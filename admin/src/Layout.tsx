@@ -1,40 +1,85 @@
-import { Breadcrumbs } from "@cloudflare/kumo/components/breadcrumbs";
-import { Loader } from "@cloudflare/kumo/components/loader";
-import { Text } from "@cloudflare/kumo/components/text";
-import { type LinkComponentProps, LinkProvider } from "@cloudflare/kumo/utils";
+import {
+  Database20Filled,
+  Database20Regular,
+  PlugConnected20Filled,
+  PlugConnected20Regular,
+  SignOut20Regular,
+} from "@fluentui/react-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { forwardRef } from "react";
+import {
+  Button,
+  LayoutHeader,
+  Sidebar,
+  SidebarItem,
+  SidebarTrigger,
+  ThemeSwitcher,
+  toast,
+  Layout as VisalLayout,
+} from "@visaldb/design";
+import type { ReactNode } from "react";
 import { Link, Navigate, Outlet, useMatch, useNavigate } from "react-router";
 import { getMe, isUnauthorized, logout } from "./api";
-import { AppMenu } from "./components/AppMenu";
+import { Loading } from "./components/Loading";
 
-/** Kumo's links, such as in the breadcrumbs, go through the router rather than load the page. */
-const RouterLink = forwardRef<HTMLAnchorElement, LinkComponentProps>(
-  ({ href, to, ...rest }, ref) => <Link ref={ref} to={href ?? to ?? ""} {...rest} />,
-);
+const useMe = () => useQuery({ queryKey: ["me"], queryFn: getMe });
 
-/** Where the page is: home, then the database or the page that is open. */
-function Trail() {
-  const database = useMatch("/databases/:name/*")?.params.name;
-  const page = useMatch("/connections") ? "Connections" : database;
+/** The pages after login. Each has its own sidebar and content, side by side in here. */
+export function Layout() {
+  const me = useMe();
+  if (me.isPending) {
+    return <Loading className="grid h-dvh place-items-center" />;
+  }
+  if (isUnauthorized(me.error)) {
+    return <Navigate to="/login" replace />;
+  }
+  if (me.isError) {
+    return (
+      <p role="alert" className="grid h-dvh place-items-center p-6 text-danger-text">
+        Cannot reach the server: {me.error.message}
+      </p>
+    );
+  }
   return (
-    <Breadcrumbs>
-      {page === undefined ? (
-        <Breadcrumbs.Current>Home</Breadcrumbs.Current>
-      ) : (
-        <>
-          <Breadcrumbs.Link href="/">Home</Breadcrumbs.Link>
-          <Breadcrumbs.Separator />
-          <Breadcrumbs.Current>{page}</Breadcrumbs.Current>
-        </>
-      )}
-    </Breadcrumbs>
+    <div className="h-dvh">
+      <VisalLayout>
+        <Outlet />
+      </VisalLayout>
+    </div>
   );
 }
 
-/** The pages after login: a header, and the page below it. */
-export function Layout() {
-  const me = useQuery({ queryKey: ["me"], queryFn: getMe });
+/** The sidebar of the pages about the whole server. A database has its own. */
+export function MainSidebar() {
+  const connections = useMatch("/connections") !== null;
+  return (
+    <Sidebar collapse="hidden">
+      <div className="flex h-8 shrink-0 items-center gap-2.5 px-2 font-semibold">
+        <img src="/favicon.svg" alt="" className="size-5" />
+        VisalDB
+      </div>
+      <nav aria-label="Main" className="flex flex-col gap-0.5">
+        <SidebarItem
+          render={<Link to="/" />}
+          icon={<Database20Regular />}
+          activeIcon={<Database20Filled />}
+          label="Databases"
+          active={!connections}
+        />
+        <SidebarItem
+          render={<Link to="/connections" />}
+          icon={<PlugConnected20Regular />}
+          activeIcon={<PlugConnected20Filled />}
+          label="Connections"
+          active={connections}
+        />
+      </nav>
+    </Sidebar>
+  );
+}
+
+/** The top of every page: what it is, then the theme, and logging out if the server has users. */
+export function PageHeader({ children }: { children: ReactNode }) {
+  const me = useMe();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const signOut = useMutation({
@@ -43,47 +88,26 @@ export function Layout() {
       queryClient.clear();
       navigate("/login");
     },
+    onError: (error) => toast.error(`Could not log out: ${error.message}`),
   });
-
-  if (me.isPending) {
-    return (
-      <div className="flex min-h-screen items-center justify-center">
-        <Loader size="lg" />
-      </div>
-    );
-  }
-  if (isUnauthorized(me.error)) {
-    return <Navigate to="/login" replace />;
-  }
-  if (me.isError) {
-    return (
-      <div className="flex min-h-screen items-center justify-center p-6">
-        <Text variant="error">Cannot reach the server: {me.error.message}</Text>
-      </div>
-    );
-  }
-
   return (
-    <LinkProvider component={RouterLink}>
-      <div className="flex h-dvh flex-col bg-kumo-canvas">
-        {/* No padding up and down, so that the line after the name goes from edge to edge. */}
-        <header className="flex items-stretch gap-4 border-b border-kumo-hairline bg-kumo-base px-6">
-          <div className="flex items-center">
-            <AppMenu onLogout={me.data.has_users ? () => signOut.mutate() : null} />
-          </div>
-          <div className="w-px bg-kumo-hairline" />
-          <Trail />
-          <nav className="ml-auto flex items-center">
-            <Link to="/connections" className="text-kumo-subtle hover:text-kumo-default">
-              Connections
-            </Link>
-          </nav>
-        </header>
-        {/* The full width and the rest of the height: a page scrolls in it, or in its own panes. */}
-        <main className="flex min-h-0 flex-1 flex-col overflow-auto">
-          <Outlet />
-        </main>
-      </div>
-    </LinkProvider>
+    <LayoutHeader>
+      <SidebarTrigger />
+      {children}
+      <ThemeSwitcher className="ml-auto" />
+      {me.data?.has_users && (
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label="Log out"
+          title="Log out"
+          className="[&>svg]:size-5"
+          disabled={signOut.isPending}
+          onClick={() => signOut.mutate()}
+        >
+          <SignOut20Regular />
+        </Button>
+      )}
+    </LayoutHeader>
   );
 }

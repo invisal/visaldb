@@ -1,6 +1,7 @@
 # Kumo's base size is only a token
 
-Found in December 2026 while polishing the admin pages.
+Found in December 2026 while polishing the admin pages. They used Kumo then; since later that
+month they use `@visaldb/design`, whose theme sets the size on `body` itself. The rule still holds.
 
 ## What went wrong
 
@@ -17,7 +18,7 @@ right, which made it look as if the theme was not loaded.
 ## The rule
 
 **A design system's tokens size what uses them, not the page.** Set the base size on `body`
-yourself (`admin/src/index.css`), and check text that has no class, not only the components.
+yourself if its theme does not, and check text that has no class, not only the components.
 
 ## Guarded by
 

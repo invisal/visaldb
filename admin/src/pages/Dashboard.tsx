@@ -1,20 +1,40 @@
-import { Badge } from "@cloudflare/kumo/components/badge";
-import { Banner } from "@cloudflare/kumo/components/banner";
-import { Button } from "@cloudflare/kumo/components/button";
-import { Empty } from "@cloudflare/kumo/components/empty";
-import { Input } from "@cloudflare/kumo/components/input";
-import { LayerCard } from "@cloudflare/kumo/components/layer-card";
-import { LayerDialog } from "@cloudflare/kumo/components/layer-dialog";
-import { Loader } from "@cloudflare/kumo/components/loader";
-import { Text } from "@cloudflare/kumo/components/text";
-import { DatabaseIcon, PlusIcon, WarningIcon } from "@phosphor-icons/react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type FormEvent, useId, useState } from "react";
+import { Add16Regular } from "@fluentui/react-icons";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  Button,
+  Dialog,
+  Field,
+  Input,
+  LayoutBody,
+  LayoutContent,
+  Table,
+  TableCell,
+  TableFrame,
+  TableHead,
+  TableRow,
+} from "@visaldb/design";
+import { useState } from "react";
 import { Link } from "react-router";
-import { createDatabase, type Database, dropDatabase, getDatabaseSize, getDatabases } from "../api";
+import {
+  createDatabase,
+  type Database,
+  dropDatabase,
+  getDatabaseSize,
+  getDatabases,
+  messageOf,
+} from "../api";
 import { formatAge, formatBytes } from "../catalog";
+import { DropDialog } from "../components/DropDialog";
+import { Loading } from "../components/Loading";
+import { LoadPanel } from "../components/LoadPanel";
+import { Notice } from "../components/Notice";
 import { RowMenu } from "../components/RowMenu";
 import { ServerPanel } from "../components/ServerPanel";
+import { Status } from "../components/Status";
+import { MainSidebar, PageHeader } from "../Layout";
+
+const LINK =
+  "rounded-sm hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent";
 
 /** The overview after login: where the databases are, and each of them. */
 export function Dashboard() {
@@ -28,139 +48,139 @@ export function Dashboard() {
     null,
   );
   const close = () => setDialog(null);
+  const list = databases.data?.databases ?? [];
 
   return (
-    <div className="flex flex-1 flex-col lg:flex-row">
-      <div className="flex min-w-0 flex-1 flex-col gap-4 p-6">
-        <div className="flex flex-wrap items-center gap-3">
-          <Text variant="heading" size="lg" as="h2">
-            Databases
-          </Text>
-          <div className="ml-auto">
-            <Button
-              variant="primary"
-              icon={<PlusIcon />}
-              disabled={!databases.data}
-              onClick={() => setDialog({ kind: "create" })}
+    <>
+      <MainSidebar />
+      <LayoutContent>
+        <PageHeader>
+          <h1 className="font-medium">Databases</h1>
+        </PageHeader>
+        <LayoutBody>
+          <div className="flex min-h-full flex-col xl:flex-row">
+            <section aria-label="Databases" className="flex min-w-0 flex-1 flex-col gap-3 p-6">
+              <LoadPanel />
+              <Button
+                variant="primary"
+                className="self-end"
+                disabled={!databases.data}
+                onClick={() => setDialog({ kind: "create" })}
+              >
+                <Add16Regular />
+                New database
+              </Button>
+              {/* The list from before stays while the server does not answer, so this says so. */}
+              {databases.isError && <Notice>{databases.error.message}</Notice>}
+              {list.map((database) => (
+                <Problem key={database.name} database={database} />
+              ))}
+              {databases.isPending && <Loading />}
+              {databases.data && (
+                <DatabaseList list={list} onDrop={(name) => setDialog({ kind: "drop", name })} />
+              )}
+              {list.length > 0 && (
+                <p className="max-w-prose text-text-muted">
+                  Data is what main has now. Stored is everything in storage, with all branches and
+                  the history that is kept. Waiting is only in the log on the server, and not in
+                  storage yet.
+                </p>
+              )}
+            </section>
+            <aside
+              aria-label="Server"
+              className="order-first border-line border-b xl:order-none xl:w-80 xl:shrink-0 xl:border-b-0 xl:border-l"
             >
-              New database
-            </Button>
+              <ServerPanel />
+            </aside>
           </div>
-        </div>
-        {databases.data?.databases.map((database) => (
-          <Problem key={database.name} database={database} />
-        ))}
-        <LayerCard className="p-0">
-          {databases.isPending ? (
-            <div className="flex justify-center p-8">
-              <Loader />
-            </div>
-          ) : databases.isError ? (
-            <div className="p-6">
-              <Text variant="error">{databases.error.message}</Text>
-            </div>
-          ) : databases.data.databases.length === 0 ? (
-            <Empty
-              icon={<DatabaseIcon size={32} />}
-              title="No databases"
-              description="New database adds one, as CREATE DATABASE does."
-            />
-          ) : (
-            <table className="w-full border-collapse">
-              <thead>
-                <tr className="text-left text-kumo-subtle">
-                  <th className="border-b border-kumo-hairline px-4 py-2 font-medium">Name</th>
-                  <th className="border-b border-kumo-hairline px-4 py-2 text-right font-medium">
-                    Data
-                  </th>
-                  <th className="border-b border-kumo-hairline px-4 py-2 text-right font-medium">
-                    Stored
-                  </th>
-                  <th className="border-b border-kumo-hairline px-4 py-2 text-right font-medium">
-                    Waiting
-                  </th>
-                  <th className="border-b border-kumo-hairline px-4 py-2 font-medium">Sessions</th>
-                  <th className="border-b border-kumo-hairline px-4 py-2" />
-                </tr>
-              </thead>
-              <tbody>
-                {databases.data.databases.map((database) => (
-                  <tr key={database.name} className="hover:bg-kumo-tint">
-                    <td className="border-b border-kumo-hairline px-4 py-2">
-                      <Link
-                        to={`/databases/${encodeURIComponent(database.name)}`}
-                        className="font-mono text-kumo-link hover:underline"
-                      >
-                        {database.name}
-                      </Link>
-                    </td>
-                    <td className="border-b border-kumo-hairline px-4 py-2 text-right tabular-nums">
-                      <Size database={database.name} />
-                    </td>
-                    <td
-                      className="border-b border-kumo-hairline px-4 py-2 text-right tabular-nums"
-                      title={restoreWindow(database)}
-                    >
-                      {database.stored_bytes === null ? (
-                        <span className="text-kumo-subtle">…</span>
-                      ) : (
-                        formatBytes(database.stored_bytes)
-                      )}
-                    </td>
-                    <td
-                      className="border-b border-kumo-hairline px-4 py-2 text-right tabular-nums"
-                      title={lastFlush(database)}
-                    >
-                      <Waiting database={database} />
-                    </td>
-                    <td className="border-b border-kumo-hairline px-4 py-2">
-                      {database.sessions > 0 ? (
-                        <Link to={`/connections?database=${encodeURIComponent(database.name)}`}>
-                          <Badge variant="success" appearance="dot">
-                            {database.sessions} open
-                          </Badge>
-                        </Link>
-                      ) : (
-                        <Badge variant="neutral" appearance="dot">
-                          idle
-                        </Badge>
-                      )}
-                    </td>
-                    <td className="border-b border-kumo-hairline px-2 py-1 text-right">
-                      <RowMenu
-                        name={database.name}
-                        dropLabel="Drop database"
-                        blocked={
-                          database.sessions > 0
-                            ? "Sessions use it. It can be dropped once they end."
-                            : null
-                        }
-                        onDrop={() => setDialog({ kind: "drop", name: database.name })}
-                      />
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-        </LayerCard>
-        {databases.data && databases.data.databases.length > 0 && (
-          <Text variant="secondary" size="sm">
-            Data is what main has now. Stored is everything in storage, with all branches and the
-            history that is kept. Waiting is only in the log on the server, and not in storage yet.
-          </Text>
-        )}
-      </div>
-      <aside
-        aria-label="Server"
-        className="order-first border-kumo-hairline border-b lg:order-none lg:w-96 lg:shrink-0 lg:border-b-0 lg:border-l"
-      >
-        <ServerPanel />
-      </aside>
+        </LayoutBody>
+      </LayoutContent>
       {/* Each is made when it opens, so that it starts empty. */}
-      {dialog?.kind === "create" && <CreateDatabase onDone={close} />}
-      {dialog?.kind === "drop" && <DropDatabase name={dialog.name} onDone={close} />}
-    </div>
+      {dialog?.kind === "create" && <CreateDatabase onClosed={close} />}
+      {dialog?.kind === "drop" && <DropDatabase name={dialog.name} onClosed={close} />}
+    </>
+  );
+}
+
+function DatabaseList({ list, onDrop }: { list: Database[]; onDrop: (name: string) => void }) {
+  return (
+    <TableFrame>
+      <Table>
+        <thead>
+          <tr>
+            <TableHead>Name</TableHead>
+            <TableHead numeric>Data</TableHead>
+            <TableHead numeric>Stored</TableHead>
+            <TableHead numeric>Waiting</TableHead>
+            <TableHead>Sessions</TableHead>
+            <TableHead className="w-0">
+              <span className="sr-only">Actions</span>
+            </TableHead>
+          </tr>
+        </thead>
+        <tbody>
+          {list.map((database) => (
+            <TableRow key={database.name}>
+              <TableCell>
+                <Link
+                  to={`/databases/${encodeURIComponent(database.name)}`}
+                  className={`font-medium ${LINK}`}
+                >
+                  {database.name}
+                </Link>
+              </TableCell>
+              <TableCell numeric>
+                <Size database={database.name} />
+              </TableCell>
+              <TableCell numeric title={restoreWindow(database)}>
+                {database.stored_bytes === null ? (
+                  <span className="text-text-muted">…</span>
+                ) : (
+                  formatBytes(database.stored_bytes)
+                )}
+              </TableCell>
+              <TableCell numeric title={lastFlush(database)}>
+                <Waiting database={database} />
+              </TableCell>
+              <TableCell>
+                {database.sessions > 0 ? (
+                  <Link
+                    to={`/connections?database=${encodeURIComponent(database.name)}`}
+                    className={LINK}
+                  >
+                    <Status kind="active">{database.sessions} open</Status>
+                  </Link>
+                ) : (
+                  <Status kind="idle">
+                    <span className="text-text-muted">idle</span>
+                  </Status>
+                )}
+              </TableCell>
+              <TableCell className="px-2">
+                <RowMenu
+                  name={database.name}
+                  dropLabel="Drop database"
+                  blocked={
+                    database.sessions > 0
+                      ? "Sessions use it. It can be dropped once they end."
+                      : null
+                  }
+                  onDrop={() => onDrop(database.name)}
+                />
+              </TableCell>
+            </TableRow>
+          ))}
+          {list.length === 0 && (
+            <TableRow>
+              <TableCell colSpan={6} className="text-text-muted">
+                No databases. New database adds one, as CREATE DATABASE does.
+              </TableCell>
+            </TableRow>
+          )}
+        </tbody>
+      </Table>
+    </TableFrame>
   );
 }
 
@@ -176,12 +196,12 @@ const lastFlush = ({ last_flush }: Database) =>
 
 function Waiting({ database }: { database: Database }) {
   if (database.waiting_seconds === null) {
-    return <span className="text-kumo-subtle">none</span>;
+    return <span className="text-text-muted">none</span>;
   }
   return (
     <>
       {formatBytes(database.waiting_bytes)}{" "}
-      <span className="text-kumo-subtle">for {formatAge(database.waiting_seconds)}</span>
+      <span className="text-text-muted">for {formatAge(database.waiting_seconds)}</span>
     </>
   );
 }
@@ -192,17 +212,11 @@ function Problem({ database }: { database: Database }) {
     return null;
   }
   return (
-    <Banner
-      variant="error"
-      size="sm"
-      icon={<WarningIcon weight="fill" />}
-      title={database.name}
-      description={
-        database.taken_over
-          ? "Another server has opened this database, so this one no longer serves it."
-          : `Storage has not worked since ${showTime(database.problem?.since ?? 0)}: ${database.problem?.reason}`
-      }
-    />
+    <Notice title={database.name}>
+      {database.taken_over
+        ? "Another server has opened this database, so this one no longer serves it."
+        : `Storage has not worked since ${showTime(database.problem?.since ?? 0)}: ${database.problem?.reason}`}
+    </Notice>
   );
 }
 
@@ -215,123 +229,63 @@ function Size({ database }: { database: string }) {
     staleTime: 30_000,
   });
   if (size.isPending) {
-    return <span className="text-kumo-subtle">…</span>;
+    return <span className="text-text-muted">…</span>;
   }
   return size.isError ? null : formatBytes(size.data);
 }
 
-function useRefresh(onDone: () => void) {
+/** Runs what a dialog does, and refreshes the list. Gives back what went wrong. */
+function useAttempt() {
   const queryClient = useQueryClient();
-  return () => {
+  return async (run: () => Promise<unknown>) => {
+    try {
+      await run();
+    } catch (error) {
+      return messageOf(error);
+    }
     queryClient.invalidateQueries({ queryKey: ["databases"] });
-    onDone();
   };
 }
 
-function CreateDatabase({ onDone }: { onDone: () => void }) {
-  const [name, setName] = useState("");
-  const done = useRefresh(onDone);
-  const create = useMutation({ mutationFn: () => createDatabase(name), onSuccess: done });
-  const form = useId();
-  const submit = (event: FormEvent) => {
-    event.preventDefault();
-    create.mutate();
-  };
-
+function CreateDatabase({ onClosed }: { onClosed: () => void }) {
+  const [open, setOpen] = useState(true);
+  const attempt = useAttempt();
   return (
-    <LayerDialog.Root
-      open
-      onOpenChange={(open) => !open && onDone()}
-      dismissDisabled={create.isPending}
+    <Dialog.Root
+      open={open}
+      onOpenChange={setOpen}
+      onClosed={onClosed}
+      onAction={(data) => attempt(() => createDatabase(String(data.get("name"))))}
     >
-      <LayerDialog.Content>
-        <LayerDialog.Title>New database</LayerDialog.Title>
-        <LayerDialog.Description>The same as CREATE DATABASE.</LayerDialog.Description>
-        <LayerDialog.Body>
-          <form id={form} className="flex flex-col gap-4" onSubmit={submit}>
-            <Input
-              label="Name"
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-              // The rule of the server: it is part of a file name, or of keys in S3.
-              pattern="[A-Za-z0-9_\-]{1,63}"
-              description="Letters, digits, _ and -, at most 63."
-              required
-              autoFocus
-            />
-            {create.isError && (
-              <Banner
-                variant="error"
-                size="sm"
-                icon={<WarningIcon weight="fill" />}
-                description={create.error.message}
-              />
-            )}
-          </form>
-        </LayerDialog.Body>
-        <LayerDialog.Actions dismissLabel="Cancel">
-          <LayerDialog.Action form={form} type="submit" loading={create.isPending}>
-            Create database
-          </LayerDialog.Action>
-        </LayerDialog.Actions>
-      </LayerDialog.Content>
-    </LayerDialog.Root>
+      <Dialog.Content>
+        <Dialog.Title>New database</Dialog.Title>
+        <Dialog.Body>
+          <Dialog.Description>The same as CREATE DATABASE.</Dialog.Description>
+          <Field.Root name="name">
+            <Field.Label>Name</Field.Label>
+            {/* The rule of the server: it is part of a file name, or of keys in S3. */}
+            <Input pattern="[A-Za-z0-9_\-]{1,63}" autoComplete="off" required />
+            <Field.Description>Letters, digits, _ and -, at most 63.</Field.Description>
+          </Field.Root>
+        </Dialog.Body>
+        <Dialog.Footer>
+          <Dialog.Close>Cancel</Dialog.Close>
+          <Dialog.Submit>Create database</Dialog.Submit>
+        </Dialog.Footer>
+      </Dialog.Content>
+    </Dialog.Root>
   );
 }
 
-/** Asks for the name, as dropping takes every branch and all of the data. */
-function DropDatabase({ name, onDone }: { name: string; onDone: () => void }) {
-  const [typed, setTyped] = useState("");
-  const done = useRefresh(onDone);
-  const drop = useMutation({ mutationFn: () => dropDatabase(name), onSuccess: done });
-
+function DropDatabase({ name, onClosed }: { name: string; onClosed: () => void }) {
+  const attempt = useAttempt();
   return (
-    <LayerDialog.Alert
-      open
-      onOpenChange={(open) => !open && onDone()}
-      dismissDisabled={drop.isPending}
-    >
-      <LayerDialog.Content>
-        <LayerDialog.Title>
-          Drop <span className="font-mono">{name}</span>?
-        </LayerDialog.Title>
-        <LayerDialog.Description>
-          Every branch and all of the data are gone, and cannot be had back.
-        </LayerDialog.Description>
-        <LayerDialog.Body>
-          <div className="flex flex-col gap-4">
-            <Input
-              label={
-                <>
-                  Type <span className="font-mono font-semibold">{name}</span> to confirm
-                </>
-              }
-              value={typed}
-              onChange={(event) => setTyped(event.target.value)}
-              placeholder={name}
-              autoFocus
-            />
-            {drop.isError && (
-              <Banner
-                variant="error"
-                size="sm"
-                icon={<WarningIcon weight="fill" />}
-                description={drop.error.message}
-              />
-            )}
-          </div>
-        </LayerDialog.Body>
-        <LayerDialog.Actions>
-          <LayerDialog.Action
-            variant="destructive"
-            disabled={typed !== name}
-            loading={drop.isPending}
-            onClick={() => drop.mutate()}
-          >
-            Drop database
-          </LayerDialog.Action>
-        </LayerDialog.Actions>
-      </LayerDialog.Content>
-    </LayerDialog.Alert>
+    <DropDialog
+      name={name}
+      action="Drop database"
+      description="Every branch and all of the data are gone, and cannot be had back."
+      onDrop={() => attempt(() => dropDatabase(name))}
+      onClosed={onClosed}
+    />
   );
 }
