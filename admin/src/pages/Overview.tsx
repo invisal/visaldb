@@ -1,0 +1,33 @@
+import { LayoutBody, LayoutContent } from "@visaldb/design";
+import { LoadPanel } from "../components/LoadPanel";
+import { Problems } from "../components/Problems";
+import { ServerPanel } from "../components/ServerPanel";
+import { MainSidebar, PageHeader } from "../Layout";
+
+/** The first page after login: how the server is doing, and how it is set up. */
+export function Overview() {
+  return (
+    <>
+      <MainSidebar />
+      <LayoutContent>
+        <PageHeader>
+          <h1 className="font-medium">Overview</h1>
+        </PageHeader>
+        <LayoutBody>
+          <div className="flex min-h-full flex-col xl:flex-row">
+            <section aria-label="Load" className="flex min-w-0 flex-1 flex-col gap-3 p-6">
+              <Problems />
+              <LoadPanel />
+            </section>
+            <aside
+              aria-label="Server"
+              className="order-first border-line border-b xl:order-none xl:w-80 xl:shrink-0 xl:border-b-0 xl:border-l"
+            >
+              <ServerPanel />
+            </aside>
+          </div>
+        </LayoutBody>
+      </LayoutContent>
+    </>
+  );
+}

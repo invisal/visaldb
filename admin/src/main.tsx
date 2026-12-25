@@ -12,9 +12,10 @@ import { isUnauthorized } from "./api";
 import { Loading } from "./components/Loading";
 import { Layout } from "./Layout";
 import { Connections } from "./pages/Connections";
-import { Dashboard } from "./pages/Dashboard";
 import { Database } from "./pages/Database";
+import { Databases } from "./pages/Databases";
 import { Login } from "./pages/Login";
+import { Overview } from "./pages/Overview";
 import "./index.css";
 
 const queryClient: QueryClient = new QueryClient({
@@ -49,7 +50,8 @@ const router = createBrowserRouter([
     // While the code of a page that comes later is on its way.
     hydrateFallbackElement: <Loading className="grid h-dvh place-items-center" />,
     children: [
-      { index: true, element: <Dashboard /> },
+      { index: true, element: <Overview /> },
+      { path: "databases", element: <Databases /> },
       { path: "connections", element: <Connections /> },
       { path: "databases/:name", element: <Database /> },
       { path: "databases/:name/*", element: <ToDatabase /> },

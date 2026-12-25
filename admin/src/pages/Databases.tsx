@@ -7,6 +7,9 @@ import {
   Input,
   LayoutBody,
   LayoutContent,
+  Radio,
+  RadioGroup,
+  Select,
   Table,
   TableCell,
   TableFrame,
@@ -20,30 +23,24 @@ import {
   type Database,
   dropDatabase,
   getDatabaseSize,
-  getDatabases,
+  getSamples,
   messageOf,
+  type Sample,
 } from "../api";
 import { formatAge, formatBytes } from "../catalog";
 import { DropDialog } from "../components/DropDialog";
 import { Loading } from "../components/Loading";
-import { LoadPanel } from "../components/LoadPanel";
-import { Notice } from "../components/Notice";
+import { Problems, useDatabases } from "../components/Problems";
 import { RowMenu } from "../components/RowMenu";
-import { ServerPanel } from "../components/ServerPanel";
 import { Status } from "../components/Status";
 import { MainSidebar, PageHeader } from "../Layout";
 
 const LINK =
   "rounded-sm hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent";
 
-/** The overview after login: where the databases are, and each of them. */
-export function Dashboard() {
-  // The whole answer, as the other pages read the same key.
-  const databases = useQuery({
-    queryKey: ["databases"],
-    queryFn: getDatabases,
-    refetchInterval: 5000,
-  });
+/** Every database of the server. */
+export function Databases() {
+  const databases = useDatabases();
   const [dialog, setDialog] = useState<{ kind: "create" } | { kind: "drop"; name: string } | null>(
     null,
   );
@@ -58,41 +55,28 @@ export function Dashboard() {
           <h1 className="font-medium">Databases</h1>
         </PageHeader>
         <LayoutBody>
-          <div className="flex min-h-full flex-col xl:flex-row">
-            <section aria-label="Databases" className="flex min-w-0 flex-1 flex-col gap-3 p-6">
-              <LoadPanel />
-              <Button
-                variant="primary"
-                className="self-end"
-                disabled={!databases.data}
-                onClick={() => setDialog({ kind: "create" })}
-              >
-                <Add16Regular />
-                New database
-              </Button>
-              {/* The list from before stays while the server does not answer, so this says so. */}
-              {databases.isError && <Notice>{databases.error.message}</Notice>}
-              {list.map((database) => (
-                <Problem key={database.name} database={database} />
-              ))}
-              {databases.isPending && <Loading />}
-              {databases.data && (
-                <DatabaseList list={list} onDrop={(name) => setDialog({ kind: "drop", name })} />
-              )}
-              {list.length > 0 && (
-                <p className="max-w-prose text-text-muted">
-                  Data is what main has now. Stored is everything in storage, with all branches and
-                  the history that is kept. Waiting is only in the log on the server, and not in
-                  storage yet.
-                </p>
-              )}
-            </section>
-            <aside
-              aria-label="Server"
-              className="order-first border-line border-b xl:order-none xl:w-80 xl:shrink-0 xl:border-b-0 xl:border-l"
+          <div className="flex flex-col gap-3 p-6">
+            <Button
+              variant="primary"
+              className="self-end"
+              disabled={!databases.data}
+              onClick={() => setDialog({ kind: "create" })}
             >
-              <ServerPanel />
-            </aside>
+              <Add16Regular />
+              New database
+            </Button>
+            <Problems />
+            {databases.isPending && <Loading />}
+            {databases.data && (
+              <DatabaseList list={list} onDrop={(name) => setDialog({ kind: "drop", name })} />
+            )}
+            {list.length > 0 && (
+              <p className="max-w-prose text-text-muted">
+                Data is what main has now. Stored is everything in storage, with all branches and
+                the history that is kept. Waiting is only in the log on the server, and not in
+                storage yet.
+              </p>
+            )}
           </div>
         </LayoutBody>
       </LayoutContent>
@@ -206,20 +190,6 @@ function Waiting({ database }: { database: Database }) {
   );
 }
 
-/** What someone has to look at, as commits are at risk, or not possible. */
-function Problem({ database }: { database: Database }) {
-  if (!database.taken_over && !database.problem) {
-    return null;
-  }
-  return (
-    <Notice title={database.name}>
-      {database.taken_over
-        ? "Another server has opened this database, so this one no longer serves it."
-        : `Storage has not worked since ${showTime(database.problem?.since ?? 0)}: ${database.problem?.reason}`}
-    </Notice>
-  );
-}
-
 /** Asked for on its own, so that a slow database does not hold up the list. */
 function Size({ database }: { database: string }) {
   const size = useQuery({
@@ -249,24 +219,77 @@ function useAttempt() {
 
 function CreateDatabase({ onClosed }: { onClosed: () => void }) {
   const [open, setOpen] = useState(true);
+  const [name, setName] = useState("");
+  // The name of a sample is only a start: what someone typed stays.
+  const [typed, setTyped] = useState(false);
+  const [sample, setSample] = useState<Sample | null>(null);
+  // They do not change while the server runs.
+  const samples = useQuery({ queryKey: ["samples"], queryFn: getSamples, staleTime: Infinity });
   const attempt = useAttempt();
+  const choose = (sample: Sample | null) => {
+    setSample(sample);
+    if (!typed) {
+      setName(sample?.id ?? "");
+    }
+  };
   return (
     <Dialog.Root
       open={open}
       onOpenChange={setOpen}
       onClosed={onClosed}
-      onAction={(data) => attempt(() => createDatabase(String(data.get("name"))))}
+      onAction={() => attempt(() => createDatabase(name, sample?.id))}
     >
       <Dialog.Content>
         <Dialog.Title>New database</Dialog.Title>
         <Dialog.Body>
-          <Dialog.Description>The same as CREATE DATABASE.</Dialog.Description>
           <Field.Root name="name">
             <Field.Label>Name</Field.Label>
             {/* The rule of the server: it is part of a file name, or of keys in S3. */}
-            <Input pattern="[A-Za-z0-9_\-]{1,63}" autoComplete="off" required />
+            <Input
+              pattern="[A-Za-z0-9_\-]{1,63}"
+              autoComplete="off"
+              required
+              value={name}
+              onChange={({ target }) => {
+                setName(target.value);
+                setTyped(target.value !== "");
+              }}
+            />
             <Field.Description>Letters, digits, _ and -, at most 63.</Field.Description>
           </Field.Root>
+          {samples.data && (
+            <div className="flex flex-col gap-2">
+              <div id="start-with" className="font-medium">
+                Start with
+              </div>
+              <RadioGroup
+                aria-labelledby="start-with"
+                value={sample ? "dataset" : "empty"}
+                onValueChange={(value) =>
+                  choose(value === "dataset" ? (samples.data[0] ?? null) : null)
+                }
+              >
+                <Radio value="empty">Empty database</Radio>
+                <Radio value="dataset">Free dataset</Radio>
+              </RadioGroup>
+              {sample && (
+                // Under the text of its radio.
+                <Field.Root className="pl-6">
+                  <Select
+                    aria-label="Dataset"
+                    options={samples.data.map(({ id, title }) => ({ value: id, label: title }))}
+                    value={sample.id}
+                    onValueChange={(id) =>
+                      choose(samples.data.find((sample) => sample.id === id) ?? null)
+                    }
+                  />
+                  <Field.Description>
+                    {describeSample(sample)}. Downloaded from Neon's samples on GitHub.
+                  </Field.Description>
+                </Field.Root>
+              )}
+            </div>
+          )}
         </Dialog.Body>
         <Dialog.Footer>
           <Dialog.Close>Cancel</Dialog.Close>
@@ -276,6 +299,9 @@ function CreateDatabase({ onClosed }: { onClosed: () => void }) {
     </Dialog.Root>
   );
 }
+
+const describeSample = ({ description, tables, rows, bytes }: Sample) =>
+  `${description}. ${tables} ${tables === 1 ? "table" : "tables"}, ${rows.toLocaleString("en")} rows, ${formatBytes(bytes)}`;
 
 function DropDatabase({ name, onClosed }: { name: string; onClosed: () => void }) {
   const attempt = useAttempt();

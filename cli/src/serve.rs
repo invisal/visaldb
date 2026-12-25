@@ -9,6 +9,7 @@ mod load;
 mod locks;
 mod pages;
 mod query;
+mod samples;
 mod server;
 mod settings;
 mod tls;

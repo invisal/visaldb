@@ -684,6 +684,19 @@ fn databases_are_created_and_dropped() {
     assert_eq!(create("shop").status, 201);
     assert_eq!(create("shop").status, 409);
     assert_eq!(create("no/slash").status, 400);
+    // Refused before anything is downloaded, so this needs no network.
+    let sample = |name: &str, id: &str| {
+        let body = format!(r#"{{"name": "{name}", "sample": "{id}"}}"#);
+        server
+            .request("POST", "/api/databases", &[API], &body)
+            .status
+    };
+    assert_eq!(sample("music", "missing"), 400);
+    assert_eq!(sample("shop", "chinook"), 409);
+    assert_eq!(sample("no/slash", "chinook"), 400);
+    let samples = server.get("/api/samples", &[API]);
+    let samples: serde_json::Value = serde_json::from_str(&samples.body).unwrap();
+    assert_eq!(samples[0]["id"], "chinook");
     // SQL does the same.
     let answer = server.sql("postgres", None, "CREATE DATABASE logs");
     assert_eq!(

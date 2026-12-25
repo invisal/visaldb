@@ -33,6 +33,7 @@ use super::{
     load::{self, History},
     pages,
     query::{self, Query},
+    samples,
     server::{Refusal, Server},
 };
 use crate::{Failure, config::Admin};
@@ -174,6 +175,7 @@ fn router(web: Arc<Web>) -> Router {
         .route("/connections", get(connections))
         .route("/connections/{pid}", delete(end_connection))
         .route("/connections/{pid}/cancel", post(cancel_statement))
+        .route("/samples", get(|| async { Json(samples::describe()) }))
         .route("/databases", get(databases).post(create_database))
         .route("/databases/{name}", delete(drop_database))
         .route("/databases/{name}/query", post(run_query))
@@ -426,15 +428,24 @@ async fn databases(State(web): State<Arc<Web>>) -> Json<Value> {
     }))
 }
 
-/// The same as CREATE DATABASE.
+/// The same as CREATE DATABASE. With `sample`, the ID of one, its data is in it.
 async fn create_database(State(web): State<Arc<Web>>, body: Option<Json<Value>>) -> Response {
     let name = body.as_ref().and_then(|body| body.get("name")?.as_str());
     let Some(name) = name else {
         return failure(StatusCode::BAD_REQUEST, "send JSON: { \"name\": \"...\" }");
     };
-    // It opens files, or asks S3, which may take a while.
     let name = name.to_owned();
     let server = web.server;
+    if let Some(id) = body.as_ref().and_then(|body| body.get("sample")) {
+        let Some(sample) = id.as_str().and_then(samples::find) else {
+            return failure(StatusCode::BAD_REQUEST, "there is no such sample");
+        };
+        return match samples::create(server, name, sample).await {
+            Ok(()) => StatusCode::CREATED.into_response(),
+            Err(refusal) => refused(refusal),
+        };
+    }
+    // It opens files, or asks S3, which may take a while.
     let created = tokio::task::spawn_blocking(move || server.create(&name)).await;
     match created {
         Ok(Ok(())) => StatusCode::CREATED.into_response(),

@@ -1,6 +1,8 @@
 import {
   Database20Filled,
   Database20Regular,
+  Home20Filled,
+  Home20Regular,
   PlugConnected20Filled,
   PlugConnected20Regular,
   SignOut20Regular,
@@ -50,6 +52,8 @@ export function Layout() {
 
 /** The sidebar of the pages about the whole server. A database has its own. */
 export function MainSidebar() {
+  const overview = useMatch("/") !== null;
+  const databases = useMatch("/databases") !== null;
   const connections = useMatch("/connections") !== null;
   return (
     <Sidebar collapse="hidden">
@@ -60,10 +64,17 @@ export function MainSidebar() {
       <nav aria-label="Main" className="flex flex-col gap-0.5">
         <SidebarItem
           render={<Link to="/" />}
+          icon={<Home20Regular />}
+          activeIcon={<Home20Filled />}
+          label="Overview"
+          active={overview}
+        />
+        <SidebarItem
+          render={<Link to="/databases" />}
           icon={<Database20Regular />}
           activeIcon={<Database20Filled />}
           label="Databases"
-          active={!connections}
+          active={databases}
         />
         <SidebarItem
           render={<Link to="/connections" />}

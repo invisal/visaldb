@@ -18,7 +18,7 @@
     "@codemirror/view": "^6.44.3",
     "@fluentui/react-icons": "^2.0.348",
     "@tanstack/react-query": "^5.108.9",
-    "@visaldb/design": "link:../../design-system/packages/design",
+    "@visaldb/design": "^0.0.2",
     "codemirror": "^6.0.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

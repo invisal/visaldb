@@ -59,7 +59,8 @@ function fill(minutes: LoadMinute[], count: number) {
   });
 }
 
-/** The memory, the CPU and what the queries did over time. Nothing where the server cannot measure them. */
+/** The memory, the CPU and what the queries did over time. Nothing where the server cannot
+ * measure them. */
 export function LoadPanel() {
   const load = useLoad();
   const [range, setRange] = useState<(typeof RANGES)[number]["value"]>("60");
@@ -82,7 +83,7 @@ export function LoadPanel() {
             />
           }
         >
-          <Tab value="memory" icon={<Ram16Regular />} label="VisalDB memory" />
+          <Tab value="memory" icon={<Ram16Regular />} label="Memory" />
           <Tab value="cpu" icon={<TopSpeed16Regular />} label="CPU" />
           <Tab value="activity" icon={<TableLightning16Regular />} label="Activity" />
         </TabList>

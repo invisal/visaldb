@@ -12,11 +12,7 @@ export default defineConfig({
     // gzipped, mostly React and Base UI, is fine. CodeMirror is a chunk of its own.
     chunkSizeWarningLimit: 900,
   },
-  // TODO: only while @visaldb/design is linked from ../design-system. A linked package has its
-  // own React, and its files are outside of this folder.
-  resolve: { dedupe: ["react", "react-dom"] },
   server: {
-    fs: { allow: [".", "../../design-system"] },
     proxy: { "/api": server },
   },
 });

@@ -73,7 +73,7 @@ function Workspace({ database }: { database: string }) {
       <LayoutContent>
         <PageHeader>
           <Breadcrumb>
-            <BreadcrumbItem render={<Link to="/" />}>Databases</BreadcrumbItem>
+            <BreadcrumbItem render={<Link to="/databases" />}>Databases</BreadcrumbItem>
             <BreadcrumbItem>{database}</BreadcrumbItem>
           </Breadcrumb>
         </PageHeader>

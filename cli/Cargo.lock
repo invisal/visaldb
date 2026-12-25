@@ -2921,11 +2921,14 @@ name = "visaldb-cli"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "axum",
  "base64",
  "bytes",
  "futures",
+ "http-body-util",
  "hyper",
+ "hyper-rustls",
  "hyper-util",
  "include_dir",
  "nix",

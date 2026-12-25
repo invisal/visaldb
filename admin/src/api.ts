@@ -187,8 +187,21 @@ export const cancelStatement = (pid: number) =>
   api<void>(`/connections/${pid}/cancel`, { method: "POST" });
 
 /** The same as CREATE DATABASE. */
-export const createDatabase = (name: string) =>
-  api<void>("/databases", { method: "POST", body: JSON.stringify({ name }) });
+export const createDatabase = (name: string, sample?: string) =>
+  api<void>("/databases", { method: "POST", body: JSON.stringify({ name, sample }) });
+
+/** Data that a new database can start with. The server downloads it from GitHub. */
+export type Sample = {
+  id: string;
+  title: string;
+  description: string;
+  tables: number;
+  rows: number;
+  bytes: number;
+  license: string;
+};
+
+export const getSamples = () => api<Sample[]>("/samples");
 
 /** The same as DROP DATABASE. Refused while sessions use it. */
 export const dropDatabase = (name: string) =>

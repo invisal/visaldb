@@ -119,6 +119,10 @@ impl Drop for Attached {
 /// Why CREATE DATABASE or DROP DATABASE did not work: the code of PostgreSQL, and the reason.
 pub struct Refusal(pub &'static str, pub String);
 
+fn already_exists(name: &str) -> Refusal {
+    Refusal("42P04", format!("database {name:?} already exists"))
+}
+
 pub struct Server {
     databases: RwLock<BTreeMap<String, &'static Served>>,
     home: Home,
@@ -357,22 +361,27 @@ impl Server {
         Some(Attached(served))
     }
 
-    pub fn create(&self, name: &str) -> Result<(), Refusal> {
-        let _changing = lock(&self.changing);
+    /// Fails if a database with this name cannot be created.
+    pub fn check_new(&self, name: &str) -> Result<(), Refusal> {
         if !is_name(name) {
             return Err(Refusal("42602", NAME_RULE.to_owned()));
         }
         self.check_changeable()?;
-        let exists = || Refusal("42P04", format!("database {name:?} already exists"));
         if read(&self.databases).contains_key(name) {
-            return Err(exists());
+            return Err(already_exists(name));
         }
+        Ok(())
+    }
+
+    pub fn create(&self, name: &str) -> Result<(), Refusal> {
+        let _changing = lock(&self.changing);
+        self.check_new(name)?;
         let failed = |error: &dyn std::fmt::Display| {
             Refusal("58030", format!("cannot create database {name:?}: {error}"))
         };
         // Another server can have created it since this one looked.
         if !self.home.make_room(name).map_err(|error| failed(&error))? {
-            return Err(exists());
+            return Err(already_exists(name));
         }
         self.open(name).map_err(|error| failed(&error))?;
         Ok(())

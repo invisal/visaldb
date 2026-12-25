@@ -13,13 +13,18 @@ path = "src/main.rs"
 
 [dependencies]
 async-trait = "0.1"
+# To check sample data. This, and hyper-rustls and http-body-util to download it, are there
+# already, for S3.
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
 # The admin pages. hyper and tower are there already, for S3.
 axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1", "json"] }
 base64 = "0.23.1"
 bytes = "1"
 futures = { version = "0.3", default-features = false }
+http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["server", "http1"] }
-hyper-util = { version = "0.1.22", features = ["tokio", "service"] }
+hyper-rustls = { version = "0.27.11", default-features = false, features = ["aws-lc-rs", "http1", "native-tokio", "tls12"] }
+hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "tokio", "service"] }
 # The built admin pages, with the feature admin-ui.
 include_dir = { version = "0.7.4", optional = true }
 # The same version as in rustyline. For the free space of a disk.
