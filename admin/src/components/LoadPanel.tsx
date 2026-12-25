@@ -3,7 +3,6 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   DotChart,
   DotChartKey,
-  type DotPoint,
   type StackedDotPoint,
   Tab,
   TabList,
@@ -55,7 +54,7 @@ function fill(minutes: LoadMinute[], count: number) {
   const end = minutes.at(-1)?.[0] ?? Math.floor(Date.now() / MINUTE) * MINUTE;
   return Array.from({ length: count }, (_, i): LoadMinute => {
     const time = end - (count - 1 - i) * MINUTE;
-    return known.get(time) ?? [time, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    return known.get(time) ?? [time, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
   });
 }
 
@@ -134,29 +133,21 @@ function Cpu({ load, minutes }: Props) {
   );
 }
 
-const MB = 1024 * 1024;
-
-/** The top of the chart: `least`, or twice that and so on, so that it rarely changes. */
-function niceMax(bytes: number, least: number) {
-  let max = least;
-  while (max < bytes) {
-    max *= 2;
-  }
-  return max;
-}
-
 function Memory({ load, minutes }: Props) {
   // The same key as the panel of the server, which asks for it too.
   const cache = useQuery({ queryKey: ["usage"], queryFn: getUsage }).data?.memory_cache;
-  const points = minutes.map(([time, , , value]): DotPoint => ({ time, value }));
-  const peak = Math.max(...points.map((point) => point.value));
+  const points = minutes.map(
+    ([time, , , own, other]): StackedDotPoint => ({ time, values: [own, other] }),
+  );
+  const peak = Math.max(...points.map(({ values }) => values[0] + values[1]));
   return (
     <>
       <Chart>
         <DotChart
-          label="Memory that VisalDB uses"
+          label="Memory used, of all that the computer has"
+          series={SERIES}
           points={points}
-          max={niceMax(Math.max(peak, cache?.capacity ?? 0), 64 * MB)}
+          max={load.memory.total}
           formatValue={formatBytes}
           formatTime={formatTime}
           className="h-full"
@@ -165,15 +156,11 @@ function Memory({ load, minutes }: Props) {
       <Facts
         facts={[
           ["VisalDB", formatBytes(load.memory.own)],
-          // With its limit, as that is where the top of the chart comes from.
-          ["Cache", cache ? `${formatBytes(cache.bytes)} of ${formatBytes(cache.capacity)}` : "…"],
+          ["Other", formatBytes(load.memory.other)],
           ["Peak", formatBytes(peak)],
         ]}
       >
-        <span className="text-text-muted">
-          Computer: {formatBytes(load.memory.computer_used)} of{" "}
-          {formatBytes(load.memory.computer_total)} used
-        </span>
+        <DotChartKey series={SERIES} />
       </Facts>
       {cache && isTooSmall(cache, load.minutes) && (
         <div className="px-4 pb-3">
@@ -196,8 +183,8 @@ function isTooSmall(cache: CacheUsage, minutes: LoadMinute[]) {
   const hour = fill(minutes, 60);
   const sum = (of: (minute: LoadMinute) => number) =>
     hour.reduce((total, minute) => total + of(minute), 0);
-  const misses = sum((minute) => minute[5]);
-  const reads = sum((minute) => minute[4]) + misses;
+  const misses = sum((minute) => minute[6]);
+  const reads = sum((minute) => minute[5]) + misses;
   return cache.bytes > cache.capacity * 0.95 && reads > 10_000 && misses > reads * 0.1;
 }
 
@@ -219,11 +206,11 @@ function Activity({ load, minutes }: Props) {
   // The same key as the panel of the server, which asks for it too.
   const server = useQuery({ queryKey: ["server"], queryFn: getServer, staleTime: Infinity });
   const points = minutes.map(
-    (minute): StackedDotPoint => ({ time: minute[0], values: [minute[7], minute[8]] }),
+    (minute): StackedDotPoint => ({ time: minute[0], values: [minute[8], minute[9]] }),
   );
   // The one before, as this minute is not over.
   const last = fill(load.minutes, 2)[0];
-  const [, , , , , , queries = 0, read = 0, written = 0, diskMisses = 0] = last ?? [];
+  const [, , , , , , , queries = 0, read = 0, written = 0, diskMisses = 0] = last ?? [];
   const perQuery = queries > 0 ? Math.round(read / queries) : 0;
   return (
     <>

@@ -37,12 +37,19 @@ struct Cpu {
 }
 
 /// In bytes.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Memory {
     /// What this server allocated, without the file of the program, which Linux can drop.
     own: u64,
     computer_used: u64,
     computer_total: u64,
+}
+
+impl Memory {
+    /// What all other programs use, and the system.
+    fn other(&self) -> u64 {
+        self.computer_used.saturating_sub(self.own)
+    }
 }
 
 /// What only goes up. A minute has how much it went up in it, so nothing between two
@@ -77,8 +84,8 @@ struct Minute {
     number: u64,
     /// Both from one moment, the busiest: the highest of each could be more than 100% together.
     cpu: Cpu,
-    /// The highest.
-    memory: u64,
+    /// Both from one moment too, when the computer used the most.
+    memory: Memory,
     counts: Counts,
 }
 
@@ -119,22 +126,19 @@ impl History {
         let more = counts.combine(self.counts, u64::saturating_sub);
         self.counts = counts;
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-        self.add(
-            now.unwrap_or_default().as_secs() / 60,
-            cpu,
-            memory.own,
-            more,
-        );
+        self.add(now.unwrap_or_default().as_secs() / 60, cpu, memory, more);
     }
 
-    fn add(&mut self, number: u64, cpu: Cpu, memory: u64, more: Counts) {
+    fn add(&mut self, number: u64, cpu: Cpu, memory: Memory, more: Counts) {
         match self.minutes.back_mut() {
             // Also when the clock was set back, so that the minutes stay in order.
             Some(minute) if number <= minute.number => {
                 if cpu.own + cpu.other > minute.cpu.own + minute.cpu.other {
                     minute.cpu = cpu;
                 }
-                minute.memory = minute.memory.max(memory);
+                if memory.computer_used > minute.memory.computer_used {
+                    minute.memory = memory;
+                }
                 minute.counts = minute.counts.combine(more, |a, b| a + b);
             }
             _ => {
@@ -162,7 +166,8 @@ impl History {
                 minute.number * 60_000,
                 percent(minute.cpu.own),
                 percent(minute.cpu.other),
-                minute.memory,
+                minute.memory.own,
+                minute.memory.other(),
                 minute.counts.hits,
                 minute.counts.misses,
                 minute.counts.queries,
@@ -175,8 +180,8 @@ impl History {
             "cpu": { "own": percent(self.cpu.own), "other": percent(self.cpu.other) },
             "memory": {
                 "own": self.memory.own,
-                "computer_used": self.memory.computer_used,
-                "computer_total": self.memory.computer_total,
+                "other": self.memory.other(),
+                "total": self.memory.computer_total,
             },
             "minutes": minutes.collect::<Vec<_>>(),
         })
@@ -262,11 +267,7 @@ mod tests {
                 own: 0.0,
                 other: 0.0,
             },
-            memory: Memory {
-                own: 0,
-                computer_used: 0,
-                computer_total: 0,
-            },
+            memory: Memory::default(),
             counts: Counts::default(),
         }
     }
@@ -302,7 +303,7 @@ mod tests {
     #[test]
     fn a_minute_keeps_its_busiest_moment_and_all_of_its_counts() {
         let mut history = empty();
-        let mut add = |number, own, other, memory, rows_read| {
+        let mut add = |number, own, other, (memory_own, computer_used), rows_read| {
             let more = Counts {
                 hits: 2,
                 misses: 1,
@@ -310,18 +311,23 @@ mod tests {
                 rows_read,
                 ..Counts::default()
             };
+            let memory = Memory {
+                own: memory_own,
+                computer_used,
+                computer_total: 1000,
+            };
             history.add(number, Cpu { own, other }, memory, more);
         };
-        add(7, 60.0, 5.0, 100, 10);
-        add(7, 10.0, 80.0, 300, 20);
-        add(7, 1.0, 1.0, 200, 0);
+        add(7, 60.0, 5.0, (300, 400), 10);
+        add(7, 10.0, 80.0, (100, 700), 20);
+        add(7, 1.0, 1.0, (200, 500), 0);
         // The clock was set back.
-        add(3, 0.0, 0.0, 50, 5);
-        add(8, 2.0, 0.04, 40, 1);
-        let last = json!([480_000, 2.0, 0.0, 40, 2, 1, 1, 1, 0, 0]);
+        add(3, 0.0, 0.0, (50, 60), 5);
+        add(8, 2.0, 0.04, (40, 90), 1);
+        let last = json!([480_000, 2.0, 0.0, 40, 50, 2, 1, 1, 1, 0, 0]);
         assert_eq!(
             history.describe(0)["minutes"],
-            json!([[420_000, 10.0, 80.0, 300, 8, 4, 4, 35, 0, 0], last])
+            json!([[420_000, 10.0, 80.0, 100, 600, 8, 4, 4, 35, 0, 0], last])
         );
         assert_eq!(history.describe(480_000)["minutes"], json!([last]));
     }
@@ -334,7 +340,7 @@ mod tests {
                 own: 0.0,
                 other: 0.0,
             };
-            history.add(number, cpu, 0, Counts::default());
+            history.add(number, cpu, Memory::default(), Counts::default());
         }
         assert_eq!(history.minutes.len(), MOST_MINUTES);
         assert_eq!(history.minutes[0].number, 2000 - MOST_MINUTES as u64);

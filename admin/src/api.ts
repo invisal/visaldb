@@ -130,9 +130,11 @@ export const getUsage = () => api<Usage>("/usage");
  * in it, the rest is all of it. */
 export type LoadMinute = [
   time: number,
+  /** Of the CPU. */
   own: number,
   other: number,
-  memory: number,
+  memory_own: number,
+  memory_other: number,
   /** Of the memory cache. */
   hits: number,
   misses: number,
@@ -147,7 +149,8 @@ export type LoadMinute = [
 export type Load = {
   /** In percent of all cores together. */
   cpu: { own: number; other: number };
-  memory: { own: number; computer_used: number; computer_total: number };
+  /** In bytes. The total is what the computer has. */
+  memory: { own: number; other: number; total: number };
   /** At most the last day, without those in which the server did not run. */
   minutes: LoadMinute[];
 };
