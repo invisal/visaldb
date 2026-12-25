@@ -8,6 +8,7 @@
 //! for each row. A wrong choice is slow, but the result is always correct.
 
 mod from;
+mod hops;
 mod implied;
 mod join;
 mod subquery;
@@ -31,12 +32,13 @@ use super::{
     upsert::Upsert,
 };
 pub use from::Relation;
-use from::{Conditions, Tables, bind_from, described, find_tables, read_tables};
+use from::{Conditions, Joined, Tables, bind_from, described, find_tables, read_tables};
+pub use hops::Hops;
 use join::{Input, plan_joins};
 pub use join::{Join, Method};
 use subquery::take_conditions;
 pub use subquery::{
-    AllAtOnce, Applied, Apply, analyze, is_in_view, plan_all_at_once, plan_subquery,
+    AllAtOnce, Applied, Apply, analyze, is_in_view, plan_all_at_once, plan_batch, plan_subquery,
 };
 
 use crate::{
@@ -85,6 +87,7 @@ const UNKNOWN_SELECTIVITY: u64 = 10;
 ///                     after sorting, those with the keys of the one before
 ///       outputs       calculates the columns of the result
 ///         group       makes one row of each group of rows
+///         hops        or reads only one row of each group, which is then in no other step
 ///           applies   add the results of subqueries that depend on the row
 ///             joins   add the matching rows of other tables
 ///             filter  keeps the rows where this is true
@@ -105,6 +108,8 @@ pub struct SelectPlan {
     pub group: Option<Grouping>,
     /// If not empty, the aggregates of the group are found with these, and not with the source.
     pub apart: Vec<Apart>,
+    /// Reads one row of each group. The source has one part, and is where the groups are.
+    pub hops: Option<Hops>,
     pub distinct: bool,
     /// DISTINCT ON: the positions in the outputs of the keys. Of sorted rows with equal keys,
     /// only the first is kept.
@@ -117,6 +122,10 @@ pub struct SelectPlan {
     /// Empty if there is no need to sort.
     pub sort: Vec<SortKey>,
     pub limit: Limit,
+    /// What all joins cost, where 1 is the cost of the next row of a table.
+    pub join_cost: u64,
+    /// Of the rows that the last join adds to a row, one is as good as all.
+    pub only_exists: bool,
 }
 
 /// Some of the aggregates, with their own way to read the rows. For `min(id), max(id)`, the first
@@ -170,6 +179,7 @@ struct Shape {
     row_numbers: Vec<RowNumber>,
     sort: Vec<SortKey>,
     limit: Limit,
+    only_exists: bool,
 }
 
 impl Shape {
@@ -183,6 +193,7 @@ impl Shape {
             row_numbers: Vec::new(),
             sort: Vec::new(),
             limit: Limit::default(),
+            only_exists: false,
         }
     }
 }
@@ -408,6 +419,7 @@ fn shape(select: &Select, scope: &Scope<'_>) -> Result<Shape> {
             count: count(&select.limit, "LIMIT")?,
             offset: count(&select.offset, "OFFSET")?.unwrap_or(0),
         },
+        only_exists: false,
     })
 }
 
@@ -829,11 +841,14 @@ async fn plan_bound(
     applied: Vec<Applied>,
 ) -> Result<SelectPlan> {
     let BoundParts {
-        shape,
+        mut shape,
         mut filter,
         mut on,
     } = bound;
     let mut tables = tables.joined;
+    if let Some(group) = &mut shape.group {
+        count_rows(&mut group.aggregates, &tables);
+    }
     let mut conditions = Vec::new();
     take_conditions(&mut filter, &mut conditions);
     for (on, from) in on.iter_mut().zip(&tables) {
@@ -853,6 +868,7 @@ async fn plan_bound(
         row_width: 0,
         group: shape.group,
         apart: Vec::new(),
+        hops: None,
         distinct: shape.distinct,
         distinct_on: shape.distinct_on,
         outputs: shape.outputs,
@@ -860,6 +876,8 @@ async fn plan_bound(
         row_numbers: shape.row_numbers,
         sort: shape.sort,
         limit: shape.limit,
+        join_cost: 0,
+        only_exists: shape.only_exists,
     };
     if tables.len() > 1 {
         let mut start = 0;
@@ -881,15 +899,45 @@ async fn plan_bound(
         plan.row_width = table.columns.len();
         let (needed, goal) = (plan.needed(&table), plan.goal(Some(&table)));
         let choice = choose(reader, &table, plan.filter.as_ref(), &needed, &goal).await?;
-        plan.use_order(choice.is_sorted, &goal);
         plan.apart = plan.read_apart(reader, &table, choice.cost).await?;
-        plan.source = Some(Source {
-            table,
-            parts: choice.parts,
-        });
+        let hops = plan.find_hops(reader, known, &table, &needed, &goal, choice.cost);
+        if let Some(found) = hops.await? {
+            plan.use_hops(table, found, &goal);
+        } else {
+            plan.use_order(choice.is_sorted, &goal);
+            plan.source = Some(Source {
+                table,
+                parts: choice.parts,
+            });
+        }
     }
     plan.place_subqueries();
     Ok(plan)
+}
+
+/// Makes `count(a)` a `count(*)` if `a` is never NULL, as that needs no column, and often no
+/// row. Many libraries count the key.
+fn count_rows(aggregates: &mut [Aggregate], tables: &[Joined]) {
+    let is_never_null = |mut position: usize| {
+        for joined in tables {
+            let columns = &joined.relation.columns;
+            if let Some(column) = columns.get(position) {
+                // Without a match, a LEFT JOIN adds NULLs.
+                return column.not_null && !joined.is_left;
+            }
+            position -= columns.len();
+        }
+        false
+    };
+    for aggregate in aggregates {
+        if let (Function::Count, false, Some(Expression::Column(column))) =
+            (aggregate.function, aggregate.distinct, &aggregate.argument)
+            && is_never_null(*column)
+        {
+            aggregate.argument = None;
+            aggregate.order.clear();
+        }
+    }
 }
 
 impl SelectPlan {
@@ -1429,22 +1477,11 @@ async fn split(
 /// number of rows. The first one reads the table itself.
 fn ways(limits: &Limits<'_>, needed: &Needed, goal: &Goal) -> Vec<Access> {
     let table = limits.table;
-    let (condition, output) = (&needed.condition, &needed.output);
-    let nothing = vec![false; output.len()];
-    // Skipped rows only need the condition.
-    let of_rows = |output| Columns::new(table, condition, output);
-    let key = &table.primary_key;
-    let mut ways = vec![limits.access(None, key, &[], of_rows(output), of_rows(&nothing))];
+    let mut ways: Vec<_> = way(limits, needed, None).into_iter().collect();
     for (position, index) in table.indexes.iter().enumerate() {
-        if !limits.has_all_rows(index, &[]) {
+        let Some(way) = way(limits, needed, Some(position)) else {
             continue;
-        }
-        let columns = |output| {
-            let of_index = Columns::of_index(table, index, condition, output);
-            of_index.unwrap_or_else(|| of_rows(output))
         };
-        let (read, skip) = (columns(output), columns(&nothing));
-        let way = limits.access(Some(position), &index.columns, &index.orders, read, skip);
         if way.equal > 0
             || way.has_limits
             || index.condition.is_some() // It can have far fewer rows than the table.
@@ -1454,6 +1491,29 @@ fn ways(limits: &Limits<'_>, needed: &Needed, goal: &Goal) -> Vec<Access> {
         }
     }
     ways
+}
+
+/// Returns how to read the rows within the limits from an index, or from the table itself.
+/// Returns nothing if the index does not have all of them.
+fn way(limits: &Limits<'_>, needed: &Needed, position: Option<usize>) -> Option<Access> {
+    let table = limits.table;
+    let (condition, output) = (&needed.condition, &needed.output);
+    let nothing = vec![false; output.len()];
+    // Skipped rows only need the condition.
+    let of_rows = |output| Columns::new(table, condition, output);
+    let Some(index) = position.map(|position| &table.indexes[position]) else {
+        let (read, skip) = (of_rows(output), of_rows(&nothing));
+        return Some(limits.access(None, &table.primary_key, &[], read, skip));
+    };
+    if !limits.has_all_rows(index, &[]) {
+        return None;
+    }
+    let columns = |output| {
+        let of_index = Columns::of_index(table, index, condition, output);
+        of_index.unwrap_or_else(|| of_rows(output))
+    };
+    let (read, skip) = (columns(output), columns(&nothing));
+    Some(limits.access(position, &index.columns, &index.orders, read, skip))
 }
 
 impl Access {
@@ -1546,6 +1606,59 @@ struct ColumnLimit {
     end: Bound<Value>,
 }
 
+/// What one side of an OR, or several, say about a column.
+struct Side {
+    values: Option<Vec<Value>>,
+    /// Never wider than the values.
+    start: Bound<Value>,
+    end: Bound<Value>,
+}
+
+impl Side {
+    fn new(limit: ColumnLimit) -> Self {
+        let (mut start, mut end) = (limit.start, limit.end);
+        // A range never has NULL, so such values are not one.
+        let values = limit.values.as_deref().unwrap_or_default();
+        if let (Some(first), Some(last)) = (values.first(), values.last())
+            && !values.contains(&Value::Null)
+        {
+            start = Bound::Included(first.clone());
+            end = Bound::Included(last.clone());
+        }
+        Self {
+            values: limit.values,
+            start,
+            end,
+        }
+    }
+
+    /// Returns what is true if one of them is.
+    fn or(self, other: Self) -> Self {
+        let values = self.values.zip(other.values).map(|(mut values, others)| {
+            values.extend(others);
+            // NULL is the smallest, and does not compare.
+            let is_value = |value: &Value| *value != Value::Null;
+            let compare = |a: &Value, b: &Value| {
+                let nulls = || is_value(a).cmp(&is_value(b));
+                a.compare(b).unwrap_or_else(nulls)
+            };
+            values.sort_by(compare);
+            values.dedup_by(|a, b| compare(a, b).is_eq());
+            values
+        });
+        let wider = |one: Bound<Value>, other: Bound<Value>, tighter| match (&one, &other) {
+            (Bound::Unbounded, _) | (_, Bound::Unbounded) => Bound::Unbounded,
+            _ if is_tighter(&one, &other, tighter) => other,
+            _ => one,
+        };
+        Self {
+            values: values.filter(|values| values.len() <= MAX_RANGES),
+            start: wider(self.start, other.start, Ordering::Greater),
+            end: wider(self.end, other.end, Ordering::Less),
+        }
+    }
+}
+
 impl<'t> Limits<'t> {
     pub fn none(table: &'t Table) -> Self {
         let limit = ColumnLimit {
@@ -1628,10 +1741,14 @@ impl<'t> Limits<'t> {
                 _ => self.is_exact = false,
             },
             E::Or(all) => {
-                if let [only] = &merge_sides(table, all)[..] {
+                let sides = merge_sides(table, all);
+                if let [only] = &sides[..] {
                     self.add(only);
                 } else {
                     self.is_exact = false;
+                    if sides.len() <= MAX_PARTS {
+                        self.add_sides(&sides);
+                    }
                 }
             }
             E::Like(value, pattern, like) => match (position(value), &**pattern) {
@@ -1651,6 +1768,43 @@ impl<'t> Limits<'t> {
                 }
             }
             _ => self.is_exact &= whole.is_some(),
+        }
+    }
+
+    /// Adds what is true for each side of an OR. For `a < 5 OR (a = 5 AND b < 3)`, with which
+    /// apps ask for the next page, that is `a <= 5`.
+    fn add_sides(&mut self, sides: &[Expression]) {
+        let mut all: Option<Vec<Side>> = None;
+        for side in sides {
+            let mut limits = Limits::none(self.table);
+            limits.add(side);
+            if limits.is_impossible {
+                continue; // The others have all rows.
+            }
+            let columns = limits.columns.into_iter().map(Side::new);
+            all = Some(match all {
+                None => columns.collect(),
+                Some(before) => {
+                    let both = before.into_iter().zip(columns);
+                    both.map(|(one, other)| one.or(other)).collect()
+                }
+            });
+        }
+        let Some(all) = all else {
+            self.is_impossible = true;
+            return;
+        };
+        for (column, side) in all.into_iter().enumerate() {
+            if let Some(values) = side.values {
+                self.set_values(column, values);
+            }
+            let limit = &mut self.columns[column];
+            if is_tighter(&side.start, &limit.start, Ordering::Greater) {
+                limit.start = side.start;
+            }
+            if is_tighter(&side.end, &limit.end, Ordering::Less) {
+                limit.end = side.end;
+            }
         }
     }
 
@@ -1946,6 +2100,12 @@ impl SelectPlan {
             Some(source) => lines.extend(source.describe()),
             None => lines.push("no table".to_owned()),
         }
+        if let Some(hops) = &self.hops {
+            let groups = hops.groups;
+            lines.push(format!(
+                "hop from one group to the next, about {groups} of them"
+            ));
+        }
         lines.extend(self.joins.iter().map(Join::describe));
         for apply in &self.applies {
             lines.push(format!("find subquery {} for each row", apply.subquery + 1));
@@ -1978,7 +2138,7 @@ impl SelectPlan {
 
 impl Source {
     /// Returns whether all rows in the ranges match, and no others.
-    fn is_exact(&self) -> bool {
+    pub fn is_exact(&self) -> bool {
         // With several parts, a row can be in more than one.
         matches!(&self.parts[..], [part] if part.is_exact())
     }
@@ -2238,6 +2398,7 @@ mod tests {
             let expected = vec![vec![Value::Integer(results[0].1.len() as i64)]];
             let chosen = run(execute::run_select(&snapshot, &count, Inputs::default())).unwrap();
             assert_eq!(chosen.rows, expected, "{sql}\n{:?}", count.describe());
+            count.hops = None; // These are only for the way that was chosen.
             for access in ways(&limits, &needed, &goal) {
                 exact += usize::from(access.is_exact && !results[0].1.is_empty());
                 count.source.as_mut().unwrap().parts = vec![Part {
@@ -2601,6 +2762,199 @@ mod tests {
         assert!(apart > 300, "{apart}");
     }
 
+    #[test]
+    fn counting_a_key_is_counting_rows() {
+        let db = Database::new(MemoryStore::new());
+        let find = |sql: &str| {
+            let result = run(db.execute(MAIN_BRANCH, sql, &[])).unwrap();
+            let rows = result.rows.into_iter();
+            let show = |value: &Value| match value {
+                Value::Text(text) => text.clone(),
+                Value::Integer(value) => value.to_string(),
+                other => format!("{other:?}"),
+            };
+            let row = |row: Vec<Value>| row.iter().map(show).collect::<Vec<_>>().join("|");
+            rows.map(row).collect::<Vec<_>>().join("; ")
+        };
+        find("CREATE TABLE a (id INT PRIMARY KEY, x INT, y INT NOT NULL)");
+        find("INSERT INTO a VALUES (1, NULL, 1), (2, 1, 1), (3, 1, 2)");
+        for (sql, expected) in [
+            ("SELECT count(id), count(y), count(x) FROM a", "3|3|2"),
+            ("SELECT count(DISTINCT y) FROM a", "2"),
+            ("SELECT count(id ORDER BY x) FROM a WHERE id > 1", "2"),
+            (
+                "SELECT count(a.id), count(b.id), count(b.y) FROM a LEFT JOIN a b ON b.id = a.x",
+                "3|2|2",
+            ),
+            ("SELECT count(b.id) FROM a JOIN a b ON b.id = a.x", "2"),
+            (
+                "SELECT count(z) FROM (SELECT y AS z FROM a UNION ALL SELECT NULL) t",
+                "3",
+            ),
+            (
+                "SELECT (SELECT count(b.id) FROM a b WHERE b.x = a.id) FROM a ORDER BY id",
+                "2; 0; 0",
+            ),
+        ] {
+            assert_eq!(find(sql), expected, "{sql}");
+        }
+        for id in 4..400 {
+            find(&format!("INSERT INTO a VALUES ({id}, 1, 1)"));
+        }
+        let plan = |what: &str| find(&format!("EXPLAIN SELECT count({what}) FROM a WHERE id > 5"));
+        assert_eq!(plan("id"), plan("*"));
+        assert_ne!(plan("x"), plan("*"));
+    }
+
+    #[test]
+    fn hops_from_group_to_group_find_the_same_as_reading_all_rows() {
+        let db = Database::new(MemoryStore::new());
+        execute_all(
+            &db,
+            &[
+                "CREATE TABLE r (a INT, b INT, t TEXT, id INT, PRIMARY KEY (a, id))",
+                "CREATE INDEX by_b ON r (b)",
+                "CREATE INDEX by_bt ON r (b, t DESC)",
+                "CREATE INDEX by_t_back ON r (t DESC, b DESC, a)",
+                "CREATE INDEX by_t ON r (t, a, b)",
+                "CREATE INDEX some ON r (t, id) WHERE b = 3",
+            ],
+        );
+        let mut random = Random(17);
+        let rows = (0..4_000).map(|id| {
+            let b = match random.below(4) {
+                0 => "NULL".into(),
+                _ => random.below(8).to_string(),
+            };
+            format!("({}, {b}, {}, {id})", random.below(8), text(&mut random))
+        });
+        let rows = rows.collect::<Vec<_>>().join(", ");
+        execute_all(&db, &[&format!("INSERT INTO r VALUES {rows}")]);
+        // A transaction has to see its own changes too, for which no counts are in the tree.
+        let mut txn = run(db.write(MAIN_BRANCH)).unwrap();
+        for sql in [
+            "DELETE FROM r WHERE id % 5 = 0 AND a < 3",
+            "UPDATE r SET b = 9, t = 'new' WHERE id % 50 = 1",
+            "DELETE FROM r WHERE a = 6",
+        ] {
+            let prepared = db.prepare(sql).unwrap();
+            let given = execute::Given {
+                parameters: &[],
+                variables: None,
+                session: &Default::default(),
+                messages: &Default::default(),
+                depth: 0,
+            };
+            run(execute::run(&mut txn, &prepared, given)).unwrap();
+        }
+        let snapshot = run(db.read(MAIN_BRANCH)).unwrap();
+
+        let (mut hopped, mut stopped, mut backwards) = (0, 0, 0);
+        for round in 0..3_000 {
+            let condition = match random.below(9) {
+                0..3 => "true".to_owned(),
+                3 => format!("a = {}", random.below(9)),
+                4 => format!("b IN ({}, {})", random.below(9), random.below(9)),
+                5 => format!("t = 'a' AND b < {}", random.below(8)),
+                6 => format!("b <> {}", random.below(9)),
+                7 => "b = 3".to_owned(),
+                _ => format!("t > 'a' AND a <> {}", random.below(8)),
+            };
+            let keys = ["a", "b", "t", "b, t", "t, b", "b + 1", "t, a"][random.below(7)];
+            let sql = if random.below(3) == 0 {
+                // By all columns, so that only one order is right.
+                let order = match random.below(4) {
+                    0 | 1 => String::new(),
+                    2 => format!("ORDER BY {} DESC", keys.replace(',', " DESC,")),
+                    _ => format!("ORDER BY {keys} LIMIT 3"),
+                };
+                format!("SELECT DISTINCT {keys} FROM r WHERE {condition} {order}")
+            } else {
+                let wanted: Vec<_> = (0..1 + random.below(3))
+                    .map(|_| {
+                        let column = ["a", "b", "t", "id", "b + a"][random.below(5)];
+                        match random.below(6) {
+                            0 | 1 => "count(*)".to_owned(),
+                            2 => format!("count({column})"),
+                            3 => format!("min({column})"),
+                            4 => format!("max({column})"),
+                            _ => format!("count(DISTINCT {column})"),
+                        }
+                    })
+                    .collect();
+                let wanted = wanted.join(", ");
+                match random.below(6) {
+                    0 => format!("SELECT {wanted} FROM r WHERE {condition}"),
+                    _ => {
+                        format!("SELECT {keys}, {wanted} FROM r WHERE {condition} GROUP BY {keys}")
+                    }
+                }
+            };
+            let select = parsed(&sql);
+            // As each row has another ID, no two of them are the same for this one.
+            let every_row = format!("WHERE id + 0 IS NOT NULL AND {condition}");
+            let every_row = sql.replace(&format!("WHERE {condition}"), &every_row);
+            let every_row = parsed(&every_row.replace("LIMIT 3", ""));
+            let limit = if sql.contains("LIMIT 3") {
+                3
+            } else {
+                usize::MAX
+            };
+            type Find<'f> = &'f dyn Fn(&Select) -> (SelectPlan, Vec<Vec<Value>>);
+            let mut check = |find: Find<'_>| {
+                let (plan, found) = find(&select);
+                let (all, mut expected) = find(&every_row);
+                expected.truncate(limit);
+                assert!(all.hops.is_none());
+                let sorted = |rows: Vec<Vec<Value>>| {
+                    let mut rows: Vec<_> = rows.iter().map(|row| format!("{row:?}")).collect();
+                    if !sql.contains("ORDER BY") {
+                        rows.sort();
+                    }
+                    rows
+                };
+                assert_eq!(
+                    sorted(found),
+                    sorted(expected),
+                    "{sql}\n{:?}",
+                    plan.describe()
+                );
+                if let (Some(hops), Some(source)) = (&plan.hops, &plan.source) {
+                    hopped += 1;
+                    stopped += usize::from(hops.most < hops.groups);
+                    let order = source.parts[0].access.order;
+                    backwards += usize::from(order == Order::Descending);
+                }
+            };
+            // Sometimes it gives up after a few groups.
+            let most = (random.below(3) == 0).then(|| random.below(6) as u64);
+            if round % 2 == 0 {
+                check(&|select| find(&snapshot, select, most));
+            } else {
+                check(&|select| find(&*txn, select, most));
+            }
+        }
+        assert!(hopped > 800, "{hopped}");
+        assert!(stopped > 100, "{stopped}");
+        assert!(backwards > 20, "{backwards}");
+    }
+
+    /// Runs a query. If it uses hops, these stop after `most`.
+    fn find(
+        reader: &impl Reader,
+        select: &Select,
+        most: Option<u64>,
+    ) -> (SelectPlan, Vec<Vec<Value>>) {
+        let known = Known::default();
+        let planning = plan_select(reader, &known, select, Inputs::default());
+        let mut plan = run(planning).unwrap();
+        if let (Some(hops), Some(most)) = (&mut plan.hops, most) {
+            hops.most = most;
+        }
+        let result = run(execute::run_select(reader, &plan, Inputs::default()));
+        (plan, result.unwrap().rows)
+    }
+
     /// Returns how to sort, also if the plan found that this is not needed.
     fn sort_keys(select: &Select, plan: &SelectPlan) -> Vec<SortKey> {
         let table = &plan.source.as_ref().unwrap().table;
@@ -2779,10 +3133,14 @@ mod tests {
             ),
             (
                 "count(*) FROM p WHERE age <> 5",
-                "read all of p, about 10000 rows; make one row of all",
+                "read all of p in the order of index by_age, without reading the table, about 10000 rows; hop from one group to the next, about 100 of them; make one row of all",
             ),
             (
                 "count(id) FROM p WHERE id < 10",
+                "search p by primary key (id in a range), about 10 rows; count without reading the rows",
+            ),
+            (
+                "count(age) FROM p WHERE id < 10",
                 "search p by primary key (id in a range), about 10 rows; make one row of all",
             ),
             (
@@ -2816,7 +3174,7 @@ mod tests {
             ),
             (
                 "city, count(*) FROM p GROUP BY city ORDER BY 2 LIMIT 3",
-                "read all of p in the order of index by_city_age, without reading the table, about 10000 rows; group neighbors; sort, and only keep the first 3 rows",
+                "read all of p in the order of index by_city_age, without reading the table, about 10000 rows; hop from one group to the next, about 7 of them; group neighbors; sort, and only keep the first 3 rows",
             ),
             (
                 "id % 7, count(*) FROM p GROUP BY id % 7",
@@ -2829,6 +3187,28 @@ mod tests {
             (
                 "DISTINCT city FROM p WHERE id < 10",
                 "search p by primary key (id in a range), about 10 rows; remove duplicates",
+            ),
+            (
+                "DISTINCT age FROM p WHERE city = 3 ORDER BY age DESC LIMIT 4",
+                "search p by index by_city_age (city =), without reading the table, backwards, about 1429 rows; hop from one group to the next, about 103 of them; remove duplicates; stop after the first 4 rows",
+            ),
+            (
+                "city, max(age), count(*) FROM p GROUP BY city",
+                "read all of p in the order of index by_city_age, without reading the table, about 10000 rows; hop from one group to the next, about 7 of them; group neighbors",
+            ),
+            // There is one row in each group.
+            (
+                "email, count(*) FROM p GROUP BY email",
+                "read all of p in the order of index p_email_key, without reading the table, about 10000 rows; group neighbors",
+            ),
+            // The next page, after a row with 50 and 200.
+            (
+                "* FROM p WHERE city = 3 AND (age < 50 OR age = 50 AND id < 200) ORDER BY age DESC, id DESC LIMIT 5",
+                "search p by index by_city_age (city =, age in a range), backwards, about 729 rows; stop after the first 5 rows",
+            ),
+            (
+                "* FROM p WHERE age = 5 AND city = 1 OR age = 5 AND city = 2",
+                "search p by index by_city_age (city =, age =) in 2 places, about 28 rows",
             ),
             ("* FROM p ORDER BY id", "read all of p, about 10000 rows"),
             (

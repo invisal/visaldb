@@ -9,7 +9,7 @@ use std::{collections::HashMap, pin::Pin};
 use super::{Target, matches, read_source, subquery::ApplyStage};
 use crate::{
     Result,
-    btree::{Order, Reader},
+    btree::{Finder, Order, Reader},
     interrupt::{self, Sometimes},
     relational::{
         Decimal, Value, encode_equal,
@@ -18,7 +18,7 @@ use crate::{
     sql::{
         bind::Inputs,
         expression::Expression,
-        plan::{Join, Method, SelectPlan},
+        plan::{Join, Method, SelectPlan, Source},
     },
 };
 
@@ -50,7 +50,11 @@ pub async fn read_joined(
         stages.push(Stage::Join(join, table));
     }
     for apply in &plan.applies {
-        stages.push(Stage::Apply(ApplyStage::new(apply, inputs)?));
+        stages.push(Stage::Apply(ApplyStage::new(
+            apply,
+            inputs,
+            plan.rows_to_apply(),
+        )?));
     }
     let mut batches = Batches {
         reader,
@@ -66,6 +70,16 @@ pub async fn read_joined(
 }
 
 impl SelectPlan {
+    /// Returns about how many rows need the results of the subqueries, or 0 if nobody knows.
+    fn rows_to_apply(&self) -> u64 {
+        let is_exact = self.source.as_ref().is_some_and(Source::is_exact);
+        let is_first = self.joins.is_empty() && self.applies.len() == 1;
+        match self.first_batch() {
+            MAX_BATCH if is_first && is_exact => self.source_rows(),
+            _ => 0,
+        }
+    }
+
     /// Returns how many rows to join at first. If a few could be enough, joining many
     /// would be a waste.
     fn first_batch(&self) -> usize {
@@ -173,6 +187,7 @@ fn join<'a, R: Reader, T: Target + Send>(
         let table = &join.source.table;
         let mut found = vec![Value::Null; table.columns.len()];
         let mut key = Vec::new();
+        let mut finder = Finder::default();
         let mut sometimes = Sometimes::default();
         for row in rows.chunks_exact_mut(width) {
             // Each lookup also checks, as it reads a page.
@@ -185,8 +200,15 @@ fn join<'a, R: Reader, T: Target + Send>(
                         None => {}
                         Some(key) if lookup.is_whole_key => {
                             let columns = &lookup.columns;
-                            let search =
-                                find_match(reader, table, &key, columns, &mut found, is_match);
+                            let search = find_match(
+                                reader,
+                                &mut finder,
+                                table,
+                                &key,
+                                columns,
+                                &mut found,
+                                is_match,
+                            );
                             if search.await? {
                                 join.take(&mut found, row);
                                 has_match = join.add(row, &mut next)?;
@@ -204,7 +226,7 @@ fn join<'a, R: Reader, T: Target + Send>(
                                     join.take(found, row);
                                     has_match |= join.add(row, &mut next)?;
                                     is_full = next.is_full();
-                                    Ok(!is_full)
+                                    Ok(!is_full && !(has_match && join.only_first))
                                 };
                                 let columns = &lookup.columns;
                                 let reading =
@@ -216,6 +238,9 @@ fn join<'a, R: Reader, T: Target + Send>(
                                 next.flush().await?;
                                 if next.output.is_done() {
                                     return Ok(());
+                                }
+                                if has_match && join.only_first {
+                                    break;
                                 }
                             }
                         }
@@ -234,6 +259,9 @@ fn join<'a, R: Reader, T: Target + Send>(
                             if next.output.is_done() {
                                 return Ok(());
                             }
+                        }
+                        if has_match && join.only_first {
+                            break;
                         }
                         position = table.next(current);
                     }

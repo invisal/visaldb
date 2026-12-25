@@ -149,10 +149,25 @@ pub(super) fn decode_some(
         let (column, rest) = data.split_at(size as usize);
         data = rest;
         if let Some(target) = target {
-            values[*target] = decode_value(tag, column)?;
+            decode_into(tag, column, &mut values[*target])?;
         }
     }
     Ok(count)
+}
+
+/// Like `decode_value`, but a text uses the memory of the one from the row before, unless
+/// that is much more than it needs: a result can keep the text, with all of its memory.
+#[inline]
+fn decode_into(tag: u64, bytes: &[u8], value: &mut Value) -> Result<()> {
+    if let (TEXT.., 1, Value::Text(text)) = (tag, tag % 2, &mut *value)
+        && text.capacity() <= 2 * bytes.len() + 64
+    {
+        text.clear();
+        text.push_str(read_text(bytes)?);
+        return Ok(());
+    }
+    *value = decode_value(tag, bytes)?;
+    Ok(())
 }
 
 /// An encoded row. Only the columns that are asked for are decoded.
@@ -213,12 +228,13 @@ fn decode_value(tag: u64, data: &[u8]) -> Result<Value> {
             data.try_into().expect("a real has 8 bytes"),
         )),
         tag if tag % 2 == BLOB % 2 => Value::Blob(data.to_vec()),
-        _ => {
-            let text = std::str::from_utf8(data)
-                .map_err(|_| Error::CorruptRow("text is not valid UTF-8"))?;
-            Value::Text(text.to_owned())
-        }
+        _ => Value::Text(read_text(data)?.to_owned()),
     })
+}
+
+#[inline]
+fn read_text(data: &[u8]) -> Result<&str> {
+    std::str::from_utf8(data).map_err(|_| Error::CorruptRow("text is not valid UTF-8"))
 }
 
 /// Returns how many bytes of data a column with this tag has.

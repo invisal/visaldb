@@ -6,7 +6,7 @@ use std::{
 };
 
 use super::{
-    Cursor, KeyRange, Located, Order, count, find, load, load_value,
+    Cursor, Finder, KeyRange, Located, Order, count, find, load, load_value,
     node::{
         CAPACITY, Child, InternalRef, MAX_KEY_SIZE, NodeBuf, OFFSET_SIZE, Overflow, Summary,
         ValueRef, internal_record, leaf_record, needs_overflow, overflow_pages,
@@ -269,6 +269,26 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
         match self.find(key).await? {
             Some(found) => Ok(Some(decode(&load_value(self.store, found.value()).await?)?)),
             None => Ok(None),
+        }
+    }
+
+    /// Like `read`, but faster if the key is close to the one before it.
+    pub async fn read_near<T>(
+        &self,
+        finder: &mut Finder,
+        key: &[u8],
+        decode: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
+        match self.root {
+            // Only a tree without changes is as it was when the finder was there.
+            Some(root) if self.changes.node(root).is_none() => {
+                self.check_time()?;
+                if let Some(tracker) = &self.tracker {
+                    tracker.read(key);
+                }
+                finder.read(self.store, root, key, decode).await
+            }
+            _ => self.read(key, decode).await,
         }
     }
 

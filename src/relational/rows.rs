@@ -11,6 +11,8 @@
 //!
 //! They do not check foreign keys, as that is only possible at the end of a statement.
 
+mod groups;
+
 use std::{borrow::Cow, collections::BTreeSet, ops::Bound, time::SystemTime};
 
 use super::{
@@ -27,10 +29,12 @@ use super::{
 };
 use crate::{
     Error, Result,
-    btree::{Cursor, KeyRange, MAX_KEY_SIZE, Order, Reader, WriteTxn},
+    btree::{Cursor, Finder, KeyRange, MAX_KEY_SIZE, Order, Reader, WriteTxn},
     rows_read::{self, Count},
     store::PageStore,
 };
+
+pub use groups::GroupCursor;
 
 /// Adds a row. Fails if there already is one with the same primary key, or with
 /// the same values in a unique index.
@@ -364,6 +368,7 @@ pub async fn scan<'r, R: Reader>(
         reader,
         table,
         index,
+        finder: Finder::default(),
         count: Count::default(),
     })
 }
@@ -403,6 +408,7 @@ pub async fn rows_per_key(
 /// true. Works like `RowCursor::for_each_match`.
 pub async fn find_match(
     reader: &impl Reader,
+    finder: &mut Finder,
     table: &Table,
     key: &[Value],
     columns: &Columns,
@@ -411,7 +417,7 @@ pub async fn find_match(
 ) -> Result<bool> {
     let key = encode_key(table.id, key);
     let decode = |value: &[u8]| columns.decode(table, &key, value, row, &mut matches);
-    let found = reader.read(&key, decode).await?;
+    let found = reader.read_near(finder, &key, decode).await?;
     rows_read::add(found.is_some().into());
     Ok(found.unwrap_or(false))
 }
@@ -724,6 +730,11 @@ impl Columns {
         self.only_index
     }
 
+    /// Returns whether all of them are in the keys, of an index or of the table.
+    pub fn only_key(&self) -> bool {
+        !self.needs_value()
+    }
+
     /// Decodes a record into `row`. Returns false if it does not match, and then
     /// `row` is not complete.
     fn decode(
@@ -793,6 +804,8 @@ pub struct RowCursor<'r, R: Reader> {
     table: &'r Table,
     /// The cursor reads the entries of this index. Without one, it reads the rows.
     index: Option<&'r Index>,
+    /// Where the row of the last entry was.
+    finder: Finder,
     /// The rows that it has read.
     count: Count,
 }
@@ -810,7 +823,10 @@ impl<R: Reader> RowCursor<'_, R> {
         };
         let key = row_key(self.table, index, entry.key())?;
         let decode = |value: &[u8]| decode(self.table, &key, value);
-        let row = self.reader.read(&key, decode).await?;
+        let row = self
+            .reader
+            .read_near(&mut self.finder, &key, decode)
+            .await?;
         row.map(Some).ok_or(NO_ROW)
     }
 
@@ -843,7 +859,8 @@ impl<R: Reader> RowCursor<'_, R> {
                     let key = row_key(self.table, index, entry.key())?;
                     let decode =
                         |value: &[u8]| columns.decode(self.table, &key, value, row, &mut matches);
-                    self.reader.read(&key, decode).await?.ok_or(NO_ROW)?
+                    let found = self.reader.read_near(&mut self.finder, &key, decode);
+                    found.await?.ok_or(NO_ROW)?
                 }
                 _ => {
                     let value = match needs_value {

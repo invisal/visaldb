@@ -1,6 +1,6 @@
 use std::{ops::Bound, time::SystemTime};
 
-use super::{Cursor, Order, Snapshot, WriteTxn};
+use super::{Cursor, Finder, Order, Snapshot, WriteTxn};
 use crate::store::{PageStore, Result};
 
 /// The start and the end of a range of keys.
@@ -18,6 +18,14 @@ pub trait Reader: Sync {
     /// Like `get`, but passes the value to `decode` instead of copying it.
     fn read<T>(
         &self,
+        key: &[u8],
+        decode: impl FnOnce(&[u8]) -> Result<T> + Send,
+    ) -> impl Future<Output = Result<Option<T>>> + Send;
+
+    /// Like `read`, but faster if the key is close to the one before it.
+    fn read_near<T>(
+        &self,
+        finder: &mut Finder,
         key: &[u8],
         decode: impl FnOnce(&[u8]) -> Result<T> + Send,
     ) -> impl Future<Output = Result<Option<T>>> + Send;
@@ -67,6 +75,15 @@ impl<S: PageStore> Reader for Snapshot<'_, S> {
         self.read(key, decode).await
     }
 
+    async fn read_near<T>(
+        &self,
+        finder: &mut Finder,
+        key: &[u8],
+        decode: impl FnOnce(&[u8]) -> Result<T> + Send,
+    ) -> Result<Option<T>> {
+        self.read_near(finder, key, decode).await
+    }
+
     async fn scan(&self, range: KeyRange, order: Order) -> Result<Cursor<'_, S>> {
         self.open_cursor(range, order).await
     }
@@ -101,6 +118,15 @@ impl<S: PageStore> Reader for WriteTxn<'_, S> {
         decode: impl FnOnce(&[u8]) -> Result<T> + Send,
     ) -> Result<Option<T>> {
         self.read(key, decode).await
+    }
+
+    async fn read_near<T>(
+        &self,
+        finder: &mut Finder,
+        key: &[u8],
+        decode: impl FnOnce(&[u8]) -> Result<T> + Send,
+    ) -> Result<Option<T>> {
+        self.read_near(finder, key, decode).await
     }
 
     async fn scan(&self, range: KeyRange, order: Order) -> Result<Cursor<'_, S>> {

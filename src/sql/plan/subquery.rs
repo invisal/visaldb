@@ -6,8 +6,8 @@
 use std::cell::{Cell, RefCell};
 
 use super::{
-    BoundParts, SelectPlan, Shape, Tables, all_of, bind, described, find_tables, infer_types,
-    plan_bound, read_tables, shape,
+    BoundParts, Joined, Relation, SelectPlan, Shape, Tables, all_of, bind, described, find_tables,
+    infer_types, plan_bound, read_tables, shape,
 };
 use crate::{
     Error, Result,
@@ -449,6 +449,132 @@ pub async fn plan_all_at_once(
     }))
 }
 
+/// How to find the results for several values of the outer columns.
+pub struct Batch {
+    /// Returns the number of the values, followed by the column of the subquery, which EXISTS
+    /// does not have. A number can be there several times, or not at all.
+    pub plan: SelectPlan,
+    /// There is one row for each number, and also a result for those without rows.
+    pub is_aggregate: bool,
+}
+
+/// Plans a subquery for several values of its outer columns. `values` has a row for each, which
+/// ends with its number. They are joined with the tables of the subquery like any other table,
+/// so the rows for them can be looked up, or found with a hash table.
+pub async fn plan_batch(
+    reader: &impl Reader,
+    known: &Known,
+    subquery: &Subquery,
+    values: Relation,
+    inputs: Inputs<'_>,
+) -> Result<Option<Batch>> {
+    let select = &subquery.select;
+    if select.limit.is_some()
+        || select.offset.is_some()
+        || select.having.is_some()
+        || select.from.is_empty()
+        || !select.distinct_on.is_empty()
+        || select.row_numbers().next().is_some()
+    {
+        return Ok(None);
+    }
+    let inputs = Inputs {
+        values: None,
+        ..inputs
+    };
+    let mut tables = find_tables(reader, known, &select.from, inputs).await?;
+    let applied = RefCell::new(Vec::new());
+    let parameters = Parameters::Values(inputs);
+    let outputs = |scope: &Scope<'_>| shape(select, scope);
+    let filter = select.filter.as_ref();
+    let bound = bind(&select.from, &tables, filter, parameters, &applied, outputs)?;
+    let BoundParts {
+        mut shape,
+        filter,
+        mut on,
+    } = bound;
+    if !applied.borrow().is_empty() {
+        return Ok(None);
+    }
+
+    // The values come after the columns of all tables.
+    let widths = tables.joined.iter().map(|each| each.relation.columns.len());
+    let start: usize = widths.sum();
+    let number = Expression::Column(start + inputs.outer.len());
+    let place = |expression: Expression| {
+        expression.replace_leaves(&mut |leaf| match leaf {
+            Expression::Outer(position) => Expression::Column(start + position),
+            leaf => leaf,
+        })
+    };
+    for (on, joined) in on.iter_mut().zip(&tables.joined) {
+        if joined.is_left && on.as_ref().is_some_and(Expression::has_outer) {
+            return Ok(None);
+        }
+        *on = on.take().map(place);
+    }
+
+    shape.outputs.truncate(shape.width);
+    shape.sort.clear();
+    let is_aggregate = match &mut shape.group {
+        None => false,
+        Some(group) => {
+            let mut outputs = shape.outputs.iter();
+            let has_outer = outputs.any(|output| output.expression.has_outer());
+            if !group.keys.is_empty() || subquery.wanted != Wanted::Value || has_outer {
+                return Ok(None);
+            }
+            group.keys = vec![number.clone()];
+            for aggregate in &mut group.aggregates {
+                for part in aggregate.parts_mut() {
+                    *part = place(std::mem::replace(part, super::NOTHING));
+                }
+            }
+            true
+        }
+    };
+    for output in &mut shape.outputs {
+        let expression = std::mem::replace(&mut output.expression, super::NOTHING);
+        output.expression = match is_aggregate {
+            false => place(expression),
+            // The number comes before the aggregates.
+            true => expression.replace_leaves(&mut |leaf| match leaf {
+                Expression::Column(column) => Expression::Column(column + 1),
+                leaf => leaf,
+            }),
+        };
+    }
+    if subquery.wanted == Wanted::Exists {
+        shape.outputs.clear();
+        shape.distinct = true;
+        shape.only_exists = tables.joined.len() == 1;
+    }
+    let first = Output {
+        name: String::new(),
+        is_alias: false,
+        expression: match is_aggregate {
+            true => Expression::Column(0),
+            false => number,
+        },
+        value_type: None,
+    };
+    shape.outputs.insert(0, first);
+    shape.width = shape.outputs.len();
+
+    tables.joined.push(Joined {
+        relation: values,
+        is_left: false,
+    });
+    on.push(None);
+    let bound = BoundParts {
+        shape,
+        filter: filter.map(place),
+        on,
+    };
+    let plan = plan_bound(reader, known, tables, bound, Vec::new()).await?;
+    Ok(Some(Batch { plan, is_aggregate }))
+}
+
 /// Adds each part of `a AND b` to the list.
 fn split_and(expression: Expression, list: &mut Vec<Expression>) {
     match expression {
@@ -512,6 +638,10 @@ pub fn order(applied: Vec<Applied>, conditions: Vec<Expression>) -> Vec<Apply> {
     applies
 }
 
+fn rows_of(source: &super::Source) -> u64 {
+    source.parts.iter().map(|part| part.access.rows).sum()
+}
+
 impl SelectPlan {
     /// Puts the columns with the results of subqueries after those of the tables, which is
     /// where everything else finds them from now on.
@@ -546,17 +676,24 @@ impl SelectPlan {
         }
     }
 
+    /// Returns about how many rows this reads from the first table.
+    pub fn source_rows(&self) -> u64 {
+        self.source.as_ref().map_or(0, rows_of)
+    }
+
     /// Returns about how many rows this reads.
     pub fn rows_read(&self) -> u64 {
-        let of_source = |source: &super::Source| -> u64 {
-            let parts = source.parts.iter();
-            parts.map(|part| part.access.rows).sum()
+        let mut rows = match &self.hops {
+            Some(hops) => hops.groups,
+            None => self.source_rows(),
         };
-        let mut rows = self.source.as_ref().map_or(0, of_source);
         for join in &self.joins {
             rows += match &join.method {
-                super::Method::Hash { .. } => of_source(&join.source),
-                super::Method::Lookup(_) => rows,
+                super::Method::Hash { .. } => rows_of(&join.source),
+                super::Method::Lookup(lookup) if join.only_first => {
+                    (rows as f64 * lookup.rows.min(1.0)).ceil() as u64
+                }
+                super::Method::Lookup(lookup) => (rows as f64 * lookup.rows).ceil() as u64,
             };
         }
         match self.limit.needed() {

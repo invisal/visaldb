@@ -140,6 +140,48 @@ impl<'p> Groups<'p> {
         Ok(())
     }
 
+    /// Adds many rows that are the same for all aggregates, but for those that have an element
+    /// in `extremes`: that is their result for these rows, or NULL.
+    pub fn add_same(
+        &mut self,
+        row: &[Value],
+        count: usize,
+        extremes: &[Option<Value>],
+    ) -> Result<()> {
+        let width = self.grouping.aggregates.len();
+        let start = self.find_group(row)? * width;
+        let states = &mut self.states[start..start + width];
+        let aggregates = self.grouping.aggregates.iter().zip(extremes);
+        for ((aggregate, extreme), state) in aggregates.zip(states) {
+            if let Some(value) = extreme {
+                if *value != Value::Null {
+                    state.result.add(value);
+                }
+                continue;
+            }
+            let Some(argument) = &aggregate.argument else {
+                state.result.add_rows(count);
+                continue;
+            };
+            let value = argument.evaluate(row)?;
+            if *value == Value::Null {
+                continue;
+            }
+            match &mut state.seen {
+                Some(seen) => {
+                    let mut encoded = Vec::new();
+                    encode_equal(&mut encoded, &value);
+                    if seen.insert(encoded) {
+                        state.result.add(&value);
+                    }
+                }
+                None if aggregate.function == Function::Count => state.result.add_rows(count),
+                None => state.result.add(&value),
+            }
+        }
+        Ok(())
+    }
+
     pub fn only_counts(&self) -> bool {
         self.grouping.only_counts()
     }

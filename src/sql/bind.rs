@@ -164,6 +164,14 @@ impl OuterColumn {
         }
     }
 
+    /// Returns it as a column of a query in FROM.
+    pub fn as_result(&self) -> ResultColumn {
+        ResultColumn {
+            name: self.name.clone(),
+            value_type: self.column_type,
+        }
+    }
+
     pub fn is_called_like(&self, other: &Self) -> bool {
         self.is_called(other.table.as_deref(), &other.name)
     }

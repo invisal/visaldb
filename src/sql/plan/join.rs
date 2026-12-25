@@ -51,6 +51,8 @@ pub struct Join {
     pub on: Option<Expression>,
     /// Which rows to keep, also of those without a match.
     pub keep: Option<Expression>,
+    /// Add only the first match for each row.
+    pub only_first: bool,
 }
 
 pub enum Method {
@@ -73,7 +75,7 @@ pub struct Lookup {
     pub is_whole_key: bool,
     pub columns: Columns,
     /// About how many rows there are for each key.
-    rows: f64,
+    pub rows: f64,
 }
 
 impl Lookup {
@@ -130,6 +132,8 @@ struct Candidate<'t> {
     is_single: bool,
     /// About how many rows the table has.
     total: f64,
+    /// If it is the last table, only one match is needed for each row.
+    only_exists: bool,
 }
 
 /// One table after the first one, in a possible order.
@@ -183,7 +187,9 @@ pub async fn plan_joins(
         let mut candidates = Vec::new();
         for position in 0..inputs.len() {
             let used = plan.output_columns(row_width);
-            candidates.push(candidate(reader, &inputs, position, &conditions, used).await?);
+            let mut found = candidate(reader, &inputs, position, &conditions, used).await?;
+            found.only_exists = plan.only_exists;
+            candidates.push(found);
         }
         let order = best_order(reader, known, &mut candidates, &goal).await?;
         let parts = candidates.into_iter().map(|each| Parts {
@@ -215,6 +221,8 @@ pub async fn plan_joins(
     plan.start = first.start;
     plan.row_width = row_width;
     plan.use_order(order.is_sorted, &goal);
+
+    plan.join_cost = order.cost as u64;
 
     let mut joined = 1 << order.first;
     for step in order.steps {
@@ -268,6 +276,9 @@ pub async fn plan_joins(
             method,
             on,
             keep,
+            // Then there are only two tables: the one for the rows that have to exist, and that
+            // with the rows for which they are wanted, which must all be found.
+            only_first: plan.only_exists && step.table == 0,
         });
     }
     Ok(plan)
@@ -412,6 +423,7 @@ async fn candidate<'t>(
             false => matching / UNKNOWN_SELECTIVITY as f64,
         },
         total: matching,
+        only_exists: false,
         filter,
     })
 }
@@ -639,7 +651,13 @@ async fn step(
             Some(_) if of_index.is_none() => INDEX_ROW_COST as f64,
             _ => 1.0,
         };
-        let cost = rows * (LOOKUP_COST + per_key * row_cost);
+        // It stops after the first match, but nobody knows how many have to be read for it.
+        let read = match candidate.only_exists && table == 0 {
+            true if candidate.filter.is_none() => per_key.min(1.0),
+            true => per_key.min(UNKNOWN_SELECTIVITY as f64),
+            false => per_key,
+        };
+        let cost = rows * (LOOKUP_COST + read * row_cost);
         if best.as_ref().is_none_or(|(lowest, ..)| cost < *lowest) {
             let lookup = Lookup {
                 index,
@@ -661,6 +679,9 @@ async fn step(
         None => candidate.rows.max(rows) / rows.max(1.0),
     };
     let mut result = rows * matches;
+    if candidate.only_exists && table == 0 {
+        result = result.min(rows);
+    }
     if candidate.input.is_left {
         result = result.max(rows);
     }

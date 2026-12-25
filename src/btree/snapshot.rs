@@ -1,6 +1,6 @@
 use std::{ops::RangeBounds, time::SystemTime};
 
-use super::{Cursor, KeyRange, Order, count, find, load_value, sample, size};
+use super::{Cursor, Finder, KeyRange, Order, count, find, load_value, sample, size};
 use crate::store::{PageStore, PinnedRoot, Result};
 
 /// A read-only view of a branch at one version. Later commits do not affect it.
@@ -41,6 +41,19 @@ impl<'a, S: PageStore> Snapshot<'a, S> {
         };
         match find(self.store, id, None, key).await? {
             Some(found) => Ok(Some(decode(&load_value(self.store, found.value()).await?)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Like `read`, but faster if the key is close to the one before it.
+    pub async fn read_near<T>(
+        &self,
+        finder: &mut Finder,
+        key: &[u8],
+        decode: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
+        match self.root.page {
+            Some(root) => finder.read(self.store, root, key, decode).await,
             None => Ok(None),
         }
     }

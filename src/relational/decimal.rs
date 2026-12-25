@@ -610,9 +610,30 @@ impl fmt::Display for Decimal {
         if scale == 0 {
             return write!(f, "{sign}{digits}");
         }
-        let text = format!("{digits:0>width$}", width = scale + 1);
-        let (before, after) = text.split_at(text.len() - scale);
-        write!(f, "{sign}{before}.{after}")
+        let Ok(mut rest) = u64::try_from(digits) else {
+            let text = format!("{digits:0>width$}", width = scale + 1);
+            let (before, after) = text.split_at(text.len() - scale);
+            return write!(f, "{sign}{before}.{after}");
+        };
+        // Nearly all numbers are small, and this is several times faster. There is room for the
+        // 20 digits of the largest one, or for all decimals with a 0 before them.
+        let mut text = [b'0'; 64];
+        let mut start = text.len();
+        let point = text.len() - scale - 1;
+        while rest > 0 || start >= point {
+            start -= 1;
+            if start == point {
+                text[start] = b'.';
+                continue;
+            }
+            text[start] = b'0' + (rest % 10) as u8;
+            rest /= 10;
+        }
+        if !sign.is_empty() {
+            start -= 1;
+            text[start] = b'-';
+        }
+        f.write_str(str::from_utf8(&text[start..]).expect("only has digits"))
     }
 }
 
@@ -798,6 +819,36 @@ mod tests {
                 return Some(text);
             }
             None
+        }
+    }
+
+    #[test]
+    fn numbers_are_shown_with_all_their_decimals() {
+        for digits in [
+            0,
+            1,
+            9,
+            10,
+            99,
+            100,
+            12_345,
+            i64::MAX.into(),
+            u64::MAX.into(),
+            1 << 64,
+        ] {
+            for scale in 0..=36_u8 {
+                let text = format!("{digits:0>width$}", width = usize::from(scale) + 1);
+                let (before, after) = text.split_at(text.len() - usize::from(scale));
+                let point = if scale == 0 { "" } else { "." };
+                let shown = format!("{before}{point}{after}");
+                let value: i128 = digits;
+                assert_eq!(Decimal::new(value, scale).to_string(), shown);
+                let sign = if digits == 0 { "" } else { "-" };
+                assert_eq!(
+                    Decimal::new(-value, scale).to_string(),
+                    format!("{sign}{shown}")
+                );
+            }
         }
     }
 

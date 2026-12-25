@@ -1,6 +1,7 @@
 pub mod change;
 mod combine;
 pub mod foreign;
+mod hops;
 mod join;
 mod subquery;
 pub mod triggers;
@@ -453,6 +454,17 @@ pub trait Target {
         std::future::ready(Ok(()))
     }
 
+    /// Adds a group of rows that are the same for this, but for the values of `extremes`, as for
+    /// `Groups::add_same`.
+    fn add_same(
+        &mut self,
+        row: &mut [Value],
+        _count: usize,
+        _extremes: &[Option<Value>],
+    ) -> Result<()> {
+        self.add(row)
+    }
+
     /// Adds rows of which only the number matters, if that is enough.
     fn counter(&mut self) -> Option<impl FnOnce(usize)> {
         None::<fn(usize)>
@@ -462,6 +474,15 @@ pub trait Target {
 impl Target for Groups<'_> {
     fn add(&mut self, row: &mut [Value]) -> Result<()> {
         self.add(row)
+    }
+
+    fn add_same(
+        &mut self,
+        row: &mut [Value],
+        count: usize,
+        extremes: &[Option<Value>],
+    ) -> Result<()> {
+        self.add_same(row, count, extremes)
     }
 
     fn is_done(&self) -> bool {
@@ -500,6 +521,9 @@ async fn read(
     };
     let filter = plan.filter.as_ref();
     match &plan.source {
+        Some(source) if let Some(hops) = &plan.hops => {
+            hops::read_groups(reader, source, hops, filter, output).await
+        }
         Some(source) => read_source(reader, source, filter, skip, output).await,
         None if skip == 0 && matches(filter, &[])? => output.add(&mut []),
         None => Ok(()),
@@ -633,6 +657,8 @@ struct Output<'p> {
     rows: Vec<Vec<Value>>,
     /// How many rows are needed, with those that are skipped here and not before.
     needed: Option<usize>,
+    /// What it is sorted by can be calculated twice, with the same result.
+    is_repeatable: bool,
     /// When sorting, rows from here on are not needed.
     last: Option<Vec<Value>>,
     /// With DISTINCT, the rows so far, encoded.
@@ -669,12 +695,17 @@ impl<'p> Output<'p> {
                 false if !plan.distinct_on.is_empty() || !plan.row_numbers.is_empty() => None,
                 false => plan.limit.needed(),
             },
+            is_repeatable: !(plan.sort.iter())
+                .any(|key| plan.outputs[key.output].expression.is_random()),
             last: None,
             seen: HashSet::new(),
         }
     }
 
     fn add(&mut self, row: &mut [Value]) -> Result<()> {
+        if self.is_after_last(row)? {
+            return Ok(()); // There are enough rows before this one.
+        }
         let mut values = Vec::with_capacity(self.moved.len());
         for (output, moved) in self.plan.outputs.iter().zip(&self.moved) {
             values.push(match moved {
@@ -691,11 +722,6 @@ impl<'p> Output<'p> {
                 return Ok(());
             }
         }
-        if let Some(last) = &self.last
-            && compare_rows(&self.plan.sort, &values, last).is_ge()
-        {
-            return Ok(()); // There are enough rows before this one.
-        }
         self.rows.push(values);
         if let Some(needed) = self.needed
             && !self.plan.sort.is_empty()
@@ -706,6 +732,23 @@ impl<'p> Output<'p> {
             self.last = self.rows.last().cloned();
         }
         Ok(())
+    }
+
+    /// Returns whether a row comes after all that are needed. Only calculates what it is sorted
+    /// by, as this is true for most rows of a large table.
+    fn is_after_last(&self, row: &[Value]) -> Result<bool> {
+        let Some(last) = self.last.as_ref().filter(|_| self.is_repeatable) else {
+            return Ok(false);
+        };
+        for key in &self.plan.sort {
+            let value = self.plan.outputs[key.output].expression.evaluate(row)?;
+            match compare_keys(key.direction, &value, &last[key.output]) {
+                Ordering::Less => return Ok(false),
+                Ordering::Equal => {}
+                Ordering::Greater => return Ok(true),
+            }
+        }
+        Ok(true)
     }
 
     /// Returns whether no more rows are needed.
@@ -784,28 +827,30 @@ impl RowNumber {
 const MIN_SORT: usize = 500;
 
 fn compare_rows(keys: &[SortKey], left: &[Value], right: &[Value]) -> Ordering {
-    let compare = |key: &SortKey| {
-        let (left, right) = (&left[key.output], &right[key.output]);
-        let Direction {
-            descending,
-            nulls_first,
-        } = key.direction;
-        match (left == &Value::Null, right == &Value::Null) {
-            (true, true) => Ordering::Equal,
-            (true, false) if nulls_first => Ordering::Less,
-            (true, false) => Ordering::Greater,
-            (false, true) if nulls_first => Ordering::Greater,
-            (false, true) => Ordering::Less,
-            (false, false) => {
-                let order = left.compare(right).unwrap_or(Ordering::Equal);
-                if descending { order.reverse() } else { order }
-            }
-        }
-    };
+    let compare =
+        |key: &SortKey| compare_keys(key.direction, &left[key.output], &right[key.output]);
     let mut orders = keys.iter().map(compare);
     orders
         .find(|order| order.is_ne())
         .unwrap_or(Ordering::Equal)
+}
+
+fn compare_keys(direction: Direction, left: &Value, right: &Value) -> Ordering {
+    let Direction {
+        descending,
+        nulls_first,
+    } = direction;
+    match (left == &Value::Null, right == &Value::Null) {
+        (true, true) => Ordering::Equal,
+        (true, false) if nulls_first => Ordering::Less,
+        (true, false) => Ordering::Greater,
+        (false, true) if nulls_first => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            let order = left.compare(right).unwrap_or(Ordering::Equal);
+            if descending { order.reverse() } else { order }
+        }
+    }
 }
 
 async fn insert<S: PageStore>(

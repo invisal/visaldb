@@ -1,6 +1,7 @@
 //! A copy-on-write B-tree of byte keys and values, stored in a `PageStore`.
 
 mod cursor;
+mod finder;
 mod gc;
 mod node;
 mod reader;
@@ -9,6 +10,7 @@ mod track;
 mod write;
 
 pub use cursor::{Cursor, Entry, Order};
+pub use finder::Finder;
 pub(crate) use gc::collect_and_count_live;
 pub use gc::collect_garbage;
 pub use node::MAX_KEY_SIZE;

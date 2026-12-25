@@ -1,5 +1,7 @@
 //! Turns values into what is sent to a client, and back.
 
+use std::fmt::Write;
+
 use bytes::BytesMut;
 use pgwire::types::{ToSqlText, format::FormatOptions};
 use pgwire::{
@@ -297,7 +299,7 @@ impl ToSqlText for Time {
         out: &mut BytesMut,
         _: &FormatOptions,
     ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
-        out.extend_from_slice(self.0.to_string().as_bytes());
+        write!(out, "{}", self.0)?;
         if *pg_type == PgType::TIMESTAMPTZ {
             out.extend_from_slice(b"+00");
         }
@@ -360,6 +362,43 @@ impl ToSql for JsonText<'_> {
     to_sql_checked!();
 }
 
+/// An integer as it is sent, without a `String` for each of them. It fits in the type.
+#[derive(Debug)]
+struct Int(i64);
+
+impl ToSqlText for Int {
+    fn to_sql_text(
+        &self,
+        _: &PgType,
+        out: &mut BytesMut,
+        _: &FormatOptions,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        write!(out, "{}", self.0)?;
+        Ok(IsNull::No)
+    }
+}
+
+impl ToSql for Int {
+    fn to_sql(
+        &self,
+        pg_type: &PgType,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        match *pg_type {
+            PgType::INT2 => out.extend_from_slice(&(self.0 as i16).to_be_bytes()),
+            PgType::INT4 => out.extend_from_slice(&(self.0 as i32).to_be_bytes()),
+            _ => out.extend_from_slice(&self.0.to_be_bytes()),
+        }
+        Ok(IsNull::No)
+    }
+
+    fn accepts(pg_type: &PgType) -> bool {
+        matches!(*pg_type, PgType::INT2 | PgType::INT4 | PgType::INT8)
+    }
+
+    to_sql_checked!();
+}
+
 /// A UUID as it is sent.
 #[derive(Debug)]
 struct Id(Uuid);
@@ -371,7 +410,7 @@ impl ToSqlText for Id {
         out: &mut BytesMut,
         _: &FormatOptions,
     ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
-        out.extend_from_slice(self.0.to_string().as_bytes());
+        write!(out, "{}", self.0)?;
         Ok(IsNull::No)
     }
 }
@@ -404,7 +443,7 @@ impl ToSqlText for Day {
         out: &mut BytesMut,
         _: &FormatOptions,
     ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
-        out.extend_from_slice(self.0.to_string().as_bytes());
+        write!(out, "{}", self.0)?;
         Ok(IsNull::No)
     }
 }
@@ -439,7 +478,7 @@ impl ToSqlText for Numeric {
         out: &mut BytesMut,
         _: &FormatOptions,
     ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
-        out.extend_from_slice(self.0.to_string().as_bytes());
+        write!(out, "{}", self.0)?;
         Ok(IsNull::No)
     }
 }
@@ -488,14 +527,11 @@ pub fn encode(
     match (value, value_type) {
         (Value::Null, _) => encoder.encode_field(&None::<i64>),
         (Value::Boolean(value), Some(Type::Boolean)) => encoder.encode_field(value),
-        (Value::Integer(value), Some(Type::Integer)) => encoder.encode_field(value),
+        (Value::Integer(value), Some(Type::Integer)) => encoder.encode_field(&Int(*value)),
         (Value::Integer(value), Some(small @ (Type::Int32 | Type::Int16)))
             if small.fits(*value) =>
         {
-            match small {
-                Type::Int16 => encoder.encode_field(&(*value as i16)),
-                _ => encoder.encode_field(&(*value as i32)),
-            }
+            encoder.encode_field(&Int(*value))
         }
         (Value::Real(value), Some(Type::Real)) => match format {
             FieldFormat::Text => encoder.encode_field(&show_real(*value)),

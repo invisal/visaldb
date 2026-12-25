@@ -142,10 +142,20 @@ impl From<Timestamp> for Date {
     }
 }
 
+impl Date {
+    fn write(self, text: &mut [u8; 10]) {
+        let (year, month, day) = date_of(self.0);
+        write_digits(&mut text[..4], year);
+        write_digits(&mut text[5..7], month);
+        write_digits(&mut text[8..], day);
+    }
+}
+
 impl fmt::Display for Date {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (year, month, day) = date_of(self.0);
-        write!(f, "{year:04}-{month:02}-{day:02}")
+        let mut text = *b"0000-00-00";
+        self.write(&mut text);
+        f.write_str(str::from_utf8(&text).expect("only has digits"))
     }
 }
 
@@ -163,16 +173,31 @@ impl From<SystemTime> for Timestamp {
 impl fmt::Display for Timestamp {
     /// Like PostgreSQL, such as `2024-02-29 12:30:00.5`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Many times are in most results, and `write!` for each part takes much longer.
+        let mut text = *b"0000-00-00 00:00:00.000000";
         let time = self.0.rem_euclid(DAY);
-        let (hour, minute) = (time / HOUR, time / MINUTE % 60);
-        let (second, micros) = (time / SECOND % 60, time % SECOND);
-        let date = Date::from(*self);
-        write!(f, "{date} {hour:02}:{minute:02}:{second:02}")?;
-        if micros > 0 {
-            let digits = format!("{micros:06}");
-            write!(f, ".{}", digits.trim_end_matches('0'))?;
+        let (date, _) = text.split_first_chunk_mut().expect("is longer than a date");
+        Date::from(*self).write(date);
+        write_digits(&mut text[11..13], time / HOUR);
+        write_digits(&mut text[14..16], time / MINUTE % 60);
+        write_digits(&mut text[17..19], time / SECOND % 60);
+        write_digits(&mut text[20..], time % SECOND);
+        let mut end = text.len();
+        while end > 20 && text[end - 1] == b'0' {
+            end -= 1;
         }
-        Ok(())
+        if end == 20 {
+            end = 19; // Not only the point.
+        }
+        f.write_str(str::from_utf8(&text[..end]).expect("only has digits"))
+    }
+}
+
+/// Writes a number with zeros before it, as long as the text is.
+fn write_digits(text: &mut [u8], mut value: i64) {
+    for digit in text.iter_mut().rev() {
+        *digit = b'0' + (value % 10) as u8;
+        value /= 10;
     }
 }
 
@@ -267,6 +292,20 @@ fn date_of(days: i64) -> (i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn times_are_shown_without_zeros_at_the_end() {
+        for text in [
+            "0001-01-01 00:00:00",
+            "1969-12-31 23:59:59.999999",
+            "2024-02-29 12:30:00.5",
+            "2024-02-29 01:02:03.00004",
+            "2024-10-20 10:20:30",
+            "9999-12-31 23:59:59.10203",
+        ] {
+            assert_eq!(Timestamp::parse(text).unwrap().to_string(), text);
+        }
+    }
 
     #[test]
     fn every_day_has_its_date() {
