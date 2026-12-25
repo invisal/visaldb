@@ -28,6 +28,7 @@ use super::{
 use crate::{
     Error, Result,
     btree::{Cursor, KeyRange, MAX_KEY_SIZE, Order, Reader, WriteTxn},
+    rows_read::{self, Count},
     store::PageStore,
 };
 
@@ -201,7 +202,11 @@ pub async fn get(
     primary_key: &[Value],
 ) -> Result<Option<Vec<Value>>> {
     let key = full_key(table, primary_key)?;
-    reader.read(&key, |value| decode(table, &key, value)).await
+    let found = reader
+        .read(&key, |value| decode(table, &key, value))
+        .await?;
+    rows_read::add(found.is_some().into());
+    Ok(found)
 }
 
 /// Replaces the row with this primary key. The new row can have another primary
@@ -359,6 +364,7 @@ pub async fn scan<'r, R: Reader>(
         reader,
         table,
         index,
+        count: Count::default(),
     })
 }
 
@@ -405,7 +411,9 @@ pub async fn find_match(
 ) -> Result<bool> {
     let key = encode_key(table.id, key);
     let decode = |value: &[u8]| columns.decode(table, &key, value, row, &mut matches);
-    Ok(reader.read(&key, decode).await?.unwrap_or(false))
+    let found = reader.read(&key, decode).await?;
+    rows_read::add(found.is_some().into());
+    Ok(found.unwrap_or(false))
 }
 
 /// Returns about how many rows `scan` would find, without reading them all.
@@ -785,6 +793,8 @@ pub struct RowCursor<'r, R: Reader> {
     table: &'r Table,
     /// The cursor reads the entries of this index. Without one, it reads the rows.
     index: Option<&'r Index>,
+    /// The rows that it has read.
+    count: Count,
 }
 
 impl<R: Reader> RowCursor<'_, R> {
@@ -793,6 +803,7 @@ impl<R: Reader> RowCursor<'_, R> {
         let Some(entry) = self.cursor.next().await? else {
             return Ok(None);
         };
+        self.count.one();
         let Some(index) = self.index else {
             let value = entry.value().await?;
             return Ok(Some(decode(self.table, entry.key(), &value)?));
@@ -818,6 +829,7 @@ impl<R: Reader> RowCursor<'_, R> {
         loop {
             // All that are left in a page, without waiting in between.
             while !needs_table && let Some((key, value)) = self.cursor.next_loaded() {
+                self.count.one();
                 if columns.decode(self.table, key, value, row, &mut matches)? && !add(row)? {
                     return Ok(());
                 }
@@ -825,6 +837,7 @@ impl<R: Reader> RowCursor<'_, R> {
             let Some(entry) = self.cursor.next().await? else {
                 return Ok(());
             };
+            self.count.one();
             let is_match = match self.index {
                 Some(index) if needs_table => {
                     let key = row_key(self.table, index, entry.key())?;

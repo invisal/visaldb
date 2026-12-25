@@ -5,11 +5,13 @@ mod error;
 pub mod interrupt;
 mod numbers;
 pub mod relational;
+mod rows_read;
 pub mod sql;
 pub mod store;
 
 pub use database::{Database, Writer};
 pub use error::{Error, Raised, Result, Severity};
+pub use rows_read::rows_read;
 
 #[cfg(test)]
 mod test_util;

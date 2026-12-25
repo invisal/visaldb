@@ -5,6 +5,7 @@
 
 mod admin;
 mod clients;
+mod load;
 mod locks;
 mod pages;
 mod query;
@@ -71,6 +72,7 @@ use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard};
 use visaldb::{
     Error, Raised, Severity,
     relational::{Type, Value},
+    rows_read,
     sql::{Connection, Description, Prepared, QueryResult, pg::ActivityState, statement_end},
     store::MAIN_BRANCH,
 };
@@ -940,7 +942,11 @@ impl CopyHandler for Session {
             };
             let limit = state.settings.statement_timeout();
             let copy = state.connection.copy(&prepared, &data);
+            let rows_before = rows_read();
             let count = state.client.run(limit, pin!(copy)).await;
+            let read = rows_read() - rows_before;
+            let written = *count.as_ref().unwrap_or(&0);
+            state.server.activity.add(read, written as u64);
             state.keep_notices();
             state.send_notices(client).await?;
             count.map_err(|error| state.failure(&error))?
@@ -1146,7 +1152,17 @@ async fn run_command(
     // Pinned here, as it is large, and each function that it is passed to would copy it to its
     // own part of the stack.
     let work = state.connection.run(prepared, parameters);
+    let rows_before = rows_read();
     let result = state.client.run(limit, pin!(work)).await;
+    // Those that only begin or end something would hide how much the others read.
+    if !matches!(
+        command,
+        "BEGIN" | "COMMIT" | "ROLLBACK" | "ROLLBACK TO" | "SAVEPOINT" | "RELEASE"
+    ) {
+        let written = result.as_ref().map_or(0, |result| result.changes);
+        let read = rows_read() - rows_before;
+        state.server.activity.add(read, written);
+    }
     state.keep_notices();
     let result = match (command, result) {
         // PostgreSQL only warns about these.

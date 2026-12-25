@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, RwLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread::{self, JoinHandle},
@@ -27,7 +27,7 @@ use visaldb::{
 };
 use visaldb_s3::S3Objects;
 
-use super::{clients::Clients, tls::Tls};
+use super::{clients::Clients, load::Counts, tls::Tls};
 use crate::{
     Failure, block_on,
     config::{Config, Flush, NAME_RULE, Place, S3, is_name},
@@ -134,6 +134,25 @@ pub struct Server {
     stopping: AtomicBool,
     /// How many statements run now.
     running: AtomicUsize,
+    pub activity: Activity,
+}
+
+/// What the statements of PostgreSQL clients did since the server started. Not those of the
+/// admin pages, which ask all the time.
+#[derive(Default)]
+pub struct Activity {
+    queries: AtomicU64,
+    rows_read: AtomicU64,
+    rows_written: AtomicU64,
+}
+
+impl Activity {
+    /// After a statement, also one that failed.
+    pub fn add(&self, rows_read: u64, rows_written: u64) {
+        self.queries.fetch_add(1, Ordering::Relaxed);
+        self.rows_read.fetch_add(rows_read, Ordering::Relaxed);
+        self.rows_written.fetch_add(rows_written, Ordering::Relaxed);
+    }
 }
 
 /// Counts as a statement that runs until it is dropped.
@@ -158,6 +177,7 @@ impl Server {
             changing: Mutex::default(),
             stopping: AtomicBool::new(false),
             running: AtomicUsize::new(0),
+            activity: Activity::default(),
         }
     }
 
@@ -283,6 +303,23 @@ impl Server {
         // Not locked while looking at each.
         let databases: Vec<_> = read(&self.databases).values().copied().collect();
         databases.into_iter().map(Served::describe).collect()
+    }
+
+    /// What the history of the admin pages has for each minute.
+    pub fn counts(&self) -> Counts {
+        let cache = self.pool.usage();
+        let count = |count: &AtomicU64| count.load(Ordering::Relaxed);
+        Counts {
+            hits: cache.hits,
+            misses: cache.misses,
+            queries: count(&self.activity.queries),
+            rows_read: count(&self.activity.rows_read),
+            rows_written: count(&self.activity.rows_written),
+            disk_misses: match &self.home.place {
+                Where::Files { .. } => 0,
+                Where::S3 { cache, .. } => cache.usage().misses,
+            },
+        }
     }
 
     /// How full the caches and the disk are, for the admin pages.

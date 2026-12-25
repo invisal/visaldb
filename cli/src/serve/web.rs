@@ -10,7 +10,7 @@ use std::{
     collections::HashMap,
     io::Write as _,
     net::{IpAddr, TcpListener},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -19,7 +19,7 @@ use axum::{
     Json, Router,
     extract::Path,
     extract::{Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -30,6 +30,7 @@ use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use serde_json::{Value, json};
 
 use super::{
+    load::{self, History},
     pages,
     query::{self, Query},
     server::{Refusal, Server},
@@ -86,6 +87,7 @@ pub fn start(server: &'static Server, listener: TcpListener) -> Result<(), Failu
         server,
         sessions: Mutex::default(),
         is_secure: tls.is_some(),
+        load: Mutex::new(History::start(server.counts())),
     });
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -103,6 +105,7 @@ async fn serve(listener: TcpListener, web: Arc<Web>) {
     };
     let tls = web.is_secure.then_some(web.server.tls.as_ref()).flatten();
     let service = TowerToHyperService::new(router(web.clone()));
+    tokio::spawn(measure(web.clone()));
     loop {
         let socket = match listener.accept().await {
             Ok((socket, _)) => socket,
@@ -130,12 +133,25 @@ async fn serve(listener: TcpListener, web: Arc<Web>) {
     }
 }
 
+/// Measures how busy the computer is, for as long as the server runs.
+async fn measure(web: Arc<Web>) {
+    loop {
+        tokio::time::sleep(load::EVERY).await;
+        match web.load().as_mut() {
+            Some(history) => history.measure(web.server.counts()),
+            None => return,
+        }
+    }
+}
+
 struct Web {
     server: &'static Server,
     /// By the token in the cookie.
     sessions: Mutex<HashMap<String, Login>>,
     /// Whether browsers come with TLS, so that the cookie is only sent that way.
     is_secure: bool,
+    /// `None` where it cannot be measured.
+    load: Mutex<Option<History>>,
 }
 
 struct Login {
@@ -154,6 +170,7 @@ fn router(web: Arc<Web>) -> Router {
         .route("/me", get(me))
         .route("/server", get(server))
         .route("/usage", get(usage))
+        .route("/load", get(load_history))
         .route("/connections", get(connections))
         .route("/connections/{pid}", delete(end_connection))
         .route("/connections/{pid}/cancel", post(cancel_statement))
@@ -234,6 +251,10 @@ async fn guard(State(web): State<Arc<Web>>, mut request: Request, next: Next) ->
 impl Web {
     fn sessions(&self) -> std::sync::MutexGuard<'_, HashMap<String, Login>> {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn load(&self) -> MutexGuard<'_, Option<History>> {
+        self.load.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Who the cookie is of, if it is of a login that still lasts.
@@ -338,6 +359,19 @@ async fn server(State(web): State<Arc<Web>>) -> Json<Value> {
 /// How full the caches and the disk are now.
 async fn usage(State(web): State<Arc<Web>>) -> Json<Value> {
     Json(web.server.usage())
+}
+
+/// The CPU, the memory and what the statements did, now and in the last day. `null` where they
+/// cannot be measured. With `?since=`, in milliseconds since 1970, only what the page does not
+/// have yet.
+async fn load_history(State(web): State<Arc<Web>>, uri: Uri) -> Json<Value> {
+    let since = uri.query().and_then(|query| query.strip_prefix("since="));
+    let since = since.and_then(|since| since.parse().ok()).unwrap_or(0);
+    let load = web.load();
+    Json(
+        load.as_ref()
+            .map_or(Value::Null, |history| history.describe(since)),
+    )
 }
 
 /// The PostgreSQL clients that are connected now. How long something takes is counted here, as

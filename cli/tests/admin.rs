@@ -712,6 +712,16 @@ fn databases_are_created_and_dropped() {
     assert!(usage["memory_cache"]["capacity"].as_u64() > Some(0));
     assert_eq!(usage["disk_cache"], serde_json::Value::Null);
     assert!(usage["disk"]["total"].as_u64() >= usage["disk"]["free"].as_u64());
+    let load = server.get("/api/load?since=5", &[API]);
+    assert_eq!(load.status, 200);
+    let load: serde_json::Value = serde_json::from_str(&load.body).unwrap();
+    if cfg!(target_os = "linux") {
+        assert!(load["memory"]["own"].as_u64() > Some(0), "{load}");
+        assert!(load["memory"]["computer_total"].as_u64() > load["memory"]["own"].as_u64());
+        assert!(load["minutes"].is_array(), "{load}");
+    } else {
+        assert_eq!(load, serde_json::Value::Null);
+    }
 
     assert_eq!(
         server
