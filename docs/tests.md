@@ -39,6 +39,7 @@ the fault of the change. Those that end in `_with_new_seeds` run every night wit
 | [src/database.rs](../src/database.rs) | Runs random transactions at once, then again one after the other | Transactions are serializable: both ways give the same |
 | [src/btree/write.rs](../src/btree/write.rs) | Random changes, compared with a map | The tree stores what it was given, and old versions never change |
 | [src/btree/gc.rs](../src/btree/gc.rs) | GC in the middle of random changes | GC deletes all garbage, and nothing that is in use |
+| [src/series/tests.rs](../src/series/tests.rs) | Encodes random columns of a time series, and decodes them | Every value comes back with the same bits, in every encoding |
 | [src/relational/rows.rs](../src/relational/rows.rs) | Random inserts, updates and deletes | Indexes always fit their table |
 | [src/store/s3/tests.rs](../src/store/s3/tests.rs) | Random commits, crashes and GC, then a restore to a random time | A restore gives exactly what was there |
 | [src/store/s3/log.rs](../src/store/s3/log.rs) | Leaves out random parts of the last write, as a power failure can | The last commit is there completely or not at all |
@@ -77,6 +78,7 @@ The strongest check of our own understanding, as we did not decide what is right
 | File | What it does | What it proves |
 |---|---|---|
 | [src/btree/node.rs](../src/btree/node.rs) | Changes each byte of a page | It is an error, and never a wrong value |
+| [src/series/tests.rs](../src/series/tests.rs) | Changes each byte of an encoded column, and also bytes together with the checksum | A changed bit is an error. Wrong bytes with a right checksum never panic |
 | [src/store/s3/tests.rs](../src/store/s3/tests.rs) | Deletes a file, or adds one of another database | The database refuses to open |
 | [src/store/s3/disk_cache.rs](../src/store/s3/disk_cache.rs) | Breaks files of the cache | They are read from S3 again |
 | [src/relational/check.rs](../src/relational/check.rs) | Breaks indexes and foreign keys | `visaldb check` finds it. The simulations rely on it |

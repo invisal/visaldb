@@ -6,6 +6,7 @@ pub mod interrupt;
 mod numbers;
 pub mod relational;
 mod rows_read;
+pub mod series;
 pub mod sql;
 pub mod store;
 

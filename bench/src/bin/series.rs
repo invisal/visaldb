@@ -226,7 +226,7 @@ impl Device {
             1 => self.humidity = (self.humidity - 1).max(0),
             _ => {}
         }
-        if (random >> 16) % 500 == 0 {
+        if (random >> 16).is_multiple_of(500) {
             self.is_open = !self.is_open;
         }
     }
@@ -262,9 +262,9 @@ fn text(seconds: i64) -> String {
 }
 
 /// The size of each kind of object, which is the name of the directory that its files are in.
-fn kinds(directory: &PathBuf) -> Vec<(String, u64)> {
+fn kinds(directory: &Path) -> Vec<(String, u64)> {
     let mut kinds: Vec<(String, u64)> = Vec::new();
-    let mut waiting = vec![directory.clone()];
+    let mut waiting = vec![directory.to_path_buf()];
     while let Some(directory) = waiting.pop() {
         let name = directory.file_name().unwrap().to_string_lossy().into_owned();
         for entry in std::fs::read_dir(&directory).unwrap() {
