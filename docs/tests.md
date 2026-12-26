@@ -99,8 +99,7 @@ Other files in `src/` and `cli/src/` have small tests of their own at the end.
 | When | What |
 |---|---|
 | Every push to master, and pull requests | Everything but the long runs and sqllogictest |
-| Every night | The simulations and the main property tests with new seeds, and sqllogictest |
-| Only by hand | The long crash test, `crash_for_long` |
+| Every night | The simulations and the main property tests with new seeds, the long crash test, and sqllogictest |
 
 Tests that need S3 **skip themselves and still pass** without `VISALDB_TEST_S3_BUCKET`. In CI they
 run on Linux.

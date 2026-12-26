@@ -33,5 +33,7 @@ lose the whole file, with everything that was committed in the meantime.
 `simulate_random_faults`, `simulate_each_operation_failing`, `interrupted_creation_starts_again` and
 `other_files_are_left_alone`.
 
-**Not tested:** syncing the directory. The simulated disk only has the content of one file. A test
-on LazyFS could cover it.
+**Not tested:** syncing the directory. The simulated disk only has the content of one file. LazyFS
+would not help: it only loses the content of files that was not synced, and passes `create`, `link`
+and `rename` to the real disk at once, so names always survive. It needs a tool below the file
+system, such as `dm-log-writes` of Linux.

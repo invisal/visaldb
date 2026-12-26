@@ -7,6 +7,11 @@
 # It does the same with the property tests, whose names end in `_with_new_seeds`. A new one with
 # such a name runs here too.
 #
+# It also kills the real server again and again while clients write. That depends on timing, so a
+# failure has no seed. To run it locally:
+#
+#   cd cli && VISALDB_CRASH_MINUTES=30 cargo test --release crash_for_long -- --ignored --nocapture
+#
 # It also runs the sqllogictest suite of SQLite, about 5.9 million queries, which fails on any
 # wrong result. To run it locally, clone the files and:
 #
@@ -88,6 +93,28 @@ jobs:
             grep -oE "^    [a-z0-9_:]+_with_new_seeds$|VISALDB_SIM_SEED=[0-9]+" output.txt \
               | sort -u | sed 's/^ */- `/; s/$/`/' || true
           } >> "$GITHUB_STEP_SUMMARY"
+
+  crash:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli
+
+      - name: Build
+        working-directory: cli
+        run: cargo test --locked --release --test crash --no-run
+
+      - name: Kill the server again and again
+        working-directory: cli
+        env:
+          VISALDB_CRASH_MINUTES: 30
+        run: cargo test --locked --release --test crash crash_for_long -- --ignored --nocapture
 
   sqllogictest:
     runs-on: ubuntu-latest
