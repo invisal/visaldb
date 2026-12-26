@@ -2104,3 +2104,43 @@ fn a_restore_with_a_longer_retention_says_that_the_log_is_deleted() {
         assert_eq!(get(&store, &name, b"a"), Some(vec![minute as u8]));
     }
 }
+
+/// With several threads, a commit and a GC can come after a flush has taken what it saves, and
+/// before its segment is known. The segment must have all pages of its branches.
+#[test]
+fn gc_keeps_what_a_flush_has_just_taken() {
+    let directory = TemporaryDirectory::new("flush-taken");
+    let objects = MemoryObjects::new();
+    let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+    put(&store, MAIN_BRANCH, b"a", b"1").unwrap();
+    let taken = run(store.take_for_flush()).unwrap().unwrap();
+    put(&store, MAIN_BRANCH, b"a", b"2").unwrap();
+    run(collect_garbage(&store)).unwrap();
+    run(store.send_flush(taken)).unwrap();
+    // GC reads the tree of the newest segment.
+    run(collect_garbage(&store)).unwrap();
+    store.check();
+    assert_eq!(get(&store, MAIN_BRANCH, b"a"), Some(b"2".to_vec()));
+    // The disk is lost.
+    let other = elsewhere(&objects);
+    assert_eq!(get(&other, MAIN_BRANCH, b"a"), Some(b"1".to_vec()));
+}
+
+/// A server that was replaced does not know that yet. The log of the new one has pages with IDs
+/// that the old one uses too, for something else.
+#[test]
+fn a_restore_does_not_read_the_log_of_a_server_that_took_over() {
+    let directory = TemporaryDirectory::new("restore-replaced");
+    let objects = MemoryObjects::new();
+    set_minute(0);
+    let old = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+    change_each_minute(&old, 2, &[2]);
+    let new_directory = TemporaryDirectory::new("restore-replaced-new");
+    let new = run(S3Store::open_with(objects, local(&new_directory))).unwrap();
+    set_minute(3);
+    put(&new, MAIN_BRANCH, b"a", b"new").unwrap();
+    run(new.flush()).unwrap();
+    set_minute(4);
+    run(old.restore(to_new("copy", 4))).unwrap();
+    assert_eq!(get(&old, "copy", b"a"), Some(vec![2]));
+}

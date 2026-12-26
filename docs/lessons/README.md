@@ -45,6 +45,7 @@ still hold.
 | 033 | 2026-12-25 | [The binary that nobody measured](033-the-binary-nobody-measured.md) | Measure what you distribute, not only what you build |
 | 034 | 2026-12-26 | [Seeds that never change](034-seeds-that-never-change.md) | A random test with a fixed seed only looks where it has looked before |
 | 035 | 2026-12-26 | [A log that is gone](035-a-log-that-is-gone.md) | "There is none" and "it was deleted" must not look the same |
+| 036 | 2026-12-26 | [Between taking and telling](036-between-taking-and-telling.md) | Who takes something says so in the same step |
 
 ## Adding a note
 

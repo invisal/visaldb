@@ -299,6 +299,16 @@ enum Kind {
     Flush { through: u64 },
 }
 
+/// What a flush took from the local log.
+struct Taken {
+    ids: Vec<PageId>,
+    pages: Vec<LogPage>,
+    branches: BTreeMap<String, Root>,
+    /// The files of the log before this one are not needed after the flush.
+    through: u64,
+    time: u64,
+}
+
 /// The changes in the local log that are not in a segment yet.
 struct Local {
     /// After all of them.
@@ -320,6 +330,10 @@ struct Local {
     has_other_changes: bool,
     /// The same for the flush that is on its way, and those before it that failed.
     is_flushing_other_changes: bool,
+    /// The branches that a flush took, until its segment has arrived. GC must know them from the
+    /// moment on that they are taken: a commit can replace them before there is a segment to
+    /// send (see docs/lessons/036-between-taking-and-telling.md).
+    flushing: Option<BTreeMap<String, Root>>,
     /// When the oldest of them that the next flush takes was made.
     since: Option<Moment>,
     /// When the oldest was made that a flush took which is not known to have arrived.
@@ -338,6 +352,7 @@ impl Local {
             left_out: Vec::new(),
             has_other_changes: false,
             is_flushing_other_changes: false,
+            flushing: None,
             since: None,
             flushing_since: None,
             failed: false,
@@ -498,6 +513,7 @@ impl State {
         }
         if let (Kind::Flush { .. }, Some(local)) = (kind, &mut self.local) {
             local.is_flushing_other_changes = false;
+            local.flushing = None;
             local.flushing_since = None;
             self.last_flush = Some(header.time);
         }
@@ -949,63 +965,80 @@ impl<O: ObjectStore> S3Store<O> {
         }
         let _turn = self.turns.take().await;
         self.settle().await?;
-        let (ids, at, branches, through, time) = {
-            let _log_turn = self.log_turns.take().await;
-            // What is changed after this is not in it.
-            let time = now();
-            let has_history = self.log().has_history();
-            let (ids, at, branches) = {
-                let mut state = self.state_mut();
-                let state = &mut *state;
-                let local = state.local.as_mut().expect("a log");
-                if local.pages.is_empty() && local.branches == state.branches && !has_history {
-                    local.has_other_changes = false;
-                    local.is_flushing_other_changes = false;
-                    return Ok(false);
-                }
-                let is_needed = |id: &&PageId| !local.replaced.contains(id);
-                let mut ids: Vec<_> = local.pages.keys().filter(is_needed).copied().collect();
-                ids.sort_unstable();
-                let at: Vec<_> = ids.iter().map(|id| local.pages[id].clone()).collect();
-                (ids, at, local.branches.clone())
-            };
-            // Changes from now on go into a new file, which this flush does not need.
-            let database = self.state().database;
-            let through = self.log().begin(&branches, database, time)?;
-            let mut state = self.state_mut();
-            let local = state.local.as_mut().expect("a log");
-            local.leave_out_replaced();
-            local.is_flushing_other_changes |= std::mem::take(&mut local.has_other_changes);
-            local.forget_left_out(&self.space);
-            let since = local.since.take();
-            local.flushing_since = local.flushing_since.or(since);
-            drop(state);
-            (ids, at, branches, through, time)
+        let Some(taken) = self.take_for_flush().await? else {
+            return Ok(false);
         };
-        let pages = at.iter().map(|page| page.read());
+        self.send_flush(taken).await?;
+        Ok(true)
+    }
+
+    /// Returns `None` if there is nothing to flush. The caller has the turn.
+    async fn take_for_flush(&self) -> Result<Option<Taken>> {
+        let _log_turn = self.log_turns.take().await;
+        // What is changed after this is not in it.
+        let time = now();
+        let has_history = self.log().has_history();
+        let (ids, at, branches) = {
+            let mut state = self.state_mut();
+            let state = &mut *state;
+            let local = state.local.as_mut().expect("a log");
+            if local.pages.is_empty() && local.branches == state.branches && !has_history {
+                local.has_other_changes = false;
+                local.is_flushing_other_changes = false;
+                return Ok(None);
+            }
+            let is_needed = |id: &&PageId| !local.replaced.contains(id);
+            let mut ids: Vec<_> = local.pages.keys().filter(is_needed).copied().collect();
+            ids.sort_unstable();
+            let at: Vec<_> = ids.iter().map(|id| local.pages[id].clone()).collect();
+            local.flushing = Some(local.branches.clone());
+            (ids, at, local.branches.clone())
+        };
+        // Changes from now on go into a new file, which this flush does not need.
+        let database = self.state().database;
+        let through = self.log().begin(&branches, database, time)?;
+        let mut state = self.state_mut();
+        let local = state.local.as_mut().expect("a log");
+        local.leave_out_replaced();
+        local.is_flushing_other_changes |= std::mem::take(&mut local.has_other_changes);
+        local.forget_left_out(&self.space);
+        let since = local.since.take();
+        local.flushing_since = local.flushing_since.or(since);
+        Ok(Some(Taken {
+            ids,
+            pages: at,
+            branches,
+            through,
+            time,
+        }))
+    }
+
+    async fn send_flush(&self, taken: Taken) -> Result<()> {
+        let pages = taken.pages.iter().map(|page| page.read());
         let pages = pages.collect::<Result<Vec<_>>>()?;
         let mut header = SegmentHeader {
             database: self.state().database,
             sequence: self.state().sequence + 1,
             writer: self.writer,
             log: self.log_id,
-            time,
+            time: taken.time,
             next_page_id: self.space.next(),
-            branches,
-            pages: ids,
+            branches: taken.branches,
+            pages: taken.ids,
             lengths: Vec::new(),
             restored: Vec::new(),
         };
         let bytes = segment::encode(&mut header, &pages)?;
-        let kind = Kind::Flush { through };
+        let kind = Kind::Flush {
+            through: taken.through,
+        };
         self.state_mut().unsure = Some(Unsure {
             header,
             bytes,
             kind,
         });
         // If it is unsure, the next segment sends it again.
-        self.send().await?;
-        Ok(true)
+        self.send().await
     }
 
     /// Flushes if the oldest change that is not in a segment is older than `flush_interval`,
@@ -1962,7 +1995,12 @@ impl<O: ObjectStore> PageStore for S3Store<O> {
         let unsure = unsure.into_iter().flat_map(|branches| branches.values());
         let unsure = unsure.filter(|root| root.page.is_some_and(|page| state.has_page(page)));
         let local = state.local.as_ref().map(|local| &local.branches);
-        let known = [Some(&state.branches), local].into_iter().flatten();
+        let flushing = state
+            .local
+            .as_ref()
+            .and_then(|local| local.flushing.as_ref());
+        let known = [Some(&state.branches), local, flushing];
+        let known = known.into_iter().flatten();
         let roots = known.flat_map(|branches| branches.values()).chain(unsure);
         gc.roots.extend(roots.filter_map(|root| root.page));
         Ok(gc)

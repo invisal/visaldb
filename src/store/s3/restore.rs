@@ -116,16 +116,17 @@ impl<O: ObjectStore> S3Store<O> {
         let _reclaim_turn = self.reclaim_turns.take().await;
         // So that a time just now finds the changes of just before.
         self.flush().await?;
-        {
+        let saved = {
             let _turn = self.turns.take().await;
             self.settle().await?;
             if self.log.is_some() {
                 // If that failed, better no restore than one that is less exact.
                 self.upload_log().await?;
             }
-        }
+            self.state().sequence
+        };
 
-        let mut past = self.past(restore.time).await?;
+        let mut past = self.past(restore.time, saved).await?;
         let root = past.branches.get(restore.from).copied();
         let root = root.ok_or_else(|| Error::BranchNotFound(restore.from.to_owned()))?;
         let logged = std::mem::take(&mut past.logged);
@@ -176,8 +177,8 @@ impl<O: ObjectStore> S3Store<O> {
         Ok(past.changed)
     }
 
-    /// Reads what the database was at `time`.
-    async fn past(&self, time: u64) -> Result<Past> {
+    /// Reads what the database was at `time`. Segment `saved` has every change up to then.
+    async fn past(&self, time: u64, saved: u64) -> Result<Past> {
         let (found, base) = self.state().at(time)?;
         let mut past = Past {
             branches: BTreeMap::new(),
@@ -212,7 +213,8 @@ impl<O: ObjectStore> S3Store<O> {
             past.branches = header.branches;
             past.pages.extend(header.restored);
         }
-        self.continue_with_log(&mut past, found, time).await?;
+        self.continue_with_log(&mut past, found, saved, time)
+            .await?;
         Ok(past)
     }
 
@@ -220,14 +222,23 @@ impl<O: ObjectStore> S3Store<O> {
     /// it. That one has every change since then: a flush whose log was not uploaded leaves it to
     /// the next. If there is none, the database had no local log, nothing changed, or the log is
     /// gone, and that is an error.
-    async fn continue_with_log(&self, past: &mut Past, found: u64, time: u64) -> Result<()> {
+    async fn continue_with_log(
+        &self,
+        past: &mut Past,
+        found: u64,
+        saved: u64,
+        time: u64,
+    ) -> Result<()> {
         let last_change = |states: &[LoggedState]| {
             let mut changes = states.iter().filter(|state| state.change.is_some());
             changes.next_back().map(|state| state.time)
         };
         // Also some before it, as the last of those has the newest change before the segment.
         let start = found.saturating_sub(LOOK_BACK);
-        let keys = self.objects.list("log/", Some(&log_key(start))).await?;
+        let mut keys = self.objects.list("log/", Some(&log_key(start))).await?;
+        // Later ones only have later changes. They can also be of another server that has taken
+        // over, whose pages can have the same IDs as some of this one.
+        keys.retain(|key| *key <= log_key(saved));
         let before = keys.partition_point(|key| *key <= log_key(found));
         let mut states = match keys.get(before) {
             Some(key) => self.history(key).await?.ok_or_else(deleted)?,
@@ -251,7 +262,10 @@ impl<O: ObjectStore> S3Store<O> {
         if states.is_empty() {
             return match is_complete {
                 true => Ok(()),
-                false => self.check_nothing_is_missing(past, found, time).await,
+                false => {
+                    self.check_nothing_is_missing(past, found, saved, time)
+                        .await
+                }
             };
         }
         let mut local = Local::new(BTreeMap::new());
@@ -271,16 +285,20 @@ impl<O: ObjectStore> S3Store<O> {
     /// Fails if there can have been changes between segment `found` and `time` that no log has.
     /// Reclaim can delete a log before the segments around it, and a longer retention then
     /// allows a time in between. Or the disk was lost before the log was uploaded.
-    async fn check_nothing_is_missing(&self, past: &Past, found: u64, time: u64) -> Result<()> {
-        let newest = {
-            let state = self.state();
-            if state.time_of(found) == Some(time) {
-                return Ok(());
-            }
-            state.sequence
-        };
+    async fn check_nothing_is_missing(
+        &self,
+        past: &Past,
+        found: u64,
+        saved: u64,
+        time: u64,
+    ) -> Result<()> {
+        if self.state().time_of(found) == Some(time) {
+            return Ok(());
+        }
         // Not only the next one: opening after a crash first writes a segment without changes.
-        let mut headers = Headers::new(&self.objects, found + 1..=newest);
+        // But none after `saved`: those have only later changes, and their log can still be on
+        // its way.
+        let mut headers = Headers::new(&self.objects, found + 1..=saved);
         while let Some(header) = headers.next().await {
             let Some((header, _)) = header? else {
                 return Err(self.missing_history().await);
