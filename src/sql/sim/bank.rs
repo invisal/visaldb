@@ -15,7 +15,7 @@ use super::{
 use crate::{
     Error, Result,
     relational::{Decimal, Value},
-    store::{MAIN_BRANCH, s3::sim::is_simulated},
+    store::MAIN_BRANCH,
 };
 
 pub const ACCOUNTS: i64 = 6;
@@ -121,10 +121,10 @@ impl Workload for Bank {
         }
     }
 
-    async fn check_rules(db: &Db) -> Result<()> {
+    async fn check_rules(db: &Db, branch: &str) -> Result<()> {
         let select = "SELECT a.id, a.balance, SUM(e.amount)
                       FROM accounts a LEFT JOIN entries e ON e.account = a.id GROUP BY a.id, a.balance";
-        let result = db.execute(MAIN_BRANCH, select, &[]).await?;
+        let result = db.execute(branch, select, &[]).await?;
         assert_eq!(result.rows.len(), ACCOUNTS as usize);
         let mut total = 0;
         for row in &result.rows {
@@ -140,7 +140,7 @@ impl Workload for Bank {
         let select = "SELECT t.account, t.moved, t.entries, SUM(e.amount), COUNT(e.id)
                       FROM totals t LEFT JOIN entries e ON e.account = t.account
                       GROUP BY t.account, t.moved, t.entries";
-        let result = db.execute(MAIN_BRANCH, select, &[]).await?;
+        let result = db.execute(branch, select, &[]).await?;
         assert_eq!(result.rows.len(), ACCOUNTS as usize);
         for row in &result.rows {
             let moved = match &row[3] {
@@ -153,18 +153,18 @@ impl Workload for Bank {
         Ok(())
     }
 
-    async fn read_items(db: &Db) -> Result<BTreeMap<Key, u32>> {
+    async fn read_items(db: &Db, branch: &str) -> Result<BTreeMap<Key, u32>> {
         let mut items = BTreeMap::new();
         let select = "SELECT client, seq, (
                           SELECT COUNT(*) FROM entries e WHERE e.client = t.client AND e.seq = t.seq
                       ) FROM transfers t";
-        for row in db.execute(MAIN_BRANCH, select, &[]).await?.rows {
+        for row in db.execute(branch, select, &[]).await?.rows {
             let key = to_key("transfer", &row);
             assert_eq!(row[2], Value::Integer(2), "entries of {key:?}");
             items.insert(key, 1);
         }
         let select = "SELECT client, seq, body, version FROM notes";
-        for row in db.execute(MAIN_BRANCH, select, &[]).await?.rows {
+        for row in db.execute(branch, select, &[]).await?.rows {
             let key = to_key("note", &row);
             let Value::Text(text) = &row[2] else {
                 panic!("{key:?} has no text");
@@ -278,7 +278,7 @@ impl Client<'_> {
                 | Error::MissingParent { .. }
                 | Error::InvalidTable(_),
             ) if sql.contains(" late ") => {}
-            Err(error) if is_simulated(&error) => {}
+            Err(error) if self.can_happen(&error) => {}
             Err(error) => panic!("{sql}: {error}"),
         }
     }

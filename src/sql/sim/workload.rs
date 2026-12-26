@@ -16,10 +16,10 @@ pub trait Workload: 'static {
     async fn step(client: &mut Client<'_>);
 
     /// Checks what must be true at any moment, also while others are in the middle of their
-    /// changes. Panics if it is not. The error is only for failed requests.
-    async fn check_rules(db: &Db) -> Result<()>;
+    /// changes, and in a branch that was restored. Panics if it is not. The error is only for failed requests.
+    async fn check_rules(db: &Db, branch: &str) -> Result<()>;
 
     /// Returns everything that the clients have added with `Client::change`, with its version.
     /// It is compared with what each client was told.
-    async fn read_items(db: &Db) -> Result<BTreeMap<Key, u32>>;
+    async fn read_items(db: &Db, branch: &str) -> Result<BTreeMap<Key, u32>>;
 }

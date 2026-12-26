@@ -5,13 +5,14 @@ use std::{collections::HashSet, sync::Arc, task::Poll, time::Duration};
 use crate::{
     Database, Result,
     store::{
-        Cache, Commit, Gc, PAGE_SIZE, Page, PageId, PageStore, PinnedRoot, Restore, Root, S3Store,
+        Cache, Commit, Gc, MAIN_BRANCH, PAGE_SIZE, Page, PageId, PageStore, PinnedRoot, Restore,
+        Root, S3Store,
         s3::{
             Durability, LocalLog, S3Options,
             sim::{SimObjects, set_clock, use_real_clock},
         },
     },
-    test_util::{Random, TemporaryDirectory},
+    test_util::{Random, TemporaryDirectory, run},
 };
 
 pub type Store = Cache<Pausing>;
@@ -28,14 +29,15 @@ const START: u64 = 1_800_000_000_000;
 /// take about 300 turns.
 ///
 /// With real threads it is real time, and a read of these objects takes microseconds.
-const RETENTION: u64 = 1_500;
+pub const RETENTION: u64 = 1_500;
 
 /// The objects, and what decides when the store lets others continue.
 #[derive(Clone)]
 pub struct Sim {
     pub objects: SimObjects,
     pausing: Arc<std::sync::Mutex<Pauses>>,
-    /// Half of the seeds have a local log. It is still there after a crash.
+    /// Half of the seeds have a local log. It is still there after a crash, but another machine
+    /// has its own.
     log: Option<Arc<TemporaryDirectory>>,
 }
 
@@ -66,6 +68,23 @@ impl Sim {
         sim.objects = SimObjects::default();
         sim.pausing.lock().unwrap().paused = true;
         sim
+    }
+
+    /// The same objects, but an empty disk.
+    pub fn on_another_machine(&self) -> Self {
+        let new = |_: &_| Arc::new(TemporaryDirectory::new("sql-sim-log"));
+        Self {
+            log: self.log.as_ref().map(new),
+            ..self.clone()
+        }
+    }
+
+    pub fn has_log(&self) -> bool {
+        self.log.is_some()
+    }
+
+    pub fn now(&self) -> u64 {
+        self.pausing.lock().unwrap().clock
     }
 
     /// So that checkpoints, compaction and reclaim happen often.
@@ -197,4 +216,12 @@ impl PageStore for Pausing {
         self.pause().await;
         self.store.finish_gc(gc, live).await
     }
+}
+
+/// The version of the main branch, without waiting.
+pub fn version(db: &Db) -> u64 {
+    run(db.store().store().store.root(MAIN_BRANCH))
+        .unwrap()
+        .version
+        .0
 }

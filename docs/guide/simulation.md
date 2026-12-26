@@ -29,7 +29,11 @@ This page is about the simulation of SQL, in `src/sql/sim.rs`, and how to
         1 in 150 requests fails             before it arrives, or only its answer is lost
         now and then a connection breaks    that client starts again
         now and then: compare
-    crash: the clients and the database are dropped wherever they are
+        someone restores main to a new branch, compares it with the past, and deletes it
+    then one of these, wherever the clients are:
+        crash           they are dropped, with the database
+        lost disk       the same, and the next server has an empty disk
+        takeover        another server opens the database, and they go on for a while
 open it a last time without failures, and compare
 ```
 
@@ -40,6 +44,11 @@ after it died, so that reclaim really deletes while others read.
 
 To compare means: `check_integrity` finds nothing, the rules are true, and each item is what its
 client was told. All of this is the same for every workload.
+
+Each commit gives the main branch a new version, and the model remembers when it saw which. So it
+knows what each item can have been at any version. After the disk is lost, the database can be at an
+older version, but not older than the last flush, and must fit that version exactly. A restored
+branch must too.
 
 When the answer to a commit is lost, nobody knows whether it was saved. `Client::change`
 remembers that, and then the item may be there or not, but nothing in between. A workload does
@@ -99,22 +108,22 @@ impl Workload for Blog {
         }
     }
 
-    async fn check_rules(db: &Db) -> Result<()> {
+    async fn check_rules(db: &Db, branch: &str) -> Result<()> {
         let select = "SELECT p.id FROM posts p WHERE p.comment_count <> (
                           SELECT COUNT(*) FROM comments c WHERE c.post = p.id
                       )";
-        let wrong = db.execute(MAIN_BRANCH, select, &[]).await?.rows;
+        let wrong = db.execute(branch, select, &[]).await?.rows;
         assert!(wrong.is_empty(), "posts with a wrong count: {wrong:?}");
         Ok(())
     }
 
-    async fn read_items(db: &Db) -> Result<BTreeMap<Key, u32>> {
+    async fn read_items(db: &Db, branch: &str) -> Result<BTreeMap<Key, u32>> {
         let mut items = BTreeMap::new();
         for (kind, select) in [
             ("post", "SELECT client, seq FROM posts"),
             ("comment", "SELECT client, seq FROM comments"),
         ] {
-            for row in db.execute(MAIN_BRANCH, select, &[]).await?.rows {
+            for row in db.execute(branch, select, &[]).await?.rows {
                 let key = to_key(kind, &row);
                 assert!(items.insert(key, 1).is_none(), "{key:?} exists twice");
             }
@@ -260,7 +269,7 @@ wrong. It is the database if something that a client was told is not true, or if
   what happens between two `await`s is never interrupted. The turns for the local log are such
   a case: nobody ever has to wait for them here. `src/sql/sim/threads.rs` lets real threads
   move money in the same bank, without failures. No seed can repeat what it finds.
-- **Opening while others work**, such as a takeover, and **the disk cache**.
-- **Other branches and restore.** The simulation of the store tests them, with one change at a
-  time.
+- **The disk cache.**
+- **A restore of main itself, and changes to other branches.** The simulation of the store tests
+  them, with one change at a time.
 - **A killed process**, which `cli/tests/crash.rs` tests, and **damaged bytes**.

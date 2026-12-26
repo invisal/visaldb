@@ -10,7 +10,10 @@ use super::{
     workload::Workload,
 };
 use crate::{
-    Error, btree::collect_garbage, relational::Value, store::s3::sim::is_simulated,
+    Error,
+    btree::collect_garbage,
+    relational::Value,
+    store::{MAIN_BRANCH, s3::sim::is_simulated},
     test_util::Random,
 };
 
@@ -44,7 +47,7 @@ impl Client<'_> {
         after: State,
         mut attempt: impl AsyncFnMut() -> Attempt<()>,
     ) -> bool {
-        let remember = |known| self.model.borrow_mut().items.insert(key, known);
+        let remember = |known| self.model.borrow_mut().remember(key, known);
         remember(Known::Unanswered { before, after });
         for _ in 0..4 {
             let failure = match attempt().await {
@@ -65,6 +68,8 @@ impl Client<'_> {
                     self.model.borrow_mut().counts.conflicts += 1;
                     let_others_continue().await;
                 }
+                // Another server is there now, and this change is certainly not saved.
+                Error::TakenOver if self.model.borrow().is_replaced => break,
                 error if is_simulated(&error) => {
                     self.model.borrow_mut().counts.failures += 1;
                     remember(match is_commit {
@@ -89,15 +94,20 @@ impl Client<'_> {
     pub async fn collect_garbage(&mut self) {
         match collect_garbage(self.db.store()).await {
             Ok(_) | Err(Error::GcRunning) => {}
-            Err(error) if is_simulated(&error) => {}
+            Err(error) if self.can_happen(&error) => {}
             Err(error) => panic!("{error}"),
         }
     }
 
+    /// Whether an error is no mistake of the database.
+    pub fn can_happen(&self, error: &Error) -> bool {
+        self.model.borrow().can_happen(error)
+    }
+
     /// Others are in the middle of their changes, but nobody may see that.
     pub async fn check_rules<W: Workload>(&mut self) {
-        match W::check_rules(self.db).await {
-            Err(error) if !is_simulated(&error) => panic!("{error}"),
+        match W::check_rules(self.db, MAIN_BRANCH).await {
+            Err(error) if !self.can_happen(&error) => panic!("{error}"),
             _ => {}
         }
     }

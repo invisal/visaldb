@@ -41,26 +41,26 @@ impl Workload for Queue {
     }
 
     /// No job is done twice, or done and still in the queue.
-    async fn check_rules(db: &Db) -> Result<()> {
+    async fn check_rules(db: &Db, branch: &str) -> Result<()> {
         let select = "SELECT client, seq, COUNT(*) FROM (
                           SELECT client, seq FROM jobs
                           UNION ALL SELECT job_client, job_seq FROM done
                       ) AS both_tables GROUP BY client, seq HAVING COUNT(*) > 1";
-        let twice = db.execute(MAIN_BRANCH, select, &[]).await?.rows;
+        let twice = db.execute(branch, select, &[]).await?.rows;
         assert!(twice.is_empty(), "jobs that are there twice: {twice:?}");
         Ok(())
     }
 
-    async fn read_items(db: &Db) -> Result<BTreeMap<Key, u32>> {
+    async fn read_items(db: &Db, branch: &str) -> Result<BTreeMap<Key, u32>> {
         let mut items = BTreeMap::new();
         let jobs = "SELECT client, seq, body FROM jobs";
-        for row in db.execute(MAIN_BRANCH, jobs, &[]).await?.rows {
+        for row in db.execute(branch, jobs, &[]).await?.rows {
             let key = to_key("job", &row);
             assert!(row[2] == body(key, key.2), "{key:?} has the wrong text");
             items.insert(key, 1);
         }
         let done = "SELECT client, seq, job_client, job_seq FROM done";
-        for row in db.execute(MAIN_BRANCH, done, &[]).await?.rows {
+        for row in db.execute(branch, done, &[]).await?.rows {
             items.insert(to_key("done", &row), 1);
             // A job stays the same item when it is done, so it can never disappear.
             items.insert(to_key("job", &row[2..]), 1);

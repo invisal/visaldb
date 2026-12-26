@@ -131,7 +131,7 @@ fn write(db: &Db, client: u32, end: Instant) -> Done {
 fn read(db: &Db, end: Instant) -> usize {
     let mut checks = 0;
     while Instant::now() < end {
-        wait_for(Bank::check_rules(db)).unwrap();
+        wait_for(Bank::check_rules(db, MAIN_BRANCH)).unwrap();
         let snapshot = wait_for(db.read(MAIN_BRANCH)).unwrap();
         assert_eq!(wait_for(check_integrity(&snapshot)).unwrap(), [""; 0]);
         checks += 1;
@@ -194,13 +194,13 @@ fn move_money(has_log: bool) {
 
 /// Compares the database with what all writers were told.
 fn check(db: &Db, done: &[Done]) {
-    run(Bank::check_rules(db)).unwrap();
+    run(Bank::check_rules(db, MAIN_BRANCH)).unwrap();
     let snapshot = run(db.read(MAIN_BRANCH)).unwrap();
     assert_eq!(run(check_integrity(&snapshot)).unwrap(), [""; 0]);
     db.store().store().store.check();
     let saved = done.iter().flat_map(|done| &done.transfers);
     let saved: BTreeMap<Key, u32> = saved.map(|key| (*key, 1)).collect();
-    assert!(run(Bank::read_items(db)).unwrap() == saved);
+    assert!(run(Bank::read_items(db, MAIN_BRANCH)).unwrap() == saved);
     let mut numbers = HashSet::new();
     for number in done.iter().flat_map(|done| &done.numbers) {
         assert!(
