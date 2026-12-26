@@ -14,7 +14,9 @@ pub use dir::DirObjects;
 pub use memory::MemoryStore;
 pub use object::{MemoryObjects, ObjectStore, Put, Requests};
 pub use page::{PAGE_SIZE, Page, PageId};
-pub use s3::{DiskCache, Durability, LocalLog, MIN_RETENTION, PIECE, S3Options, S3Store, Status};
+pub use s3::{
+    DiskCache, Durability, LocalLog, MIN_RETENTION, Moment, PIECE, S3Options, S3Store, Status,
+};
 pub use space::{Gc, PinnedRoot};
 
 use std::{

@@ -7,6 +7,7 @@ mod admin;
 mod clients;
 mod load;
 mod locks;
+mod owner;
 mod pages;
 mod query;
 mod roles;

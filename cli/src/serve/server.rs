@@ -32,6 +32,7 @@ use super::{
     admin::{Grant, RoleStatement},
     clients::Clients,
     load::Counts,
+    owner::{self, Owner},
     roles::{self, Role, Roles},
     tls::Tls,
 };
@@ -52,8 +53,8 @@ const MARKERS: &str = ".databases/";
 /// How often a database is looked after.
 const TICK: Duration = Duration::from_secs(1);
 
-/// How long a database without writes can be read here after another server took it. Each
-/// time, this is one request.
+/// How long a database without writes can be read here after another server took it, or half as
+/// long again if the storage does not answer. Each time, this is one request, for all of them.
 const OWNER_CHECK: Duration = Duration::from_secs(10);
 
 const RECLAIM_EVERY: Duration = Duration::from_secs(5 * 60);
@@ -135,6 +136,7 @@ fn already_exists(name: &str) -> Refusal {
 pub struct Server {
     databases: RwLock<BTreeMap<String, &'static Served>>,
     home: Home,
+    owner: Arc<Owner<Objects>>,
     pool: Arc<Pool>,
     pub clients: Clients,
     /// Without any, everyone may do everything.
@@ -185,10 +187,17 @@ impl Drop for Running {
 }
 
 impl Server {
-    fn new(home: Home, pool: Arc<Pool>, roles: Roles, tls: Option<Tls>) -> Self {
+    fn new(
+        home: Home,
+        owner: Owner<Objects>,
+        pool: Arc<Pool>,
+        roles: Roles,
+        tls: Option<Tls>,
+    ) -> Self {
         Self {
             databases: RwLock::default(),
             home,
+            owner: Arc::new(owner),
             pool,
             clients: Clients::default(),
             roles,
@@ -209,7 +218,9 @@ impl Server {
         if !roles.has_users() {
             create_first_user(&roles, config.needs_user)?;
         }
-        let mut server = Self::new(home, pool, roles, tls);
+        // Late, so that a server that cannot start changes nothing for the one that runs.
+        let owner = block_on(Owner::claim(home.objects.within(owner::KEYS)))?;
+        let mut server = Self::new(home, owner, pool, roles, tls);
         server.listen = config.listen;
         let names = server.find_all()?;
         for name in &names {
@@ -256,7 +267,7 @@ impl Server {
             care: Mutex::default(),
             problem: Mutex::default(),
         }));
-        start_care(served);
+        start_care(served, self.owner.clone());
         write(&self.databases).insert(name, served);
         served
     }
@@ -623,7 +634,7 @@ impl Server {
         }
         if let Err(error) = self.home.remove(name) {
             // Still there, so it can still be used, and dropped again.
-            start_care(served);
+            start_care(served, self.owner.clone());
             write(&self.databases).insert(name.to_owned(), served);
             let reason = format!("cannot drop database {name:?}: {error}");
             return Err(Refusal("58030", reason));
@@ -783,10 +794,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Starts the thread that looks after a database.
-fn start_care(served: &'static Served) {
+fn start_care(served: &'static Served, owner: Arc<Owner<Objects>>) {
     let thread = thread::Builder::new().name(format!("care of {}", served.name));
     let (end, ended) = mpsc::channel();
-    match thread.spawn(move || look_after(served, &ended)) {
+    match thread.spawn(move || look_after(served, &owner, &ended)) {
         Ok(care) => *lock(&served.care) = Some((care, end)),
         Err(error) => eprintln!(
             "database {:?}: cannot start what deletes old segments: {error}",
@@ -1043,7 +1054,7 @@ fn is_id(text: &str) -> bool {
 
 /// Uploads the local log, and deletes what is no longer needed, until another server has the
 /// database, or it is dropped: then `ended` has no sender any more.
-fn look_after(served: &Served, ended: &Receiver<()>) {
+fn look_after(served: &Served, owner: &Owner<Objects>, ended: &Receiver<()>) {
     let name = &served.name;
     let store = served.database.store().store();
     let mut reclaimed = Instant::now();
@@ -1059,7 +1070,12 @@ fn look_after(served: &Served, ended: &Receiver<()>) {
             store.flush_if_due().await?;
             // Only asks the first time.
             store.measure().await?;
-            store.check_newest(OWNER_CHECK).await?;
+            // One that is written to knows by itself. Another server that has started may not
+            // have opened this one, so then only its own objects can tell.
+            let is_idle = store.since_contact() >= OWNER_CHECK;
+            if is_idle && !owner.is_newest(OWNER_CHECK).await {
+                store.check_newest(OWNER_CHECK).await?;
+            }
             if reclaimed.elapsed() >= RECLAIM_EVERY {
                 reclaimed = Instant::now();
                 store.reclaim().await?;

@@ -544,9 +544,15 @@ computer, the same way: see [In a directory](#in-a-directory).
 - When the server is asked to end (SIGTERM or SIGINT), it refuses new statements, waits up to
   10 s for those that run, and flushes. Then another machine can go on without losing anything.
   After a crash, or a second signal, only the log has the newest commits.
-- Every second it calls `flush_if_due`, and every 5 minutes `reclaim`. After 10 s without a
-  request that shows that it is still the newest writer, it asks whether the next segment
-  exists (`check_newest`). An idle database so costs about $0.10 a month.
+- Every second it calls `flush_if_due`, and every 5 minutes `reclaim`.
+- **An idle server asks every 10 s whether it still has the databases**, with one request for all
+  of them, which is about $0.10 a month. For that, each server creates `<prefix>.owner/<random>`
+  before it opens the first database, and deletes those of the others. While its own is there,
+  no server has started since. Once it is gone, or when nobody can say, each database asks for
+  itself every 10 s whether its next segment exists (`check_newest`). So a server that started,
+  but failed before it opened them, takes nothing away.
+- `.owner/` only saves requests. Two servers can never both write a database, as only one can
+  create its next segment.
 - When another server has taken a database, this one ends its sessions with `57P01`, and never
   opens it again until it is restarted, or two servers would take it from each other forever.
   It can then no longer create or drop databases either: the other server decides which there

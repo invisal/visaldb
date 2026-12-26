@@ -694,7 +694,7 @@ impl State {
 
 /// A time that is still right after the computer was suspended, or its clock was changed.
 #[derive(Clone, Copy, Debug)]
-struct Moment {
+pub struct Moment {
     /// Does not count time in suspend, on Linux.
     instant: Instant,
     /// Can be set back. Milliseconds since 1970.
@@ -702,7 +702,7 @@ struct Moment {
 }
 
 impl Moment {
-    fn now() -> Self {
+    pub fn now() -> Self {
         Self {
             instant: Instant::now(),
             system: now(),
@@ -710,7 +710,7 @@ impl Moment {
     }
 
     /// The longer of the two, so that neither can make it look shorter than it was.
-    fn elapsed(&self) -> Duration {
+    pub fn elapsed(&self) -> Duration {
         let system = Duration::from_millis(now().saturating_sub(self.system));
         self.instant.elapsed().max(system)
     }
@@ -1267,6 +1267,11 @@ impl<O: ObjectStore> S3Store<O> {
         }
         state.contact = sent;
         Ok(())
+    }
+
+    /// How long ago a request was sent that showed that this is the newest writer.
+    pub fn since_contact(&self) -> Duration {
+        self.state().contact.elapsed()
     }
 
     /// Whether another writer has a checkpoint newer than the newest segment of this one.
