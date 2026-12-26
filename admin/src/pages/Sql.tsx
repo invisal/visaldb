@@ -39,7 +39,7 @@ export function QueryTab({ tab }: { tab: Extract<Tab, { kind: "query" }> }) {
   const run = useMutation({
     mutationFn: async (sql: string) => {
       const start = performance.now();
-      const response = await runQuery(name, sql, branch);
+      const response = await runQuery(name, sql, branch, true);
       return { response, took: Math.round(performance.now() - start) };
     },
     onSuccess: (result) => {

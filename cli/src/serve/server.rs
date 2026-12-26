@@ -150,8 +150,8 @@ pub struct Server {
     pub activity: Activity,
 }
 
-/// What the statements of PostgreSQL clients did since the server started. Not those of the
-/// admin pages, which ask all the time.
+/// What the statements of PostgreSQL clients did since the server started, and those that someone
+/// wrote in the admin pages. Not those of the pages themselves, which ask all the time.
 #[derive(Default)]
 pub struct Activity {
     queries: AtomicU64,
@@ -161,7 +161,14 @@ pub struct Activity {
 
 impl Activity {
     /// After a statement, also one that failed.
-    pub fn add(&self, rows_read: u64, rows_written: u64) {
+    pub fn add(&self, command: &str, rows_read: u64, rows_written: u64) {
+        // Those that only begin or end something would hide how much the others read.
+        if matches!(
+            command,
+            "BEGIN" | "COMMIT" | "ROLLBACK" | "ROLLBACK TO" | "SAVEPOINT" | "RELEASE"
+        ) {
+            return;
+        }
         self.queries.fetch_add(1, Ordering::Relaxed);
         self.rows_read.fetch_add(rows_read, Ordering::Relaxed);
         self.rows_written.fetch_add(rows_written, Ordering::Relaxed);

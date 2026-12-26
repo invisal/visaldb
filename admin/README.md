@@ -49,7 +49,7 @@ All under `/api`, with the header `X-VisalDB`, and the cookie of a login if the 
 | `GET /databases`                              | `{ storage, databases: [{ name, sessions }] }`: `storage` is `file`, `files` or `s3`, and only `s3` can go back in time                                                                                                  |
 | `GET /samples`                                | What a new database can start with. The server downloads it from GitHub, and checks it                                                                                                                                   |
 | `POST /databases`, `DELETE /databases/{name}` | `{ name, sample? }`; the same as CREATE and DROP DATABASE. `sample` is the ID of one, whose data is then in it                                                                                                           |
-| `POST /databases/{name}/query`                | `{ sql, branch? }`, any number of statements. Returns `{ results, notices, error, rolled_back }`                                                                                                                         |
+| `POST /databases/{name}/query`                | `{ sql, branch?, count? }`, any number of statements. With `count`, they show in the load. Returns `{ results, notices, error, rolled_back }`                                                                            |
 
 Each query request is a session of its own: a transaction left open is rolled back, and
 settings are refused. A result has `command`, `columns` (`name`, `type`), at most 1000 `rows`,

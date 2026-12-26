@@ -145,7 +145,7 @@ export type LoadMinute = [
   /** Of the memory cache. */
   hits: number,
   misses: number,
-  /** Of PostgreSQL clients, not of these pages. */
+  /** Of PostgreSQL clients, and of what someone wrote in these pages. */
   queries: number,
   rows_read: number,
   rows_written: number,
@@ -293,10 +293,12 @@ export type QueryResponse = {
   rolled_back: boolean;
 };
 
-export const runQuery = (database: string, sql: string, branch?: string) =>
+/** `count` is for SQL that someone wrote: only that shows in the load, and not what these pages
+ * ask for themselves. */
+export const runQuery = (database: string, sql: string, branch?: string, count = false) =>
   api<QueryResponse>(`/databases/${encodeURIComponent(database)}/query`, {
     method: "POST",
-    body: JSON.stringify({ sql, branch }),
+    body: JSON.stringify({ sql, branch, count }),
   });
 
 /** Runs SQL that is expected to work, and returns its first result. */

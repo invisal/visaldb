@@ -14,7 +14,8 @@ use std::{
 use pgwire::error::PgWireError;
 use serde_json::{Map, Value as Json, json};
 use visaldb::{
-    Error, Raised, interrupt::Interrupt, relational::Value, sql::QueryResult, store::MAIN_BRANCH,
+    Error, Raised, interrupt::Interrupt, relational::Value, rows_read, sql::QueryResult,
+    store::MAIN_BRANCH,
 };
 
 use super::{
@@ -46,6 +47,9 @@ pub struct Query {
     pub sql: String,
     /// Who runs it, for `current_user`. Empty if the server has no users.
     pub user: String,
+    /// Whether someone wrote it, so that it counts as what the server did. The pages also ask
+    /// for themselves, all the time.
+    pub counts: bool,
 }
 
 /// Runs the statements one after another, and stops at the first that fails. The answer has
@@ -118,7 +122,13 @@ async fn run_all(server: &'static Server, query: Query) -> Result<Json, Refused>
                 Ok(prepared) => {
                     let limit = TIME_LIMIT.saturating_sub(started.elapsed());
                     let work = connection.run(&prepared, &[]);
+                    let rows_before = rows_read();
                     let result = clients::run(&interrupt, Some(limit), pin!(work)).await;
+                    if query.counts {
+                        let read = rows_read() - rows_before;
+                        let written = result.as_ref().map_or(0, |result| result.changes);
+                        server.activity.add(prepared.command(), read, written);
+                    }
                     if let Err(Error::Canceled(_)) = result {
                         let seconds = TIME_LIMIT.as_secs();
                         let reason = format!("the statements took more than {seconds}s");

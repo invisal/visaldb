@@ -614,7 +614,8 @@ fn refused(Refusal(code, reason): Refusal) -> Response {
     (status, Json(body)).into_response()
 }
 
-/// `{ "sql": "...", "branch": "..." }`, where the branch is `main` if it is missing.
+/// `{ "sql": "...", "branch": "...", "count": true }`, where the branch is `main` if it is
+/// missing. `count` is for what someone wrote, and not the page.
 async fn run_query(
     State(web): State<Arc<Web>>,
     Path(database): Path<String>,
@@ -630,7 +631,9 @@ async fn run_query(
         let reason = "send JSON: { \"sql\": \"...\", \"branch\": \"main\" }";
         return failure(StatusCode::BAD_REQUEST, reason);
     };
+    let count = body.as_ref().and_then(|body| body.get("count")?.as_bool());
     let query = Query {
+        counts: count.unwrap_or(false),
         database,
         branch: text("branch"),
         sql,

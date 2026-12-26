@@ -1031,7 +1031,7 @@ impl CopyHandler for Session {
             let count = state.client.run(limit, pin!(copy)).await;
             let read = rows_read() - rows_before;
             let written = *count.as_ref().unwrap_or(&0);
-            state.server.activity.add(read, written as u64);
+            state.server.activity.add("COPY", read, written as u64);
             state.keep_notices();
             state.send_notices(client).await?;
             count.map_err(|error| state.failure(&error))?
@@ -1264,15 +1264,9 @@ async fn run_command(
     let work = state.connection.run(prepared, parameters);
     let rows_before = rows_read();
     let result = state.client.run(limit, pin!(work)).await;
-    // Those that only begin or end something would hide how much the others read.
-    if !matches!(
-        command,
-        "BEGIN" | "COMMIT" | "ROLLBACK" | "ROLLBACK TO" | "SAVEPOINT" | "RELEASE"
-    ) {
-        let written = result.as_ref().map_or(0, |result| result.changes);
-        let read = rows_read() - rows_before;
-        state.server.activity.add(read, written);
-    }
+    let written = result.as_ref().map_or(0, |result| result.changes);
+    let read = rows_read() - rows_before;
+    state.server.activity.add(command, read, written);
     state.keep_notices();
     let result = match (command, result) {
         // PostgreSQL only warns about these.

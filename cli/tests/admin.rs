@@ -923,3 +923,49 @@ fn each_user_sees_what_they_may() {
     assert_eq!(ask(&ana, "GET", "/api/me", "").status, 401);
     assert_eq!(ask(&admin, "DELETE", "/api/roles/app", "").status, 409);
 }
+
+#[test]
+fn only_sql_that_someone_wrote_counts_as_load() {
+    let directory = Directory::new("counts");
+    let config = directory.config(r#""admin": { "listen": "127.0.0.1:0" }"#);
+    let server = Server::start(&config, true);
+    let run = |sql: &str, count: &str| {
+        let body = format!(r#"{{"sql": "{sql}"{count}}}"#);
+        let path = "/api/databases/postgres/query";
+        let answer = server.request("POST", path, &[API], &body);
+        assert!(answer.body.contains(r#""error":null"#), "{}", answer.body);
+    };
+    // As the pages do for themselves.
+    run(
+        "CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1), (2)",
+        "",
+    );
+    run("SELECT * FROM t", r#", "count": false"#);
+    let written = "BEGIN; INSERT INTO t VALUES (3), (4), (5); COMMIT; SELECT * FROM t";
+    run(written, r#", "count": true"#);
+    // It is measured every 5 seconds.
+    for _ in 0..150 {
+        let load: Json = serde_json::from_str(&server.get("/api/load", &[API]).body).unwrap();
+        let Some(minutes) = load["minutes"].as_array() else {
+            if cfg!(target_os = "linux") {
+                panic!("{load}");
+            }
+            return;
+        };
+        let sum = |field: usize| {
+            minutes
+                .iter()
+                .map(|each| each[field].as_u64().unwrap())
+                .sum()
+        };
+        let (queries, read, written): (u64, u64, u64) = (sum(7), sum(8), sum(9));
+        // The first may be measured before the second has run.
+        if queries > 1 {
+            assert_eq!((queries, written), (2, 3), "{load}");
+            assert!(read >= 5, "{load}");
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    panic!("nothing was counted");
+}
