@@ -1,0 +1,120 @@
+# Tests
+
+Where and how the code is tested.
+
+| Kind | The question it answers |
+|---|---|
+| [Deterministic simulation](#deterministic-simulation) | Is data safe when the network fails and the server crashes? |
+| [Property testing](#property-testing) | Is it right for any input, not only for our examples? |
+| [Real threads](#real-threads) | Is it right when many clients really run at the same moment? |
+| [Crash testing](#crash-testing) | Does the real server lose anything when it is killed? |
+| [Tests made by others](#tests-made-by-others) | Do others agree that it is right? |
+| [Damage](#damage) | Is broken data noticed? |
+| [Examples](#examples) | Does each feature do what we say? |
+
+What no test covers is under [Not proven](#not-proven).
+
+## Deterministic simulation
+
+Runs the real database on a fake S3, where requests fail and the server crashes at random moments.
+One number, the seed, decides everything, so a failure can be repeated. See
+[the guide](guide/simulation.md).
+
+| File | What it does | What it proves |
+|---|---|---|
+| [src/sql/sim.rs](../src/sql/sim.rs), bank | Clients move money, write notes and change the schema | No confirmed change is lost, none is half done, the sum of the money stays the same, and indexes fit their tables |
+| [src/sql/sim.rs](../src/sql/sim.rs), queue | Clients add jobs and take them | No job is lost or done twice |
+| [src/store/s3/sim.rs](../src/store/s3/sim.rs) | Random commits, branches, restores and GC, while other servers take over | The store always has what it should, and a server that was replaced can never write again |
+
+## Property testing
+
+Makes many random inputs, and compares the result with something simple that is
+certainly right, such as a map in memory.
+
+| File | What it does | What it proves |
+|---|---|---|
+| [src/database.rs](../src/database.rs) | Runs random transactions at once, then again one after the other | Transactions are serializable: both ways give the same |
+| [src/btree/write.rs](../src/btree/write.rs) | Random changes, compared with a map | The tree stores what it was given, and old versions never change |
+| [src/btree/gc.rs](../src/btree/gc.rs) | GC in the middle of random changes | GC deletes all garbage, and nothing that is in use |
+| [src/relational/rows.rs](../src/relational/rows.rs) | Random inserts, updates and deletes | Indexes always fit their table |
+| [src/store/s3/tests.rs](../src/store/s3/tests.rs) | Random commits, crashes and GC, then a restore to a random time | A restore gives exactly what was there |
+| [src/store/s3/log.rs](../src/store/s3/log.rs) | Leaves out random parts of the last write, as a power failure can | The last commit is there completely or not at all |
+| [src/sql/plan.rs](../src/sql/plan.rs) | Runs random queries with every index that could be used | The rows are the same, whatever way the planner chooses |
+| [src/sql/execute/subquery.rs](../src/sql/execute/subquery.rs) | Runs random subqueries in every way | The fast ways give what the slow one does |
+| [src/sql/like.rs](../src/sql/like.rs) | Random patterns, compared with a slow and simple version | `LIKE` finds what it should |
+
+## Real threads
+
+The simulation runs in one thread, so it cannot find mistakes between two threads. These can, but
+a failure cannot be repeated with a seed.
+
+| File | What it does | What it proves |
+|---|---|---|
+| [src/sql/sim/threads.rs](../src/sql/sim/threads.rs) | Threads move money while others read, flush and delete | No money is lost, nobody sees half a transfer, and nobody waits forever |
+| [src/database.rs](../src/database.rs) | Threads change the same value | No update is lost |
+
+## Crash testing
+
+| File | What it does | What it proves |
+|---|---|---|
+| [cli/tests/crash.rs](../cli/tests/crash.rs) | Kills the real server again and again while clients write | Everything that was confirmed is there after a restart |
+
+## Tests made by others
+
+The strongest check of our own understanding, as we did not decide what is right.
+
+| File | What it does | What it proves |
+|---|---|---|
+| [slt/](../slt/src/main.rs) | Runs sqllogictest, the suite of SQLite, with millions of queries | Queries return the right rows |
+| [cli/tests/clients.rs](../cli/tests/clients.rs) | Sends what DBeaver, psql and JDBC sent to a real PostgreSQL | They get no error. **Not** that the answers are right |
+| [s3/tests/behaves_like_s3.rs](../s3/tests/behaves_like_s3.rs) | Runs the same checks on our fake S3 and on a real server for S3 | The fake one, which the simulation needs, behaves like a real one in these checks |
+
+## Damage
+
+| File | What it does | What it proves |
+|---|---|---|
+| [src/btree/node.rs](../src/btree/node.rs) | Changes each byte of a page | It is an error, and never a wrong value |
+| [src/store/s3/tests.rs](../src/store/s3/tests.rs) | Deletes a file, or adds one of another database | The database refuses to open |
+| [src/store/s3/disk_cache.rs](../src/store/s3/disk_cache.rs) | Breaks files of the cache | They are read from S3 again |
+| [src/relational/check.rs](../src/relational/check.rs) | Breaks indexes and foreign keys | `visaldb check` finds it. The simulations rely on it |
+
+## Examples
+
+Each runs a few statements, and compares them with a result that is written in the test.
+
+| Files | What they cover |
+|---|---|
+| [src/sql/tests.rs](../src/sql/tests.rs), [src/sql/tests/](../src/sql/tests) | SQL: queries, types, keys, `ALTER TABLE`, triggers, PL/pgSQL |
+| [src/sql/parse.rs](../src/sql/parse.rs) | SQL that is not supported is refused, and never ignored |
+| [src/store/s3/tests.rs](../src/store/s3/tests.rs) | Opening, takeovers, GC, the local log and restore, one case at a time |
+| [cli/tests/serve.rs](../cli/tests/serve.rs) | The real server, with a real PostgreSQL client |
+| [cli/tests/config.rs](../cli/tests/config.rs) | Users, passwords, TLS, and databases in S3 |
+| [cli/tests/admin.rs](../cli/tests/admin.rs) | What the admin pages ask the server for, logins, and requests of other websites |
+
+Other files in `src/` and `cli/src/` have small tests of their own at the end.
+
+## When they run
+
+| When | What |
+|---|---|
+| Every push to master, and pull requests | Everything but the long runs and sqllogictest |
+| Every night | The simulations for an hour each, with new seeds, and sqllogictest |
+| Only by hand | The long crash test, `crash_for_long` |
+
+Tests that need S3 **skip themselves and still pass** without `VISALDB_TEST_S3_BUCKET`. In CI they
+run on Linux.
+
+## Not proven
+
+- **That each test can fail.** Some were checked by breaking the code on purpose, but there is no
+  list of which.
+- **That we do what PostgreSQL does.** No test asks a real PostgreSQL. This matters most for
+  triggers, PL/pgSQL and JSON, which sqllogictest does not have.
+- **A disk that fails to sync** the files of a database in a directory. This was only checked by
+  reading the code. See [lesson 001](lessons/001-failed-sync.md).
+- **A real power failure.** It is only simulated, for the local log.
+- **A takeover while many clients work** and requests fail.
+- **The disk cache** together with crashes and many clients.
+- **Amazon S3 itself.** CI uses RustFS, which speaks the same protocol.
+- **The admin pages in a browser.**
+- **Attacks**, such as random bytes that are sent to the server.
