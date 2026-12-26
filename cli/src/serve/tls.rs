@@ -4,9 +4,11 @@
 //! without a restart. Connections that are open keep theirs.
 
 use std::{
-    fs,
+    fs::{self, OpenOptions},
+    io::{self, Write as _},
     net::IpAddr,
-    path::PathBuf,
+    os::unix::fs::OpenOptionsExt as _,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -43,6 +45,43 @@ pub struct TlsFiles {
 }
 
 impl TlsFiles {
+    /// The certificate that the server makes itself, in this directory, if it has none yet.
+    /// It encrypts what is sent, but clients cannot check who the server is.
+    pub fn own(directory: &Path) -> Result<Self, String> {
+        let directory = directory.join(".tls");
+        let files = Self {
+            certificate: directory.join("server.crt"),
+            key: directory.join("server.key"),
+        };
+        if files.certificate.exists() {
+            return Ok(files);
+        }
+        let failed = |error: &dyn std::fmt::Display| {
+            format!(
+                "cannot make a certificate in {}: {error}",
+                directory.display()
+            )
+        };
+        let key = rcgen::KeyPair::generate().map_err(|error| failed(&error))?;
+        let certificate = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+            .and_then(|parameters| parameters.self_signed(&key))
+            .map_err(|error| failed(&error))?;
+        fs::create_dir_all(&directory).map_err(|error| failed(&error))?;
+        // The certificate last, as it says that both are there.
+        for (path, text) in [
+            (&files.key, key.serialize_pem()),
+            (&files.certificate, certificate.pem()),
+        ] {
+            write_secret(path, &text).map_err(|error| failed(&error))?;
+        }
+        println!(
+            "TLS: made the certificate {}. It encrypts, but clients cannot check that this is \
+             the right server: for that, a config can have \"tls\" with another",
+            files.certificate.display()
+        );
+        Ok(files)
+    }
+
     fn read(&self) -> Result<Contents, String> {
         let read = |path: &PathBuf| {
             fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))
@@ -84,6 +123,22 @@ impl TlsFiles {
             binding: can_bind.then(|| contents.certificate.as_slice().into()),
         })
     }
+}
+
+/// Writes a file that only this user can read, all of it or nothing.
+fn write_secret(path: &Path, text: &str) -> io::Result<()> {
+    let temporary = path.with_extension("new");
+    // From a try that did not finish. It would keep who can read it.
+    let _ = fs::remove_file(&temporary);
+    let mut options = OpenOptions::new();
+    let mut file = options
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    fs::rename(&temporary, path)
 }
 
 #[derive(PartialEq)]

@@ -3,14 +3,15 @@ import { Field, Form, Input } from "@visaldb/design";
 import { Navigate, useNavigate } from "react-router";
 import { getMe, login, messageOf } from "../api";
 
-/** The user and the password are those of the config, the same as for PostgreSQL clients. */
+/** The user and the password are the same as for PostgreSQL clients. */
 export function Login() {
   const me = useQuery({ queryKey: ["me"], queryFn: getMe, retry: false });
   const queryClient = useQueryClient();
   const navigate = useNavigate();
 
-  // Logged in already, or a server without users, which has no login.
-  if (me.data) {
+  // Logged in already, or a server without users, which has no login. The answer from before a
+  // login ended stays beside the error.
+  if (me.data && !me.isError) {
     return <Navigate to="/" replace />;
   }
 

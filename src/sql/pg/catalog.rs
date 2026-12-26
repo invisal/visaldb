@@ -14,7 +14,7 @@ use std::{
     time::SystemTime,
 };
 
-use super::{Activities, Session, types};
+use super::{Activities, Level, Role, Session, types};
 use crate::{
     Error, Result,
     btree::{Order, Reader},
@@ -29,6 +29,8 @@ pub const PUBLIC: i32 = 2200;
 pub const INFORMATION_SCHEMA: i32 = 13_000;
 /// The only role, which is whoever is connected.
 pub const ROLE: i32 = 10;
+/// Of the other users of the server, counted from here in order of their names.
+const FIRST_OTHER_ROLE: i32 = 14_000;
 /// The language of functions.
 const PLPGSQL: i32 = 13_500;
 const HEAP: i32 = 2;
@@ -236,7 +238,10 @@ pub struct Snapshot {
     sequences: Vec<Sequence>,
     functions: Vec<Function>,
     /// Who is connected, for the functions that end them.
-    pub activities: Option<&'static dyn Activities>,
+    activities: Option<&'static dyn Activities>,
+    /// Who asks, as others than an admin can only end their own.
+    user: String,
+    level: Level,
 }
 
 /// A constraint as `pg_constraint` has it.
@@ -485,7 +490,28 @@ impl Snapshot {
             sequences: list_sequences(reader).await?,
             functions: list_functions(reader).await?,
             activities: session.activities,
+            user: session.user.clone(),
+            level: session.level,
         })
+    }
+
+    /// For `pg_cancel_backend` and `pg_terminate_backend`.
+    pub fn stop(&self, pid: i32, ends: bool) -> Result<bool> {
+        let Some(activities) = self.activities else {
+            return Ok(false);
+        };
+        if self.level < Level::Admin {
+            let mut all = activities.list().into_iter();
+            match all.find(|client| client.pid == pid) {
+                None => return Ok(false),
+                Some(client) if client.user == self.user => {}
+                Some(_) => {
+                    let reason = "permission denied: only an admin can end what others do";
+                    return Err(Error::NotAllowed(reason.to_owned()));
+                }
+            }
+        }
+        Ok(activities.stop(pid, ends))
     }
 
     fn table(&self, name: &str) -> Option<&Table> {
@@ -832,7 +858,12 @@ impl Snapshot {
             ]),
             "pg_stat_activity" => {
                 let all = session.activities.map(Activities::list);
-                for client in all.unwrap_or_default() {
+                for mut client in all.unwrap_or_default() {
+                    if session.level < Level::Admin && client.user != session.user {
+                        // As in PostgreSQL. It can be of a database that they cannot use.
+                        client.statement = "<insufficient privilege>".to_owned();
+                        client.application.clear();
+                    }
                     let time = |time: Option<SystemTime>| time.map_or(Value::Null, instant);
                     rows.add(&[
                         ("datid", int(oid_of_name("database", &client.database))),
@@ -858,27 +889,41 @@ impl Snapshot {
                 }
             }
             "pg_roles" | "pg_authid" | "pg_user" => {
-                let user = text(&session.user);
-                rows.add(&match name {
-                    "pg_user" => vec![
-                        ("usename", user),
-                        ("usesysid", int(ROLE)),
-                        ("usecreatedb", yes(true)),
-                        ("usesuper", yes(true)),
-                        ("passwd", text("********")),
-                    ],
-                    _ => vec![
-                        ("oid", int(ROLE)),
-                        ("rolname", user),
-                        ("rolsuper", yes(true)),
-                        ("rolinherit", yes(true)),
-                        ("rolcreaterole", yes(true)),
-                        ("rolcreatedb", yes(true)),
-                        ("rolcanlogin", yes(true)),
-                        ("rolconnlimit", int(-1)),
-                        ("rolbypassrls", yes(true)),
-                    ],
-                });
+                let is_admin = session.level == Level::Admin;
+                let own = Role {
+                    name: session.user.clone(),
+                    is_admin,
+                };
+                // Everything belongs to whoever asks, so they have the number of the owner.
+                let mut all = vec![(ROLE, own)];
+                if let Some(activities) = session.activities.filter(|_| is_admin) {
+                    let others = activities.roles().into_iter();
+                    let others = others.filter(|role| role.name != session.user);
+                    all.extend((FIRST_OTHER_ROLE..).zip(others));
+                }
+                for (oid, role) in all {
+                    let (user, admin) = (text(role.name), yes(role.is_admin));
+                    rows.add(&match name {
+                        "pg_user" => vec![
+                            ("usename", user),
+                            ("usesysid", int(oid)),
+                            ("usecreatedb", admin.clone()),
+                            ("usesuper", admin),
+                            ("passwd", text("********")),
+                        ],
+                        _ => vec![
+                            ("oid", int(oid)),
+                            ("rolname", user),
+                            ("rolsuper", admin.clone()),
+                            ("rolinherit", yes(true)),
+                            ("rolcreaterole", admin.clone()),
+                            ("rolcreatedb", admin.clone()),
+                            ("rolcanlogin", yes(true)),
+                            ("rolconnlimit", int(-1)),
+                            ("rolbypassrls", admin),
+                        ],
+                    });
+                }
             }
             "pg_settings" => {
                 for (setting, value) in SETTINGS {

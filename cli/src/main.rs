@@ -30,6 +30,7 @@ use storage::{Objects, Storage};
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const HELP: &str = r#"Usage: visaldb query [--csv] DATABASE [SQL]
+       visaldb serve [OPTIONS] DIRECTORY
        visaldb serve CONFIG
        visaldb check DATABASE
        visaldb password
@@ -39,8 +40,36 @@ A DATABASE is a directory.
 query runs SQL statements on a database. Without SQL, it reads statements from the
 input, or from you if that is a terminal.
 
-serve lets PostgreSQL clients use the databases of a config, such as psql: in a
-directory, or in S3. The config is JSON, and `visaldb CONFIG` does the same:
+serve lets PostgreSQL clients, such as psql, use all databases in a directory. It
+makes the directory, and a database named postgres, if there is none:
+
+  visaldb serve ./data
+
+Clients connect to 127.0.0.1:5432, and browsers to http://127.0.0.1:5480. Clients add
+and remove databases with CREATE DATABASE and DROP DATABASE.
+
+  --listen ADDRESS            For clients, such as 0.0.0.0:5432
+  --admin-listen ADDRESS      For browsers, such as 0.0.0.0:5480
+  --dangerous-allow-no-tls    Other computers may connect without TLS
+
+Without users, everyone on this computer may do everything. VISALDB_PASSWORD in the
+environment makes the first user, an admin named postgres, or as VISALDB_USER says.
+If other computers can connect, there has to be one, so without a password the server
+makes one, and prints it once. From then on, admins change the users:
+
+  CREATE ROLE ana LOGIN PASSWORD '...';
+  GRANT reader ON DATABASE shop TO ana;
+  GRANT editor ON ALL DATABASES TO ana;
+  GRANT admin TO ana;
+
+A reader only reads, an editor also changes data and tables, and an admin may do
+everything. A new role can use no database until it gets one.
+
+If other computers can connect, they must use TLS. Without a certificate the server
+makes one, which clients cannot check.
+
+A config says more, and can have the databases in S3. It is JSON, and
+`visaldb CONFIG` does the same:
 
   {
     "listen": "127.0.0.1:5432",
@@ -57,23 +86,14 @@ or, instead of "files":
 
     "s3": { "bucket": "...", "local_path": "/var/lib/visaldb", "retention": "7d" }
 
-The server finds the databases there. Without any, it makes one named postgres.
-Clients add and remove them with CREATE DATABASE and DROP DATABASE.
-
-Other computers can connect if "listen" is an address that they can reach, such as
-"0.0.0.0:5432". Then it needs a certificate, and they must use TLS:
+"users" are admins that only the config can change. A certificate that clients can
+check, and the address of the admin pages, or false for none, are
 
     "tls": { "cert": "server.crt", "key": "server.key" }
-
-Without one, "dangerous_allow_no_tls": true sends everything unencrypted. Without
-"users", it needs "dangerous_allow_no_password": true, which lets everyone in.
-
-The admin pages are for a browser, at http://127.0.0.1:5480. With "users", they ask
-for the same login. "admin": false turns them off, and another address for them is
-
     "admin": { "listen": "127.0.0.1:5480" }
 
-Where other computers can reach them, they need what the server needs: TLS and users.
+"dangerous_allow_no_tls": true lets other computers send everything unencrypted, and
+"dangerous_allow_no_password": true lets everyone in, as long as there are no users.
 
 check reads everything, and looks for mistakes such as an index that does not match
 its table. It prints them, or nothing if there are none.

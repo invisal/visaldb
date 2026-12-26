@@ -17,6 +17,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use super::{admin::without_password, server::Access};
 use pgwire::messages::startup::SecretKey;
 use tokio::sync::watch;
 use visaldb::{
@@ -65,6 +66,8 @@ pub struct Client {
     is_running: AtomicBool,
     interrupt: Arc<Interrupt>,
     now: Mutex<Now>,
+    /// Once it has logged in.
+    access: OnceLock<Access>,
 }
 
 #[derive(Debug)]
@@ -120,17 +123,19 @@ impl Clients {
                 statement: String::new(),
                 began: None,
             }),
+            access: OnceLock::new(),
         })
     }
 
     /// Adds a client that has logged in.
-    pub fn add(&'static self, client: &Arc<Client>, database: &str, user: &str) -> Listed {
+    pub fn add(&'static self, client: &Arc<Client>, access: Access) -> Listed {
         {
             let mut now = lock(&client.now);
-            now.database = database.to_owned();
-            now.user = user.to_owned();
+            now.database.clone_from(&access.database);
+            now.user.clone_from(&access.user);
             now.changed = SystemTime::now();
         }
+        let _ = client.access.set(access);
         lock(&self.all).insert(client.pid, client.clone());
         Listed {
             clients: self,
@@ -162,6 +167,28 @@ impl Clients {
         true
     }
 
+    /// Ends all for which this says so.
+    pub fn end_where(&self, is_over: impl Fn(i32, &Access) -> bool) {
+        let all: Vec<_> = lock(&self.all).values().cloned().collect();
+        for client in all {
+            if client
+                .access
+                .get()
+                .is_some_and(|access| is_over(client.pid, access))
+            {
+                self.end(client.pid);
+            }
+        }
+    }
+
+    /// Who a client is, for those who may only stop their own.
+    pub fn user_of(&self, pid: i32) -> Option<String> {
+        self.get(pid)?
+            .access
+            .get()
+            .map(|access| access.user.clone())
+    }
+
     /// Stops the statement that a client runs, if it runs one. Returns `None` if there is no
     /// client with this number, or else whether it runs one.
     pub fn cancel(&self, pid: i32) -> Option<bool> {
@@ -183,19 +210,6 @@ impl Clients {
     }
 }
 
-impl visaldb::sql::pg::Activities for Clients {
-    fn list(&self) -> Vec<Activity> {
-        self.list().into_iter().map(|(client, _)| client).collect()
-    }
-
-    fn stop(&self, pid: i32, ends: bool) -> bool {
-        match ends {
-            true => self.end(pid),
-            false => self.cancel(pid).is_some(),
-        }
-    }
-}
-
 impl Client {
     pub fn set_application(&self, name: &str) {
         name.clone_into(&mut lock(&self.now).application);
@@ -209,7 +223,7 @@ impl Client {
         now.changed = at;
         now.transaction.get_or_insert(at);
         now.began = Some(at);
-        shorten(sql).clone_into(&mut now.statement);
+        shorten(without_password(sql)).clone_into(&mut now.statement);
     }
 
     /// What the client does after a statement, or after a part of one. Nothing changes if
@@ -337,6 +351,16 @@ mod tests {
 
     use super::*;
 
+    fn access() -> Access {
+        Access {
+            user: "app".to_owned(),
+            database: "shop".to_owned(),
+            id: String::new(),
+            level: visaldb::sql::pg::Level::Admin,
+            has_logged_in: true,
+        }
+    }
+
     fn client() -> (&'static Clients, Arc<Client>) {
         let clients: &'static _ = Box::leak(Box::new(Clients::default()));
         (clients, clients.connect(([127, 0, 0, 1], 5000).into()))
@@ -348,7 +372,7 @@ mod tests {
         assert!(clients.list().is_empty());
         assert!(!clients.end(client.pid));
         assert_eq!(clients.cancel(client.pid), None);
-        let listed = clients.add(&client, "shop", "app");
+        let listed = clients.add(&client, access());
         client.begin("SELECT 1");
         let (activity, ending) = clients.list().remove(0);
         assert_eq!((&*activity.database, &*activity.user), ("shop", "app"));
@@ -374,7 +398,7 @@ mod tests {
     #[test]
     fn only_the_key_of_a_client_stops_it() {
         let (clients, client) = client();
-        let _listed = clients.add(&client, "shop", "app");
+        let _listed = clients.add(&client, access());
         // Before it has one.
         clients.cancel_with_key(client.pid, &SecretKey::default());
         client.check_cancel().unwrap();
@@ -391,7 +415,7 @@ mod tests {
     #[test]
     fn a_client_ends_only_between_statements() {
         let (clients, client) = client();
-        let _listed = clients.add(&client, "shop", "app");
+        let _listed = clients.add(&client, access());
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build();

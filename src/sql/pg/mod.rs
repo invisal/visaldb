@@ -29,6 +29,36 @@ pub struct Session {
     pub pid: i32,
     /// Everyone who is connected, for `pg_stat_activity`. Without it, that has no rows.
     pub activities: Option<&'static dyn Activities>,
+    /// What the user may do in this database.
+    pub level: Level,
+}
+
+/// What a user may do in a database. Each level may do everything that those before it may.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    /// Only reads.
+    Reader,
+    /// Also changes data and tables, and makes branches.
+    Editor,
+    /// Everything, such as RESTORE, and ending the connections of others.
+    Admin,
+}
+
+impl Level {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Reader => "reader",
+            Self::Editor => "editor",
+            Self::Admin => "admin",
+        }
+    }
+}
+
+/// A user of a server, for `pg_roles`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Role {
+    pub name: String,
+    pub is_admin: bool,
 }
 
 /// Who is connected to a server.
@@ -38,6 +68,9 @@ pub trait Activities: Debug + Send + Sync {
     /// Stops the statement that a client runs, and with `ends` also ends the client. Returns
     /// false if there is no such client. It can take a moment after this returns.
     fn stop(&self, pid: i32, ends: bool) -> bool;
+
+    /// All users of the server, in order of their names. None if it has no logins.
+    fn roles(&self) -> Vec<Role>;
 }
 
 /// What one client of a server does.
@@ -90,6 +123,7 @@ impl Default for Session {
             user: "visaldb".to_owned(),
             pid: 1,
             activities: None,
+            level: Level::Admin,
         }
     }
 }

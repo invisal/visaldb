@@ -13,11 +13,8 @@ pnpm build    # into dist/
 ```
 
 `pnpm dev` sends `/api` to `http://127.0.0.1:5480`; `VISALDB_ADMIN=http://127.0.0.1:5481 pnpm dev`
-sends it to another server. Start one with a config, such as:
-
-```json
-{ "files": "data", "users": [{ "user": "app", "password": "secret" }] }
-```
+sends it to another server. Start one with a login, such as `VISALDB_PASSWORD=secret visaldb serve ./data`, whose user is
+postgres.
 
 Every request to `/api` must carry the header `X-VisalDB`, which `src/api.ts` adds.
 
@@ -41,16 +38,18 @@ build them, and building and testing the server needs no Node. CI and releases b
 
 All under `/api`, with the header `X-VisalDB`, and the cookie of a login if the server has users.
 
-|                                               |                                                                                                                           |
-| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `POST /login`, `POST /logout`, `GET /me`      | `{ user, password }`; who is logged in, and whether the server has users                                                  |
-| `GET /server`                                 | `{ version, listen, tls, users, retention_seconds, storage }`: `storage` has `kind`, `flush`, and the path, or the bucket |
-| `GET /usage`                                  | `{ memory_cache, disk_cache, disk }`: how full they are                                                                   |
-| `GET /load?since=`                            | `{ cpu, memory, minutes }`: now, and each minute of the last day from `since` on. `null` if not on Linux                  |
-| `GET /databases`                              | `{ storage, databases: [{ name, sessions }] }`: `storage` is `file`, `files` or `s3`, and only `s3` can go back in time   |
-| `GET /samples`                                | What a new database can start with. The server downloads it from GitHub, and checks it                                    |
-| `POST /databases`, `DELETE /databases/{name}` | `{ name, sample? }`; the same as CREATE and DROP DATABASE. `sample` is the ID of one, whose data is then in it            |
-| `POST /databases/{name}/query`                | `{ sql, branch? }`, any number of statements. Returns `{ results, notices, error, rolled_back }`                          |
+|                                               |                                                                                                                                                                                                                          |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `POST /login`, `POST /logout`, `GET /me`      | `{ user, password }`; who is logged in, whether that is an admin, and whether the server has users                                                                                                                       |
+| `GET /roles`, `POST /roles`                   | Admins only, as are `/server`, `/usage`, `/load`, `/samples`, and creating and dropping databases. `{ name, password, admin, all_databases, databases: [{ name, level }] }`, with `reader`, `editor` or `null` as levels |
+| `PUT /roles/{name}`, `DELETE /roles/{name}`   | Replaces everything the user may do. Without `password`, that stays                                                                                                                                                      |
+| `GET /server`                                 | `{ version, listen, tls, users, retention_seconds, storage }`: `storage` has `kind`, `flush`, and the path, or the bucket                                                                                                |
+| `GET /usage`                                  | `{ memory_cache, disk_cache, disk }`: how full they are                                                                                                                                                                  |
+| `GET /load?since=`                            | `{ cpu, memory, minutes }`: now, and each minute of the last day from `since` on. `null` if not on Linux                                                                                                                 |
+| `GET /databases`                              | `{ storage, databases: [{ name, sessions }] }`: `storage` is `file`, `files` or `s3`, and only `s3` can go back in time                                                                                                  |
+| `GET /samples`                                | What a new database can start with. The server downloads it from GitHub, and checks it                                                                                                                                   |
+| `POST /databases`, `DELETE /databases/{name}` | `{ name, sample? }`; the same as CREATE and DROP DATABASE. `sample` is the ID of one, whose data is then in it                                                                                                           |
+| `POST /databases/{name}/query`                | `{ sql, branch? }`, any number of statements. Returns `{ results, notices, error, rolled_back }`                                                                                                                         |
 
 Each query request is a session of its own: a transaction left open is rolled back, and
 settings are refused. A result has `command`, `columns` (`name`, `type`), at most 1000 `rows`,

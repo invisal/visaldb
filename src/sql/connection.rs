@@ -3,7 +3,7 @@ use super::{
     Description, Prepared, QueryResult,
     copy::{self, Copy},
     execute::{self, Given, triggers::Messages},
-    pg::Session,
+    pg::{Level, Session},
     syntax::Statement,
 };
 use crate::{
@@ -79,12 +79,29 @@ impl<'a, S: PageStore> Connection<'a, S> {
     /// Like `execute`, for a statement from [`Database::prepare`].
     pub async fn run(&mut self, prepared: &Prepared, parameters: &[Value]) -> Result<QueryResult> {
         self.messages.take();
+        if let Err(error) = self.check_level(prepared) {
+            self.fail();
+            return Err(error);
+        }
         let transaction = self.take();
         let result = self.run_in(transaction, prepared, parameters).await;
         if !self.in_transaction() {
             self.savepoints.clear();
         }
         result
+    }
+
+    /// Fails if the level of the user is too low for a statement. What a reader may run cannot
+    /// write, whatever functions it calls, and COMMIT checks that once more.
+    fn check_level(&self, prepared: &Prepared) -> Result<()> {
+        let level = self.session.level;
+        let needed = prepared.parsed.statement.level();
+        if level >= needed {
+            return Ok(());
+        }
+        let (level, needed, command) = (level.name(), needed.name(), prepared.command());
+        let reason = format!("permission denied: {command} needs {needed}, and you are {level}");
+        Err(Error::NotAllowed(reason))
     }
 
     /// Returns what triggers said with RAISE NOTICE and the like in the last statement, also if
@@ -240,6 +257,10 @@ impl<'a, S: PageStore> Connection<'a, S> {
             (Transaction::Open(_), Statement::Begin) => return Err(Error::TransactionOpen),
             (Transaction::Open(txn), Statement::Commit) => {
                 self.transaction = Transaction::None;
+                if self.session.level == Level::Reader && txn.is_changed() {
+                    let reason = "permission denied: a reader cannot change anything";
+                    return Err(Error::NotAllowed(reason.to_owned()));
+                }
                 txn.commit().await?;
             }
             (Transaction::Open(mut txn), statement) if *statement != Statement::Rollback => {
@@ -268,6 +289,7 @@ impl<'a, S: PageStore> Connection<'a, S> {
     /// with `run`, an error fails the transaction.
     pub async fn begin_copy(&mut self, prepared: &Prepared) -> Result<usize> {
         let copy = copy_of(prepared)?;
+        self.check_level(prepared).inspect_err(|_| self.fail())?;
         match self.take() {
             Transaction::None => {
                 let reader = self.database.read(&self.branch).await?;
@@ -292,6 +314,7 @@ impl<'a, S: PageStore> Connection<'a, S> {
     pub async fn copy(&mut self, prepared: &Prepared, data: &[u8]) -> Result<u64> {
         let copy = copy_of(prepared)?;
         let known = &prepared.known;
+        self.check_level(prepared).inspect_err(|_| self.fail())?;
         self.messages.take();
         match self.take() {
             Transaction::Open(mut txn) => {
@@ -848,6 +871,75 @@ mod tests {
         ));
         let error = wait(db.execute(MAIN_BRANCH, "BEGIN", &[])).unwrap_err();
         assert!(matches!(error, Error::Unsupported(_)));
+    }
+
+    #[test]
+    fn each_level_may_do_what_it_says() {
+        let accounts = accounts();
+        let connect = |level| {
+            let mut connection = accounts.connect(MAIN_BRANCH);
+            connection.set_session(Session {
+                level,
+                ..Session::default()
+            });
+            connection
+        };
+        let denied = |level, sql: &str| {
+            let mut connection = connect(level);
+            let result = wait(connection.execute(sql, &[]));
+            matches!(result, Err(Error::NotAllowed(_)))
+        };
+        // The least level that may run each.
+        for (sql, least) in [
+            ("SELECT * FROM accounts", Level::Reader),
+            ("EXPLAIN SELECT * FROM accounts", Level::Reader),
+            ("EXPLAIN DELETE FROM accounts", Level::Reader),
+            ("BEGIN", Level::Reader),
+            ("SHOW BRANCHES", Level::Reader),
+            ("USE BRANCH main", Level::Reader),
+            ("INSERT INTO accounts VALUES (90, 1)", Level::Editor),
+            ("UPDATE accounts SET id = id", Level::Editor),
+            ("DELETE FROM accounts WHERE id = 90", Level::Editor),
+            ("CREATE TABLE other (id INT PRIMARY KEY)", Level::Editor),
+            ("CREATE INDEX i ON other (id)", Level::Editor),
+            ("CREATE VIEW v AS SELECT 1 AS one", Level::Editor),
+            ("ALTER TABLE other ADD COLUMN x INT", Level::Editor),
+            ("DROP VIEW v", Level::Editor),
+            ("DROP TABLE other", Level::Editor),
+            ("CREATE SEQUENCE s", Level::Editor),
+            ("CREATE BRANCH dev", Level::Editor),
+            ("DROP BRANCH dev", Level::Editor),
+            ("RESTORE main TO '2026-12-20'", Level::Admin),
+        ] {
+            for level in [Level::Reader, Level::Editor, Level::Admin] {
+                assert_eq!(denied(level, sql), level < least, "{sql} as {level:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_reader_may_not_do_fails_the_transaction() {
+        let accounts = accounts();
+        let mut reader = accounts.connect(MAIN_BRANCH);
+        reader.set_session(Session {
+            level: Level::Reader,
+            ..Session::default()
+        });
+        run(&mut reader, "BEGIN");
+        assert!(matches!(
+            fail(&mut reader, "DELETE FROM accounts"),
+            Error::NotAllowed(_)
+        ));
+        assert!(matches!(
+            fail(&mut reader, "SELECT 1"),
+            Error::TransactionFailed
+        ));
+        run(&mut reader, "ROLLBACK");
+        let copy = reader.prepare("COPY accounts FROM STDIN").unwrap();
+        let begun = wait(reader.begin_copy(&copy));
+        assert!(matches!(begun, Err(Error::NotAllowed(_))));
+        let copied = wait(reader.copy(&copy, b"91\t1\n"));
+        assert!(matches!(copied, Err(Error::NotAllowed(_))));
     }
 
     #[test]

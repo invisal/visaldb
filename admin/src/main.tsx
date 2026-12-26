@@ -16,6 +16,7 @@ import { Database } from "./pages/Database";
 import { Databases } from "./pages/Databases";
 import { Login } from "./pages/Login";
 import { Overview } from "./pages/Overview";
+import { Users } from "./pages/Users";
 import "./index.css";
 
 const queryClient: QueryClient = new QueryClient({
@@ -53,6 +54,7 @@ const router = createBrowserRouter([
       { index: true, element: <Overview /> },
       { path: "databases", element: <Databases /> },
       { path: "connections", element: <Connections /> },
+      { path: "users", element: <Users /> },
       { path: "databases/:name", element: <Database /> },
       { path: "databases/:name/*", element: <ToDatabase /> },
     ],

@@ -33,7 +33,7 @@ import { Loading } from "../components/Loading";
 import { Problems, useDatabases } from "../components/Problems";
 import { RowMenu } from "../components/RowMenu";
 import { Status } from "../components/Status";
-import { MainSidebar, PageHeader } from "../Layout";
+import { MainSidebar, PageHeader, useMe } from "../Layout";
 
 const LINK =
   "rounded-sm hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent";
@@ -41,6 +41,7 @@ const LINK =
 /** Every database of the server. */
 export function Databases() {
   const databases = useDatabases();
+  const isAdmin = useMe().data?.admin === true;
   const [dialog, setDialog] = useState<{ kind: "create" } | { kind: "drop"; name: string } | null>(
     null,
   );
@@ -56,18 +57,23 @@ export function Databases() {
         </PageHeader>
         <LayoutBody>
           <div className="flex flex-col gap-3 p-6">
-            <Button
-              variant="primary"
-              className="self-end"
-              disabled={!databases.data}
-              onClick={() => setDialog({ kind: "create" })}
-            >
-              <Add16Regular />
-              New database
-            </Button>
+            {isAdmin && (
+              <Button
+                variant="primary"
+                className="self-end"
+                disabled={!databases.data}
+                onClick={() => setDialog({ kind: "create" })}
+              >
+                <Add16Regular />
+                New database
+              </Button>
+            )}
             <Problems />
             {databases.isPending && <Loading />}
-            {databases.data && (
+            {databases.data && list.length === 0 && !isAdmin && (
+              <p className="text-text-muted">You have no databases yet. Ask an admin for access.</p>
+            )}
+            {databases.data && (list.length > 0 || isAdmin) && (
               <DatabaseList list={list} onDrop={(name) => setDialog({ kind: "drop", name })} />
             )}
             {list.length > 0 && (
@@ -142,16 +148,20 @@ function DatabaseList({ list, onDrop }: { list: Database[]; onDrop: (name: strin
                 )}
               </TableCell>
               <TableCell className="px-2">
-                <RowMenu
-                  name={database.name}
-                  dropLabel="Drop database"
-                  blocked={
-                    database.sessions > 0
-                      ? "Sessions use it. It can be dropped once they end."
-                      : null
-                  }
-                  onDrop={() => onDrop(database.name)}
-                />
+                {database.level === "admin" ? (
+                  <RowMenu
+                    name={database.name}
+                    dropLabel="Drop database"
+                    blocked={
+                      database.sessions > 0
+                        ? "Sessions use it. It can be dropped once they end."
+                        : null
+                    }
+                    onDrop={() => onDrop(database.name)}
+                  />
+                ) : (
+                  <span className="text-text-muted">{database.level}</span>
+                )}
               </TableCell>
             </TableRow>
           ))}

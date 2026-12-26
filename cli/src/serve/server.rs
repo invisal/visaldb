@@ -20,6 +20,7 @@ use std::{
 
 use visaldb::{
     Database, Error,
+    sql::pg::{Activities, Activity as ClientActivity, Level, Role as Shown},
     store::{
         Cache, CacheUsage, DiskCache, Durability, LocalLog, ObjectStore, Pool, Put, S3Options,
         S3Store,
@@ -27,11 +28,16 @@ use visaldb::{
 };
 use visaldb_s3::S3Objects;
 
-use super::{clients::Clients, load::Counts, tls::Tls};
+use super::{
+    admin::{Grant, RoleStatement},
+    clients::Clients,
+    load::Counts,
+    roles::{self, Role, Roles},
+    tls::Tls,
+};
 use crate::{
     Failure, block_on,
     config::{Config, Flush, NAME_RULE, Place, S3, is_name},
-    password::Users,
     storage::{Objects, Storage},
 };
 
@@ -67,6 +73,8 @@ pub type Store = Cache<Storage>;
 /// that are deleted already.
 pub struct Served {
     pub name: String,
+    /// Of this one, and not of another with the same name.
+    pub id: String,
     pub database: Database<Store>,
     /// How many sessions use it. It cannot be dropped while any do.
     sessions: AtomicUsize,
@@ -116,7 +124,8 @@ impl Drop for Attached {
     }
 }
 
-/// Why CREATE DATABASE or DROP DATABASE did not work: the code of PostgreSQL, and the reason.
+/// Why a statement about the server did not work: the code of PostgreSQL, and the reason.
+#[derive(Debug)]
 pub struct Refusal(pub &'static str, pub String);
 
 fn already_exists(name: &str) -> Refusal {
@@ -128,8 +137,8 @@ pub struct Server {
     home: Home,
     pool: Arc<Pool>,
     pub clients: Clients,
-    /// Without any, everyone may use every database.
-    pub users: Option<Arc<Users>>,
+    /// Without any, everyone may do everything.
+    pub roles: Roles,
     pub tls: Option<Tls>,
     /// Where PostgreSQL clients connect.
     listen: SocketAddr,
@@ -169,13 +178,13 @@ impl Drop for Running {
 }
 
 impl Server {
-    fn new(home: Home, pool: Arc<Pool>, users: Option<Arc<Users>>, tls: Option<Tls>) -> Self {
+    fn new(home: Home, pool: Arc<Pool>, roles: Roles, tls: Option<Tls>) -> Self {
         Self {
             databases: RwLock::default(),
             home,
             pool,
             clients: Clients::default(),
-            users,
+            roles,
             tls,
             listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             changing: Mutex::default(),
@@ -189,8 +198,11 @@ impl Server {
     pub fn of_config(config: Config, tls: Option<Tls>) -> Result<Self, Failure> {
         let pool = Arc::new(Pool::new(config.memory_cache));
         let home = Home::connect(config.place)?;
-        let users = config.users.map(|users| Arc::new(Users::new(users)));
-        let mut server = Self::new(home, pool, users, tls);
+        let roles = Roles::open(home.objects.within(roles::KEYS), config.users)?;
+        if !roles.has_users() {
+            create_first_user(&roles, config.needs_user)?;
+        }
+        let mut server = Self::new(home, pool, roles, tls);
         server.listen = config.listen;
         let names = server.find_all()?;
         for name in &names {
@@ -222,15 +234,16 @@ impl Server {
 
     /// Opens a database that is in storage, or creates it there.
     fn open(&self, name: &str) -> Result<&'static Served, Failure> {
-        let store = self.home.open(name)?;
+        let (id, store) = self.home.open(name)?;
         say(&format!("database {name:?}: {}", self.home.address(name)));
-        Ok(self.add(name.to_owned(), store))
+        Ok(self.add(name.to_owned(), id, store))
     }
 
-    fn add(&self, name: String, store: Storage) -> &'static Served {
+    fn add(&self, name: String, id: String, store: Storage) -> &'static Served {
         let served: &'static _ = Box::leak(Box::new(Served {
             database: Database::new(Cache::with_pool(store, &self.pool)),
             name: name.clone(),
+            id,
             sessions: AtomicUsize::new(0),
             locks: super::locks::Locks::default(),
             care: Mutex::default(),
@@ -295,18 +308,205 @@ impl Server {
             "version": env!("CARGO_PKG_VERSION"),
             "listen": self.listen.to_string(),
             "tls": self.tls.is_some(),
-            "users": self.users.is_some(),
+            "users": self.roles.has_users(),
             "retention_seconds": self.home.retention.as_secs(),
             "storage": storage,
         })
     }
 
-    /// The databases, in order of their names, for the admin pages: how many sessions use each,
-    /// what it has in storage, and what is not there yet.
-    pub fn databases(&self) -> Vec<serde_json::Value> {
+    /// The databases that a user may use, in order of their names, for the admin pages: how many
+    /// sessions use each, what it has in storage, what is not there yet, and the user's level.
+    pub fn databases(&self, user: &str) -> Vec<serde_json::Value> {
         // Not locked while looking at each.
         let databases: Vec<_> = read(&self.databases).values().copied().collect();
-        databases.into_iter().map(Served::describe).collect()
+        let databases = databases.into_iter().filter_map(|served| {
+            let level = self.level(user, served)?;
+            let mut described = served.describe();
+            described["level"] = level.name().into();
+            Some(described)
+        });
+        databases.collect()
+    }
+
+    /// What a user may do in a database now, or `None` for nothing.
+    pub fn level(&self, user: &str, served: &Served) -> Option<Level> {
+        self.roles.level(user, &served.name, &served.id)
+    }
+
+    /// The database for a user who has logged in, and what they may do there.
+    pub fn enter(&self, user: &str, name: &str) -> Result<(Attached, Level), Refusal> {
+        let attached = self.attach(name);
+        let level = attached
+            .as_ref()
+            .and_then(|attached| self.level(user, attached.0));
+        match (attached, level) {
+            (Some(attached), Some(level)) => Ok((attached, level)),
+            (None, _) if self.roles.is_admin(user) => Err(Refusal(
+                "3D000",
+                format!("database {name:?} does not exist"),
+            )),
+            // The same whether it exists, which is not for them to know.
+            _ => Err(Refusal(
+                "42501",
+                format!(
+                    "role {user:?} has no access to database {name:?}. An admin can give it: \
+                     GRANT reader ON DATABASE {name:?} TO {user:?}"
+                ),
+            )),
+        }
+    }
+
+    /// Fails for those who may not change databases and roles.
+    pub fn check_admin(&self, user: &str, command: &str) -> Result<(), Refusal> {
+        match self.roles.is_admin(user) {
+            true => Ok(()),
+            false => Err(Refusal(
+                "42501",
+                format!("permission denied: {command} needs an admin"),
+            )),
+        }
+    }
+
+    /// Runs a statement about roles. `pid` is the client that runs it, if it is one.
+    pub fn change_roles(
+        &self,
+        user: &str,
+        pid: Option<i32>,
+        command: &str,
+        statement: &RoleStatement,
+    ) -> Result<(), Refusal> {
+        let is_own_password = matches!(
+            statement,
+            RoleStatement::Alter { name, password: Some(_), is_admin: None } if name == user
+        );
+        if !is_own_password {
+            self.check_admin(user, command)?;
+        }
+        self.check_changeable()?;
+        match statement {
+            RoleStatement::Create {
+                name,
+                password,
+                is_admin,
+            } => {
+                let mut role = Role::new(name.clone(), password)?;
+                role.is_admin = *is_admin;
+                self.roles.create(role)?;
+            }
+            RoleStatement::Alter {
+                name,
+                password,
+                is_admin,
+            } => self.roles.update(std::slice::from_ref(name), |role| {
+                role.is_admin = is_admin.unwrap_or(role.is_admin);
+                password
+                    .as_ref()
+                    .map_or(Ok(()), |password| role.set_password(password))
+            })?,
+            RoleStatement::Drop { names, if_exists } => self.roles.remove(names, *if_exists)?,
+            RoleStatement::Grant { gives, what, names } => self.grant(*gives, what, names)?,
+        }
+        self.end_outdated(pid);
+        Ok(())
+    }
+
+    fn grant(&self, gives: bool, what: &Grant, names: &[String]) -> Result<(), Refusal> {
+        let change = |role: &mut Role, database: Option<(&str, &str)>, level| match gives {
+            true => role.grant(database, level),
+            false => role.revoke(database, level),
+        };
+        match what {
+            Grant::Admin => self.roles.update(names, |role| {
+                role.is_admin = gives;
+                Ok(())
+            }),
+            Grant::Everywhere(level) => self.roles.update(names, |role| change(role, None, *level)),
+            Grant::Databases(databases, level) => {
+                let databases = self.with_ids(databases)?;
+                self.roles.update(names, |role| {
+                    let mut all = databases.iter();
+                    all.try_for_each(|(name, id)| change(role, Some((name, id)), *level))
+                })
+            }
+        }
+    }
+
+    /// Fails if one of them does not exist.
+    fn with_ids(&self, names: &[String]) -> Result<Vec<(String, String)>, Refusal> {
+        let databases = read(&self.databases);
+        let with_id = |name: &String| match databases.get(name) {
+            Some(served) => Ok((name.clone(), served.id.clone())),
+            None => Err(Refusal(
+                "3D000",
+                format!("database {name:?} does not exist"),
+            )),
+        };
+        names.iter().map(with_id).collect()
+    }
+
+    /// For the admin pages: creates a user, or changes all of one at once.
+    pub fn put_role(&self, put: PutRole) -> Result<(), Refusal> {
+        self.check_changeable()?;
+        let names: Vec<_> = put.databases.iter().map(|(name, _)| name.clone()).collect();
+        let ids = self.with_ids(&names)?.into_iter().zip(&put.databases);
+        let databases: BTreeMap<_, _> = ids
+            .map(|((name, id), (_, level))| (name, (id, *level)))
+            .collect();
+        let apply = |role: &mut Role| {
+            role.is_admin = put.is_admin;
+            role.everywhere = put.everywhere;
+            role.databases.clone_from(&databases);
+        };
+        match (put.is_new, &put.password) {
+            (true, password) => {
+                let password = password.as_deref().unwrap_or_default();
+                let mut role = Role::new(put.name.clone(), password)?;
+                apply(&mut role);
+                self.roles.create(role)?;
+            }
+            (false, password) => {
+                self.roles.update(std::slice::from_ref(&put.name), |role| {
+                    apply(role);
+                    match password {
+                        Some(password) => role.set_password(password),
+                        None => Ok(()),
+                    }
+                })?;
+            }
+        }
+        self.end_outdated(None);
+        Ok(())
+    }
+
+    pub fn drop_role(&self, name: &str) -> Result<(), Refusal> {
+        self.check_changeable()?;
+        self.roles.remove(&[name.to_owned()], false)?;
+        self.end_outdated(None);
+        Ok(())
+    }
+
+    /// The users, for the admin pages.
+    pub fn describe_roles(&self) -> serde_json::Value {
+        let databases = read(&self.databases);
+        self.roles
+            .describe(|name, id| databases.get(name).is_some_and(|served| served.id == id))
+    }
+
+    /// Ends the clients that could do something else if they connected now. `but` is the one
+    /// that made the change: it need not log in for the first user that it has created.
+    fn end_outdated(&self, but: Option<i32>) {
+        let has_users = self.roles.has_users();
+        self.clients.end_where(|pid, access| {
+            let Access {
+                user,
+                database,
+                id,
+                level,
+                has_logged_in,
+            } = access;
+            self.roles.level(user, database, id) != Some(*level)
+                || (has_users && !has_logged_in && but != Some(pid))
+        });
     }
 
     /// What the history of the admin pages has for each minute.
@@ -421,6 +621,10 @@ impl Server {
             let reason = format!("cannot drop database {name:?}: {error}");
             return Err(Refusal("58030", reason));
         }
+        if let Err(Refusal(_, reason)) = self.roles.forget(name, &served.id) {
+            // They are only for this one, and not for the next with the same name.
+            eprintln!("database {name:?}: dropped, but not what roles could do in it: {reason}");
+        }
         Ok(())
     }
 
@@ -466,6 +670,90 @@ impl Server {
                 });
             }
         });
+    }
+}
+
+/// What the admin pages send for a user.
+pub struct PutRole {
+    pub is_new: bool,
+    pub name: String,
+    /// Needed for a new one. Otherwise, without it, it stays.
+    pub password: Option<String>,
+    pub is_admin: bool,
+    pub everywhere: Option<Level>,
+    pub databases: Vec<(String, Level)>,
+}
+
+/// What a client could do when it connected.
+#[derive(Clone, Debug)]
+pub struct Access {
+    pub user: String,
+    pub database: String,
+    pub id: String,
+    pub level: Level,
+    pub has_logged_in: bool,
+}
+
+/// The environment variable with the password of the first user.
+const FIRST_PASSWORD: &str = "VISALDB_PASSWORD";
+
+/// Its name, if it is not that of the user that PostgreSQL makes.
+const FIRST_USER: &str = "VISALDB_USER";
+
+/// Makes an admin if someone chose its password, or if there has to be one, as other computers
+/// can connect. Then the password is random, and is only shown now.
+fn create_first_user(roles: &Roles, is_needed: bool) -> Result<(), Failure> {
+    let chosen = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let password = chosen(FIRST_PASSWORD);
+    if password.is_none() && !is_needed {
+        return Ok(());
+    }
+    let name = chosen(FIRST_USER).unwrap_or_else(|| "postgres".to_owned());
+    let is_chosen = password.is_some();
+    let password = password.unwrap_or_else(|| {
+        let random = rand::random::<[u8; 18]>();
+        base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, random)
+    });
+    let refused = |Refusal(_, reason): Refusal| format!("the first user: {reason}");
+    let mut role = Role::new(name.clone(), &password).map_err(refused)?;
+    role.is_admin = true;
+    roles.create(role).map_err(refused)?;
+    // Without `say`: nobody could log in if this was lost.
+    match is_chosen {
+        true => println!("created user {name:?} with the password in {FIRST_PASSWORD}"),
+        false => {
+            println!("created user {name:?} with the password {password}");
+            println!("the password is not shown again, so keep it");
+        }
+    }
+    Ok(())
+}
+
+impl std::fmt::Debug for Server {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Server")
+    }
+}
+
+/// For the catalog and the functions of PostgreSQL.
+impl Activities for Server {
+    fn list(&self) -> Vec<ClientActivity> {
+        self.clients
+            .list()
+            .into_iter()
+            .map(|(client, _)| client)
+            .collect()
+    }
+
+    fn stop(&self, pid: i32, ends: bool) -> bool {
+        match ends {
+            true => self.clients.end(pid),
+            false => self.clients.cancel(pid).is_some(),
+        }
+    }
+
+    fn roles(&self) -> Vec<Shown> {
+        self.roles.list()
     }
 }
 
@@ -568,8 +856,8 @@ impl Home {
             .collect())
     }
 
-    /// Opens a database, or creates it if there is none.
-    fn open(&self, name: &str) -> visaldb::Result<Storage> {
+    /// Opens a database, or creates it if there is none. Also returns its ID.
+    fn open(&self, name: &str) -> visaldb::Result<(String, Storage)> {
         let id = self.id(name)?.ok_or_else(|| {
             visaldb::Error::InvalidSetting(format!("database {name:?} was dropped meanwhile"))
         })?;
@@ -598,7 +886,8 @@ impl Home {
                 ..S3Options::default()
             },
         };
-        block_on(S3Store::open_with(self.of(name, &id), options))
+        let store = block_on(S3Store::open_with(self.of(name, &id), options))?;
+        Ok((id, store))
     }
 
     /// The ID in the marker of a database, or `None` if it has none.

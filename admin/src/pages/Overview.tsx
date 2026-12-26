@@ -1,11 +1,16 @@
 import { LayoutBody, LayoutContent } from "@visaldb/design";
+import { Navigate } from "react-router";
 import { LoadPanel } from "../components/LoadPanel";
 import { Problems } from "../components/Problems";
 import { ServerPanel } from "../components/ServerPanel";
-import { MainSidebar, PageHeader } from "../Layout";
+import { MainSidebar, PageHeader, useMe } from "../Layout";
 
 /** The first page after login: how the server is doing, and how it is set up. */
 export function Overview() {
+  // The server only tells an admin. The first page of others is their databases.
+  if (!useMe().data?.admin) {
+    return <Navigate to="/databases" replace />;
+  }
   return (
     <>
       <MainSidebar />

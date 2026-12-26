@@ -154,8 +154,9 @@ Tools such as psql and DBeaver call these. [clients.md](clients.md) says more ab
 | `pg_encoding_to_char(...)` | `UTF8` |
 | `pg_backend_pid()` | The number of the connection, as in `pg_stat_activity`. Each has a new one. 1 in the admin pages |
 | `pg_cancel_backend(pid)` | Stops the statement that a connection runs, as `Ctrl-C` in `psql` does. False if there is no such connection |
-| `pg_terminate_backend(pid)` | Also ends the connection, which rolls back its open transaction. Any user can end any connection |
-| `pg_has_role`, `has_*_privilege`, `*_is_visible` | Always true. There is one role, which may do everything |
+| `pg_terminate_backend(pid)` | Also ends the connection, which rolls back its open transaction. Only an admin can end or cancel those of other users |
+| `has_*_privilege` | Whether the level of the user allows it. NULL when asked about another user |
+| `pg_has_role`, `*_is_visible` | Always true |
 | `pg_is_in_recovery()`, `pg_relation_is_publishable(...)` | False |
 | `pg_stat_get_numscans(...)` | 0 |
 | `pg_tablespace_location(...)` | An empty text |
@@ -362,7 +363,7 @@ DROP TRIGGER [IF EXISTS] name ON t;
   column cannot change.
 - `ENABLE` and `DISABLE TRIGGER ALL` are not supported, as they would also be about the checks of
   foreign keys in PostgreSQL. `USER` means all triggers.
-- `ALTER FUNCTION ... OWNER TO` and `SECURITY DEFINER` change nothing, as there is one role.
+- `ALTER FUNCTION ... OWNER TO` and `SECURITY DEFINER` change nothing, as nothing belongs to a role.
 
 Different from PostgreSQL: a trigger cannot break a foreign key. If one stops the change that
 `ON DELETE CASCADE` wants to make, the statement fails. The
@@ -527,6 +528,37 @@ as it cannot end the sessions of others: a database that someone uses cannot be 
 - `SET CONSTRAINTS ... IMMEDIATE` or `DEFERRED` changes nothing, as every constraint is checked
   at the end of each statement.
 
+## Users
+
+Without users, everyone who can connect may do everything. From the first one on, which has to be
+an admin, everyone has to log in.
+
+```sql
+CREATE ROLE root LOGIN SUPERUSER PASSWORD '...';   -- an admin
+CREATE ROLE ana LOGIN PASSWORD '...';              -- can use no database yet
+GRANT reader ON DATABASE shop, blog TO ana;
+GRANT editor ON ALL DATABASES TO ana;              -- also those created later
+GRANT admin TO ana;                                -- the same as ALTER ROLE ana SUPERUSER
+REVOKE reader ON DATABASE shop FROM ana;
+ALTER ROLE ana PASSWORD '...';                     -- also by ana
+DROP ROLE ana;
+```
+
+| Level    | May                                                                    |
+| -------- | ---------------------------------------------------------------------- |
+| `reader` | Read, and use other branches                                           |
+| `editor` | Also change data and tables, and create and drop branches              |
+| `admin`  | Everything on the server, such as users, databases and `RESTORE`       |
+
+- If a role has a level for all databases and another for one, the higher counts.
+- A change counts at once: it ends the open connections whose level is another now.
+- The levels are not in PostgreSQL. Its privileges of tables and columns, groups and row-level
+  security are errors here, also in `GRANT` and `REVOKE`.
+- These statements cannot be in a transaction. Several in one query run one after another.
+- Users are beside the databases and not in one, so `RESTORE` never changes them. A new database
+  with the name of a dropped one has none of its grants.
+- Users in the config are admins, and only the config can change them.
+
 ## Compatibility with PostgreSQL
 
 The server speaks the protocol of PostgreSQL 3.0, and says that it is PostgreSQL 17.6. Where
@@ -553,7 +585,7 @@ Where we are different on purpose:
 | Time zone | The setting `timezone` | Always UTC |
 | Isolation | `READ COMMITTED` unless asked | Always `SERIALIZABLE`, whatever is asked |
 | Schemas | Any | Only `public`, and `pg_catalog` for reading |
-| Roles and privileges | Any | One role, which may do everything |
+| Roles and privileges | Any | Three levels for each database, see [Users](#users) |
 | Sequences | Objects of their own | Only the numbers of one column, counting by one |
 | Arrays | A type of column | Only texts such as `{1,2}`, for the catalog and for `ANY` |
 | Collations | Many | Texts are compared by their bytes |

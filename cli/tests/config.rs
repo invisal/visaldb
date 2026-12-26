@@ -248,17 +248,23 @@ fn exists(data: &Path, name: &str) -> bool {
 }
 
 #[test]
-fn serve_needs_a_config() {
+fn serve_refuses_a_directory_with_something_else() {
     let directory = Directory::new("one");
     let path = directory.0.join("one");
     fs::create_dir(&path).unwrap();
-    let output = visaldb(&["serve", path.to_str().unwrap()], "");
-    assert!(!output.status.success());
-    assert!(
-        text(&output.stderr).contains("not a config"),
-        "{}",
-        text(&output.stderr)
-    );
+    let refused = |reason: &str| {
+        let output = visaldb(&["serve", path.to_str().unwrap()], "");
+        assert!(!output.status.success());
+        let error = text(&output.stderr);
+        assert!(error.contains(reason), "{error}");
+    };
+    fs::write(path.join("letter.txt"), "").unwrap();
+    refused("something else");
+    fs::remove_file(path.join("letter.txt")).unwrap();
+    // What `visaldb query` makes.
+    let made = visaldb(&["query", path.to_str().unwrap(), CREATE], "");
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    refused("is one database");
     let output = visaldb(&["serve", "--port", "0", path.to_str().unwrap()], "");
     assert!(text(&output.stderr).contains("Usage"));
 }
@@ -305,10 +311,8 @@ fn a_wrong_config_starts_nothing() {
     assert!(!output.status.success());
     let errors = text(&output.stderr);
     let lines: Vec<_> = errors.lines().collect();
-    assert_eq!(lines.len(), 3, "{errors}");
-    assert!(lines[0].contains("\"dangerous_allow_no_tls\""));
-    assert!(lines[1].contains("CREATE DATABASE"));
-    assert!(lines[2].contains("\"users\""));
+    assert_eq!(lines.len(), 1, "{errors}");
+    assert!(lines[0].contains("CREATE DATABASE"));
     assert!(!directory.0.join("data").exists());
 
     // These would take a config for a database, or create one.

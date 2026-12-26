@@ -1179,6 +1179,7 @@ impl Scope<'_> {
                     PgFunction::Match { .. }
                     | PgFunction::ArrayToString
                     | PgFunction::RelationOid
+                    | PgFunction::Privilege { .. }
                     | PgFunction::QuoteIdent,
                     _,
                 )
@@ -1197,6 +1198,15 @@ impl Scope<'_> {
             };
             self.learn(argument, Some(expected));
             bound.push(self.bind(argument, depth + 1)?.0);
+        }
+        if let (PgFunction::Privilege { .. }, Parameters::Values(inputs)) =
+            (function, &self.parameters)
+        {
+            let session = inputs.context.map(|context| context.session);
+            let session = session.cloned().unwrap_or_default();
+            for text in [session.level.name().to_owned(), session.user] {
+                bound.push(Expression::Constant(Value::Text(text)));
+            }
         }
         let catalog = match self.parameters {
             Parameters::Values(inputs) => inputs.context.and_then(|context| context.catalog),

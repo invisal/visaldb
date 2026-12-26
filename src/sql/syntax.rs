@@ -1,7 +1,7 @@
 //! What a SQL statement says, before we know whether it makes sense.
 
 use super::{
-    branch::BranchStatement, copy::Copy, like::Like, pg::functions::PgFunction,
+    branch::BranchStatement, copy::Copy, like::Like, pg::Level, pg::functions::PgFunction,
     sequence::SequenceStatement, text::TextFunction, trigger::TriggerStatement,
 };
 use crate::{
@@ -80,6 +80,38 @@ pub struct Subquery {
 }
 
 impl Statement {
+    /// Who may run this. A new kind of statement has to say it here, so there is no `_`.
+    pub fn level(&self) -> Level {
+        match self {
+            Statement::Select(_)
+            | Statement::Explain(_)
+            | Statement::Begin
+            | Statement::Commit
+            | Statement::Rollback
+            | Statement::Savepoint(_)
+            | Statement::Release(_)
+            | Statement::RollbackTo(_)
+            | Statement::Branch(BranchStatement::Show | BranchStatement::Use(_)) => Level::Reader,
+            // It changes what everyone sees, and drops what others did since.
+            Statement::Branch(BranchStatement::Restore { .. }) => Level::Admin,
+            Statement::Branch(BranchStatement::Create { .. } | BranchStatement::Drop(_))
+            | Statement::CreateTable(_)
+            | Statement::AlterTable(_)
+            | Statement::CreateIndex(_)
+            | Statement::DropTable(_)
+            | Statement::DropIndex(_)
+            | Statement::CreateView(_)
+            | Statement::DropView(_)
+            | Statement::Insert(_)
+            | Statement::Copy(_)
+            | Statement::Update(_)
+            | Statement::Delete(_)
+            | Statement::Sequence(_)
+            | Statement::Trigger(_)
+            | Statement::Comment => Level::Editor,
+        }
+    }
+
     /// Returns whether this can take long, or change a lot, so that it should have a
     /// transaction without a time limit.
     pub fn is_long(&self) -> bool {

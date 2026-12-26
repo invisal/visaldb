@@ -39,7 +39,7 @@ PostgreSQL about itself. visaldb answers those questions from its own definition
 - Functions such as `format_type`, `pg_get_constraintdef`, `pg_get_indexdef`, `pg_get_triggerdef`,
   `pg_get_functiondef`, `pg_get_expr`,
   `quote_ident` and `pg_size_pretty` work. Those about privileges and visibility always say
-  yes: there is one role, which may do everything.
+  yes, or for `has_*_privilege`, what the level of the user allows.
 - `current_database()` is the name that the client connected with, and `session_user` the
   user.
 

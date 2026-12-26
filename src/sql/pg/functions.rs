@@ -6,7 +6,7 @@
 
 use std::{fmt, sync::Arc};
 
-use super::{SERVER_VERSION, catalog::Snapshot, types};
+use super::{Level, SERVER_VERSION, catalog::Snapshot, types};
 use crate::{
     Error, Result,
     relational::{Type, Value},
@@ -83,6 +83,11 @@ pub enum PgFunction {
     Database,
     /// `session_user` and `pg_get_userbyid`: there is one role, whoever is connected.
     User,
+    /// `has_table_privilege([user,] table, privilege)` and the like, with at most this many
+    /// arguments. The binder adds the level and the name of the user.
+    Privilege {
+        most: usize,
+    },
     /// `current_setting(name [, missing_ok])`, as `pg_settings` has it.
     Setting,
 }
@@ -118,12 +123,14 @@ pub fn find(name: &str) -> Option<Found> {
         "visaldb_number_element" => Function(PgFunction::NumberElement),
         "quote_ident" => Function(PgFunction::QuoteIdent),
         "pg_size_pretty" => Function(PgFunction::SizePretty),
-        // There is one role, which may do everything.
+        // What belongs to someone belongs to whoever is connected.
         "pg_has_role" => yes(),
-        name if name.ends_with("_is_visible")
-            || name.starts_with("has_") && name.ends_with("_privilege") =>
-        {
-            yes()
+        name if name.ends_with("_is_visible") => yes(),
+        // The object, a column of it for that kind, and the privilege, after the user if there
+        // is one.
+        "has_column_privilege" => Function(PgFunction::Privilege { most: 4 }),
+        name if name.starts_with("has_") && name.ends_with("_privilege") => {
+            Function(PgFunction::Privilege { most: 3 })
         }
         // For tables that are not partitions, it is the table itself, as a `regclass`.
         "pg_partition_ancestors" | "pg_partition_root" => Function(PgFunction::RelationOid),
@@ -139,15 +146,6 @@ pub fn find(name: &str) -> Option<Found> {
         ))),
         "pg_encoding_to_char" => Constant(Value::Text("UTF8".into())),
         "pg_tablespace_location" => Constant(Value::Text(String::new())),
-        "pg_table_is_visible"
-        | "pg_type_is_visible"
-        | "pg_function_is_visible"
-        | "has_table_privilege"
-        | "has_schema_privilege"
-        | "has_database_privilege"
-        | "has_column_privilege"
-        | "has_sequence_privilege"
-        | "has_any_column_privilege" => yes(),
         "pg_relation_is_publishable" | "pg_is_in_recovery" => Constant(Value::Boolean(false)),
         "pg_stat_get_numscans" => Constant(Value::Integer(0)),
         "pg_backend_pid" => Function(PgFunction::BackendPid),
@@ -187,6 +185,7 @@ impl PgFunction {
             PgFunction::BackendPid => (0, 0),
             PgFunction::Database | PgFunction::User => (0, 1),
             PgFunction::Setting => (1, 2),
+            PgFunction::Privilege { most } => (most - 1, most),
             _ => (1, 1),
         }
     }
@@ -204,6 +203,7 @@ impl PgFunction {
             | PgFunction::SeriesBound => Type::Int32,
             PgFunction::ArrayContains
             | PgFunction::Match { .. }
+            | PgFunction::Privilege { .. }
             | PgFunction::StopBackend { .. } => Type::Boolean,
             _ => Type::Text,
         }
@@ -439,10 +439,31 @@ impl PgFunction {
                 let Value::Integer(pid) = first else {
                     return Ok(Value::Null);
                 };
-                let activities = catalog()?.activities;
                 let pid = i32::try_from(*pid).ok();
-                let stop = activities.zip(pid).map(|(all, pid)| all.stop(pid, ends));
-                Value::Boolean(stop.unwrap_or(false))
+                let stopped = pid.map(|pid| catalog()?.stop(pid, ends)).transpose()?;
+                Value::Boolean(stopped.unwrap_or(false))
+            }
+            PgFunction::Privilege { most } => {
+                let [given @ .., Value::Text(level), Value::Text(user)] = arguments else {
+                    return Ok(Value::Null);
+                };
+                // What others may do is not known here.
+                let is_own = match first {
+                    _ if given.len() < most => true,
+                    Value::Text(name) => name == user,
+                    other => *other == Value::Integer(super::catalog::ROLE.into()),
+                };
+                let Some(Value::Text(wanted)) = given.last().filter(|_| is_own) else {
+                    return Ok(Value::Null);
+                };
+                let is_reader = level == Level::Reader.name();
+                // As in PostgreSQL, one of several is enough.
+                let mut wanted = wanted
+                    .split(',')
+                    .map(|each| each.trim().to_ascii_uppercase());
+                Value::Boolean(wanted.any(|each| {
+                    !is_reader || matches!(&*each, "SELECT" | "USAGE" | "CONNECT" | "EXECUTE")
+                }))
             }
             PgFunction::Setting => {
                 let Value::Text(name) = first else {

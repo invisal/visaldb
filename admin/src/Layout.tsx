@@ -3,6 +3,8 @@ import {
   Database20Regular,
   Home20Filled,
   Home20Regular,
+  People20Filled,
+  People20Regular,
   PlugConnected20Filled,
   PlugConnected20Regular,
   SignOut20Regular,
@@ -23,7 +25,8 @@ import { Link, Navigate, Outlet, useMatch, useNavigate } from "react-router";
 import { getMe, isUnauthorized, logout } from "./api";
 import { Loading } from "./components/Loading";
 
-const useMe = () => useQuery({ queryKey: ["me"], queryFn: getMe });
+/** Who is logged in. The pages after the login can ask, as it is known by then. */
+export const useMe = () => useQuery({ queryKey: ["me"], queryFn: getMe });
 
 /** The pages after login. Each has its own sidebar and content, side by side in here. */
 export function Layout() {
@@ -55,6 +58,8 @@ export function MainSidebar() {
   const overview = useMatch("/") !== null;
   const databases = useMatch("/databases") !== null;
   const connections = useMatch("/connections") !== null;
+  const users = useMatch("/users") !== null;
+  const isAdmin = useMe().data?.admin === true;
   return (
     <Sidebar collapse="hidden">
       <div className="flex h-8 shrink-0 items-center gap-2.5 px-2 font-semibold">
@@ -62,13 +67,15 @@ export function MainSidebar() {
         VisalDB
       </div>
       <nav aria-label="Main" className="flex flex-col gap-0.5">
-        <SidebarItem
-          render={<Link to="/" />}
-          icon={<Home20Regular />}
-          activeIcon={<Home20Filled />}
-          label="Overview"
-          active={overview}
-        />
+        {isAdmin && (
+          <SidebarItem
+            render={<Link to="/" />}
+            icon={<Home20Regular />}
+            activeIcon={<Home20Filled />}
+            label="Overview"
+            active={overview}
+          />
+        )}
         <SidebarItem
           render={<Link to="/databases" />}
           icon={<Database20Regular />}
@@ -83,6 +90,15 @@ export function MainSidebar() {
           label="Connections"
           active={connections}
         />
+        {isAdmin && (
+          <SidebarItem
+            render={<Link to="/users" />}
+            icon={<People20Regular />}
+            activeIcon={<People20Filled />}
+            label="Users"
+            active={users}
+          />
+        )}
       </nav>
     </Sidebar>
   );

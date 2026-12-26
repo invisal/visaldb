@@ -1,4 +1,8 @@
-//! The file that says which databases a server has.
+//! What a server needs to know before it can start: where its databases are, and where it
+//! listens. A file says it, or the command line, which only needs a directory.
+//!
+//! What can change while the server runs is not here but with the databases: which there are,
+//! and the users. The file can have users too, which only it can change.
 //!
 //! Every mistake is reported, not only the first, and before anything is opened. A key that
 //! is not known is a mistake too, so nothing in the file is ignored.
@@ -39,8 +43,14 @@ pub struct Config {
     pub allow_no_tls: bool,
     pub memory_cache: usize,
     pub place: Place,
-    /// Without any, everyone who can connect may use every database.
+    /// Other computers can connect, and nothing says that they may without TLS. So without
+    /// `tls`, the server makes a certificate itself.
+    pub needs_certificate: bool,
+    /// Those that only the config changes. Others are with the databases.
     pub users: Option<HashMap<String, Verifier>>,
+    /// Other computers can connect, and nothing says that they may without a password. So
+    /// without any users, the server makes the first one.
+    pub needs_user: bool,
     /// The admin pages, in a browser. `None` with `"admin": false`.
     pub admin: Option<Admin>,
 }
@@ -112,6 +122,57 @@ pub fn is_name(name: &str) -> bool {
 /// Why a name cannot be one of a database.
 pub const NAME_RULE: &str =
     "a database name can only have letters, digits, _ and -, and at most 63 of them";
+
+/// What the command line can say about a server without a config.
+#[derive(Debug, Default)]
+pub struct Options {
+    pub listen: Option<String>,
+    pub admin_listen: Option<String>,
+    pub allow_no_tls: bool,
+}
+
+/// For a server whose databases are in a directory, with the defaults for everything else.
+pub fn of_directory(path: &Path, options: Options) -> Result<Config, Failure> {
+    let read = |option: &str, text: Option<String>| -> Result<_, Failure> {
+        let Some(text) = text else {
+            return Ok(None);
+        };
+        let reason = || format!("{option} needs an address such as 0.0.0.0:5432, not {text:?}");
+        Ok(Some(address(&text).ok_or_else(reason)?))
+    };
+    let listen = read("--listen", options.listen)?;
+    let listen = listen.unwrap_or(SocketAddr::from((Ipv4Addr::LOCALHOST, DEFAULT_PORT)));
+    let admin = read("--admin-listen", options.admin_listen)?;
+    let admin = admin.map_or_else(Admin::default, |listen| Admin {
+        listen,
+        is_default: false,
+    });
+    if admin.listen == listen && listen.port() != 0 {
+        return Err(format!("the admin pages cannot be at {listen} too, as the server is").into());
+    }
+    let is_exposed = [listen, admin.listen]
+        .iter()
+        .any(|at| !at.ip().is_loopback());
+    let defaults = LocalLog::new("");
+    Ok(Config {
+        listen,
+        tls: None,
+        allow_no_tls: options.allow_no_tls,
+        needs_certificate: is_exposed && !options.allow_no_tls,
+        memory_cache: MEMORY_CACHE as usize,
+        place: Place::Files(Files {
+            path: path.to_owned(),
+            flush: Flush {
+                interval: defaults.flush_interval,
+                size: defaults.flush_size,
+            },
+            retention: S3Options::default().retention,
+        }),
+        users: None,
+        needs_user: is_exposed,
+        admin: Some(admin),
+    })
+}
 
 /// Whether the file is a config, and not a database.
 pub fn is_config(path: &Path) -> bool {
@@ -266,8 +327,8 @@ fn read_config(json: &Value, directory: &Path, errors: &Errors) -> Option<Config
     let listen = object.parsed("listen", "\"127.0.0.1:5432\"", address);
     let listen = listen.unwrap_or(SocketAddr::from((Ipv4Addr::LOCALHOST, DEFAULT_PORT)));
     let admin = read_admin(&object, listen);
-    // What other computers can connect to, if anything. The pages ask for the same users and
-    // send the same data, so they need what the server needs.
+    // Whether other computers can connect to any. The pages ask for the same users and send
+    // the same data, so they need what the server needs.
     let others = [Some(listen), admin.as_ref().map(|admin| admin.listen)];
     let exposed = others
         .into_iter()
@@ -275,12 +336,7 @@ fn read_config(json: &Value, directory: &Path, errors: &Errors) -> Option<Config
         .find(|at| !at.ip().is_loopback());
     let tls = object.object("tls").map(|tls| read_tls(&tls, directory));
     let allow_no_tls = object.flag("dangerous_allow_no_tls");
-    if let Some(listen) = exposed.filter(|_| !object.has("tls") && !allow_no_tls) {
-        object.fail(format!(
-            "other computers can connect to {listen}, so it needs \"tls\" with a certificate, or \
-             \"dangerous_allow_no_tls\": true to let everyone on the way read the data"
-        ));
-    }
+    let needs_certificate = exposed.is_some() && !object.has("tls") && !allow_no_tls;
     let memory_cache = object.parsed("memory_cache", "\"256MB\"", size);
     let place = match (object.has("files"), object.object("s3")) {
         (true, None) => read_files(&object, directory).map(Place::Files),
@@ -302,15 +358,19 @@ fn read_config(json: &Value, directory: &Path, errors: &Errors) -> Option<Config
              \"s3\", and CREATE DATABASE adds one",
         );
     }
-    let users = read_users(&object, exposed);
+    let users = read_users(&object);
+    let is_open = object.flag("dangerous_allow_no_password");
+    let needs_user = exposed.is_some() && !is_open;
     object.finish();
     Some(Config {
         listen,
         tls: tls.flatten(),
         allow_no_tls,
+        needs_certificate,
         memory_cache: memory_cache.unwrap_or(MEMORY_CACHE) as usize,
         place: place?,
         users,
+        needs_user,
         admin,
     })
 }
@@ -454,19 +514,11 @@ fn read_s3(object: &Object, directory: &Path) -> Option<S3> {
     })
 }
 
-/// `exposed` is what other computers can connect to.
-fn read_users(object: &Object, exposed: Option<SocketAddr>) -> Option<HashMap<String, Verifier>> {
-    let is_open = object.flag("dangerous_allow_no_password");
+fn read_users(object: &Object) -> Option<HashMap<String, Verifier>> {
     if !object.has("users") {
-        if let Some(listen) = exposed.filter(|_| !is_open) {
-            object.fail(format!(
-                "other computers can connect to {listen}, so it needs \"users\", or \
-                 \"dangerous_allow_no_password\": true to let everyone in"
-            ));
-        }
         return None;
     }
-    if is_open {
+    if object.flag("dangerous_allow_no_password") {
         object.fail("it can have \"users\" or \"dangerous_allow_no_password\", not both");
     }
     let mut users = HashMap::new();
@@ -634,26 +686,59 @@ mod tests {
     }
 
     #[test]
-    fn without_tls_other_computers_need_a_dangerous_setting() {
+    fn a_directory_needs_no_config() {
+        let config = of_directory(Path::new("data"), Options::default()).unwrap();
+        assert_eq!(config.listen, "127.0.0.1:5432".parse().unwrap());
+        assert_eq!(config.admin, Some(Admin::default()));
+        assert!(!config.needs_user && !config.needs_certificate);
+        let Place::Files(files) = config.place else {
+            panic!("not in files");
+        };
+        assert_eq!(files.path, Path::new("data"));
+
+        let start = |listen: &str, admin: &str, allow_no_tls| {
+            let options = Options {
+                listen: Some(listen.to_owned()),
+                admin_listen: Some(admin.to_owned()),
+                allow_no_tls,
+            };
+            of_directory(Path::new("data"), options)
+        };
+        // One that others can reach is enough.
+        for (listen, admin) in [("0.0.0.0:1", "127.0.0.1:2"), ("127.0.0.1:1", "0.0.0.0:2")] {
+            let config = start(listen, admin, false).unwrap();
+            assert!(config.needs_user && config.needs_certificate);
+            let config = start(listen, admin, true).unwrap();
+            assert!(config.needs_user && !config.needs_certificate);
+        }
+        assert!(start("5432", "127.0.0.1:2", false).is_err());
+        assert!(start("127.0.0.1:1", "127.0.0.1:1", false).is_err());
+    }
+
+    #[test]
+    fn other_computers_need_tls_unless_a_dangerous_setting_says_not() {
         let start = |settings: &str| {
             let text =
                 format!(r#"{{{settings}, "files": "data", "dangerous_allow_no_password": true}}"#);
-            parse(&text, Path::new("")).map(|config| config.allow_no_tls)
+            let config = parse(&text, Path::new(""))?;
+            Ok::<_, Vec<String>>((config.allow_no_tls, config.needs_certificate))
         };
         let tls = r#""tls": {"cert": "c", "key": "k"}"#;
         for listen in ["0.0.0.0:1", "10.0.0.5:1", "[::]:1"] {
             let listen = format!(r#""listen": "{listen}""#);
-            let refused = start(&listen).unwrap_err();
-            assert!(refused.len() == 1 && refused[0].contains("dangerous_allow_no_tls"));
+            assert_eq!(start(&listen), Ok((false, true)));
             let no = format!(r#"{listen}, "dangerous_allow_no_tls": false"#);
-            assert!(start(&no).is_err());
+            assert_eq!(start(&no), Ok((false, true)));
             let yes = format!(r#"{listen}, "dangerous_allow_no_tls": true"#);
-            assert_eq!(start(&yes), Ok(true));
-            assert_eq!(start(&format!("{listen}, {tls}")), Ok(false));
-            assert_eq!(start(&format!("{yes}, {tls}")), Ok(true));
+            assert_eq!(start(&yes), Ok((true, false)));
+            assert_eq!(start(&format!("{listen}, {tls}")), Ok((false, false)));
+            assert_eq!(start(&format!("{yes}, {tls}")), Ok((true, false)));
         }
         for listen in ["127.0.0.1:1", "localhost:1", "[::1]:1"] {
-            assert_eq!(start(&format!(r#""listen": "{listen}""#)), Ok(false));
+            assert_eq!(
+                start(&format!(r#""listen": "{listen}""#)),
+                Ok((false, false))
+            );
         }
         for (settings, reason) in [
             (
@@ -687,9 +772,6 @@ mod tests {
         assert_eq!(
             found,
             [
-                "other computers can connect to 0.0.0.0:5432, so it needs \"tls\" with a \
-                 certificate, or \"dangerous_allow_no_tls\": true to let everyone on the way \
-                 read the data",
                 "\"memory_cache\" must look like \"256MB\", not \"lots\"",
                 "s3: \"bucket\" is missing",
                 "s3: unknown key \"retension\"",
@@ -743,15 +825,28 @@ mod tests {
                     "dangerous_allow_no_password": true}"#,
                 "not both",
             ),
-            (
-                r#"{"files": "a", "listen": "0.0.0.0:1", "dangerous_allow_no_tls": true}"#,
-                "it needs \"users\"",
-            ),
             ("[]", "must be an object"),
             ("{", "line 1"),
         ] {
             let found = errors(config);
             assert!(found[0].contains(reason), "{config}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn other_computers_need_a_password_unless_a_dangerous_setting_says_not() {
+        for (settings, needs_user) in [
+            (r#""listen": "0.0.0.0:1""#, true),
+            (r#""admin": { "listen": "0.0.0.0:1" }"#, true),
+            (r#""listen": "127.0.0.1:1""#, false),
+            (
+                r#""listen": "0.0.0.0:1", "dangerous_allow_no_password": true"#,
+                false,
+            ),
+        ] {
+            let text = format!(r#"{{ "files": "a", {settings} }}"#);
+            let config = parse(&text, Path::new("")).unwrap();
+            assert_eq!(config.needs_user, needs_user, "{settings}");
         }
     }
 
@@ -803,14 +898,17 @@ mod tests {
                 format!(r#"{{"files": "data", "admin": {{"listen": "0.0.0.0:5480"}}{settings}}}"#);
             parse(&text, Path::new(""))
         };
-        let found = start("").unwrap_err();
-        assert_eq!(found.len(), 2, "{found:?}");
-        assert!(found[0].contains("0.0.0.0:5480") && found[0].contains("\"tls\""));
-        assert!(found[1].contains("0.0.0.0:5480") && found[1].contains("\"users\""));
-        let users = r#", "users": [{"user": "u", "password": "p"}]"#;
-        assert!(start(&format!(r#"{users}, "tls": {{"cert": "c", "key": "k"}}"#)).is_ok());
+        let needs = |settings: &str| {
+            let config = start(settings).unwrap();
+            (config.needs_certificate, config.needs_user)
+        };
+        assert_eq!(needs(""), (true, true));
+        assert_eq!(
+            needs(r#", "tls": {"cert": "c", "key": "k"}"#),
+            (false, true)
+        );
         let open = r#", "dangerous_allow_no_tls": true, "dangerous_allow_no_password": true"#;
-        assert!(start(open).is_ok());
+        assert_eq!(needs(open), (false, false));
     }
 
     #[test]

@@ -140,6 +140,17 @@ impl Users {
         let hasher = RandomState::new();
         Self { users, hasher }
     }
+
+    /// Others, with the same answers for those that do not exist.
+    pub fn with(&self, users: HashMap<String, Verifier>) -> Self {
+        let hasher = self.hasher.clone();
+        Self { users, hasher }
+    }
+
+    /// The verifier as a text, which changes with the password.
+    pub fn verifier(&self, name: &str) -> Option<String> {
+        self.users.get(name).map(Verifier::to_string)
+    }
 }
 
 impl Users {

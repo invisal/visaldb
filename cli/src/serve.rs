@@ -9,6 +9,7 @@ mod load;
 mod locks;
 mod pages;
 mod query;
+mod roles;
 mod samples;
 mod server;
 mod settings;
@@ -74,20 +75,28 @@ use visaldb::{
     Error, Raised, Severity,
     relational::{Type, Value},
     rows_read,
-    sql::{Connection, Description, Prepared, QueryResult, pg::ActivityState, statement_end},
+    sql::{
+        Connection, Description, Prepared, QueryResult,
+        pg::{ActivityState, Level},
+        statement_end,
+    },
     store::MAIN_BRANCH,
 };
 
 use admin::Admin;
 use clients::{Client, Listed};
-use server::{Attached, Refusal, Running, Served, Server, Store};
+use server::{Access, Attached, Refusal, Running, Served, Server, Store};
 use settings::{Request, STATEMENT_TIMEOUT, Settings};
 use tls::Tls;
 pub use tls::TlsFiles;
 use together::Together;
 use value::{array_type, chosen_type, decode, encode, formats, pg_type};
 
-use crate::{Failure, HELP, config, is_empty};
+use crate::{
+    Failure, HELP,
+    config::{self, Config, Options, Place},
+    is_empty,
+};
 
 pub const DEFAULT_PORT: u16 = 5432;
 
@@ -95,31 +104,11 @@ pub const DEFAULT_PORT: u16 = 5432;
 const STACK_BYTES: usize = 8 << 20;
 
 pub fn run(arguments: &[String]) -> Result<(), Failure> {
-    let path = match arguments {
-        [help] if help == "--help" || help == "-h" => {
-            print!("{HELP}");
-            return Ok(());
-        }
-        [option] if option.starts_with("--") => {
-            return Err(format!("unknown option {option}\n\n{HELP}").into());
-        }
-        [path] => Path::new(path),
-        _ => return Err(HELP.into()),
+    let Some(mut config) = read_arguments(arguments)? else {
+        print!("{HELP}");
+        return Ok(());
     };
-    if !path.exists() {
-        return Err(format!("{} does not exist", path.display()).into());
-    }
-    if !config::is_config(path) {
-        return Err(format!(
-            "{} is not a config. serve needs one, with \"files\": a directory for the \
-             databases, or \"s3\"\n\n{HELP}",
-            path.display()
-        )
-        .into());
-    }
-
     // First the port, so that a wrong one creates nothing.
-    let mut config = config::read(path)?;
     let tls = config.tls.clone();
     let tls = tls.map(|files| Tls::load(files, config.allow_no_tls));
     let tls = tls.transpose().map_err(|error| format!("tls: {error}"))?;
@@ -127,6 +116,17 @@ pub fn run(arguments: &[String]) -> Result<(), Failure> {
     // Such as port 0: the one that was given, for the admin pages.
     config.listen = listener.local_addr()?;
     let admin = config.admin.take().map(|admin| web::listen(&admin));
+    let tls = match tls {
+        None if config.needs_certificate => {
+            let directory = match &config.place {
+                Place::Files(files) => &files.path,
+                Place::S3(s3) => &s3.local_path,
+            };
+            let made = TlsFiles::own(directory).and_then(|files| Tls::load(files, false));
+            Some(made.map_err(|error| format!("tls: {error}"))?)
+        }
+        tls => tls,
+    };
     let server = Server::of_config(config, tls)?;
     let admin = admin.transpose()?.flatten();
     // It is used until the program ends. To end it is safe at any time, as after a crash.
@@ -153,6 +153,78 @@ pub fn run(arguments: &[String]) -> Result<(), Failure> {
         if let Err(error) = client {
             eprintln!("cannot serve a client: {error}");
         }
+    }
+    Ok(())
+}
+
+/// Returns `None` if someone only asks for help.
+fn read_arguments(arguments: &[String]) -> Result<Option<Config>, Failure> {
+    let mut options = Options::default();
+    let mut paths = Vec::new();
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        let mut value = || {
+            let value = arguments.next().cloned();
+            value.ok_or_else(|| format!("{argument} needs an address"))
+        };
+        match argument.as_str() {
+            "--help" | "-h" => return Ok(None),
+            "--listen" => options.listen = Some(value()?),
+            "--admin-listen" => options.admin_listen = Some(value()?),
+            "--dangerous-allow-no-tls" => options.allow_no_tls = true,
+            option if option.starts_with('-') => {
+                return Err(format!("unknown option {option}\n\n{HELP}").into());
+            }
+            path => paths.push(Path::new(path)),
+        }
+    }
+    let [path] = paths[..] else {
+        return Err(HELP.into());
+    };
+    let show = path.display();
+    if config::is_config(path) {
+        let Options {
+            listen: None,
+            admin_listen: None,
+            allow_no_tls: false,
+        } = options
+        else {
+            return Err(format!("{show} is a config, so say it there and not in options").into());
+        };
+        return config::read(path).map(Some);
+    }
+    // Rather a mistake than the name of a directory.
+    if !path.exists() && path.extension().is_some_and(|end| end == "json") {
+        return Err(format!("{show} does not exist").into());
+    }
+    if path.is_file() {
+        return Err(format!("{show} is not a config, which is JSON, and not a directory").into());
+    }
+    check_directory(path)?;
+    config::of_directory(path, options).map(Some)
+}
+
+/// Fails for a directory that has something else, such as the home directory.
+fn check_directory(path: &Path) -> Result<(), Failure> {
+    let show = path.display();
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("cannot open {show}: {error}").into()),
+    };
+    if path.join(".databases").is_dir() {
+        return Ok(());
+    }
+    if path.join("segment").is_dir() {
+        let reason = "is one database, and serve needs the directory that has all of them";
+        return Err(format!("{show} {reason}").into());
+    }
+    // A new disk has the last one, and what starts with a dot can be ours, such as `.lock`.
+    let is_other = |name: &str| !name.starts_with('.') && name != "lost+found";
+    let mut names = entries.filter_map(|entry| Some(entry.ok()?.file_name()));
+    if names.any(|name| is_other(&name.to_string_lossy())) {
+        let reason = "has something else in it, so choose an empty directory or a new one";
+        return Err(format!("{show} {reason}").into());
     }
     Ok(())
 }
@@ -350,6 +422,7 @@ struct State {
     _attached: Attached,
     connection: Connection<'static, Store>,
     client: Arc<Client>,
+    access: Access,
     /// Keeps it in the list of clients.
     _listed: Listed,
     settings: Settings,
@@ -468,7 +541,7 @@ impl StartupHandler for Session {
         parameters.time_zone = "UTC".to_owned();
         let driver: AuthDriver<_> = AuthDriver::new(parameters);
         let driver = driver.with_pid_secret_key_generator(Arc::new(Pid(self.client.clone())));
-        let last = match message {
+        let (last, has_logged_in) = match message {
             PgWireFrontendMessage::Startup(startup) => {
                 protocol_negotiation(client, &startup).await?;
                 if let Some(tls) = &self.server.tls
@@ -480,12 +553,10 @@ impl StartupHandler for Session {
                     return Err(fatal("28000", reason));
                 }
                 save_startup_parameters_to_metadata(client, &startup);
-                // Whether it exists, before the password.
-                drop(self.chosen(client)?);
-                match &self.server.users {
-                    None => None,
+                match self.server.roles.users() {
+                    None => (None, false),
                     Some(users) => {
-                        let mut scram = ScramAuth::new(users.clone());
+                        let mut scram = ScramAuth::new(users);
                         if let Some(certificate) = &self.binding {
                             scram.configure_certificate(certificate)?;
                         }
@@ -496,7 +567,7 @@ impl StartupHandler for Session {
             }
             PgWireFrontendMessage::PasswordMessageFamily(message) => {
                 match driver.advance_authentication(client, message).await {
-                    Ok(AuthOutcome::Authenticated { final_message, .. }) => final_message,
+                    Ok(AuthOutcome::Authenticated { final_message, .. }) => (final_message, true),
                     Ok(AuthOutcome::InProgress) => return Ok(()),
                     Err(PgWireError::InvalidPassword(_)) => {
                         // What clients send in SCRAM often has no name.
@@ -510,18 +581,31 @@ impl StartupHandler for Session {
             }
             _ => return Ok(()),
         };
-        let (attached, name) = self.chosen(client)?;
-        let served = attached.0;
-        let mut connection = served.database.connect(MAIN_BRANCH);
         let user = client.metadata().get(METADATA_USER);
         let user = user.cloned().unwrap_or_default();
-        let listed = self.server.clients.add(&self.client, &name, &user);
+        let (attached, level) = self.chosen(client, &user)?;
+        let served = attached.0;
+        let mut connection = served.database.connect(MAIN_BRANCH);
+        let access = Access {
+            user: user.clone(),
+            database: served.name.clone(),
+            id: served.id.clone(),
+            level,
+            has_logged_in,
+        };
+        let listed = self.server.clients.add(&self.client, access.clone());
+        // Who changes the users ends those in the list, so this looks again once it is there.
+        let is_same = self.server.level(&user, served) == Some(level)
+            && (has_logged_in || !self.server.roles.has_users());
+        if !is_same {
+            return Err(fatal("28000", "the users have changed, so connect again"));
+        }
         connection.set_session(visaldb::sql::pg::Session {
-            // A server of one file serves it by any name.
-            database: name,
+            database: served.name.clone(),
             user,
             pid: self.client.pid,
-            activities: Some(&self.server.clients),
+            activities: Some(self.server),
+            level,
         });
         let mut state = State {
             server: self.server,
@@ -529,6 +613,7 @@ impl StartupHandler for Session {
             _attached: attached,
             connection,
             client: self.client.clone(),
+            access,
             _listed: listed,
             settings: Settings::default(),
             prepared: HashSet::new(),
@@ -573,20 +658,19 @@ impl CancelHandler for Session {
 }
 
 impl Session {
-    /// The database that the client asks for, and the name it asks for it by.
-    fn chosen(&self, client: &impl ClientInfo) -> PgWireResult<(Attached, String)> {
+    /// The database that the client asks for, and what its user may do there. Only after the
+    /// login, as it tells which databases there are.
+    fn chosen(&self, client: &impl ClientInfo, user: &str) -> PgWireResult<(Attached, Level)> {
         let metadata = client.metadata();
         // Without one, it is the name of the user, as in PostgreSQL.
         let name = metadata
             .get(METADATA_DATABASE)
             .filter(|name| !name.is_empty());
-        let name = name.or_else(|| metadata.get(METADATA_USER));
-        let name = name.map_or("", String::as_str);
-        let attached = self.server.attach(name);
-        let attached =
-            attached.ok_or_else(|| fatal("3D000", format!("database {name:?} does not exist")))?;
+        let name = name.map_or(user, String::as_str);
+        let entered = self.server.enter(user, name);
+        let (attached, level) = entered.map_err(|Refusal(code, reason)| fatal(code, reason))?;
         check_owner(attached.0)?;
-        Ok((attached, name.to_owned()))
+        Ok((attached, level))
     }
 }
 
@@ -852,7 +936,7 @@ impl QueryParser for Session {
         });
         Ok(Some(Arc::new(Statement {
             command,
-            sql: clients::shorten(sql).to_owned(),
+            sql: clients::shorten(admin::without_password(sql)).to_owned(),
             parameters: parameters.collect(),
             description,
         })))
@@ -974,7 +1058,20 @@ async fn run_all(
 ) -> PgWireResult<()> {
     let statements = split(query);
     let is_one = statements.len() <= 1;
-    if !is_one && let Some(admin) = statements.iter().find_map(|each| Admin::parse(each)) {
+    let mut about_server = statements.iter().map(|each| Admin::parse(each));
+    if !is_one
+        && about_server
+            .clone()
+            .all(|each| matches!(each, Some(Ok(Admin::Role(_)))))
+    {
+        // Such as to create a role and say what it may do. They are one after another, and not
+        // one transaction.
+        for statement in statements {
+            responses.push(run_one(state, statement).await?);
+        }
+        return Ok(());
+    }
+    if !is_one && let Some(admin) = about_server.find_map(|each| each) {
         // As in PostgreSQL, several statements in one query are one transaction.
         let command = admin.map_or("CREATE DATABASE", |admin| admin.command());
         return Err(in_transaction(command));
@@ -1062,7 +1159,19 @@ async fn run_command(
                 return Err(in_transaction(admin.command()));
             }
             let refused = |Refusal(code, reason)| failure(code, reason);
+            let Access { user, .. } = &state.access;
+            if !matches!(admin, Admin::Role(_)) {
+                let allowed = state.server.check_admin(user, admin.command());
+                allowed.map_err(refused)?;
+            }
             match admin {
+                Admin::Role(statement) => {
+                    let pid = Some(state.client.pid);
+                    let changed = state
+                        .server
+                        .change_roles(user, pid, admin.command(), statement);
+                    changed.map_err(refused)?;
+                }
                 Admin::Create(name) => state.server.create(name).map_err(refused)?,
                 Admin::Drop { name, if_exists } => {
                     match state.server.drop(name, &state.served.name) {
@@ -1344,6 +1453,7 @@ fn error_code(error: &Error) -> &str {
         Error::Canceled(_) => "57014",
         // As when the server shuts down, so that clients connect again.
         Error::TakenOver => "57P01",
+        Error::NotAllowed(_) => "42501",
         Error::PageNotFound(_)
         | Error::CorruptPage(_)
         | Error::CorruptRow(_)

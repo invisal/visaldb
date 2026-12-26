@@ -163,6 +163,8 @@ pub enum Error {
     Canceled(Cause),
     /// Another server has opened the database since, and only it can change it now.
     TakenOver,
+    /// The level of the user does not let them do this, such as change something as a reader.
+    NotAllowed(String),
     /// A setting that the store cannot work with.
     InvalidSetting(String),
 }
@@ -374,6 +376,7 @@ impl fmt::Display for Error {
             Error::CommitUnknown => {
                 f.write_str("saving was interrupted, so the change may be saved or not")
             }
+            Error::NotAllowed(reason) => f.write_str(reason),
             Error::InvalidSetting(reason) => write!(f, "invalid setting: {reason}"),
         }
     }

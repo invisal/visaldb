@@ -1,5 +1,5 @@
-//! The admin pages, for a browser. They log in as a user of the config, and see what the
-//! server has.
+//! The admin pages, for a browser. They log in as a user of the server, and see what that user
+//! may see: an admin everything, and others the databases that they have.
 //!
 //! A browser also runs pages of other sites, which can send requests here. So every request to
 //! `/api` needs a header that another site cannot send without asking first, and this server
@@ -22,7 +22,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hyper::server::conn::http1;
@@ -33,10 +33,11 @@ use super::{
     load::{self, History},
     pages,
     query::{self, Query},
+    roles::level_of,
     samples,
-    server::{Refusal, Server},
+    server::{PutRole, Refusal, Server},
 };
-use crate::{Failure, config::Admin};
+use crate::{Failure, config::Admin, password::Users};
 
 /// The header that every request to `/api` needs.
 pub const HEADER: &str = "x-visaldb";
@@ -157,28 +158,49 @@ struct Web {
 
 struct Login {
     user: String,
+    /// What checked the password. Another one, or none, ends the login.
+    verifier: String,
     until: Instant,
 }
 
 /// Who made a request: a user, or anyone if the server has no users.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Who(Option<String>);
 
+impl Who {
+    /// Empty if there are no users.
+    fn name(&self) -> &str {
+        self.0.as_deref().unwrap_or_default()
+    }
+
+    fn of(request: &Request) -> Self {
+        request.extensions().get().cloned().unwrap_or_default()
+    }
+}
+
 fn router(web: Arc<Web>) -> Router {
+    // What is about the whole server.
+    let for_admins = Router::new()
+        .route("/server", get(server))
+        .route("/usage", get(usage))
+        .route("/load", get(load_history))
+        .route("/samples", get(|| async { Json(samples::describe()) }))
+        .route("/databases", post(create_database))
+        .route("/databases/{name}", delete(drop_database))
+        .route("/roles", get(roles).post(create_role))
+        .route("/roles/{name}", put(change_role).delete(drop_role))
+        .layer(middleware::from_fn_with_state(web.clone(), only_admins));
+    // These look at who asks themselves.
     let api = Router::new()
         .route("/login", post(login))
         .route("/logout", post(logout))
         .route("/me", get(me))
-        .route("/server", get(server))
-        .route("/usage", get(usage))
-        .route("/load", get(load_history))
         .route("/connections", get(connections))
         .route("/connections/{pid}", delete(end_connection))
         .route("/connections/{pid}/cancel", post(cancel_statement))
-        .route("/samples", get(|| async { Json(samples::describe()) }))
-        .route("/databases", get(databases).post(create_database))
-        .route("/databases/{name}", delete(drop_database))
+        .route("/databases", get(databases))
         .route("/databases/{name}/query", post(run_query))
+        .merge(for_admins)
         .fallback(|| async { failure(StatusCode::NOT_FOUND, "no such API") })
         .layer(middleware::from_fn_with_state(web.clone(), guard));
     Router::new()
@@ -211,7 +233,7 @@ fn failure(status: StatusCode, reason: &str) -> Response {
 async fn check_host(State(web): State<Arc<Web>>, request: Request, next: Next) -> Response {
     let host = request.headers().get(header::HOST);
     let host = host.and_then(|host| host.to_str().ok()).unwrap_or_default();
-    if web.server.users.is_none() && !is_local_name(host) {
+    if !web.server.roles.has_users() && !is_local_name(host) {
         let reason = "without users, the admin pages are only at an address or localhost";
         return failure(StatusCode::FORBIDDEN, reason);
     }
@@ -238,15 +260,22 @@ async fn guard(State(web): State<Arc<Web>>, mut request: Request, next: Next) ->
         let reason = "requests to /api need the header X-VisalDB";
         return failure(StatusCode::FORBIDDEN, reason);
     }
-    let who = match web.server.users {
+    let who = match web.server.roles.users() {
         None => Who(None),
         Some(_) if request.uri().path() == "/login" => Who(None),
-        Some(_) => match web.user(request.headers()) {
+        Some(users) => match web.user(request.headers(), &users) {
             Some(user) => Who(Some(user)),
             None => return failure(StatusCode::UNAUTHORIZED, "log in first"),
         },
     };
     request.extensions_mut().insert(who);
+    next.run(request).await
+}
+
+async fn only_admins(State(web): State<Arc<Web>>, request: Request, next: Next) -> Response {
+    if !web.server.roles.is_admin(Who::of(&request).name()) {
+        return failure(StatusCode::FORBIDDEN, "this needs an admin");
+    }
     next.run(request).await
 }
 
@@ -259,14 +288,22 @@ impl Web {
         self.load.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Who the cookie is of, if it is of a login that still lasts.
-    fn user(&self, headers: &HeaderMap) -> Option<String> {
+    /// Who the cookie is of, if it is of a login that still lasts, and the user still has the
+    /// same password.
+    fn user(&self, headers: &HeaderMap, users: &Users) -> Option<String> {
         let token = token(headers)?;
         let sessions = self.sessions();
         let login = sessions
             .get(token)
-            .filter(|login| login.until > Instant::now())?;
+            .filter(|login| login.until > Instant::now())
+            .filter(|login| users.verifier(&login.user).as_ref() == Some(&login.verifier))?;
         Some(login.user.clone())
+    }
+
+    /// Whether a connection is there for this user: their own, or any for an admin.
+    fn may_stop(&self, who: &Who, pid: i32) -> bool {
+        self.server.roles.is_admin(who.name())
+            || self.server.clients.user_of(pid).as_deref() == Some(who.name())
     }
 
     fn cookie(&self, token: &str, lasts: Duration) -> HeaderValue {
@@ -290,7 +327,7 @@ fn token(headers: &HeaderMap) -> Option<&str> {
 }
 
 async fn login(State(web): State<Arc<Web>>, body: Option<Json<Value>>) -> Response {
-    let Some(users) = web.server.users.clone() else {
+    let Some(users) = web.server.roles.users() else {
         let reason = "this server has no users: everyone who can connect may use it";
         return failure(StatusCode::BAD_REQUEST, reason);
     };
@@ -302,6 +339,7 @@ async fn login(State(web): State<Arc<Web>>, body: Option<Json<Value>>) -> Respon
         let reason = "send JSON: { \"user\": \"...\", \"password\": \"...\" }";
         return failure(StatusCode::BAD_REQUEST, reason);
     };
+    let verifier = users.verifier(&user).unwrap_or_default();
     // As long as a login of PostgreSQL, on purpose: not while other requests wait.
     let checked = {
         let user = user.clone();
@@ -324,6 +362,7 @@ async fn login(State(web): State<Arc<Web>>, body: Option<Json<Value>>) -> Respon
             token,
             Login {
                 user: user.clone(),
+                verifier,
                 until,
             },
         );
@@ -343,14 +382,93 @@ async fn logout(State(web): State<Arc<Web>>, headers: HeaderMap) -> Response {
     response
 }
 
-/// Who is logged in, and whether the server has users at all.
+/// Who is logged in, whether that is an admin, and whether the server has users at all.
 async fn me(State(web): State<Arc<Web>>, request: Request) -> Json<Value> {
-    let Who(user) = request
-        .extensions()
-        .get::<Who>()
-        .cloned()
-        .unwrap_or(Who(None));
-    Json(json!({ "user": user, "has_users": web.server.users.is_some() }))
+    let who = Who::of(&request);
+    let roles = &web.server.roles;
+    Json(json!({
+        "user": who.0,
+        "admin": roles.is_admin(who.name()),
+        "has_users": roles.has_users(),
+    }))
+}
+
+async fn roles(State(web): State<Arc<Web>>) -> Json<Value> {
+    Json(web.server.describe_roles())
+}
+
+/// `{ "name", "password", "admin", "all_databases", "databases": [{ "name", "level" }] }`
+async fn create_role(State(web): State<Arc<Web>>, body: Option<Json<Value>>) -> Response {
+    let body = body.map(|Json(body)| body).unwrap_or_default();
+    let name = body.get("name").and_then(Value::as_str).unwrap_or_default();
+    let name = name.to_owned();
+    put_role(web, true, name, body, StatusCode::CREATED).await
+}
+
+/// The same without the name. All of it is replaced, and without a password that stays.
+async fn change_role(
+    State(web): State<Arc<Web>>,
+    Path(name): Path<String>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let body = body.map(|Json(body)| body).unwrap_or_default();
+    put_role(web, false, name, body, StatusCode::NO_CONTENT).await
+}
+
+async fn put_role(
+    web: Arc<Web>,
+    is_new: bool,
+    name: String,
+    body: Value,
+    done: StatusCode,
+) -> Response {
+    let Some(put) = read_role(is_new, name, &body) else {
+        let reason = "send JSON: { \"password\": \"...\", \"admin\": false, \"all_databases\": \
+                      null or \"reader\" or \"editor\", \"databases\": [{ \"name\": \"...\", \
+                      \"level\": \"reader\" }] }";
+        return failure(StatusCode::BAD_REQUEST, reason);
+    };
+    changed(done, move || web.server.put_role(put)).await
+}
+
+/// Everything has to be there, so that nothing is taken away by leaving it out.
+fn read_role(is_new: bool, name: String, body: &Value) -> Option<PutRole> {
+    let password = match body.get("password") {
+        None | Some(Value::Null) => None,
+        Some(password) => Some(password.as_str()?.to_owned()),
+    };
+    let everywhere = match body.get("all_databases")? {
+        Value::Null => None,
+        level => Some(level_of(level.as_str()?)?),
+    };
+    let databases = body.get("databases")?.as_array()?.iter().map(|grant| {
+        let name = grant.get("name")?.as_str()?.to_owned();
+        Some((name, level_of(grant.get("level")?.as_str()?)?))
+    });
+    Some(PutRole {
+        is_new,
+        name,
+        password,
+        is_admin: body.get("admin")?.as_bool()?,
+        everywhere,
+        databases: databases.collect::<Option<_>>()?,
+    })
+}
+
+async fn drop_role(State(web): State<Arc<Web>>, Path(name): Path<String>) -> Response {
+    changed(StatusCode::NO_CONTENT, move || web.server.drop_role(&name)).await
+}
+
+/// Runs a change on another thread, as it writes files, or asks S3.
+async fn changed(
+    done: StatusCode,
+    change: impl FnOnce() -> Result<(), Refusal> + Send + 'static,
+) -> Response {
+    match tokio::task::spawn_blocking(change).await {
+        Ok(Ok(())) => done.into_response(),
+        Ok(Err(refusal)) => refused(refusal),
+        Err(_) => failure(StatusCode::INTERNAL_SERVER_ERROR, "changing it failed"),
+    }
 }
 
 /// How the server keeps its databases, as its config says.
@@ -378,10 +496,13 @@ async fn load_history(State(web): State<Arc<Web>>, uri: Uri) -> Json<Value> {
 
 /// The PostgreSQL clients that are connected now. How long something takes is counted here, as
 /// the clock of the browser can be another.
-async fn connections(State(web): State<Arc<Web>>) -> Json<Value> {
+async fn connections(State(web): State<Arc<Web>>, request: Request) -> Json<Value> {
+    let who = Who::of(&request);
+    let is_admin = web.server.roles.is_admin(who.name());
     let now = SystemTime::now();
     let since = |time: SystemTime| now.duration_since(time).unwrap_or_default().as_secs_f64();
     let all = web.server.clients.list().into_iter();
+    let all = all.filter(|(client, _)| is_admin || client.user == who.name());
     let all = all.map(|(client, is_ending)| {
         json!({
             "pid": client.pid,
@@ -402,7 +523,14 @@ async fn connections(State(web): State<Arc<Web>>) -> Json<Value> {
 
 /// Ends a connection. The statement that it runs is stopped, and its open transaction is
 /// rolled back. This can take a moment after the answer.
-async fn end_connection(State(web): State<Arc<Web>>, Path(pid): Path<i32>) -> Response {
+async fn end_connection(
+    State(web): State<Arc<Web>>,
+    Path(pid): Path<i32>,
+    request: Request,
+) -> Response {
+    if !web.may_stop(&Who::of(&request), pid) {
+        return failure(StatusCode::NOT_FOUND, "this connection has ended already");
+    }
     match web.server.clients.end(pid) {
         true => StatusCode::NO_CONTENT.into_response(),
         false => failure(StatusCode::NOT_FOUND, "this connection has ended already"),
@@ -410,7 +538,14 @@ async fn end_connection(State(web): State<Arc<Web>>, Path(pid): Path<i32>) -> Re
 }
 
 /// Stops the statement that a connection runs, and nothing else.
-async fn cancel_statement(State(web): State<Arc<Web>>, Path(pid): Path<i32>) -> Response {
+async fn cancel_statement(
+    State(web): State<Arc<Web>>,
+    Path(pid): Path<i32>,
+    request: Request,
+) -> Response {
+    if !web.may_stop(&Who::of(&request), pid) {
+        return failure(StatusCode::NOT_FOUND, "this connection has ended already");
+    }
     match web.server.clients.cancel(pid) {
         Some(true) => StatusCode::NO_CONTENT.into_response(),
         Some(false) => failure(StatusCode::CONFLICT, "the statement has ended already"),
@@ -418,13 +553,14 @@ async fn cancel_statement(State(web): State<Arc<Web>>, Path(pid): Path<i32>) -> 
     }
 }
 
-async fn databases(State(web): State<Arc<Web>>) -> Json<Value> {
+async fn databases(State(web): State<Arc<Web>>, request: Request) -> Json<Value> {
+    let who = Who::of(&request);
     let retention = web.server.retention().as_secs();
     Json(json!({
         "storage": web.server.storage(),
         // How far back CREATE BRANCH ... AT and RESTORE can go.
         "retention_seconds": retention,
-        "databases": web.server.databases(),
+        "databases": web.server.databases(who.name()),
     }))
 }
 
@@ -468,9 +604,10 @@ async fn drop_database(State(web): State<Arc<Web>>, Path(name): Path<String>) ->
 /// The status for what PostgreSQL would answer with this code.
 fn refused(Refusal(code, reason): Refusal) -> Response {
     let status = match code {
-        "3D000" => StatusCode::NOT_FOUND,
-        "42P04" | "55006" | "55000" => StatusCode::CONFLICT,
-        "42602" | "0A000" => StatusCode::BAD_REQUEST,
+        "3D000" | "42704" => StatusCode::NOT_FOUND,
+        "42501" => StatusCode::FORBIDDEN,
+        "42P04" | "42710" | "55006" | "55000" => StatusCode::CONFLICT,
+        "42602" | "0A000" | "28P01" => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     let body = json!({ "error": reason, "code": code });
@@ -483,11 +620,7 @@ async fn run_query(
     Path(database): Path<String>,
     request: Request,
 ) -> Response {
-    let Who(user) = request
-        .extensions()
-        .get::<Who>()
-        .cloned()
-        .unwrap_or(Who(None));
+    let Who(user) = Who::of(&request);
     let body = axum::body::to_bytes(request.into_body(), MAX_SQL).await;
     let body: Option<Value> = body
         .ok()

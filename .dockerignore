@@ -1,0 +1,12 @@
+# Only what the Dockerfile copies, so that nothing else, such as data or keys, gets into a build.
+*
+!Cargo.toml
+!Cargo.lock
+!src
+!s3
+!cli
+!admin
+**/target
+**/node_modules
+admin/dist
+**/*.tsbuildinfo

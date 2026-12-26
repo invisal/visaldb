@@ -82,9 +82,10 @@ async fn run_all(server: &'static Server, query: Query) -> Result<Json, Refused>
         return Err(refused(503, "the server is shutting down".to_owned()));
     };
     let name = &query.database;
-    let Some(attached) = server.attach(name) else {
-        return Err(refused(404, format!("database {name:?} does not exist")));
-    };
+    let (attached, level) = server.enter(&query.user, name).map_err(|refusal| {
+        let status = if refusal.0 == "3D000" { 404 } else { 403 };
+        refused(status, refusal.1)
+    })?;
     let served = attached.0;
     if served.database.store().store().is_taken_over() {
         let reason = format!("another server has opened database {name:?}");
@@ -95,7 +96,8 @@ async fn run_all(server: &'static Server, query: Query) -> Result<Json, Refused>
     connection.set_session(visaldb::sql::pg::Session {
         database: name.clone(),
         user: query.user.clone(),
-        activities: Some(&server.clients),
+        activities: Some(server),
+        level,
         ..Default::default()
     });
 
@@ -106,7 +108,7 @@ async fn run_all(server: &'static Server, query: Query) -> Result<Json, Refused>
     let mut error = Json::Null;
     for (index, statement) in split(&query.sql).into_iter().enumerate() {
         let ran = if let Some(admin) = Admin::parse(statement) {
-            database_command(server, name, admin)
+            database_command(server, name, &query.user, admin)
         } else if Request::parse(statement).is_some() {
             let reason = "settings are for PostgreSQL sessions: each request here is a session \
                           of its own, which ends with it";
@@ -168,10 +170,11 @@ fn sql_error(error: &Error) -> Failed {
     (error_code(error).to_owned(), error.to_string())
 }
 
-/// CREATE DATABASE and DROP DATABASE, which are about the server.
+/// Statements about the server: its databases and its users.
 fn database_command(
     server: &Server,
     current: &str,
+    user: &str,
     admin: Result<Admin, PgWireError>,
 ) -> Result<Json, Failed> {
     let admin = admin.map_err(|error| match error {
@@ -179,7 +182,12 @@ fn database_command(
         other => ("XX000".to_owned(), other.to_string()),
     })?;
     let command = admin.command();
+    if !matches!(admin, Admin::Role(_)) {
+        let allowed = server.check_admin(user, command);
+        allowed.map_err(|Refusal(code, reason)| (code.to_owned(), reason))?;
+    }
     let done = match admin {
+        Admin::Role(statement) => server.change_roles(user, None, command, &statement),
         Admin::Create(name) => server.create(&name),
         Admin::Drop { name, if_exists } => match server.drop(&name, current) {
             Err(Refusal("3D000", _)) if if_exists => Ok(()),

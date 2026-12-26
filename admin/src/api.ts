@@ -41,11 +41,18 @@ export const messageOf = (error: unknown) =>
 export type Me = {
   /** `null` when the server has no users. */
   user: string | null;
+  /** May do everything, as everyone may when the server has no users. */
+  admin: boolean;
   has_users: boolean;
 };
 
+/** What a user may do in a database. A reader only reads. */
+export type Level = "reader" | "editor";
+
 export type Database = {
   name: string;
+  /** Of whoever is logged in. */
+  level: Level | "admin";
   /** How many PostgreSQL sessions use it now. */
   sessions: number;
   /** Everything in storage: all branches, and the history that is kept. `null` until the server
@@ -238,6 +245,36 @@ export type QueryError = {
   /** Which statement failed, from 0. Those after it did not run. */
   statement: number;
 };
+
+/** What a user may do, apart from being an admin. */
+export type Grants = {
+  admin: boolean;
+  /** In every database, also in those that are created later. */
+  all_databases: Level | null;
+  /** The higher of this and `all_databases` counts. */
+  databases: { name: string; level: Level }[];
+};
+
+export type Role = Grants & {
+  name: string;
+  /** Only the config can change it. */
+  in_config: boolean;
+};
+
+export const getRoles = () => api<Role[]>("/roles");
+
+export const createRole = (name: string, password: string, grants: Grants) =>
+  api<void>("/roles", { method: "POST", body: JSON.stringify({ name, password, ...grants }) });
+
+/** Replaces everything that the user may do. Without a password, it stays. */
+export const changeRole = (name: string, password: string | null, grants: Grants) =>
+  api<void>(`/roles/${encodeURIComponent(name)}`, {
+    method: "PUT",
+    body: JSON.stringify({ password, ...grants }),
+  });
+
+export const dropRole = (name: string) =>
+  api<void>(`/roles/${encodeURIComponent(name)}`, { method: "DELETE" });
 
 /** What a trigger said with RAISE. */
 export type Notice = {

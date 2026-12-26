@@ -180,7 +180,7 @@ fn without_users_the_pages_are_open_on_this_computer() {
 
     let me = server.get("/api/me", &[API]);
     assert_eq!(me.status, 200, "{}", me.body);
-    assert_eq!(me.body, r#"{"has_users":false,"user":null}"#);
+    assert_eq!(me.body, r#"{"admin":true,"has_users":false,"user":null}"#);
     let databases = server.get("/api/databases", &[API]);
     let databases: serde_json::Value = serde_json::from_str(&databases.body).unwrap();
     assert_eq!(databases["storage"], "files");
@@ -266,7 +266,7 @@ fn users_log_in_with_the_password_of_the_config() {
     assert!(!set.contains("Secure"), "{set}");
     let cookie = format!("Cookie: {}", answer.cookie());
     let me = server.get("/api/me", &[API, &cookie]);
-    assert_eq!(me.body, r#"{"has_users":true,"user":"app"}"#);
+    assert_eq!(me.body, r#"{"admin":true,"has_users":true,"user":"app"}"#);
     let databases = server.get("/api/databases", &[API, &cookie]);
     assert_eq!(databases.status, 200);
     assert!(databases.body.contains("postgres"));
@@ -801,4 +801,125 @@ fn what_triggers_say_is_in_the_answer() {
     // Also those of a statement that failed.
     assert_eq!(answer["notices"], serde_json::json!([notice, notice]));
     assert_eq!(answer["error"]["code"], "23505");
+}
+
+#[test]
+fn each_user_sees_what_they_may() {
+    let directory = Directory::new("roles");
+    let config = directory.config(&format!(
+        r#""admin": {{ "listen": "127.0.0.1:0" }}, {USERS}"#
+    ));
+    let server = Server::start(&config, true);
+    let log_in = |user: &str, password: &str| {
+        let body = format!(r#"{{"user": "{user}", "password": "{password}"}}"#);
+        let answer = server.request("POST", "/api/login", &["X-VisalDB: 1"], &body);
+        let cookie = answer.headers.iter().find(|(name, _)| name == "set-cookie");
+        cookie.map(|(_, cookie)| format!("Cookie: {}", cookie.split(';').next().unwrap()))
+    };
+    let admin = log_in("app", "secret").unwrap();
+    let ask = |cookie: &str, method: &str, path: &str, body: &str| {
+        server.request(method, path, &["X-VisalDB: 1", cookie], body)
+    };
+    for name in ["shop", "blog", "hidden"] {
+        let body = format!(r#"{{"name": "{name}"}}"#);
+        assert_eq!(ask(&admin, "POST", "/api/databases", &body).status, 201);
+    }
+    let role = |rest: &str| format!(r#"{{"name": "ana", "admin": false, {rest}}}"#);
+    let grants = r#""all_databases": null, "databases":
+        [{"name": "shop", "level": "reader"}, {"name": "blog", "level": "editor"}]"#;
+    // Nothing that is missing is taken for "none".
+    for body in ["", "{}", &role(r#""password": "x""#)] {
+        assert_eq!(
+            ask(&admin, "POST", "/api/roles", body).status,
+            400,
+            "{body}"
+        );
+    }
+    let without_password = ask(&admin, "POST", "/api/roles", &role(grants));
+    assert_eq!(without_password.status, 400, "{}", without_password.body);
+    let unknown = role(
+        r#""password": "x", "all_databases": null,
+                          "databases": [{"name": "missing", "level": "reader"}]"#,
+    );
+    assert_eq!(ask(&admin, "POST", "/api/roles", &unknown).status, 404);
+    let body = role(&format!(r#""password": "first", {grants}"#));
+    let created = ask(&admin, "POST", "/api/roles", &body);
+    assert_eq!(created.status, 201, "{}", created.body);
+    assert_eq!(ask(&admin, "POST", "/api/roles", &body).status, 409);
+    let list = ask(&admin, "GET", "/api/roles", "").body;
+    let list: Json = serde_json::from_str(&list).unwrap();
+    assert_eq!(list[0]["name"], "ana");
+    assert_eq!(list[0]["databases"][0]["name"], "blog");
+    assert_eq!(list[1]["in_config"], true);
+    assert!(!list.to_string().contains("SCRAM"));
+
+    let ana = log_in("ana", "first").unwrap();
+    let me = ask(&ana, "GET", "/api/me", "").body;
+    assert_eq!(me, r#"{"admin":false,"has_users":true,"user":"ana"}"#);
+    let databases = ask(&ana, "GET", "/api/databases", "").body;
+    assert!(databases.contains("shop") && databases.contains("\"level\":\"editor\""));
+    assert!(!databases.contains("hidden") && !databases.contains("postgres"));
+    for (method, path) in [
+        ("GET", "/api/server"),
+        ("GET", "/api/usage"),
+        ("GET", "/api/load"),
+        ("GET", "/api/samples"),
+        ("GET", "/api/roles"),
+        ("POST", "/api/roles"),
+        ("PUT", "/api/roles/ana"),
+        ("DELETE", "/api/roles/ana"),
+        ("POST", "/api/databases"),
+        ("DELETE", "/api/databases/shop"),
+    ] {
+        assert_eq!(ask(&ana, method, path, "").status, 403, "{method} {path}");
+    }
+    let query = |database: &str, sql: &str| {
+        let body = serde_json::json!({ "sql": sql }).to_string();
+        let answer = ask(
+            &ana,
+            "POST",
+            &format!("/api/databases/{database}/query"),
+            &body,
+        );
+        let body: Json = serde_json::from_str(&answer.body).unwrap();
+        (
+            answer.status,
+            body["error"]["code"].as_str().map(str::to_owned),
+        )
+    };
+    let denied = Some("42501".to_owned());
+    let create = "CREATE TABLE t (id INT PRIMARY KEY)";
+    assert_eq!(query("blog", create), (200, None));
+    assert_eq!(query("shop", create), (200, denied.clone()));
+    assert_eq!(query("shop", "SELECT 1"), (200, None));
+    assert_eq!(query("hidden", "SELECT 1").0, 403);
+    // The same as for one that exists.
+    assert_eq!(query("missing", "SELECT 1").0, 403);
+    for sql in [
+        "CREATE DATABASE x",
+        "DROP DATABASE shop",
+        "CREATE ROLE x LOGIN PASSWORD 'x'",
+        "GRANT admin TO ana",
+        "ALTER ROLE ana SUPERUSER",
+    ] {
+        assert_eq!(query("blog", sql), (200, denied.clone()), "{sql}");
+    }
+
+    // Without a password it stays, and everything else is what was sent.
+    let everywhere = role(r#""all_databases": "reader", "databases": []"#);
+    let changed = ask(&admin, "PUT", "/api/roles/ana", &everywhere);
+    assert_eq!(changed.status, 204, "{}", changed.body);
+    assert_eq!(query("hidden", "SELECT 1"), (200, None));
+    assert_eq!(query("blog", "DROP TABLE t"), (200, denied));
+    // Another password ends the logins, also when it is their own change.
+    assert_eq!(
+        query("blog", "ALTER ROLE ana PASSWORD 'second'"),
+        (200, None)
+    );
+    assert_eq!(ask(&ana, "GET", "/api/me", "").status, 401);
+    assert!(log_in("ana", "first").is_none());
+    let ana = log_in("ana", "second").unwrap();
+    assert_eq!(ask(&admin, "DELETE", "/api/roles/ana", "").status, 204);
+    assert_eq!(ask(&ana, "GET", "/api/me", "").status, 401);
+    assert_eq!(ask(&admin, "DELETE", "/api/roles/app", "").status, 409);
 }

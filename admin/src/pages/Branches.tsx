@@ -32,6 +32,12 @@ function useRetention() {
   return databases.data?.retention_seconds ?? null;
 }
 
+/** What the user may do in this database. The server refuses the rest. */
+function useLevel(name: string) {
+  const databases = useQuery({ queryKey: ["databases"], queryFn: getDatabases });
+  return databases.data?.databases.find((database) => database.name === name)?.level;
+}
+
 /** The address of the page with another branch. main has none. */
 const toBranch = (branch: string) => ({
   search: branch === "main" ? "" : `?${new URLSearchParams({ branch })}`,
@@ -42,6 +48,8 @@ const toBranch = (branch: string) => ({
 export function BranchesPanel() {
   const { name = "" } = useParams();
   const current = useBranch();
+  const level = useLevel(name);
+  const canEdit = level === "editor" || level === "admin";
   const navigate = useNavigate();
   const branches = useQuery({ queryKey: ["branches", name], queryFn: () => getBranches(name) });
   const [dialog, setDialog] = useState<
@@ -54,10 +62,12 @@ export function BranchesPanel() {
 
   return (
     <>
-      <Button onClick={() => setDialog({ kind: "create", from: current })}>
-        <Add16Regular />
-        New branch
-      </Button>
+      {canEdit && (
+        <Button onClick={() => setDialog({ kind: "create", from: current })}>
+          <Add16Regular />
+          New branch
+        </Button>
+      )}
       {branches.isPending && <SidebarSkeleton rows={2} />}
       {branches.isError && (
         <p role="alert" className="break-words px-2 text-danger-text">
@@ -81,28 +91,34 @@ export function BranchesPanel() {
                   active={branch.name === current}
                 />
                 <div className="absolute inset-y-0 right-0.5 flex items-center">
-                  <RowMenu
-                    name={branch.name}
-                    dropLabel="Drop branch"
-                    blocked={
-                      branch.name === "main"
-                        ? "main is the default branch: it cannot be dropped."
-                        : null
-                    }
-                    onDrop={() => setDialog({ kind: "drop", branch: branch.name })}
-                    actions={[
-                      {
-                        label: "Branch from here…",
-                        icon: <Branch16Regular />,
-                        onClick: () => setDialog({ kind: "create", from: branch.name }),
-                      },
-                      {
-                        label: "Restore…",
-                        icon: <ArrowCounterclockwise16Regular />,
-                        onClick: () => setDialog({ kind: "restore", branch: branch.name }),
-                      },
-                    ]}
-                  />
+                  {canEdit && (
+                    <RowMenu
+                      name={branch.name}
+                      dropLabel="Drop branch"
+                      blocked={
+                        branch.name === "main"
+                          ? "main is the default branch: it cannot be dropped."
+                          : null
+                      }
+                      onDrop={() => setDialog({ kind: "drop", branch: branch.name })}
+                      actions={[
+                        {
+                          label: "Branch from here…",
+                          icon: <Branch16Regular />,
+                          onClick: () => setDialog({ kind: "create", from: branch.name }),
+                        },
+                        ...(level === "admin"
+                          ? [
+                              {
+                                label: "Restore…",
+                                icon: <ArrowCounterclockwise16Regular />,
+                                onClick: () => setDialog({ kind: "restore", branch: branch.name }),
+                              },
+                            ]
+                          : []),
+                      ]}
+                    />
+                  )}
                 </div>
               </div>
             ))}
