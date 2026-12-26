@@ -2089,6 +2089,9 @@ fn a_restore_with_a_longer_retention_says_that_the_log_is_deleted() {
     drop(store);
 
     let store = open(10);
+    run(store.measure()).unwrap();
+    // The page of the server shows this, so it must work.
+    assert_eq!(store.status().oldest_restore, Some(at_minute(9)));
     for minute in 3..=8 {
         let error = run(store.restore(to_new("old", minute))).unwrap_err();
         assert!(error.to_string().contains("deleted"), "{error}");

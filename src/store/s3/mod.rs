@@ -40,8 +40,10 @@ use std::{
     hash::{BuildHasher, Hasher, RandomState},
     io,
     path::{Path, PathBuf},
-    sync::Mutex,
-    sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{
+        Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -224,6 +226,9 @@ pub struct S3Store<O> {
     /// The bytes of the logs in the objects, by the segment they belong to. `None` until
     /// `measure` has listed them.
     logs: Mutex<Option<BTreeMap<u64, u64>>>,
+    /// Since when no log is missing, in milliseconds since 1970, or 0 if none seems to be.
+    /// `measure` finds it out.
+    logs_since: AtomicU64,
     /// The bytes of the checkpoints. Those from before this store opened are only known once
     /// `measure` has listed them.
     checkpoint_sizes: Mutex<BTreeMap<u64, u64>>,
@@ -769,6 +774,7 @@ impl<O: ObjectStore> S3Store<O> {
                 log_turns: Turns::default(),
                 log: log.map(Mutex::new),
                 logs: Mutex::new(None),
+                logs_since: AtomicU64::new(0),
                 checkpoint_sizes: Mutex::default(),
                 log_id,
             };
@@ -1363,6 +1369,12 @@ impl<O: ObjectStore> S3Store<O> {
         if self.logs().is_some() {
             return Ok(());
         }
+        // Before listing: the logs of all segments up to this one are uploaded, or wait here.
+        let (newest, through) = {
+            let state = self.state();
+            (state.sequence, state.flushed_through)
+        };
+        let is_waiting = self.log.is_some() && self.log().has_history_before(through);
         let checkpoints = self.objects.list_sizes("checkpoint/").await?;
         let sizes = checkpoints.iter().filter_map(|(key, size)| {
             let sequence = key.strip_prefix("checkpoint/")?.parse().ok()?;
@@ -1373,10 +1385,57 @@ impl<O: ObjectStore> S3Store<O> {
         let listed = logs
             .iter()
             .filter_map(|(key, size)| Some((log_sequence(key)?, *size)));
+        if !is_waiting {
+            let first = logs.iter().find_map(|(key, _)| log_sequence(key));
+            let since = self.find_logs_since(first, newest).await?;
+            self.logs_since.store(since, Ordering::Relaxed);
+        }
         // A flush can have uploaded one meanwhile, which may not be in the list. Then it is
         // only deleted after the next start.
         self.logs().get_or_insert_with(|| listed.collect());
         Ok(())
+    }
+
+    /// Since when no log is missing, or 0 if none seems to be. `first` is the oldest log.
+    ///
+    /// After the retention was made longer, a restore can seem to go back to a time whose log
+    /// was deleted before (see docs/lessons/035-a-log-that-is-gone.md). So this looks for the
+    /// last flush before `first`, back to the retention. Without a gap, there are few segments
+    /// to read, as each flush has a log.
+    async fn find_logs_since(&self, first: Option<u64>, newest: u64) -> Result<u64> {
+        let retention = self.options.retention.as_millis() as u64;
+        let oldest = match self.state().at(now().saturating_sub(retention)) {
+            Ok((found, _)) => found.max(1),
+            Err(_) => 1,
+        };
+        let mut end = first.map_or(newest, |first| newest.min(first - 1));
+        let mut later: Option<SegmentHeader> = None;
+        while end >= oldest {
+            let start = oldest.max((end + 1).saturating_sub(headers::AT_ONCE as u64));
+            let mut read = Vec::new();
+            let mut headers = Headers::new(&self.objects, start..=end);
+            while let Some(header) = headers.next().await {
+                read.push(header?);
+            }
+            for header in read.into_iter().rev() {
+                // Deleted, so no restore goes back further.
+                let Some((header, _)) = header else {
+                    return Ok(0);
+                };
+                if let Some(later) = &later
+                    && later.branches != header.branches
+                {
+                    return Ok(later.time);
+                }
+                // Without a local log, a segment has every change itself.
+                if header.log == 0 {
+                    return Ok(0);
+                }
+                later = Some(header);
+            }
+            end = start - 1;
+        }
+        Ok(0)
     }
 
     fn checkpoint_sizes(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, u64>> {
@@ -1388,6 +1447,7 @@ impl<O: ObjectStore> S3Store<O> {
         // One lock after the other, so that no order between them can matter.
         let log_bytes = self.logs().as_ref().map(|logs| logs.values().sum::<u64>());
         let sizes = self.checkpoint_sizes().clone();
+        let logs_since = self.logs_since.load(Ordering::Relaxed);
         let now = now();
         let retention = self.options.retention.as_millis() as u64;
         let state = self.state();
@@ -1407,7 +1467,7 @@ impl<O: ObjectStore> S3Store<O> {
             waiting_bytes: waiting.map_or(0, Local::bytes),
             waiting_for: since.map(|since| since.elapsed()),
             last_flush: state.last_flush,
-            oldest_restore: state.oldest(now.saturating_sub(retention)),
+            oldest_restore: state.oldest(now.saturating_sub(retention).max(logs_since)),
         }
     }
 

@@ -48,7 +48,7 @@ fn deleted() -> Error {
 impl State {
     /// The last segment at or before `time`, in milliseconds, and the checkpoint from which to
     /// build its page map, or 0 to start from nothing.
-    fn at(&self, time: u64) -> Result<(u64, u64)> {
+    pub(super) fn at(&self, time: u64) -> Result<(u64, u64)> {
         let mut segments = self.segments.iter().rev();
         let segment = segments.find(|(_, segment)| segment.info.time <= time);
         let segment = segment.map_or(0, |(sequence, _)| *sequence);

@@ -345,8 +345,10 @@ It deletes the logs whose segment is older than the retention: a restore needs t
 *after* its time. They are listed once after opening, together with the checkpoints.
 
 `S3Store::status` says how much all of this takes, without a request: the segments are in memory
-with their sizes, and `measure` lists the sizes of the logs and checkpoints from before. It also
-has what is only in the local log, and since when. The admin pages show it for each database.
+with their sizes, and `measure` lists the sizes of the logs and checkpoints from before. `measure`
+also looks for a log that is missing within the retention, so that the oldest time to restore to is
+one that works. The status also has what is only in the local log, and since when. The admin pages
+show it for each database.
 
 GC runs reclaim, after compaction. A database that changes rarely does not run GC, so the server
 also calls `reclaim` every few minutes.

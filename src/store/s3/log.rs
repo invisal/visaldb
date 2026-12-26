@@ -323,6 +323,11 @@ impl Log {
         self.files.values().any(|file| file.is_history)
     }
 
+    /// The same for the files before `number`.
+    pub fn has_history_before(&self, number: u64) -> bool {
+        self.files.range(..number).any(|(_, file)| file.is_history)
+    }
+
     /// The records of the files before `number`, if a restore can use them.
     pub fn history_before(&self, number: u64) -> Result<Option<History>> {
         let files = self.files.range(..number);
