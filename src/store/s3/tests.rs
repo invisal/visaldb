@@ -1818,11 +1818,7 @@ fn reclaim_deletes_the_logs_that_no_restore_can_need() {
 /// some uploads of a log fail. Then a
 /// restore to any time must give exactly what the branch had, and nothing near it. Returns how
 /// many restores there were, and how many of them changed something.
-///
-/// The time that a restore returns can be too late: if it begins with a checkpoint, and nothing
-/// changed after that, it is when the segment of the checkpoint was written, also if that
-/// changed nothing. `is_time_exact` is whether to fail for that too. See lesson 034.
-fn restore_to_random_times(seed: u64, is_time_exact: bool) -> (usize, usize) {
+fn restore_to_random_times(seed: u64) -> (usize, usize) {
     type Records = BTreeMap<Vec<u8>, Vec<u8>>;
     let (mut went_back, mut restored) = (0, 0);
     let mut random = Random::from_seed(seed);
@@ -1893,12 +1889,7 @@ fn restore_to_random_times(seed: u64, is_time_exact: bool) -> (usize, usize) {
                     );
                     continue;
                 };
-                let returned = result.unwrap();
-                let latest = if is_time_exact { since } else { at };
-                assert!(
-                    (since..=latest).contains(&returned),
-                    "seed {seed}, step {step}: {returned}, not {since}"
-                );
+                assert_eq!(result.unwrap(), since, "seed {seed}, step {step}");
                 restored += 1;
                 went_back += usize::from(branches.get(&name) != Some(records));
                 let target = if branches.len() < 4 { new } else { name };
@@ -1943,8 +1934,9 @@ fn restore_to_random_times(seed: u64, is_time_exact: bool) -> (usize, usize) {
 #[test]
 fn a_restore_gives_exactly_what_there_was_at_any_time() {
     let (mut restored, mut went_back) = (0, 0);
-    for seed in 0..40 {
-        let counts = with_seed(seed, || restore_to_random_times(seed, true));
+    // The last one found that opening a database counted as a change. See lesson 034.
+    for seed in (0..40).chain([1798276658759180059]) {
+        let counts = with_seed(seed, || restore_to_random_times(seed));
         restored += counts.0;
         went_back += counts.1;
     }
@@ -1955,8 +1947,33 @@ fn a_restore_gives_exactly_what_there_was_at_any_time() {
 #[ignore = "runs for as long as VISALDB_SIM_MINUTES says"]
 fn a_restore_gives_exactly_what_there_was_at_any_time_with_new_seeds() {
     for_long(|seed| {
-        restore_to_random_times(seed, false);
+        restore_to_random_times(seed);
     });
+}
+
+/// Opening writes a segment, and a checkpoint can come right after it.
+#[test]
+fn opening_is_not_a_change_that_a_restore_finds() {
+    let objects = MemoryObjects::new();
+    let open = |minute| {
+        set_minute(minute);
+        run(S3Store::open_with(objects.clone(), S3Options::default())).unwrap()
+    };
+    put(&open(0), MAIN_BRANCH, b"a", b"1").unwrap();
+    // The first checkpoint is made from segments, and the second from the first.
+    for (minute, name) in [(2, "first"), (6, "second")] {
+        drop(open(minute));
+        let store = open(minute + 1);
+        run(store.write_checkpoint()).unwrap();
+        set_minute(minute + 3);
+        let changed = match name {
+            "first" => 0,
+            _ => 5, // When the first restore made its branch.
+        };
+        let restore = to_new(name, minute + 2);
+        assert_eq!(run(store.restore(restore)).unwrap(), at_minute(changed));
+        assert_eq!(get(&store, name, b"a"), Some(b"1".to_vec()));
+    }
 }
 
 /// The flush that a restore begins with must also upload its log.

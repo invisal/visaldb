@@ -106,11 +106,12 @@ encoding](02-pages-and-rows.md#row-encoding).
 | Field | Size | Description |
 |---|---|---|
 | Magic | 8 | `vdbchkp` and a zero byte |
-| Format version | 4 | Always 2 |
+| Format version | 4 | Always 3 |
 | Database ID | 16 | |
 | Sequence | 8 | The last segment that it covers |
 | Log | 8 | As in that segment |
 | Time | 8 | When it was made |
+| Last change | 8 | The time of the segment that last changed a branch. A restore returns it |
 | Next page ID | 8 | |
 | Branches | varies | As in a segment |
 | Segments | varints | For each that is kept: its sequence, its time, its number of pages, the length of its header in units of 4096 bytes, the length of its pages, and when it died |
@@ -119,8 +120,8 @@ encoding](02-pages-and-rows.md#row-encoding).
 
 - Both lists are sorted, and most numbers are stored as the difference from the one before. So
   the page map of 1 GB of pages takes about 1 to 2 MB.
-- Version 1 had the slot of a page instead of where it starts and its length. It can still be
-  read.
+- Version 1 had the slot of a page instead of where it starts and its length. Version 2 did not
+  have the last change. Both can still be read.
 - How many pages of a segment are live is not stored. The page map already says it, and two
   answers could disagree.
 - A checkpoint has nothing that the segments do not have. It only saves reading them all. One is

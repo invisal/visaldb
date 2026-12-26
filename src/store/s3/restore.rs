@@ -192,11 +192,11 @@ impl<O: ObjectStore> S3Store<O> {
             let checkpoint = Checkpoint::decode(&bytes)?;
             let info = checkpoint.segments.iter().rev();
             let written = info.clone().find(|info| info.sequence == base);
-            past.changed = written.map_or(checkpoint.time, |info| info.time);
-            if past.changed > time {
+            if written.map_or(checkpoint.time, |info| info.time) > time {
                 // Its segment is deleted, and only now we know when it was.
                 return Err(deleted());
             }
+            past.changed = checkpoint.changed;
             past.branches = checkpoint.branches;
             past.pages = checkpoint.pages.into_iter().collect();
         }

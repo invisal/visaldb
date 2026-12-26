@@ -239,6 +239,8 @@ struct State {
     newest_log: u64,
     /// As of the newest segment. With a local log, `local` has the newest.
     branches: BTreeMap<String, Root>,
+    /// The time of the segment that last changed `branches`.
+    changed: u64,
     /// Where each page is. The newest record of an ID wins.
     pages: HashMap<PageId, Location>,
     segments: BTreeMap<u64, Segment>,
@@ -494,7 +496,10 @@ impl State {
             local.flushing_since = None;
             self.last_flush = Some(header.time);
         }
-        self.branches = header.branches.clone();
+        if self.branches != header.branches {
+            self.branches = header.branches.clone();
+            self.changed = header.time;
+        }
         self.sequence = sequence;
         self.newest_log = header.log;
     }
@@ -1260,6 +1265,7 @@ impl<O: ObjectStore> S3Store<O> {
                 sequence: state.sequence,
                 log: state.newest_log,
                 time: now(),
+                changed: state.changed,
                 next_page_id: self.space.next(),
                 branches: state.branches.clone(),
                 segments: state
@@ -1589,6 +1595,7 @@ async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
                 sequence: checkpoint.sequence,
                 newest_log: checkpoint.log,
                 branches: checkpoint.branches,
+                changed: checkpoint.changed,
                 pages,
                 segments: checkpoint.segments.into_iter().map(segment).collect(),
                 checkpoint: checkpoint.sequence,
@@ -1618,6 +1625,7 @@ async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
                 sequence: 0,
                 newest_log: 0,
                 branches: BTreeMap::new(),
+                changed: 0,
                 pages: HashMap::new(),
                 segments: BTreeMap::new(),
                 checkpoint: 0,
@@ -1701,6 +1709,7 @@ async fn create(objects: &impl ObjectStore, writer: u64, log: u64) -> Result<Opt
         sequence: 0,
         newest_log: 0,
         branches: BTreeMap::new(),
+        changed: 0,
         pages: HashMap::new(),
         segments: BTreeMap::new(),
         checkpoint: 0,

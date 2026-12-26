@@ -5,7 +5,7 @@
 //! again from them. So a lost or damaged one only makes opening slower.
 //!
 //! ```text
-//! magic, format version, database, sequence, time, next page ID, branches
+//! magic, format version, database, sequence, log, time, last change, next page ID, branches
 //! segments: count, then for each the difference to the sequence before, the difference to
 //!           the time before, the number of pages, the length of its header in units of
 //!           PAGE_SIZE, the length of its pages, and when it died
@@ -18,7 +18,7 @@
 //! bytes. A page map of 1 GB of pages takes about 1–2 MB.
 //!
 //! Version 1 is from before pages were compressed. It has the slot of a page instead of where
-//! it starts and its length, and no length of the pages.
+//! it starts and its length, and no length of the pages. Version 2 did not have the last change.
 
 use std::collections::BTreeMap;
 
@@ -26,7 +26,7 @@ use super::encoding::{DatabaseId, Reader, Writer, check_kind, checked};
 use crate::store::{Error, PAGE_SIZE, PageId, Result, Root};
 
 const MAGIC: &[u8; 8] = b"vdbchkp\0";
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
 
 /// Where a page is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +80,10 @@ pub struct Checkpoint {
     /// The log of the writer of that segment, as in its header.
     pub log: u64,
     pub time: u64,
+    /// The time of the segment that brought the branches to what they are. Others after it may
+    /// only have moved pages, or been written when the database was opened. Before version 3,
+    /// this is the time of the last segment.
+    pub changed: u64,
     pub next_page_id: u64,
     pub branches: BTreeMap<String, Root>,
     /// In increasing order of sequence.
@@ -97,6 +101,7 @@ impl Checkpoint {
         writer.u64(self.sequence);
         writer.u64(self.log);
         writer.u64(self.time);
+        writer.u64(self.changed);
         writer.u64(self.next_page_id);
         writer.branches(&self.branches)?;
 
@@ -143,6 +148,10 @@ impl Checkpoint {
         let sequence = reader.u64()?;
         let log = reader.u64()?;
         let time = reader.u64()?;
+        let changed = match version {
+            1 | 2 => None,
+            _ => Some(reader.u64()?),
+        };
         let next_page_id = reader.u64()?;
         let branches = reader.branches()?;
         let malformed = Error::CorruptObject("malformed, although its checksum is right");
@@ -211,11 +220,15 @@ impl Checkpoint {
             }
         }
         reader.end()?;
+        // Its segment can be deleted.
+        let last = segments.last().filter(|info| info.sequence == sequence);
+        let changed = changed.unwrap_or(last.map_or(time, |info| info.time));
         Ok(Self {
             database,
             sequence,
             log,
             time,
+            changed,
             next_page_id,
             branches,
             segments,
@@ -242,8 +255,8 @@ pub fn write_places(writer: &mut Writer, pages: &[(PageId, Location)]) -> Result
     Ok(())
 }
 
-/// Reads what [`write_places`] wrote. `version` is that of a checkpoint or a segment: they
-/// changed together.
+/// Reads what [`write_places`] wrote. `version` is that of a checkpoint or a segment: both have
+/// slots in version 1, and what [`write_places`] writes after that.
 pub fn read_places(reader: &mut Reader, version: u32) -> Result<Vec<(PageId, Location)>> {
     let count = reader.count()?;
     let mut pages: Vec<(PageId, Location)> = Vec::with_capacity(count);
@@ -291,6 +304,7 @@ mod tests {
             sequence: segments.last().map_or(0, |segment| segment.sequence),
             log: 0xabcd,
             time: 1_766_000_000_000,
+            changed: 1_765_000_000_000,
             next_page_id: 1 << 20,
             branches: BTreeMap::from([(
                 "main".to_owned(),
@@ -437,13 +451,32 @@ mod tests {
         }
     }
 
+    /// Version 2 was the same without the last change.
+    #[test]
+    fn reads_a_checkpoint_that_does_not_know_the_last_change() {
+        let segments = vec![segment(1, 5, 9, None), segment(3, 9, 2, Some(4))];
+        let mut expected = checkpoint(segments, vec![(PageId(4), at(1, 8))]);
+        let mut bytes = expected.encode().unwrap();
+        // After the magic, the version, the database, the sequence, the log and the time.
+        let start = 8 + 4 + 16 + 3 * 8;
+        assert_eq!(bytes[start..start + 8], expected.changed.to_le_bytes());
+        bytes.drain(start..start + 8);
+        bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let end = bytes.len() - 4;
+        let checksum = crc32fast::hash(&bytes[..end]);
+        bytes[end..].copy_from_slice(&checksum.to_le_bytes());
+        expected.changed = 9; // The time of segment 3.
+        assert_eq!(Checkpoint::decode(&bytes).unwrap(), expected);
+    }
+
     /// As version 1 of the format wrote it.
     #[test]
     fn reads_a_checkpoint_from_before_pages_were_compressed() {
-        let expected = checkpoint(
+        let mut expected = checkpoint(
             vec![segment(1, 5, 9, None), segment(3, 9, 2, Some(4))],
             vec![(PageId(4), at(1, 8)), (PageId(9), at(1, 0))],
         );
+        expected.changed = 9; // The time of segment 3.
         let mut writer = Writer::default();
         writer.bytes(MAGIC);
         writer.u32(1);
