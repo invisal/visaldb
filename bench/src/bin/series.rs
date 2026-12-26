@@ -16,9 +16,7 @@ use visaldb::{
     Database,
     relational::{Timestamp, Value},
     sql::QueryResult,
-    store::{
-        Cache, DirObjects, Durability, LocalLog, MAIN_BRANCH, PageStore, S3Options, S3Store,
-    },
+    store::{Cache, DirObjects, Durability, LocalLog, MAIN_BRANCH, PageStore, S3Options, S3Store},
 };
 
 const DEVICES: i64 = 1_000;
@@ -109,6 +107,24 @@ fn measure(key: &str, moments: i64) {
             ),
         ),
         (
+            "one device, a day by hour",
+            format!(
+                "SELECT time_bucket('1 hour', time) AS hour, avg(temp) FROM readings
+                 WHERE device_id = 7 AND time >= '{}' AND time < '{}' GROUP BY hour",
+                text(day),
+                text(end)
+            ),
+        ),
+        (
+            "all devices, a day by hour",
+            format!(
+                "SELECT time_bucket('1 hour', time) AS hour, avg(temp) FROM readings
+                 WHERE time >= '{}' AND time < '{}' GROUP BY hour",
+                text(day),
+                text(end)
+            ),
+        ),
+        (
             "last row of each device",
             "SELECT DISTINCT ON (device_id) device_id, time, temp FROM readings
              ORDER BY device_id, time DESC"
@@ -119,12 +135,12 @@ fn measure(key: &str, moments: i64) {
             "SELECT count(*), avg(temp), max(humidity) FROM readings".to_owned(),
         ),
     ];
-    println!("{:<26}{:>12}{:>12}{:>10}", "", "first", "again", "rows");
+    println!("{:<28}{:>12}{:>12}{:>10}", "", "first", "again", "rows");
     for (name, sql) in queries {
         let (first, result) = timed(&database, &sql);
         let (again, _) = timed(&database, &sql);
         println!(
-            "{name:<26}{:>9.1} ms{:>9.1} ms{:>10}",
+            "{name:<28}{:>9.1} ms{:>9.1} ms{:>10}",
             first.as_secs_f64() * 1e3,
             again.as_secs_f64() * 1e3,
             result.rows.len()
@@ -266,7 +282,11 @@ fn kinds(directory: &Path) -> Vec<(String, u64)> {
     let mut kinds: Vec<(String, u64)> = Vec::new();
     let mut waiting = vec![directory.to_path_buf()];
     while let Some(directory) = waiting.pop() {
-        let name = directory.file_name().unwrap().to_string_lossy().into_owned();
+        let name = directory
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         for entry in std::fs::read_dir(&directory).unwrap() {
             let entry = entry.unwrap();
             let metadata = entry.metadata().unwrap();
@@ -302,7 +322,10 @@ fn size_of(directory: &PathBuf) -> u64 {
 fn wait<T>(future: impl Future<Output = visaldb::Result<T>>) -> T {
     let mut future = pin!(future);
     loop {
-        match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
             Poll::Ready(result) => return result.unwrap(),
             Poll::Pending => std::thread::yield_now(),
         }

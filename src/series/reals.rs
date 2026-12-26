@@ -58,7 +58,9 @@ pub fn encode(numbers: &[f64], starts: &Starts, out: &mut Vec<u8>) {
         }
     };
     if let Some(first) = numbers.first()
-        && numbers.iter().all(|number| number.to_bits() == first.to_bits())
+        && numbers
+            .iter()
+            .all(|number| number.to_bits() == first.to_bits())
     {
         let mut encoded = vec![CONSTANT];
         encoded.extend_from_slice(&first.to_le_bytes());
@@ -90,11 +92,17 @@ pub fn decode(reader: &mut Reader, count: usize) -> Result<Vec<f64>> {
         PLAIN => {
             let bytes = reader.take(count.checked_mul(8).ok_or_else(damaged)?)?;
             let (numbers, _) = bytes.as_chunks::<8>();
-            Ok(numbers.iter().map(|bytes| f64::from_le_bytes(*bytes)).collect())
+            Ok(numbers
+                .iter()
+                .map(|bytes| f64::from_le_bytes(*bytes))
+                .collect())
         }
         CONSTANT => {
             let bytes = reader.take(8)?;
-            Ok(vec![f64::from_le_bytes(bytes.try_into().expect("8 bytes")); count])
+            Ok(vec![
+                f64::from_le_bytes(bytes.try_into().expect("8 bytes"));
+                count
+            ])
         }
         XOR => {
             let length = reader.count(count)?;
@@ -118,7 +126,10 @@ pub fn decode(reader: &mut Reader, count: usize) -> Result<Vec<f64>> {
         DECIMAL => {
             let scale = POWERS.get(usize::from(reader.u8()?)).ok_or_else(damaged)?;
             let whole = integers::decode(reader, count)?;
-            Ok(whole.into_iter().map(|whole| whole as f64 / scale).collect())
+            Ok(whole
+                .into_iter()
+                .map(|whole| whole as f64 / scale)
+                .collect())
         }
         _ => Err(damaged()),
     }
@@ -233,7 +244,9 @@ mod tests {
         // As a whole number it is shorter than its 8 bytes.
         assert_eq!(encoded(&[21.5; 1000], &[0])[..2], [DECIMAL, 1]);
         // What a sensor gives: one digit after the point, and near the one before.
-        let temps: Vec<f64> = (0..1000).map(|i| (200 + i * 7 % 13) as f64 / 10.0).collect();
+        let temps: Vec<f64> = (0..1000)
+            .map(|i| (200 + i * 7 % 13) as f64 / 10.0)
+            .collect();
         let bytes = encoded(&temps, &[0]);
         assert_eq!((bytes[0], bytes[1]), (DECIMAL, 1));
         assert!(bytes.len() < 1000 * 5 / 8 + 40, "{} bytes", bytes.len());
@@ -248,7 +261,14 @@ mod tests {
 
     #[test]
     fn numbers_that_are_no_decimals_come_back_with_their_bits() {
-        let odd = [0.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MIN_POSITIVE];
+        let odd = [
+            0.0,
+            -0.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MIN_POSITIVE,
+        ];
         encoded(&odd, &[0]);
         encoded(&[-0.0; 5], &[0]);
         // 0.1 + 0.2 is not 0.3, and must not become it.

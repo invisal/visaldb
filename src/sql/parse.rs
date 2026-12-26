@@ -28,6 +28,7 @@ use super::syntax::{
     Statement, Subquery, TableChange, TableReference, Unique, Update, Wanted,
 };
 use super::text::{Side, TextFunction};
+use super::time::{self, TimeFunction};
 use super::trigger;
 use super::words::Words;
 use crate::{
@@ -896,6 +897,10 @@ fn check_length(tokens: &[TokenWithSpan]) -> Result<()> {
     }
     Ok(())
 }
+
+/// There is no type for it, so it cannot be a value.
+const INTERVAL_ALONE: &str =
+    "an interval that is not added to a time, taken from one, or the width of time_bucket";
 
 fn unsupported<T>(what: impl ToString) -> Result<T> {
     Err(Error::Unsupported(what.to_string()))
@@ -2483,8 +2488,51 @@ impl Converter {
                 not(Expression::Subquery(subquery), negated)
             }
             Expr::In { .. } => return unsupported("this kind of IN"),
+            Expr::Interval(_) => return unsupported(INTERVAL_ALONE),
             _ => return unsupported("this kind of expression"),
         })
+    }
+
+    /// `date_trunc('hour', time)` and `time_bucket('1 hour', time)`.
+    fn time_function(&mut self, name: &str, function: ast::Function) -> Result<Expression> {
+        use ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+
+        let ast::Function {
+            name: _,
+            uses_odbc_syntax: false,
+            parameters: FunctionArguments::None,
+            args: FunctionArguments::List(list),
+            filter: None,
+            null_treatment: None,
+            over: None,
+            within_group,
+        } = function
+        else {
+            return unsupported(format!("this use of {name}"));
+        };
+        if !within_group.is_empty()
+            || !list.clauses.is_empty()
+            || list.duplicate_treatment.is_some()
+        {
+            return unsupported(format!("this use of {name}"));
+        }
+        let arguments = list.args.into_iter().map(|argument| match argument {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(argument)) => Ok(argument),
+            _ => unsupported(format!("this argument of {name}")),
+        });
+        let arguments: Vec<Expr> = arguments.collect::<Result<_>>()?;
+        let Ok([first, time]) = <[Expr; 2]>::try_from(arguments) else {
+            let reason = match name {
+                "date_trunc" => "date_trunc needs a unit and a time",
+                _ => "time_bucket needs a width and a time",
+            };
+            return Err(Error::InvalidQuery(reason.into()));
+        };
+        let function = match name {
+            "date_trunc" => TimeFunction::Truncate(time::unit(&first)?),
+            _ => TimeFunction::Bucket(time::width(&first)?),
+        };
+        Ok(Expression::Time(function, Box::new(self.expression(time)?)))
     }
 
     fn function(&mut self, function: ast::Function) -> Result<Expression> {
@@ -2505,6 +2553,9 @@ impl Converter {
         }
         if lower_name == "row_number" {
             return self.row_number(function);
+        }
+        if ["date_trunc", "time_bucket"].contains(&lower_name.as_str()) {
+            return self.time_function(&lower_name, function);
         }
         if lower_name == "array"
             && let ast::FunctionArguments::Subquery(query) = function.args
@@ -2803,8 +2854,32 @@ impl Converter {
             others.push((op, *right));
             first = *left;
         }
-        let mut result = self.expression(first)?;
+        let mut result = match time::interval(&first)? {
+            // `interval '1 day' + time`
+            Some(length) => {
+                let Some((ast::BinaryOperator::Plus, time)) = others.pop() else {
+                    return unsupported(INTERVAL_ALONE);
+                };
+                if time::interval(&time)?.is_some() {
+                    return unsupported(INTERVAL_ALONE);
+                }
+                let time = Box::new(self.expression(time)?);
+                Expression::Time(TimeFunction::Shift(length), time)
+            }
+            None => self.expression(first)?,
+        };
         for (op, right) in others.into_iter().rev() {
+            let length = match op {
+                ast::BinaryOperator::Plus => time::interval(&right)?,
+                ast::BinaryOperator::Minus => {
+                    time::interval(&right)?.map(|length| length.negated())
+                }
+                _ => None,
+            };
+            if let Some(length) = length {
+                result = Expression::Time(TimeFunction::Shift(length), Box::new(result));
+                continue;
+            }
             result = match like_operator(&op) {
                 Ok(like) => self.like_one(result, right, None, like)?,
                 Err(_) => combine(result, op, self.expression(right)?)?,

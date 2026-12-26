@@ -634,7 +634,7 @@ impl Scope<'_> {
                 self.learn(left, Some(expected));
                 self.learn(right, Some(expected));
             }
-            Syntax::Absolute(value) | Syntax::NullIf(value, _) => {
+            Syntax::Absolute(value) | Syntax::NullIf(value, _) | Syntax::Time(_, value) => {
                 self.learn(value, Some(expected));
             }
             Syntax::Coalesce(all) => {
@@ -975,6 +975,24 @@ impl Scope<'_> {
                 let (value, found) = bind(value)?;
                 expect_number(found)?;
                 (Expression::Absolute(Box::new(value)), calculated(found))
+            }
+            Syntax::Time(function, value) => {
+                let (mut bound, found) = bind(value)?;
+                self.learn(value, Some(Type::Instant));
+                let result = match found {
+                    None | Some(Type::Instant) => Type::Instant,
+                    // A date gets a time, as in PostgreSQL.
+                    Some(Type::Timestamp | Type::Date) => Type::Timestamp,
+                    // A text in the statement is read as a time.
+                    Some(Type::Text) if is_literal(value) => {
+                        bound = Expression::Cast(Box::new(bound), Type::Instant, Size::Any);
+                        Type::Instant
+                    }
+                    Some(found) => {
+                        return invalid(&format!("{} needs a time, not {found}", function.name()));
+                    }
+                };
+                (Expression::Time(*function, Box::new(bound)), Some(result))
             }
             Syntax::Member(value, key) | Syntax::MemberText(value, key) => {
                 let (bound, found) = bind(value)?;
@@ -1572,9 +1590,10 @@ fn is_calculation(expression: &syntax::Expression) -> bool {
 
     match expression {
         Syntax::Constant(_) | Syntax::Parameter(_) | Syntax::Column { .. } => true,
-        Syntax::Plus(value) | Syntax::Negate(value) | Syntax::Absolute(value) => {
-            is_calculation(value)
-        }
+        Syntax::Plus(value)
+        | Syntax::Negate(value)
+        | Syntax::Absolute(value)
+        | Syntax::Time(_, value) => is_calculation(value),
         Syntax::Arithmetic(_, left, right) => is_calculation(left) && is_calculation(right),
         Syntax::Coalesce(all) => all.iter().all(is_calculation),
         _ => false,

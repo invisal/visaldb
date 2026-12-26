@@ -24,6 +24,7 @@ mod size;
 mod split;
 mod syntax;
 mod text;
+mod time;
 mod trigger;
 mod upsert;
 mod view;

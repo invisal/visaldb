@@ -87,7 +87,10 @@ pub fn decode(reader: &mut Reader, count: usize) -> Result<Vec<i64>> {
         PLAIN => {
             let bytes = reader.take(count.checked_mul(8).ok_or_else(damaged)?)?;
             let (numbers, _) = bytes.as_chunks::<8>();
-            Ok(numbers.iter().map(|bytes| i64::from_le_bytes(*bytes)).collect())
+            Ok(numbers
+                .iter()
+                .map(|bytes| i64::from_le_bytes(*bytes))
+                .collect())
         }
         CONSTANT => Ok(vec![unzigzag(reader.varint()?); count]),
         FRAMES => {
@@ -210,7 +213,9 @@ mod tests {
         assert_eq!(encoded(&[], &[]), [PLAIN]);
         assert_eq!(encoded(&[5; 1000], &[0])[0], CONSTANT);
         // A time every 10 seconds, in microseconds.
-        let times: Vec<i64> = (0..1000).map(|i| 1_767_225_600_000_000 + i * 10_000_000).collect();
+        let times: Vec<i64> = (0..1000)
+            .map(|i| 1_767_225_600_000_000 + i * 10_000_000)
+            .collect();
         let bytes = encoded(&times, &[0]);
         assert_eq!(bytes[0], DELTA);
         assert!(bytes.len() < 60, "{} bytes", bytes.len());
@@ -227,7 +232,9 @@ mod tests {
     #[test]
     fn a_start_does_not_widen_its_frame() {
         // Three series of times that are far from each other.
-        let times: Vec<i64> = (0..300).map(|i| (i / 100) * 1_000_000_000_000 + i % 100).collect();
+        let times: Vec<i64> = (0..300)
+            .map(|i| (i / 100) * 1_000_000_000_000 + i % 100)
+            .collect();
         let with_starts = encoded(&times, &[0, 100, 200]);
         let without = encoded(&times, &[0]);
         assert!(with_starts.len() * 4 < without.len());

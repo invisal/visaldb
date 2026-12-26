@@ -177,7 +177,16 @@ mod tests {
 
     #[test]
     fn varints_come_back_and_too_long_ones_are_refused() {
-        for value in [0, 1, 127, 128, 300, u64::from(u32::MAX), u64::MAX - 1, u64::MAX] {
+        for value in [
+            0,
+            1,
+            127,
+            128,
+            300,
+            u64::from(u32::MAX),
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
             let mut bytes = Vec::new();
             write_varint(&mut bytes, value);
             let mut reader = Reader(&bytes);

@@ -44,7 +44,7 @@ pub use table::{
     Check, Column, DefaultValue, Defaults, ForeignKey, Index, KeyPart, Numbering, OnDelete, Size,
     Table, Type,
 };
-pub use timestamp::{Date, Timestamp};
+pub use timestamp::{Date, Interval, Timestamp, Unit};
 pub use trigger::{
     Event, Events, Function, Timing, Trigger, create_function, create_trigger, drop_function,
     drop_trigger, enable_trigger, find_function, list_functions, rename_trigger,

@@ -2,7 +2,7 @@
 
 use super::{
     branch::BranchStatement, copy::Copy, like::Like, pg::Level, pg::functions::PgFunction,
-    sequence::SequenceStatement, text::TextFunction, trigger::TriggerStatement,
+    sequence::SequenceStatement, text::TextFunction, time::TimeFunction, trigger::TriggerStatement,
 };
 use crate::{
     btree::Order,
@@ -489,6 +489,8 @@ pub enum Expression {
     /// The first one, or NULL if both are equal.
     NullIf(Box<Expression>, Box<Expression>),
     Absolute(Box<Expression>),
+    /// A calculation with one time, see `time.rs`.
+    Time(TimeFunction, Box<Expression>),
     /// `||` or a function for texts.
     Text(TextFunction, Vec<Expression>),
     /// A function of PostgreSQL for its catalog, or one that reads it.
@@ -595,6 +597,7 @@ impl Expression {
             | Expression::Negate(value)
             | Expression::IsNull(value)
             | Expression::Absolute(value)
+            | Expression::Time(_, value)
             | Expression::Size(_, value)
             | Expression::Cast(value, ..) => value.for_each_query(visit),
             Expression::And(all)

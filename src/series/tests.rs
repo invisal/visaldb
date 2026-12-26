@@ -43,7 +43,11 @@ fn random_column(random: &mut Random) -> (Column, Vec<usize>) {
             };
             Values::Reals((0..present).map(|_| real(random)).collect())
         }
-        2 => Values::Booleans((0..present).map(|_| way == 0 || random.below(9) == 0).collect()),
+        2 => Values::Booleans(
+            (0..present)
+                .map(|_| way == 0 || random.below(9) == 0)
+                .collect(),
+        ),
         _ => {
             let words = 1 + random.below(40);
             let text = |random: &mut Random| match way {
@@ -69,7 +73,11 @@ fn columns_come_back(mut random: Random, count: usize) -> BTreeSet<(u8, u8)> {
         let (column, starts) = random_column(&mut random);
         let bytes = encode(&column, &starts);
         assert_eq!(decode(&bytes).unwrap(), column, "starts {starts:?}");
-        assert_eq!(encode(&column, &starts), bytes, "the same column gave other bytes");
+        assert_eq!(
+            encode(&column, &starts),
+            bytes,
+            "the same column gave other bytes"
+        );
         seen.insert((bytes[0], encoding_of(&bytes)));
     }
     seen
@@ -93,7 +101,9 @@ fn random_columns_come_back() {
     }
     // A random test is worth what it reaches: every encoding of every kind.
     let all = [(INTEGERS, 4), (REALS, 4), (BOOLEANS, 2), (BYTES, 3)];
-    let all = all.into_iter().flat_map(|(kind, count)| (0..count).map(move |e| (kind, e)));
+    let all = all
+        .into_iter()
+        .flat_map(|(kind, count)| (0..count).map(move |e| (kind, e)));
     assert_eq!(seen, all.collect());
 }
 
@@ -114,15 +124,24 @@ fn every_kind_keeps_its_rows_that_are_null() {
         Values::Booleans(vec![true, false, true]),
         Values::Bytes(vec![b"a".to_vec(), Vec::new(), b"ccc".to_vec()]),
     ] {
-        let column = Column { values, nulls: nulls.clone() };
+        let column = Column {
+            values,
+            nulls: nulls.clone(),
+        };
         assert_eq!(column.rows(), 7);
         // Rows 0 and 2 are NULL, so both starts are at the first value.
         let bytes = encode(&column, &[0, 2, 5]);
         assert_eq!(decode(&bytes).unwrap(), column);
     }
-    let all_null = Column { values: Values::Integers(Vec::new()), nulls: vec![true; 9] };
+    let all_null = Column {
+        values: Values::Integers(Vec::new()),
+        nulls: vec![true; 9],
+    };
     assert_eq!(decode(&encode(&all_null, &[0, 4])).unwrap(), all_null);
-    let empty = Column { values: Values::Reals(Vec::new()), nulls: Vec::new() };
+    let empty = Column {
+        values: Values::Reals(Vec::new()),
+        nulls: Vec::new(),
+    };
     assert_eq!(decode(&encode(&empty, &[])).unwrap(), empty);
 }
 
@@ -135,7 +154,11 @@ fn a_changed_bit_is_found() {
         for position in 0..bytes.len() {
             let mut damaged = bytes.clone();
             damaged[position] ^= 1 << random.below(8);
-            assert!(decode(&damaged).is_err(), "byte {position} of {}", bytes.len());
+            assert!(
+                decode(&damaged).is_err(),
+                "byte {position} of {}",
+                bytes.len()
+            );
         }
         for length in 0..bytes.len() {
             assert!(decode(&bytes[..length]).is_err(), "cut to {length} bytes");
@@ -214,7 +237,11 @@ fn texts_use_a_dictionary_when_it_helps() {
         nulls: Vec::new(),
     };
     let encoding = |bytes: &[u8]| bytes[4];
-    let countries = text((0..8000).map(|i| ["DE", "FR", "KH", "US"][i * 7 % 4].into()).collect());
+    let countries = text(
+        (0..8000)
+            .map(|i| ["DE", "FR", "KH", "US"][i * 7 % 4].into())
+            .collect(),
+    );
     let bytes = encode(&countries, &[0]);
     assert_eq!(encoding(&bytes), DICTIONARY);
     assert!(bytes.len() < 8000 / 4 + 200, "{} bytes", bytes.len());
@@ -254,7 +281,10 @@ fn readings_take_few_bytes() {
     }
     let rows = device_ids.len();
     let size = |values: Values| {
-        let column = Column { values, nulls: Vec::new() };
+        let column = Column {
+            values,
+            nulls: Vec::new(),
+        };
         let bytes = encode(&column, &starts);
         assert_eq!(decode(&bytes).unwrap(), column);
         bytes.len()
@@ -270,5 +300,8 @@ fn readings_take_few_bytes() {
     for (size, limit) in sizes.iter().zip(limits) {
         assert!(*size <= limit, "{sizes:?} bytes for {rows} rows");
     }
-    assert!(sizes.iter().sum::<usize>() < rows, "{sizes:?} bytes for {rows} rows");
+    assert!(
+        sizes.iter().sum::<usize>() < rows,
+        "{sizes:?} bytes for {rows} rows"
+    );
 }

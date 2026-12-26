@@ -314,7 +314,9 @@ fn decode_bytes(reader: &mut Reader, count: usize) -> Result<Vec<Vec<u8>>> {
             let mut left = MAX_BYTES;
             let mut values = Vec::with_capacity(count);
             for code in codes {
-                let entry = usize::try_from(code).ok().and_then(|code| entries.get(code));
+                let entry = usize::try_from(code)
+                    .ok()
+                    .and_then(|code| entries.get(code));
                 let entry = entry.ok_or_else(damaged)?;
                 left = left.checked_sub(entry.len()).ok_or_else(damaged)?;
                 values.push(entry.clone());

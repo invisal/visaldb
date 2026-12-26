@@ -7,6 +7,7 @@ use super::{
     pg::functions::{CatalogRef, PgFunction},
     syntax::{Arithmetic, Comparison},
     text::TextFunction,
+    time::TimeFunction,
 };
 use crate::{
     Error, Result,
@@ -50,6 +51,8 @@ pub enum Expression {
     Coalesce(Vec<Expression>),
     NullIf(Box<Expression>, Box<Expression>),
     Absolute(Box<Expression>),
+    /// A calculation with one time, see `time.rs`.
+    Time(TimeFunction, Box<Expression>),
     /// `||` or a function for texts.
     Text(TextFunction, Vec<Expression>),
     /// A function of PostgreSQL, with the catalog if it reads it.
@@ -195,6 +198,7 @@ impl Expression {
                 Value::Decimal(value) => Value::Decimal(value.absolute()),
                 _ => Value::Null,
             },
+            Expression::Time(function, value) => function.apply(&*value.evaluate(row)?)?,
             Expression::Member(value, key) => {
                 let (value, key) = (value.evaluate(row)?, key.evaluate(row)?);
                 match &*value {
@@ -303,6 +307,7 @@ impl Expression {
             | Expression::MemberText(..)
             | Expression::Text(..)
             | Expression::Pg(..)
+            | Expression::Time(..)
             | Expression::Absolute(_) => match *self.evaluate(row)? {
                 Value::Boolean(value) => Some(value),
                 _ => None,
@@ -324,6 +329,7 @@ impl Expression {
             | Expression::IsNull(value)
             | Expression::InList(value, _)
             | Expression::Cast(value, ..)
+            | Expression::Time(_, value)
             | Expression::Absolute(value) => visit(value),
             Expression::And(all)
             | Expression::Or(all)
@@ -457,6 +463,7 @@ impl Expression {
             Expression::InList(value, list) => Expression::InList(one(value)?, list),
             Expression::Cast(value, to, size) => Expression::Cast(one(value)?, to, size),
             Expression::Absolute(value) => Expression::Absolute(one(value)?),
+            Expression::Time(function, value) => Expression::Time(function, one(value)?),
             Expression::NullIf(value, other) => Expression::NullIf(one(value)?, one(other)?),
             Expression::Like(value, pattern, like) => {
                 Expression::Like(one(value)?, one(pattern)?, like)

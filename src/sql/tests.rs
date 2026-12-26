@@ -12,6 +12,7 @@ mod frameworks;
 mod interrupt;
 mod plpgsql;
 mod rows_read;
+mod times;
 mod triggers;
 
 type Db = Database<MemoryStore>;

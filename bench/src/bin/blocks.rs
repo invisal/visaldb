@@ -35,7 +35,13 @@ fn main() {
             for device in &mut devices {
                 device.step();
                 let temp = device.temp as f64 / 10.0;
-                seal.push((device.id, time, temp, device.humidity as f64, device.is_open));
+                seal.push((
+                    device.id,
+                    time,
+                    temp,
+                    device.humidity as f64,
+                    device.is_open,
+                ));
             }
             moment += 1;
         }
@@ -46,7 +52,10 @@ fn main() {
             let starts: Vec<usize> = (0..block.len())
                 .filter(|row| *row == 0 || block[*row].0 != block[*row - 1].0)
                 .collect();
-            let column = |values| Column { values, nulls: Vec::new() };
+            let column = |values| Column {
+                values,
+                nulls: Vec::new(),
+            };
             let columns = [
                 column(Values::Integers(block.iter().map(|row| row.0).collect())),
                 column(Values::Integers(block.iter().map(|row| row.1).collect())),
@@ -68,13 +77,26 @@ fn main() {
     }
     println!("{done} rows of {DEVICES} devices in {blocks} blocks\n");
     for (name, size) in NAMES.iter().zip(sizes) {
-        println!("{name:<12}{:>8.3} bytes for each row", size as f64 / done as f64);
+        println!(
+            "{name:<12}{:>8.3} bytes for each row",
+            size as f64 / done as f64
+        );
     }
     let all: usize = sizes.iter().sum();
-    println!("{:<12}{:>8.3} bytes for each row", "all", all as f64 / done as f64);
+    println!(
+        "{:<12}{:>8.3} bytes for each row",
+        "all",
+        all as f64 / done as f64
+    );
     let rate = |time: Duration| done as f64 / time.as_secs_f64() / 1e6;
-    println!("\nencoding    {:>8.1} million rows per second", rate(encoding));
-    println!("decoding    {:>8.1} million rows per second", rate(decoding));
+    println!(
+        "\nencoding    {:>8.1} million rows per second",
+        rate(encoding)
+    );
+    println!(
+        "decoding    {:>8.1} million rows per second",
+        rate(decoding)
+    );
 }
 
 /// As in `series.rs`.
