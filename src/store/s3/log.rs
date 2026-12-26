@@ -37,12 +37,12 @@
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File},
-    io::{self, Read},
-    os::unix::fs::FileExt,
+    io,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
+use super::disk::{Disk, DiskFile};
 use super::encoding::{DatabaseId, Reader, Writer};
 pub(super) use super::log_pages::LogPage;
 use super::log_pages::{LogPages, MOST_IN_MEMORY, Source};
@@ -109,7 +109,7 @@ pub(super) enum History {
 }
 
 struct LogFile {
-    file: Arc<File>,
+    file: Arc<DiskFile>,
     /// Where its records end. Only known for the last one once the next begins: until then, it
     /// is `Log::end`.
     end: u64,
@@ -118,6 +118,7 @@ struct LogFile {
 }
 
 pub(super) struct Log {
+    disk: Disk,
     directory: PathBuf,
     /// The files, by number. The last one is written to.
     files: BTreeMap<u64, LogFile>,
@@ -129,6 +130,11 @@ pub(super) struct Log {
     zeros: u64,
     /// The pages of the last file.
     pages: Option<LogPages>,
+    /// Writing a record failed, so some of it can be after the records of the last file.
+    is_torn: bool,
+    /// A new file could not be made, and what there is of it could not be removed. It has an
+    /// older state than a change after it would, so there can be none.
+    has_broken_file: bool,
     /// See [`MOST_IN_MEMORY`]. Tests set less.
     pub most_in_memory: usize,
     _lock: File,
@@ -140,16 +146,17 @@ pub(super) struct Log {
 impl Log {
     /// Opens the log of a database in `root`, and reads what it has. Fails if another store
     /// uses it.
-    pub fn open(root: &Path, database: DatabaseId) -> Result<(Self, Recovered)> {
-        fs::create_dir_all(root)?;
-        let id = log_id(root)?;
+    pub fn open(disk: &Disk, root: &Path, database: DatabaseId) -> Result<(Self, Recovered)> {
+        let id = log_id(disk, root)?;
         let hex: String = database
             .0
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
         let directory = root.join(hex);
-        fs::create_dir_all(&directory)?;
+        disk.create_directory(&directory)?;
+        // Its name, and the one of the ID. Without them, all that is in it is lost.
+        disk.sync_directory(root)?;
         let lock = File::create(directory.join("lock"))?;
         if lock.try_lock().is_err() {
             return Err(Error::Io(io::Error::other(format!(
@@ -169,12 +176,15 @@ impl Log {
         }
         numbers.sort_unstable();
         let mut log = Self {
+            disk: disk.clone(),
             directory,
             files: BTreeMap::new(),
             end: 0,
             allocated: 0,
             zeros: FIRST_ZEROS,
             pages: None,
+            is_torn: false,
+            has_broken_file: false,
             most_in_memory: MOST_IN_MEMORY,
             _lock: lock,
             #[cfg(test)]
@@ -184,28 +194,30 @@ impl Log {
         for (index, number) in numbers.iter().enumerate() {
             let is_last = index + 1 == numbers.len();
             let path = log.path(*number);
-            let file = File::options().read(true).write(true).open(&path)?;
-            let file = Arc::new(file);
-            let mut bytes = Vec::new();
-            file.as_ref().read_to_end(&mut bytes)?;
+            let file = Arc::new(disk.open(&path)?);
+            let bytes = file.read_all()?;
             let (read, end) = read_records(&bytes, &Source::File(file.clone()), database)?;
             let only_zeros_after = bytes[end as usize..].iter().all(|byte| *byte == 0);
-            let mut length = file.metadata()?.len();
-            if !only_zeros_after {
-                if !is_last {
-                    let reason = "the local log is damaged before its end";
-                    return Err(Error::CorruptObject(reason));
-                }
-                // A record that a crash interrupted, which was never reported as saved.
-                file.set_len(end)?;
-                file.sync_all()?;
-                length = end;
+            let length = file.length()?;
+            if !only_zeros_after && !is_last {
+                let reason = "the local log is damaged before its end";
+                return Err(Error::CorruptObject(reason));
             }
             if read.is_empty() {
                 // Its base was interrupted.
                 drop(file);
-                fs::remove_file(&path)?;
+                disk.remove(&path)?;
                 continue;
+            }
+            if is_last {
+                // The last record may never have been synced, or that failed, and then syncing
+                // again proves nothing (see docs/lessons/001-failed-sync.md). But from now on, it
+                // counts. The rest is a record that a crash interrupted, which was never reported
+                // as saved. If it is zeros already, those may be from the last try to open, whose
+                // sync failed.
+                file.write_all_at(&bytes[..end as usize], 0)?;
+                fill_with_zeros(&file, end, length - end)?;
+                file.sync_all()?;
             }
             let is_history = read.iter().any(|state| state.change.is_some())
                 && read.iter().all(|state| state.time > 0);
@@ -234,7 +246,61 @@ impl Log {
         database: DatabaseId,
         time: u64,
     ) -> Result<u64> {
+        self.clean_end()?;
         let number = self.files.keys().next_back().map_or(1, |last| last + 1);
+        let path = self.path(number);
+        self.has_broken_file = true;
+        let begun = self.begin_file(&path, branches, database, time);
+        let (file, end, allocated) = match begun {
+            Ok(begun) => begun,
+            Err(error) => {
+                // Or the next start would take its state for the newest.
+                let removed = match self.disk.remove(&path) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                    _ => self.disk.sync_directory(&self.directory),
+                };
+                self.has_broken_file = removed.is_err();
+                return Err(error);
+            }
+        };
+        self.has_broken_file = false;
+        let source = Source::File(file.clone());
+        self.pages = Some(LogPages::new(source, self.most_in_memory));
+        if let Some(mut last) = self.files.last_entry() {
+            last.get_mut().end = self.end;
+        }
+        let file = LogFile {
+            file,
+            end,
+            is_history: false,
+        };
+        self.files.insert(number, file);
+        self.end = end;
+        self.allocated = allocated;
+        self.zeros = (FIRST_ZEROS * 2).min(ALLOCATE);
+        Ok(number)
+    }
+
+    /// Removes what a failed write left, before another file comes after it. Not by making the
+    /// file shorter: if that is not saved, trying again would do nothing.
+    fn clean_end(&mut self) -> Result<()> {
+        if self.is_torn {
+            let last = self.files.last_key_value().expect("a file to write to").1;
+            fill_with_zeros(&last.file, self.end, self.allocated - self.end)?;
+            last.file.sync_all()?;
+            self.is_torn = false;
+        }
+        Ok(())
+    }
+
+    /// Returns the file, where its base ends, and how long it is.
+    fn begin_file(
+        &self,
+        path: &Path,
+        branches: &BTreeMap<String, Root>,
+        database: DatabaseId,
+        time: u64,
+    ) -> Result<(Arc<DiskFile>, u64, u64)> {
         let mut writer = Writer::default();
         writer.u8(BASE);
         writer.bytes(MAGIC);
@@ -243,39 +309,22 @@ impl Log {
         writer.u64(time);
         writer.branches(branches)?;
         let record = frame(writer.0)?;
-        let path = self.path(number);
-        // Not `create_new`: a file whose base failed before can be there.
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)?;
+        // One whose base failed before can be there.
+        let file = self.disk.create(path)?;
         file.write_all_at(&record, 0)?;
         let allocated = fill_with_zeros(&file, record.len() as u64, FIRST_ZEROS)?;
         file.sync_all()?;
         // So that the file is there after a crash.
-        File::open(&self.directory)?.sync_all()?;
-        let file = Arc::new(file);
-        let source = Source::File(file.clone());
-        self.pages = Some(LogPages::new(source, self.most_in_memory));
-        if let Some(mut last) = self.files.last_entry() {
-            last.get_mut().end = self.end;
-        }
-        let file = LogFile {
-            file,
-            end: record.len() as u64,
-            is_history: false,
-        };
-        self.files.insert(number, file);
-        self.end = record.len() as u64;
-        self.allocated = allocated;
-        self.zeros = (FIRST_ZEROS * 2).min(ALLOCATE);
-        Ok(number)
+        self.disk.sync_directory(&self.directory)?;
+        Ok((Arc::new(file), record.len() as u64, allocated))
     }
 
     /// Adds a change, and returns where its pages are once it is safe on the disk.
     pub fn append(&mut self, entry: &Entry) -> Result<Vec<(PageId, LogPage)>> {
+        if self.is_torn || self.has_broken_file {
+            let reason = "the local log could not be written before";
+            return Err(Error::Io(io::Error::other(reason)));
+        }
         let mut last = self.files.last_entry().expect("a file to write to");
         let file = last.get().file.clone();
         last.get_mut().is_history = true;
@@ -297,6 +346,8 @@ impl Log {
             logged.push((*id, page));
         }
         let record = frame(writer.0)?;
+        // Until it is safe.
+        self.is_torn = true;
         let end = self.end + record.len() as u64;
         if end > self.allocated {
             let size = self.zeros.max(end - self.allocated);
@@ -312,6 +363,7 @@ impl Log {
         }
         file.write_all_at(&record, self.end)?;
         file.sync_data()?;
+        self.is_torn = false;
         self.end += record.len() as u64;
         log_pages.saved();
         Ok(logged)
@@ -353,7 +405,7 @@ impl Log {
             .collect();
         for number in old {
             // Reads of its pages still work, as they have the file open.
-            fs::remove_file(self.path(number))?;
+            self.disk.remove(&self.path(number))?;
             self.files.remove(&number);
         }
         Ok(())
@@ -364,16 +416,33 @@ impl Log {
     pub fn set_aside(&mut self) -> Result<()> {
         for number in std::mem::take(&mut self.files).into_keys() {
             let path = self.path(number);
-            fs::rename(&path, path.with_extension("lost"))?;
+            self.disk.rename(&path, &path.with_extension("lost"))?;
         }
-        File::open(&self.directory)?.sync_all()?;
+        self.disk.sync_directory(&self.directory)?;
         Ok(())
     }
 }
 
+/// Creates a directory and those above it, so that a power failure does not lose them.
+fn create_directories(disk: &Disk, path: &Path) -> io::Result<()> {
+    let above = path.parent().filter(|above| !above.as_os_str().is_empty());
+    let above = above.unwrap_or(Path::new("."));
+    if path.is_dir() {
+        // A crash may have come just after it was created. Often someone else made it, and then
+        // this may not be allowed.
+        return match disk.sync_directory(above) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+            result => result,
+        };
+    }
+    create_directories(disk, above)?;
+    disk.create_directory(path)?;
+    disk.sync_directory(above)
+}
+
 /// The ID of the log in `root`, which is made the first time.
-pub(super) fn log_id(root: &Path) -> Result<u64> {
-    fs::create_dir_all(root)?;
+pub(super) fn log_id(disk: &Disk, root: &Path) -> Result<u64> {
+    create_directories(disk, root)?;
     let path = root.join("id");
     match fs::read_to_string(&path) {
         Ok(text) => u64::from_str_radix(text.trim(), 16)
@@ -385,10 +454,11 @@ pub(super) fn log_id(root: &Path) -> Result<u64> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let id = u64::from_le_bytes(super::random_bytes()).max(1);
             let temporary = root.join("id.tmp");
-            fs::write(&temporary, format!("{id:016x}\n"))?;
-            File::open(&temporary)?.sync_all()?;
-            fs::rename(&temporary, &path)?;
-            File::open(root)?.sync_all()?;
+            let file = disk.create(&temporary)?;
+            file.write_all_at(format!("{id:016x}\n").as_bytes(), 0)?;
+            file.sync_all()?;
+            disk.rename(&temporary, &path)?;
+            disk.sync_directory(root)?;
             Ok(id)
         }
         Err(error) => Err(error.into()),
@@ -396,7 +466,7 @@ pub(super) fn log_id(root: &Path) -> Result<u64> {
 }
 
 /// Writes `size` bytes of zeros from `start` on, and returns where they end.
-fn fill_with_zeros(file: &File, start: u64, size: u64) -> Result<u64> {
+fn fill_with_zeros(file: &DiskFile, start: u64, size: u64) -> Result<u64> {
     let zeros = vec![0; 1 << 20];
     let mut at = start;
     while at < start + size {
@@ -545,6 +615,9 @@ fn record_at(bytes: &[u8], at: usize) -> Option<&[u8]> {
 }
 
 #[cfg(test)]
+mod on_fake_disk;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::store::Version;
@@ -617,7 +690,7 @@ mod tests {
         for seed in 0..150 {
             let mut random = Random::from_seed(seed);
             let directory = TemporaryDirectory::new("log-power");
-            let (mut log, _) = Log::open(directory.path(), DATABASE).unwrap();
+            let (mut log, _) = Log::open(&Disk::default(), directory.path(), DATABASE).unwrap();
             if random.below(2) == 0 {
                 log.most_in_memory = random.below(40) * PAGE_SIZE;
             }
@@ -676,7 +749,7 @@ mod tests {
             }
             std::fs::write(&path, &torn).unwrap();
 
-            let (_, recovered) = Log::open(directory.path(), DATABASE).unwrap();
+            let (_, recovered) = Log::open(&Disk::default(), directory.path(), DATABASE).unwrap();
             let found = changes(recovered);
             let mut expected: Vec<_> = saved.into_values().flatten().collect();
             if torn != after {
@@ -695,7 +768,7 @@ mod tests {
     #[test]
     fn a_new_file_needs_none_before_it() {
         let directory = TemporaryDirectory::new("log-alone");
-        let (mut log, _) = Log::open(directory.path(), DATABASE).unwrap();
+        let (mut log, _) = Log::open(&Disk::default(), directory.path(), DATABASE).unwrap();
         let mut random = Random::from_seed(1);
         let noise = Page::new(&std::array::from_fn(|_| random.below(256) as u8));
         let similar = |byte: u8| {
@@ -719,7 +792,7 @@ mod tests {
         assert!(append(&mut log, 4) < 200);
         log.delete_before(second).unwrap();
         drop(log);
-        let (_, recovered) = Log::open(directory.path(), DATABASE).unwrap();
+        let (_, recovered) = Log::open(&Disk::default(), directory.path(), DATABASE).unwrap();
         let expected = [3, 4].map(|id| (branches(id), vec![(PageId(id), similar(id as u8))]));
         assert!(changes(recovered) == expected);
     }
@@ -729,7 +802,7 @@ mod tests {
     #[test]
     fn an_id_that_is_used_again_does_not_confuse_the_pages() {
         let directory = TemporaryDirectory::new("log-replaced");
-        let (mut log, _) = Log::open(directory.path(), DATABASE).unwrap();
+        let (mut log, _) = Log::open(&Disk::default(), directory.path(), DATABASE).unwrap();
         log.begin(&branches(0), DATABASE, 1).unwrap();
         let mut random = Random::from_seed(1);
         let mut noise = || Page::new(&std::array::from_fn(|_| random.below(256) as u8));
@@ -751,7 +824,7 @@ mod tests {
             expected.push((branches, pages));
         }
         drop(log);
-        let (_, recovered) = Log::open(directory.path(), DATABASE).unwrap();
+        let (_, recovered) = Log::open(&Disk::default(), directory.path(), DATABASE).unwrap();
         assert!(changes(recovered) == expected);
     }
 
@@ -759,7 +832,7 @@ mod tests {
     #[test]
     fn a_log_of_version_1_can_be_read() {
         let directory = TemporaryDirectory::new("log-version-1");
-        drop(Log::open(directory.path(), DATABASE).unwrap());
+        drop(Log::open(&Disk::default(), directory.path(), DATABASE).unwrap());
         let mut base = Writer::default();
         base.u8(BASE);
         base.bytes(MAGIC);
@@ -779,7 +852,7 @@ mod tests {
         bytes.extend(frame(change.0).unwrap());
         bytes.extend([0; 5000]);
         std::fs::write(path(&directory, 1), &bytes).unwrap();
-        let (_, recovered) = Log::open(directory.path(), DATABASE).unwrap();
+        let (_, recovered) = Log::open(&Disk::default(), directory.path(), DATABASE).unwrap();
         let pages = [7, 8].map(|id| (PageId(id), Page::new(&[id as u8; PAGE_SIZE])));
         assert!(changes(recovered) == [(branches(1), pages.to_vec())]);
 
@@ -789,6 +862,6 @@ mod tests {
         let checksum = crc32fast::hash(&bytes[4..4 + length]).to_le_bytes();
         bytes[4 + length..8 + length].copy_from_slice(&checksum);
         std::fs::write(path(&directory, 1), &bytes).unwrap();
-        assert!(Log::open(directory.path(), DATABASE).is_err());
+        assert!(Log::open(&Disk::default(), directory.path(), DATABASE).is_err());
     }
 }

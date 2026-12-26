@@ -19,11 +19,14 @@
 //! Records have a checksum already. The one of the page finds a mistake in how it was put
 //! together again, and not only damage.
 
-use std::{collections::HashMap, fs::File, io, os::unix::fs::FileExt, sync::Arc};
+use std::{collections::HashMap, io, sync::Arc};
 
 use lz4_flex::block::{compress, compress_with_dict, decompress_into, decompress_into_with_dict};
 
-use super::encoding::{Reader, Writer};
+use super::{
+    disk::DiskFile,
+    encoding::{Reader, Writer},
+};
 use crate::store::{Error, PAGE_SIZE, Page, PageId, Result};
 
 const WHOLE: u8 = 0;
@@ -45,7 +48,7 @@ const DAMAGED: Error = Error::CorruptObject("a page of the local log is damaged"
 /// Where a log is read from.
 #[derive(Clone)]
 pub(super) enum Source {
-    File(Arc<File>),
+    File(Arc<DiskFile>),
     /// One that was uploaded.
     Object(Arc<Vec<u8>>),
 }
@@ -344,12 +347,12 @@ mod tests {
         std::array::from_fn(|_| random.below(256) as u8)
     }
 
-    fn file_with(directory: &TemporaryDirectory, bytes: &[u8]) -> Arc<File> {
+    fn file_with(directory: &TemporaryDirectory, bytes: &[u8]) -> Arc<DiskFile> {
         std::fs::create_dir_all(directory.path()).unwrap();
         let path = directory.path().join("file");
         std::fs::write(&path, bytes).unwrap();
-        let file = File::options().read(true).write(true).open(path);
-        Arc::new(file.unwrap())
+        let file = std::fs::File::options().read(true).write(true).open(path);
+        Arc::new(file.unwrap().into())
     }
 
     /// Writes `old` and then `new`, without records. Returns the bytes of each.

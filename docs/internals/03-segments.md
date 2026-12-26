@@ -270,7 +270,9 @@ first file, or the state after one of its records. The records after that state 
 yet, so they are taken again, and uploaded. That only holds if nobody wrote after the last
 segment of this log, which the `log` in the header of the newest segment says, and the
 checkpoint has it too. If someone else wrote, the files are renamed to `.lost` and kept, but
-never read. Only the end of the newest file can be torn by a crash, and is cut off there.
+never read. Only the end of the newest file can be torn by a crash. Opening writes that file again,
+with zeros after its last whole record, and syncs it, as nobody knows what of it was synced before
+(see `docs/lessons/037-a-disk-that-forgets.md`).
 
 GC must keep what S3 needs, not only what the log needs: the roots of the newest segment, and of
 a flush that may have arrived. Otherwise a checkpoint could leave pages out that S3 still

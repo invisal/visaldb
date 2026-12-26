@@ -25,7 +25,8 @@ One number, the seed, decides everything, so a failure can be repeated. See
 | [src/sql/sim.rs](../src/sql/sim.rs), bank | Clients move money, write notes and change the schema, while servers crash, lose their disk or are replaced, and others restore | No confirmed change is lost, except with the disk since the last flush, restores are exact, none is half done, the sum of the money stays the same, and indexes fit their tables |
 | [src/sql/sim.rs](../src/sql/sim.rs), queue | Clients add jobs and take them | No job is lost or done twice |
 | [src/store/s3/sim.rs](../src/store/s3/sim.rs) | Random commits, branches, restores and GC, while other servers take over | The store always has what it should, and a server that was replaced can never write again |
-| [src/store/s3/sim/every_step.rs](../src/store/s3/sim/every_step.rs) | No seed: fixed stories with flushes, GC, reclaim and restores, where each request to S3 fails once, or the server crashes there | After any single failure, the same machine has every confirmed change, another one has at least the last flush, and restores are right |
+| [src/store/s3/sim/every_step.rs](../src/store/s3/sim/every_step.rs) | No seed: fixed stories with flushes, GC, reclaim and restores, where each request to S3 and each operation of the local disk fails once, or the server crashes there, and then the power may fail | After any single failure, the same machine has every confirmed change, another one has at least the last flush, and restores are right |
+| [src/store/s3/log/on_fake_disk.rs](../src/store/s3/log/on_fake_disk.rs) | The local log on a disk that fails, and that forgets what was not synced when the power fails | Every confirmed change is there, and one that failed is there completely or not at all |
 
 ## Property testing
 
@@ -113,7 +114,9 @@ run on Linux.
   triggers, PL/pgSQL and JSON, which sqllogictest does not have.
 - **A disk that fails to sync** the files of a database in a directory. This was only checked by
   reading the code. See [lesson 001](lessons/001-failed-sync.md).
-- **A real power failure.** It is only simulated, for the local log.
+- **A real power failure.** It is only simulated, for the local log. That disk forgets what we
+  believe a real one can forget (lesson 037). For the files of a database in a directory, it is not
+  even simulated.
 - **A gap between two threads**, where the code does not wait. Only the tests with real threads can
   find one, and only by luck: one such bug needed a slow moment (lesson 036).
 - **The disk cache** together with crashes and many clients.

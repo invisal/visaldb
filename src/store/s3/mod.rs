@@ -22,6 +22,7 @@
 //! writer, a writer checks that no checkpoint is newer than its segment (see `contact`).
 
 mod checkpoint;
+mod disk;
 mod disk_cache;
 mod encoding;
 mod headers;
@@ -39,7 +40,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     hash::{BuildHasher, Hasher, RandomState},
     io,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicU64, Ordering},
@@ -48,6 +49,7 @@ use std::{
 };
 
 use checkpoint::{Checkpoint, Location, SegmentInfo};
+use disk::Disk;
 use encoding::DatabaseId;
 use headers::{Headers, read_header};
 use log::{Entry, History, Log, LogPage, LoggedState};
@@ -159,6 +161,9 @@ pub struct LocalLog {
     pub flush_interval: Duration,
     /// or once this many bytes of pages wait.
     pub flush_size: u64,
+    /// Tests can use a disk that fails.
+    #[cfg(test)]
+    pub fake_disk: Option<disk::fake::FakeDisk>,
 }
 
 impl LocalLog {
@@ -167,6 +172,15 @@ impl LocalLog {
             directory: directory.into(),
             flush_interval: Duration::from_secs(10),
             flush_size: 16 << 20,
+            #[cfg(test)]
+            fake_disk: None,
+        }
+    }
+
+    fn disk(&self) -> Disk {
+        Disk {
+            #[cfg(test)]
+            fake: self.fake_disk.clone(),
         }
     }
 }
@@ -760,7 +774,7 @@ impl<O: ObjectStore> S3Store<O> {
         options.check()?;
         // Someone else may create or open it at the same time, and then this starts again.
         let log_id = match &options.durability {
-            Durability::Local(local) => log::log_id(&local.directory)?,
+            Durability::Local(local) => log::log_id(&local.disk(), &local.directory)?,
             Durability::S3 => 0,
         };
         for _ in 0..3 {
@@ -776,7 +790,7 @@ impl<O: ObjectStore> S3Store<O> {
             };
             loaded.state.contact = started;
             let log = match &options.durability {
-                Durability::Local(local) => Some(recover(&local.directory, &mut loaded)?),
+                Durability::Local(local) => Some(recover(local, &mut loaded)?),
                 Durability::S3 => None,
             };
             let store = Self {
@@ -1826,9 +1840,9 @@ async fn create(objects: &impl ObjectStore, writer: u64, log: u64) -> Result<Opt
 /// Opens the local log, and takes what it has that the objects do not have yet. If another
 /// writer wrote after the last segment of this log, what the log has is lost, and it is set
 /// aside. Then a new file begins.
-fn recover(directory: &Path, loaded: &mut Loaded) -> Result<Log> {
+fn recover(options: &LocalLog, loaded: &mut Loaded) -> Result<Log> {
     let state = &mut loaded.state;
-    let (mut log, recovered) = Log::open(directory, state.database)?;
+    let (mut log, recovered) = Log::open(&options.disk(), &options.directory, state.database)?;
     let mut local = Local::new(state.branches.clone());
     if !recovered.states.is_empty() {
         // The newest state that the objects have. States can repeat, for example when a branch

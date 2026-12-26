@@ -229,6 +229,9 @@ impl<O: ObjectStore> S3Store<O> {
         saved: u64,
         time: u64,
     ) -> Result<()> {
+        // A flush has everything until its time. Opening and compaction write segments too, but
+        // with the state of the last flush, while the log can have more.
+        let is_exact = past.changed == time && self.state().time_of(found) == Some(time);
         let last_change = |states: &[LoggedState]| {
             let mut changes = states.iter().filter(|state| state.change.is_some());
             changes.next_back().map(|state| state.time)
@@ -260,12 +263,9 @@ impl<O: ObjectStore> S3Store<O> {
             past.changed = last_change(&states).unwrap_or(past.changed);
         }
         if states.is_empty() {
-            return match is_complete {
+            return match is_complete || is_exact {
                 true => Ok(()),
-                false => {
-                    self.check_nothing_is_missing(past, found, saved, time)
-                        .await
-                }
+                false => self.check_nothing_is_missing(past, found, saved).await,
             };
         }
         let mut local = Local::new(BTreeMap::new());
@@ -282,19 +282,10 @@ impl<O: ObjectStore> S3Store<O> {
         Ok(())
     }
 
-    /// Fails if there can have been changes between segment `found` and `time` that no log has.
+    /// Fails if there can have been changes after segment `found` that no log has.
     /// Reclaim can delete a log before the segments around it, and a longer retention then
     /// allows a time in between. Or the disk was lost before the log was uploaded.
-    async fn check_nothing_is_missing(
-        &self,
-        past: &Past,
-        found: u64,
-        saved: u64,
-        time: u64,
-    ) -> Result<()> {
-        if self.state().time_of(found) == Some(time) {
-            return Ok(());
-        }
+    async fn check_nothing_is_missing(&self, past: &Past, found: u64, saved: u64) -> Result<()> {
         // Not only the next one: opening after a crash first writes a segment without changes.
         // But none after `saved`: those have only later changes, and their log can still be on
         // its way.

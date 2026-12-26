@@ -37,7 +37,11 @@ It is not enough to look at the next segment only. Opening after a crash first w
 changes nothing, and then flushes what the log had.
 
 The price: if a disk was lost, a restore to just before the first lost change fails too, as nobody
-knows when that change was. The time of the segment itself still works.
+knows when that change was. The time of the last flush itself still works.
+
+At first, the exact time of any segment worked. That was wrong too: opening and compaction also write
+segments, with the state of the last flush, while the log already had more. So a restore to just that
+millisecond could still give older data without an error. Found by failing each operation of the disk.
 
 The first fix looked at every segment and log up to the newest. The simulation of SQL showed two
 mistakes in that, once it restored while others work:

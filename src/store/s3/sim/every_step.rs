@@ -16,13 +16,22 @@
 //! - The server that was replaced cannot change the database any more, nor can its old log.
 //! - The database still works: it can be changed, cleaned, and opened again.
 //!
-//! What it does not test: failures of the local disk, a crash between two writes to it, two
-//! failures in one run, and operations that overlap.
+//! With a local log, the same happens at every operation of the disk: it fails, or the program ends
+//! there. And after any of these, the power can fail too, so that what was not synced is lost.
+//!
+//! What it does not test: two failures in one run, except for the power, and operations that
+//! overlap.
 
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    time::Duration,
+};
 
 use super::{
-    super::{CLOCK, Durability, LocalLog, S3Options, S3Store},
+    super::{
+        CLOCK, Durability, LocalLog, S3Options, S3Store,
+        disk::fake::{self, DiskFailure, FakeDisk},
+    },
     is_simulated,
     model::{Branches, Records, read_branches},
     objects::{Failure, Request, SimObjects, When},
@@ -30,7 +39,7 @@ use super::{
 use crate::{
     btree::{WriteTxn, collect_garbage},
     store::{Error, MAIN_BRANCH, PAGE_SIZE, PageStore, Restore, RestoreTo, Result},
-    test_util::{TemporaryDirectory, run},
+    test_util::{Random, TemporaryDirectory, run},
 };
 
 type Store = S3Store<SimObjects>;
@@ -175,9 +184,10 @@ struct Model {
     /// The step after which the objects certainly had everything, also the uploaded logs. If
     /// the disk is lost, a restore to a time before is still exact.
     uploaded: usize,
-    /// The step of the newest segment at that time, and its number. If a later log is lost, the
-    /// objects do not say when after this segment something changed.
-    segment: (usize, u64),
+    /// The step of the newest segment at that time that changed something. If a later log is
+    /// lost, the objects do not say when after this segment something changed. Those that
+    /// opening and compaction write do not help, as the log can have had more.
+    changed: usize,
 }
 
 impl Model {
@@ -188,7 +198,7 @@ impl Model {
             history: vec![empty],
             flushed: 0,
             uploaded: 0,
-            segment: (0, 0),
+            changed: 0,
         }
     }
 
@@ -257,6 +267,8 @@ struct World {
     story: &'static Story,
     objects: SimObjects,
     machines: [TemporaryDirectory; 2],
+    /// The one of each machine.
+    disks: [FakeDisk; 2],
     has_log: bool,
     model: Model,
     /// The step of the story.
@@ -268,10 +280,12 @@ struct World {
 
 impl World {
     fn new(story: &'static Story, has_log: bool) -> Self {
+        let machines = ["every-step-a", "every-step-b"].map(TemporaryDirectory::new);
         Self {
             story,
             objects: SimObjects::default(),
-            machines: ["every-step-a", "every-step-b"].map(TemporaryDirectory::new),
+            disks: [0, 1].map(|index: usize| FakeDisk::new(machines[index].path())),
+            machines,
             has_log,
             model: Model::new(),
             step: 0,
@@ -295,7 +309,10 @@ impl World {
             checkpoint_every: self.story.checkpoint_every,
             disk_cache: None,
             durability: match self.has_log {
-                true => Durability::Local(LocalLog::new(self.machines[machine].path())),
+                true => Durability::Local(LocalLog {
+                    fake_disk: Some(self.disks[machine].clone()),
+                    ..LocalLog::new(self.machines[machine].path().join("log"))
+                }),
                 false => Durability::S3,
             },
         }
@@ -309,7 +326,10 @@ impl World {
     /// Opens the store on the first machine. Only one thing goes wrong, so the second try works.
     async fn start(&mut self) {
         self.store = match self.open(0).await {
-            Err(error) if is_simulated(&error) => self.open(0).await,
+            Err(error) if is_simulated(&error) || is_of_disk(&error) => {
+                self.end_if_killed().await;
+                self.open(0).await
+            }
             result => result,
         }
         .map(Some)
@@ -323,6 +343,13 @@ impl World {
         for (index, step) in self.story.steps.iter().enumerate() {
             self.set_step(index + 1);
             self.take_step(*step).await;
+        }
+    }
+
+    /// Never returns if the program has ended.
+    async fn end_if_killed(&self) {
+        if self.disks[0].is_dead() {
+            std::future::pending::<()>().await;
         }
     }
 
@@ -348,6 +375,13 @@ impl World {
             result = perform(store, step, self.step).await;
         }
         self.moved += store.moved() - moved;
+        self.end_if_killed().await;
+        if result.is_err() && self.disks[0].has_failed() {
+            // Whoever runs the server starts it again. Then it is certain what was saved.
+            self.store = None;
+            self.start().await;
+            return;
+        }
         let has_failed = self.has_failed();
         match result {
             Ok(()) => self.model.now = after,
@@ -386,20 +420,28 @@ impl World {
             self.model.flushed = self.step;
             if !self.has_log || !store.log().has_history() {
                 self.model.uploaded = self.step;
-                if store.sequence() != self.model.segment.1 {
-                    self.model.segment = (self.step, store.sequence());
+                if self.model.now != self.model.history[self.model.changed] {
+                    self.model.changed = self.step;
                 }
             }
         }
     }
 
     /// Opens the database after the story, and checks everything.
-    fn check_after(mut self, machine: usize) {
+    fn check_after(mut self, end: End) {
+        let machine = usize::from(end == End::OnAnotherMachine);
         self.objects.restart();
+        let old = self.store.take();
+        // On the same machine, the old server is gone. Another one takes over from it.
+        let old = old.filter(|_| machine == 1);
+        match end {
+            End::AfterPowerFailure(seed) => {
+                self.disks[0].lose_power(&mut Random::from_seed(seed));
+            }
+            _ => self.disks[0].restart(),
+        }
         let last = self.step;
         self.set_step(last + 1);
-        // On the same machine, the old server is gone. Another one takes over from it.
-        let old = self.store.take().filter(|_| machine == 1);
         let mut store = run(self.open(machine)).unwrap();
         store.check();
         let content = read_branches(&store);
@@ -494,7 +536,7 @@ impl World {
     ) {
         let states: Vec<_> = self.model.then(step, has_everything).collect();
         // The log of that time, or one after it, was lost with the disk.
-        let can_be_lost = !has_everything && step > self.model.segment.0;
+        let can_be_lost = !has_everything && step > self.model.changed;
         for from in [MAIN_BRANCH, "dev", "old", "kept"] {
             let restore = Restore {
                 from,
@@ -517,6 +559,29 @@ impl World {
             }
         }
     }
+}
+
+/// What happens after the story, before the database is opened again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    OnTheSameMachine,
+    /// Also on the same one. The number decides what of the unsynced is lost.
+    AfterPowerFailure(u64),
+    /// The first server may still run.
+    OnAnotherMachine,
+}
+
+/// Without a log, there is nothing on the disk.
+fn ends(has_log: bool) -> Vec<End> {
+    let mut ends = vec![End::OnTheSameMachine, End::OnAnotherMachine];
+    if has_log {
+        ends.extend((0..3).map(End::AfterPowerFailure));
+    }
+    ends
+}
+
+fn is_of_disk(error: &Error) -> bool {
+    matches!(error, Error::Io(error) if fake::is_simulated(error))
 }
 
 fn time_of(step: usize) -> u64 {
@@ -562,10 +627,10 @@ async fn perform(store: &Store, step: Step, number: usize) -> Result<()> {
 /// Runs the story until it ends, or the server crashes.
 fn tell(world: &mut World) {
     use std::{pin::pin, task::Context, task::Waker};
-    let objects = world.objects.clone();
+    let (objects, disk) = (world.objects.clone(), world.disks[0].clone());
     let story = pin!(world.tell_story());
     let poll = story.poll(&mut Context::from_waker(Waker::noop()));
-    assert_eq!(poll.is_pending(), objects.has_crashed());
+    assert_eq!(poll.is_pending(), objects.has_crashed() || disk.is_dead());
 }
 
 /// Everything that can go wrong at a request.
@@ -596,45 +661,116 @@ impl Drop for Case {
     }
 }
 
-fn fail_at_every_request(has_log: bool) {
-    let (mut all, mut moved, mut runs) = (Vec::new(), 0, 0);
-    for (index, story) in STORIES.iter().enumerate() {
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    None,
+    Request(usize, Failure),
+    Disk(usize, DiskFailure),
+}
+
+/// What a story does if nothing fails.
+struct Told {
+    story: &'static Story,
+    requests: Vec<Request>,
+    operations: Vec<&'static str>,
+    moved: usize,
+}
+
+impl Told {
+    fn new(story: &'static Story, has_log: bool) -> Self {
         let mut world = World::new(story, has_log);
         tell(&mut world);
-        moved += world.moved;
-        let requests = world.objects.requests();
-        for machine in 0..2 {
-            let _case = Case(format!(
-                "no failure in story {index}, log: {has_log}, then opened on machine {machine}"
-            ));
-            let mut world = World::new(story, has_log);
-            tell(&mut world);
-            world.check_after(machine);
+        Self {
+            story,
+            requests: world.objects.requests(),
+            operations: world.disks[0].operations(),
+            moved: world.moved,
         }
-        for (number, request) in requests.iter().enumerate() {
-            for failure in failures(request) {
-                for machine in 0..2 {
-                    let _case = Case(format!(
-                        "{failure:?} at request {number} of story {index}, {request:?}, \
-                         log: {has_log}, then opened on machine {machine}"
-                    ));
-                    let mut world = World::new(story, has_log);
-                    world.objects.plan(number, failure);
-                    tell(&mut world);
-                    // The story must be the same each time, or some requests are never tried.
-                    let made = world.objects.requests();
-                    assert!(made[..=number] == requests[..=number], "another story");
-                    assert_eq!(world.objects.has_crashed(), failure.is_crash);
-                    world.check_after(machine);
-                    runs += 1;
-                }
+    }
+
+    fn faults(&self) -> Vec<Fault> {
+        let mut all = vec![Fault::None];
+        for (number, request) in self.requests.iter().enumerate() {
+            let failures = failures(request).into_iter();
+            all.extend(failures.map(|failure| Fault::Request(number, failure)));
+        }
+        for number in 0..self.operations.len() {
+            let failures = [DiskFailure::Error, DiskFailure::Kill];
+            all.extend(failures.map(|failure| Fault::Disk(number, failure)));
+        }
+        all
+    }
+
+    /// Tells the story again, but with a fault, and checks what is there after it.
+    fn check(&self, has_log: bool, fault: Fault, end: End) {
+        let mut world = World::new(self.story, has_log);
+        match fault {
+            Fault::None => {}
+            Fault::Request(number, failure) => world.objects.plan(number, failure),
+            Fault::Disk(number, failure) => world.disks[0].plan(number, failure),
+        }
+        tell(&mut world);
+        // The story must be the same each time, or some are never tried.
+        match fault {
+            Fault::None => {}
+            Fault::Request(number, failure) => {
+                let made = world.objects.requests();
+                assert!(made[..=number] == self.requests[..=number], "another story");
+                assert_eq!(world.objects.has_crashed(), failure.is_crash);
+            }
+            Fault::Disk(number, failure) => {
+                let made = world.disks[0].operations();
+                assert!(
+                    made[..=number] == self.operations[..=number],
+                    "another story"
+                );
+                assert_eq!(world.disks[0].is_dead(), failure == DiskFailure::Kill);
             }
         }
-        all.extend(requests);
+        world.check_after(end);
     }
-    eprintln!("{} requests, {runs} runs, {moved} pages moved", all.len());
+}
+
+const THREADS: usize = 4;
+
+fn fail_at_every_request(has_log: bool) {
+    let told: Vec<_> = STORIES.iter().map(|s| Told::new(s, has_log)).collect();
+    let mut cases = Vec::new();
+    for (index, story) in told.iter().enumerate() {
+        for fault in story.faults() {
+            cases.extend(ends(has_log).into_iter().map(|end| (index, fault, end)));
+        }
+    }
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                while let Some((index, fault, end)) = cases.get(next.fetch_add(1, Relaxed)) {
+                    let story = &told[*index];
+                    let at = match fault {
+                        Fault::None => String::new(),
+                        Fault::Request(number, _) => format!("{:?}", story.requests[*number]),
+                        Fault::Disk(number, _) => story.operations[*number].to_owned(),
+                    };
+                    let _case = Case(format!(
+                        "story {index}, log: {has_log}, {fault:?} {at}, then {end:?}"
+                    ));
+                    story.check(has_log, *fault, *end);
+                }
+            });
+        }
+    });
+    let moved: usize = told.iter().map(|story| story.moved).sum();
+    let operation_count: usize = told.iter().map(|story| story.operations.len()).sum();
+    let all: Vec<_> = told.iter().flat_map(|story| &story.requests).collect();
+    eprintln!(
+        "{} requests, {operation_count} operations of the disk, {} runs, {moved} pages moved",
+        all.len(),
+        cases.len()
+    );
 
     // So that the test does not pass by doing nothing.
+    assert!(!has_log || operation_count > 200);
     assert!(moved > 0, "nothing was compacted");
     let mut needed = vec![
         ("PUT", "segment/"),
@@ -646,7 +782,7 @@ fn fail_at_every_request(has_log: bool) {
         needed.extend([("PUT", "log/"), ("DELETE", "log/")]);
     }
     for (name, prefix) in needed {
-        let is_there = |request: &Request| request.name == name && request.key.starts_with(prefix);
+        let is_there = |request: &&Request| request.name == name && request.key.starts_with(prefix);
         assert!(all.iter().any(is_there), "no {name} of {prefix}");
     }
 }

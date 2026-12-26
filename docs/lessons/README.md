@@ -46,6 +46,7 @@ still hold.
 | 034 | 2026-12-26 | [Seeds that never change](034-seeds-that-never-change.md) | A random test with a fixed seed only looks where it has looked before |
 | 035 | 2026-12-26 | [A log that is gone](035-a-log-that-is-gone.md) | "There is none" and "it was deleted" must not look the same |
 | 036 | 2026-12-26 | [Between taking and telling](036-between-taking-and-telling.md) | Who takes something says so in the same step |
+| 037 | 2026-12-26 | [A disk that forgets](037-a-disk-that-forgets.md) | What can be read is not what is on the disk |
 
 ## Adding a note
 
