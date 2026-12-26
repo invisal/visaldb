@@ -410,7 +410,10 @@ as new for a GC that runs then, and GC also keeps the root of a change that may 
 conflict, as it is not known which keys it changed.
 
 What a restore replaced can also be found by time, until the retention is over. A retention that
-was made longer does not bring back what was deleted before: then the restore says so.
+was made longer does not bring back what was deleted before: then the restore says so. That also
+holds if only the log of that time is missing, because reclaim deleted it or the disk was lost
+before it was uploaded: the next segment with other branches then shows that something changed, but
+not when (see `docs/lessons/035-a-log-that-is-gone.md`).
 
 ## Disk cache
 

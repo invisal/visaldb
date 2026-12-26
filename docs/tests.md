@@ -25,6 +25,7 @@ One number, the seed, decides everything, so a failure can be repeated. See
 | [src/sql/sim.rs](../src/sql/sim.rs), bank | Clients move money, write notes and change the schema | No confirmed change is lost, none is half done, the sum of the money stays the same, and indexes fit their tables |
 | [src/sql/sim.rs](../src/sql/sim.rs), queue | Clients add jobs and take them | No job is lost or done twice |
 | [src/store/s3/sim.rs](../src/store/s3/sim.rs) | Random commits, branches, restores and GC, while other servers take over | The store always has what it should, and a server that was replaced can never write again |
+| [src/store/s3/sim/every_step.rs](../src/store/s3/sim/every_step.rs) | No seed: fixed stories with flushes, GC, reclaim and restores, where each request to S3 fails once, or the server crashes there | After any single failure, the same machine has every confirmed change, another one has at least the last flush, and restores are right |
 
 ## Property testing
 

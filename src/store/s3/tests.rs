@@ -2062,3 +2062,42 @@ fn a_restore_finds_every_commit_in_a_directory() {
     run(store.restore(to_new("again", 3))).unwrap();
     assert_eq!(get(&store, "again", b"a"), Some(vec![3]));
 }
+
+/// Reclaim deletes the log of a time before the segments around it. A restore to that time must
+/// not take the segment before it instead.
+#[test]
+fn a_restore_with_a_longer_retention_says_that_the_log_is_deleted() {
+    let directory = TemporaryDirectory::new("history-longer");
+    let objects = MemoryObjects::new();
+    let open = |hours: u64| {
+        let options = S3Options {
+            retention: Duration::from_secs(hours * 3600),
+            ..local(&directory)
+        };
+        run(S3Store::open_with(objects.clone(), options)).unwrap()
+    };
+    set_minute(0);
+    let store = open(1);
+    change_each_minute(&store, 2, &[2]);
+    run(store.write_checkpoint()).unwrap();
+    change_each_minute_from(&store, 3, 9);
+    run(store.flush()).unwrap();
+    change_each_minute_from(&store, 10, 12);
+    run(store.flush()).unwrap();
+    set_minute(70);
+    assert!(run(store.reclaim()).unwrap() > 0);
+    drop(store);
+
+    let store = open(10);
+    for minute in 3..=8 {
+        let error = run(store.restore(to_new("old", minute))).unwrap_err();
+        assert!(error.to_string().contains("deleted"), "{error}");
+    }
+    // A segment has these, or a log that is still there.
+    for minute in [2, 9, 10, 11, 12] {
+        let name = format!("at{minute}");
+        let changed = run(store.restore(to_new(&name, minute))).unwrap();
+        assert_eq!(changed, at_minute(minute));
+        assert_eq!(get(&store, &name, b"a"), Some(vec![minute as u8]));
+    }
+}

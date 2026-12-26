@@ -108,6 +108,9 @@ pub struct Simulation {
     /// With a local log, what the objects may have: the content since the last flush that
     /// certainly worked. Another machine that takes over finds one of these.
     flushable: Vec<Branches>,
+    /// When another machine last took over. A log from before that may never have been uploaded,
+    /// and then a restore to a time before says so.
+    log_lost_at: u64,
 
     /// The unsure segment before the operation. With a local log, a flush that failed leaves
     /// one that the model does not know, as it changes no content.
@@ -142,6 +145,7 @@ impl Simulation {
             ],
             machine: 0,
             flushable: vec![model.done.clone()],
+            log_lost_at: 0,
             unsure_before: None,
             is_touched: false,
             model,
@@ -230,6 +234,7 @@ impl Simulation {
             self.counts.lost += 1;
         }
         self.model.go_back_to(found, self.clock);
+        self.log_lost_at = self.clock;
         self.flushable = vec![self.model.done.clone()];
     }
 
@@ -556,6 +561,10 @@ impl Simulation {
         let writes_segments = operation.writes_segments();
         let is_touched = self.is_touched;
         let is_gone = !self.model.done.contains_key(&operation.branch);
+        let can_be_lost = match operation.change {
+            Change::Restore(time, ..) => self.is_local && time < self.log_lost_at,
+            _ => false,
+        };
         match operation.result {
             Ok(()) => {
                 assert!(
@@ -564,6 +573,7 @@ impl Simulation {
                 );
                 self.remember_saved(expected.content);
             }
+            Err(Error::InvalidQuery(_)) if can_be_lost => {}
             // A segment of compaction, reclaim or a flush failed. That changes nothing here.
             Err(_) if self.is_local && writes_segments => {
                 assert!(self.objects.take_happened(), "step {step}");

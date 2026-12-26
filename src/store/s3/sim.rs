@@ -16,7 +16,8 @@
 //!
 //! # What it does not test
 //!
-//! - A crash in the middle of an operation. It only comes between two.
+//! - A crash in the middle of an operation. It only comes between two. `every_step` does that,
+//!   for one fixed story.
 //! - Several changes at once. `sql::sim` does that.
 //! - Failures of the local disk, and damaged bytes.
 //!
@@ -34,8 +35,10 @@
 //! - `model`: what the store must have.
 //! - `simulation`: how each operation runs, and what is checked after it.
 //! - `counts`: what a simulation really did.
+//! - `every_step`: a test of its own, without a seed: every request of a story fails once.
 
 mod counts;
+mod every_step;
 mod model;
 mod objects;
 mod simulation;
@@ -136,6 +139,9 @@ const SEEDS_THAT_FAILED: &[u64] = &[
     // After a crash, new pages got the IDs of pages of a branch that was deleted just before,
     // which a restore then brought back.
     1798154677694047423,
+    // The disk was lost before the log was uploaded, and a restore to that time says so. The model
+    // did not know that.
+    1798281652910904811,
 ];
 
 #[test]

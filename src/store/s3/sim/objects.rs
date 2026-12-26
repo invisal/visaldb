@@ -35,6 +35,39 @@ struct Faults {
     fail_next_put: Option<Hold>,
     /// So many of the next PUTs of keys with this prefix fail.
     fail_puts_of: Option<(&'static str, Hold, usize)>,
+    /// The requests so far.
+    requests: Vec<Request>,
+    /// What goes wrong at the request with this number.
+    plan: Option<(usize, Failure)>,
+    /// The plan was a crash, and it came. No request is answered any more.
+    crashed: bool,
+}
+
+/// A request that a store made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub name: &'static str,
+    /// Its first key, if it has several.
+    pub key: String,
+    pub key_count: usize,
+}
+
+/// What goes wrong at a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub when: When,
+    /// The server crashes. Otherwise, the request returns an error.
+    pub is_crash: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum When {
+    /// It does not arrive.
+    Before,
+    /// Of several keys, only the first half is deleted.
+    Halfway,
+    /// It arrives, but its answer is lost.
+    After,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +121,69 @@ impl SimObjects {
 
     pub fn fail_puts_of(&self, prefix: &'static str, when: Hold, times: usize) {
         self.lock().fail_puts_of = Some((prefix, when, times));
+    }
+
+    /// Plans what goes wrong at the request with this number, from 0 on.
+    pub fn plan(&self, request: usize, failure: Failure) {
+        self.lock().plan = Some((request, failure));
+    }
+
+    /// All requests so far, except those of `without_faults`.
+    pub fn requests(&self) -> Vec<Request> {
+        self.lock().requests.clone()
+    }
+
+    /// Whether the planned crash came. Then the store waits forever, and a test drops it.
+    pub fn has_crashed(&self) -> bool {
+        self.lock().crashed
+    }
+
+    /// Whether the request that should go wrong was made.
+    pub fn has_planned_failure_passed(&self) -> bool {
+        let faults = self.lock();
+        let is_past = |(number, _): (usize, Failure)| faults.requests.len() > number;
+        faults.plan.is_some_and(is_past)
+    }
+
+    /// The network of the next server works again.
+    pub fn restart(&self) {
+        let mut faults = self.lock();
+        faults.crashed = false;
+        faults.plan = None;
+    }
+
+    /// Remembers a request, and returns when the planned failure comes, if it is this one.
+    async fn arrive(&self, name: &'static str, keys: &[String]) -> Result<Option<Failure>> {
+        let planned = {
+            let mut faults = self.lock();
+            if faults.paused {
+                return Ok(None);
+            }
+            let number = faults.requests.len();
+            faults.requests.push(Request {
+                name,
+                key: keys.first().cloned().unwrap_or_default(),
+                key_count: keys.len(),
+            });
+            let plan = faults.plan.filter(|(planned, _)| *planned == number);
+            plan.map(|(_, failure)| failure)
+        };
+        if self.has_crashed() {
+            std::future::pending::<()>().await;
+        }
+        match planned {
+            Some(failure) if failure.when == When::Before => Err(self.go_wrong(failure).await),
+            planned => Ok(planned),
+        }
+    }
+
+    /// Returns the error, or never returns if it is a crash.
+    async fn go_wrong(&self, failure: Failure) -> Error {
+        if failure.is_crash {
+            self.lock().crashed = true;
+            std::future::pending::<()>().await;
+        }
+        error()
     }
 
     /// From now on, requests wait at random moments before they arrive, and before their answer
@@ -153,35 +249,59 @@ async fn wait() {
 impl ObjectStore for SimObjects {
     async fn put_new(&self, key: &str, bytes: Vec<u8>) -> Result<Put> {
         self.pause().await;
-        let result = self.send_put_new(key, bytes).await;
+        let planned = self.arrive("PUT", &[key.to_owned()]).await?;
+        let mut result = self.send_put_new(key, bytes).await;
+        if let Some(failure) = planned {
+            result = Err(self.go_wrong(failure).await);
+        }
         self.pause().await;
         result
     }
 
     async fn get_range(&self, key: &str, start: u64, length: u64) -> Result<Option<Vec<u8>>> {
         self.pause().await;
-        let result = self.send_get_range(key, start, length).await;
+        let planned = self.arrive("GET", &[key.to_owned()]).await?;
+        let mut result = self.send_get_range(key, start, length).await;
+        if let Some(failure) = planned {
+            result = Err(self.go_wrong(failure).await);
+        }
         self.pause().await;
         result
     }
 
     async fn list(&self, prefix: &str, after: Option<&str>) -> Result<Vec<String>> {
         self.pause().await;
-        let result = self.send_list(prefix, after).await;
+        let planned = self.arrive("LIST", &[prefix.to_owned()]).await?;
+        let mut result = self.send_list(prefix, after).await;
+        if let Some(failure) = planned {
+            result = Err(self.go_wrong(failure).await);
+        }
         self.pause().await;
         result
     }
 
     async fn list_sizes(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
         self.pause().await;
-        let result = self.send_list_sizes(prefix).await;
+        let planned = self.arrive("LIST", &[prefix.to_owned()]).await?;
+        let mut result = self.send_list_sizes(prefix).await;
+        if let Some(failure) = planned {
+            result = Err(self.go_wrong(failure).await);
+        }
         self.pause().await;
         result
     }
 
     async fn delete(&self, keys: &[String]) -> Result<()> {
         self.pause().await;
-        let result = self.send_delete(keys).await;
+        let planned = self.arrive("DELETE", keys).await?;
+        let keys = match planned {
+            Some(failure) if failure.when == When::Halfway => &keys[..keys.len() / 2],
+            _ => keys,
+        };
+        let mut result = self.send_delete(keys).await;
+        if let Some(failure) = planned {
+            result = Err(self.go_wrong(failure).await);
+        }
         self.pause().await;
         result
     }

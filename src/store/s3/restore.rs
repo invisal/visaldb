@@ -218,7 +218,8 @@ impl<O: ObjectStore> S3Store<O> {
 
     /// Goes on from the state of segment `found` to that of `time`, with the first log after
     /// it. That one has every change since then: a flush whose log was not uploaded leaves it to
-    /// the next. If there is none, the database had no local log, or the disk was lost.
+    /// the next. If there is none, the database had no local log, nothing changed, or the log is
+    /// gone, and that is an error.
     async fn continue_with_log(&self, past: &mut Past, found: u64, time: u64) -> Result<()> {
         let last_change = |states: &[LoggedState]| {
             let mut changes = states.iter().filter(|state| state.change.is_some());
@@ -232,6 +233,10 @@ impl<O: ObjectStore> S3Store<O> {
             Some(key) => self.history(key).await?.ok_or_else(deleted)?,
             None => Vec::new(),
         };
+        // If the log begins with what the segment has, nothing came in between.
+        let is_complete = states
+            .first()
+            .is_some_and(|state| state.branches == past.branches);
         // It can also begin before the segment. Then all that is before it is there already.
         let until = states.iter().rposition(|state| state.time <= time);
         states.truncate(until.map_or(0, |last| last + 1));
@@ -244,7 +249,10 @@ impl<O: ObjectStore> S3Store<O> {
             past.changed = last_change(&states).unwrap_or(past.changed);
         }
         if states.is_empty() {
-            return Ok(());
+            return match is_complete {
+                true => Ok(()),
+                false => self.check_nothing_is_missing(past, found, time).await,
+            };
         }
         let mut local = Local::new(BTreeMap::new());
         for state in states {
@@ -257,6 +265,36 @@ impl<O: ObjectStore> S3Store<O> {
             }
         }
         past.logged.sort_unstable_by_key(|(id, _)| *id);
+        Ok(())
+    }
+
+    /// Fails if there can have been changes between segment `found` and `time` that no log has.
+    /// Reclaim can delete a log before the segments around it, and a longer retention then
+    /// allows a time in between. Or the disk was lost before the log was uploaded.
+    async fn check_nothing_is_missing(&self, past: &Past, found: u64, time: u64) -> Result<()> {
+        let newest = {
+            let state = self.state();
+            if state.time_of(found) == Some(time) {
+                return Ok(());
+            }
+            state.sequence
+        };
+        // Not only the next one: opening after a crash first writes a segment without changes.
+        let mut headers = Headers::new(&self.objects, found + 1..=newest);
+        while let Some(header) = headers.next().await {
+            let Some((header, _)) = header? else {
+                return Err(self.missing_history().await);
+            };
+            if header.branches == past.branches {
+                continue;
+            }
+            // Without a local log, every change is a segment, so there was none before this.
+            if header.log == 0 {
+                return Ok(());
+            }
+            let reason = "the history of that time has been deleted or lost";
+            return Err(Error::InvalidQuery(reason.to_owned()));
+        }
         Ok(())
     }
 
