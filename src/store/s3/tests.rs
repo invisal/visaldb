@@ -12,7 +12,7 @@ use super::{
     disk_cache::{DiskCache, PIECE},
     headers::AT_ONCE,
     now, segment_key,
-    sim::{Hold, SimObjects, is_simulated, read_branches},
+    sim::{Failure, Hold, SimObjects, When, is_simulated, read_branches},
     unchanged,
 };
 use crate::{
@@ -1236,6 +1236,51 @@ fn a_longer_retention_does_not_bring_back_what_was_deleted() {
     assert_eq!(get(&store, "fix", b"a"), Some(b"2".to_vec()));
 }
 
+/// If reclaim stops after any of its requests, no checkpoint is left whose segments are gone. A
+/// restore would start from it, and make a branch that nobody can read.
+#[test]
+fn a_reclaim_that_stops_halfway_leaves_no_checkpoint_without_its_segments() {
+    let (mut failed, mut restored) = (0, 0);
+    for request in 0..10 {
+        let objects = SimObjects::default();
+        set_minute(0);
+        let store = run(S3Store::open(objects.clone())).unwrap();
+        put(&store, MAIN_BRANCH, b"a", b"1").unwrap();
+        run(store.write_checkpoint()).unwrap();
+        set_minute(10);
+        put(&store, MAIN_BRANCH, b"a", b"2").unwrap();
+        run(collect_garbage(&store)).unwrap();
+        // Only after the next segment, the first one counts as dead.
+        put(&store, MAIN_BRANCH, b"b", b"3").unwrap();
+        set_minute(200);
+        let failure = Failure {
+            when: When::Before,
+            is_crash: false,
+        };
+        objects.plan(objects.requests().len() + request, failure);
+        failed += usize::from(run(store.reclaim()).is_err());
+        drop(store);
+        objects.restart();
+
+        let options = S3Options {
+            retention: Duration::from_secs(24 * 3600),
+            ..S3Options::default()
+        };
+        let store = run(S3Store::open_with(objects, options)).unwrap();
+        match run(store.restore(to_new("fix", 5))) {
+            Ok(_) => {
+                assert_eq!(get(&store, "fix", b"a"), Some(b"1".to_vec()));
+                restored += 1;
+            }
+            Err(error) => assert!(error.to_string().contains("deleted"), "{error}"),
+        }
+    }
+    assert!(
+        failed > 2 && restored > 0,
+        "{failed} failed, {restored} restored"
+    );
+}
+
 #[test]
 fn a_gc_that_runs_during_a_restore_keeps_its_pages() {
     // GC has not forgotten the old page yet, or it has, and a second one runs.
@@ -1420,6 +1465,37 @@ impl ObjectStore for SlowObjects {
 
     async fn delete(&self, keys: &[String]) -> crate::Result<()> {
         self.objects.delete(keys).await
+    }
+}
+
+/// The restore began in time, but while it reads, what it needs gets older than the retention, and
+/// reclaim runs. That happens at each moment at which the restore waits.
+#[test]
+fn a_reclaim_during_a_restore_deletes_nothing_that_it_needs() {
+    for polls in 1.. {
+        let memory = MemoryObjects::new();
+        drop(changed_at_ten(memory.clone(), S3Options::default()));
+        let objects = SlowObjects {
+            objects: memory.clone(),
+            ..SlowObjects::default()
+        };
+        let store = block_on(S3Store::open(objects)).unwrap();
+        set_minute(30);
+        {
+            let mut restoring = pin!(store.restore(to_new("fix", 5)));
+            for _ in 0..polls {
+                if poll_once(restoring.as_mut()).is_ready() {
+                    assert!(polls > 5, "it hardly waited");
+                    return;
+                }
+            }
+            set_minute(200);
+            block_on(store.reclaim()).unwrap();
+            block_on(restoring).unwrap();
+        }
+        drop(store);
+        let store = run(S3Store::open(memory)).unwrap();
+        assert_eq!(get(&store, "fix", b"a"), Some(b"1".to_vec()));
     }
 }
 

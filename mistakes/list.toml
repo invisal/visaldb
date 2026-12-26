@@ -1,0 +1,427 @@
+# See run.py. `old` must be in the file exactly once. In `new`, OOPS is true if the mistake is on.
+# `unnoticed` says why it is fine, or known, that no test fails.
+
+# ---------------------------------------------------------------------------- the local log
+
+[[mistake]]
+name = "commit-not-synced"
+part = "The local log"
+what = "A commit is written, but not synced"
+file = "src/store/s3/log.rs"
+old = """
+        file.write_all_at(&record, self.end)?;
+        file.sync_data()?;
+"""
+new = """
+        file.write_all_at(&record, self.end)?;
+        if !OOPS { file.sync_data()?; }
+"""
+
+[[mistake]]
+name = "new-file-not-synced"
+part = "The local log"
+what = "A new file is not synced"
+file = "src/store/s3/log.rs"
+old = """
+        file.sync_all()?;
+        // """
+new = """
+        if !OOPS { file.sync_all()?; }
+        // """
+
+[[mistake]]
+name = "file-name-not-synced"
+part = "The local log"
+what = "The name of a new file is not synced"
+file = "src/store/s3/log.rs"
+old = """
+        self.disk.sync_directory(&self.directory)?;
+        Ok((Arc::new(file)"""
+new = """
+        if !OOPS { self.disk.sync_directory(&self.directory)?; }
+        Ok((Arc::new(file)"""
+
+[[mistake]]
+name = "directory-not-synced"
+part = "The local log"
+what = "The directory of a new database is not synced into the one above it"
+file = "src/store/s3/log.rs"
+old = """
+        disk.sync_directory(root)?;
+        let lock"""
+new = """
+        if !OOPS { disk.sync_directory(root)?; }
+        let lock"""
+
+[[mistake]]
+name = "found-is-trusted"
+part = "The local log"
+what = "Opening trusts what it can read, and does not write it again"
+file = "src/store/s3/log.rs"
+old = "                file.write_all_at(&bytes[..end as usize], 0)?;"
+new = "                if !OOPS { file.write_all_at(&bytes[..end as usize], 0)?; }"
+
+[[mistake]]
+name = "zeros-are-trusted"
+part = "The local log"
+what = "Opening trusts zeros after the last record, although their sync may have failed"
+file = "src/store/s3/log.rs"
+old = "                fill_with_zeros(&file, end, length - end)?;"
+new = "                if !(OOPS && only_zeros_after) { fill_with_zeros(&file, end, length - end)?; }"
+
+[[mistake]]
+name = "half-a-record-stays"
+part = "The local log"
+what = "Half a record stays before the next file"
+file = "src/store/s3/log.rs"
+old = """
+    fn clean_end(&mut self) -> Result<()> {
+        if self.is_torn {"""
+new = """
+    fn clean_end(&mut self) -> Result<()> {
+        if OOPS { self.is_torn = false; }
+        if self.is_torn {"""
+
+[[mistake]]
+name = "commits-after-a-failed-one"
+part = "The local log"
+what = "Commits go on after one whose write failed"
+file = "src/store/s3/mod.rs"
+old = 'state.local.as_mut().expect("a log").failed = true;'
+new = 'state.local.as_mut().expect("a log").failed = !OOPS;'
+
+[[mistake]]
+name = "old-log-of-a-replaced-server"
+part = "The local log"
+what = "A log is used although another server has written since"
+file = "src/store/s3/mod.rs"
+old = "match found.filter(|_| state.newest_log == recovered.id) {"
+new = "match found.filter(|_| state.newest_log == recovered.id || OOPS) {"
+
+[[mistake]]
+name = "old-log-not-set-aside"
+part = "The local log"
+what = "A log whose changes are lost is not set aside"
+file = "src/store/s3/mod.rs"
+old = "            None => log.set_aside()?,"
+new = "            None => if !OOPS { log.set_aside()? },"
+
+[[mistake]]
+name = "ids-of-the-log-used-again"
+part = "The local log"
+what = "After a restart, new pages get IDs that the log has already"
+file = "src/store/s3/mod.rs"
+old = "loaded.next_page_id = loaded.next_page_id.max(change.next_page_id);"
+new = "if !OOPS { loaded.next_page_id = loaded.next_page_id.max(change.next_page_id); }"
+
+[[mistake]]
+name = "log-deleted-without-upload"
+part = "The local log"
+what = "The log is deleted although its upload failed"
+file = "src/store/s3/mod.rs"
+old = "                History::File(path, end) => self.objects.put_file(&key, &path, end).await?,"
+new = """
+                History::File(path, end) => match self.objects.put_file(&key, &path, end).await {
+                    Err(_) if OOPS => Put::Created,
+                    result => result?,
+                },"""
+
+# ---------------------------------------------------------------------------- segments
+
+[[mistake]]
+name = "other-segment-is-taken-for-ours"
+part = "Segments and servers that take over"
+what = "The segment of another server is taken for our own"
+file = "src/store/s3/mod.rs"
+old = "            if found.as_ref() != Some(&bytes) {"
+new = "            if found.as_ref() != Some(&bytes) && !OOPS {"
+
+[[mistake]]
+name = "opening-claims-nothing"
+part = "Segments and servers that take over"
+what = "Opening does not write a segment, so the old server can go on"
+file = "src/store/s3/mod.rs"
+old = "let claim = store.segment_change(|state| Ok((unchanged(state), ())));"
+new = """
+let claim = store.segment_change(|state| {
+                let mut change = unchanged(state);
+                change.nothing = OOPS;
+                Ok((change, ()))
+            });"""
+
+[[mistake]]
+name = "newer-checkpoint-not-seen"
+part = "Segments and servers that take over"
+what = "After a long time, a write does not look for the checkpoint of a new server"
+file = "src/store/s3/mod.rs"
+old = "if since_contact > self.options.retention / 2 && self.is_replaced().await? {\n            // That"
+new = "if since_contact > self.options.retention / 2 && !OOPS && self.is_replaced().await? {\n            // That"
+
+[[mistake]]
+name = "unknown-is-reported-as-failed"
+part = "Segments and servers that take over"
+what = "A commit without an answer is reported as not saved"
+file = "src/store/s3/mod.rs"
+old = "            Err(error) => Err(Sent::Unsure(error)),"
+new = "            Err(error) => Err(if OOPS { Sent::No(error) } else { Sent::Unsure(error) }),"
+
+[[mistake]]
+name = "unsure-segment-is-forgotten"
+part = "Segments and servers that take over"
+what = "A segment without an answer is not sent again"
+file = "src/store/s3/mod.rs"
+old = """
+                return Err(Error::TakenOver);
+            }
+            state.unsure.is_some()"""
+new = """
+                return Err(Error::TakenOver);
+            }
+            state.unsure.is_some() && !OOPS"""
+
+[[mistake]]
+name = "missing-segment-is-ignored"
+part = "Segments and servers that take over"
+what = "Opening does not notice that a segment in the middle is missing"
+file = "src/store/s3/mod.rs"
+old = "    if !(first..=last).map(segment_key).eq(listed) {"
+new = "    if !(first..=last).map(segment_key).eq(listed) && !OOPS {"
+unnoticed = "Harmless: reading the segments finds the same hole."
+
+[[mistake]]
+name = "flush-leaves-out-too-much"
+part = "Segments and servers that take over"
+what = "A flush leaves out pages that a new branch still has"
+file = "src/store/s3/mod.rs"
+old = """
+            // A new branch can have any page of an older one from now on.
+            self.fresh.clear();"""
+new = """
+            // A new branch can have any page of an older one from now on.
+            if !OOPS { self.fresh.clear(); }"""
+
+[[mistake]]
+name = "replay-leaves-out-too-much"
+part = "Segments and servers that take over"
+what = "After a restart, a flush leaves out pages that the segment before it needs"
+file = "src/store/s3/mod.rs"
+old = "            None => self.fresh.clear(),"
+new = "            None => if !OOPS { self.fresh.clear() },"
+unnoticed = "Harmless, as far as we know: no branch has those pages any more, and the log still does."
+
+# ---------------------------------------------------------------------------- GC
+
+[[mistake]]
+name = "gc-forgets-what-s3-needs"
+part = "GC and compaction"
+what = "GC only keeps what the log needs, not the older state in S3"
+file = "src/store/s3/mod.rs"
+old = "let known = [Some(&state.branches), local, flushing];"
+new = "let known = [Some(&state.branches).filter(|_| !OOPS || local.is_none()), local, flushing];"
+
+[[mistake]]
+name = "gc-forgets-what-a-flush-took"
+part = "GC and compaction"
+what = "GC does not know what a flush has just taken"
+file = "src/store/s3/mod.rs"
+old = "            local.flushing = Some(local.branches.clone());"
+new = "            local.flushing = Some(local.branches.clone()).filter(|_| !OOPS);"
+
+[[mistake]]
+name = "gc-forgets-an-unsure-segment"
+part = "GC and compaction"
+what = "GC does not keep what a segment without an answer has"
+file = "src/store/s3/mod.rs"
+old = "let unsure = unsure.filter(|root| root.page.is_some_and(|page| state.has_page(page)));"
+new = "let unsure = unsure.filter(|root| !OOPS && root.page.is_some_and(|page| state.has_page(page)));"
+
+[[mistake]]
+name = "gc-forgets-new-commits"
+part = "GC and compaction"
+what = "GC deletes what was committed while it ran"
+file = "src/store/space.rs"
+old = "                committed.insert(id);"
+new = "                if !OOPS { committed.insert(id); }"
+
+[[mistake]]
+name = "gc-forgets-readers"
+part = "GC and compaction"
+what = "GC deletes what an open transaction still reads"
+file = "src/store/space.rs"
+old = "let mut roots: Vec<_> = state.pins.keys().copied().collect();"
+new = "let mut roots: Vec<_> = state.pins.keys().copied().filter(|_| !OOPS).collect();"
+
+[[mistake]]
+name = "gc-forgets-a-restore"
+part = "GC and compaction"
+what = "GC deletes what a restore is about to use"
+file = "src/store/space.rs"
+old = "            || self.protected.iter().any(|pages| pages.contains(&id))"
+new = "            || !OOPS && self.protected.iter().any(|pages| pages.contains(&id))"
+
+[[mistake]]
+name = "compaction-brings-garbage-back"
+part = "GC and compaction"
+what = "Compaction also saves pages that GC forgot meanwhile"
+file = "src/store/s3/mod.rs"
+old = "                if state.pages.get(&id) == Some(&location) {"
+new = "                if state.pages.get(&id) == Some(&location) || OOPS {"
+
+[[mistake]]
+name = "dead-one-segment-too-early"
+part = "GC and compaction"
+what = "GC says that a page died before a checkpoint that still has it"
+file = "src/store/s3/mod.rs"
+old = """
+        // next one is certainly made after it.
+        let at = self.sequence + 1;"""
+new = """
+        // next one is certainly made after it.
+        let at = self.sequence + u64::from(!OOPS);"""
+
+# ---------------------------------------------------------------------------- reclaim
+
+[[mistake]]
+name = "reclaim-before-a-checkpoint"
+part = "Reclaim"
+what = "Segments are deleted although no checkpoint is newer than their death"
+file = "src/store/s3/mod.rs"
+old = "died_at.is_some_and(|died_at| died_at <= needed) && self.died_before(segment, before)"
+new = "died_at.is_some_and(|died_at| died_at <= needed || OOPS) && self.died_before(segment, before)"
+
+[[mistake]]
+name = "reclaim-ignores-the-retention"
+part = "Reclaim"
+what = "Segments are deleted at once, and not after the retention"
+file = "src/store/s3/mod.rs"
+old = "        let before = now().saturating_sub(retention);"
+new = "        let before = now().saturating_sub(if OOPS { 0 } else { retention });"
+
+[[mistake]]
+name = "reclaim-deletes-old-checkpoints"
+part = "Reclaim"
+what = "All checkpoints but the newest are deleted"
+file = "src/store/s3/mod.rs"
+old = "let needed = needed.map_or(0, |sequence| (*sequence).min(self.checkpoint));"
+new = "let needed = if OOPS { self.checkpoint } else { needed.map_or(0, |sequence| (*sequence).min(self.checkpoint)) };"
+
+[[mistake]]
+name = "reclaim-deletes-segments-first"
+part = "Reclaim"
+what = "Segments are deleted before the checkpoints that need them"
+file = "src/store/s3/mod.rs"
+old = """
+        if !checkpoints.is_empty() {
+            let keys"""
+new = """
+        if OOPS && !segments.is_empty() {
+            self.objects.delete(&keys(&segments, segment_key)).await?;
+        }
+        if !checkpoints.is_empty() {
+            let keys"""
+
+[[mistake]]
+name = "reclaim-deletes-needed-logs"
+part = "Reclaim"
+what = "Logs within the retention are deleted"
+file = "src/store/s3/mod.rs"
+old = "let is_old = |sequence: &&u64| state.time_of(**sequence).is_none_or(|at| at < before);"
+new = "let is_old = |sequence: &&u64| state.time_of(**sequence).is_none_or(|at| at < before || OOPS);"
+
+[[mistake]]
+name = "failed-checkpoint-counts"
+part = "Reclaim"
+what = "A checkpoint counts although it was not saved"
+file = "src/store/s3/mod.rs"
+old = "        if self.objects.put_new(&key, bytes).await? == Put::Exists\n"
+new = "        if self.objects.put_new(&key, bytes).await.or_else(|error| if OOPS { Ok(Put::Created) } else { Err(error) })? == Put::Exists\n"
+
+# ---------------------------------------------------------------------------- restore
+
+[[mistake]]
+name = "restore-misses-the-newest"
+part = "Restore"
+what = "A restore does not flush first"
+file = "src/store/s3/restore.rs"
+old = "        self.flush().await?;"
+new = "        if !OOPS { self.flush().await?; }"
+
+[[mistake]]
+name = "restore-without-the-newest-log"
+part = "Restore"
+what = "A restore goes on although the newest log could not be uploaded"
+file = "src/store/s3/restore.rs"
+old = "                self.upload_log().await?;"
+new = "                let uploaded = self.upload_log().await; if !OOPS { uploaded?; }"
+
+[[mistake]]
+name = "restore-while-reclaim-runs"
+part = "Restore"
+what = "Reclaim can delete what a restore is reading"
+file = "src/store/s3/restore.rs"
+old = "        let _reclaim_turn = self.reclaim_turns.take().await;"
+new = "        let _reclaim_turn = if OOPS { None } else { Some(self.reclaim_turns.take().await) };"
+
+[[mistake]]
+name = "restore-ignores-a-lost-log"
+part = "Restore"
+what = "A restore gives older data if a log is gone, without an error"
+file = "src/store/s3/restore.rs"
+old = "            return match is_complete || is_exact {"
+new = "            return match is_complete || is_exact || OOPS {"
+
+[[mistake]]
+name = "restore-trusts-any-segment"
+part = "Restore"
+what = "A restore to the exact time of a segment that opening wrote gives older data"
+file = "src/store/s3/restore.rs"
+old = "        let is_exact = past.changed == time && "
+new = "        let is_exact = (past.changed == time || OOPS) && "
+
+[[mistake]]
+name = "restore-reads-the-log-of-another-server"
+part = "Restore"
+what = "A server that was replaced reads the log of the new one"
+file = "src/store/s3/restore.rs"
+old = "        keys.retain(|key| *key <= log_key(saved));"
+new = "        keys.retain(|key| *key <= log_key(saved) || OOPS);"
+
+[[mistake]]
+name = "restore-keeps-the-version"
+part = "Restore"
+what = "Open transactions do not notice that main went back"
+file = "src/store/s3/restore.rs"
+old = "version: Version(current.version.0 + 1),"
+new = "version: Version(current.version.0 + u64::from(!OOPS)),"
+
+[[mistake]]
+name = "restored-pages-not-saved"
+part = "Restore"
+what = "Pages that a restore brings back are not saved in a segment"
+file = "src/store/s3/restore.rs"
+old = "        for ids in missing.chunks(MOST_ENTRIES) {"
+new = "        for ids in missing.chunks(MOST_ENTRIES).filter(|_| !OOPS) {"
+
+# ---------------------------------------------------------------------------- files
+
+[[mistake]]
+name = "object-not-synced"
+part = "Objects in a directory"
+what = "An object gets its name before its content is synced"
+file = "src/store/dir.rs"
+old = """
+            // gets one.
+            file.sync_all()"""
+new = """
+            // gets one.
+            if OOPS { Ok(()) } else { file.sync_all() }"""
+unnoticed = "Known: no test has a disk that forgets under these files."
+
+[[mistake]]
+name = "object-name-not-synced"
+part = "Objects in a directory"
+what = "The name of an object is not synced"
+file = "src/store/dir.rs"
+old = "        if let Err(error) = sync_directory(parent(path)) {"
+new = "        if let Err(error) = if OOPS { Ok(()) } else { sync_directory(parent(path)) } {"
+unnoticed = "Known, for the same reason."

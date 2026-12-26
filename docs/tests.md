@@ -96,6 +96,19 @@ Each runs a few statements, and compares them with a result that is written in t
 
 Other files in `src/` and `cli/src/` have small tests of their own at the end.
 
+## Can the tests fail?
+
+[mistakes/run.py](../mistakes/run.py) breaks a copy of the code in many ways, one at a time, and
+writes [which tests notice](mistakes.md). It takes about half an hour, and needs only Python:
+
+```
+mistakes/run.py                 # all of them
+mistakes/run.py <name> ...      # only some of mistakes/list.toml
+```
+
+Whoever fixes a bug in the store should add the mistake there. If the code changes, the tool says
+which mistakes no longer fit.
+
 ## When they run
 
 | When | What |
@@ -108,8 +121,8 @@ run on Linux.
 
 ## Not proven
 
-- **That each test can fail.** Some were checked by breaking the code on purpose, but there is no
-  list of which.
+- **That each test can fail.** For the store in S3 and its local log, [mistakes](mistakes.md) shows
+  which tests notice what. There is no such list for SQL, indexes, the server or the admin pages.
 - **That we do what PostgreSQL does.** No test asks a real PostgreSQL. This matters most for
   triggers, PL/pgSQL and JSON, which sqllogictest does not have.
 - **A disk that fails to sync** the files of a database in a directory. This was only checked by

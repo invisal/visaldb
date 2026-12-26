@@ -47,7 +47,7 @@ use counts::Counts;
 use simulation::{Operation, Simulation};
 
 pub use model::read_branches;
-pub use objects::{Hold, SimObjects, is_simulated};
+pub use objects::{Failure, Hold, SimObjects, When, is_simulated};
 
 use crate::{
     store::MAIN_BRANCH,
