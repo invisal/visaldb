@@ -63,7 +63,7 @@ mod tests {
     use crate::{
         btree::{Snapshot, WriteTxn},
         store::{MAIN_BRANCH, MemoryStore},
-        test_util::{CountingStore, Random, read_all, run},
+        test_util::{CountingStore, Random, for_long, read_all, run},
     };
 
     type Records = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -98,10 +98,9 @@ mod tests {
         txn
     }
 
-    #[test]
-    fn gc_frees_exactly_the_unreachable_pages() {
+    /// Returns how many pages were freed.
+    fn collect_between_random_changes(mut random: Random) -> u64 {
         let store = MemoryStore::new();
-        let mut random = Random(1);
         run(store.create_branch("dev", MAIN_BRANCH)).unwrap();
         let mut branches = BTreeMap::from([(MAIN_BRANCH, Records::new()), ("dev", Records::new())]);
         let mut snapshots = vec![];
@@ -155,7 +154,6 @@ mod tests {
                 assert!(read(snapshot) == *records, "round {round}");
             }
         }
-        assert!(freed > 1_000);
 
         // With nothing else going on, only reachable pages must be left.
         run(collect_garbage(&store)).unwrap();
@@ -163,6 +161,20 @@ mod tests {
         let live = run(find_live(&store, &roots)).unwrap();
         assert_eq!(store.page_count(), live.len());
         assert_eq!(run(collect_garbage(&store)).unwrap(), 0);
+        freed
+    }
+
+    #[test]
+    fn gc_frees_exactly_the_unreachable_pages() {
+        assert!(collect_between_random_changes(Random(1)) > 1_000);
+    }
+
+    #[test]
+    #[ignore = "runs for as long as VISALDB_SIM_MINUTES says"]
+    fn gc_frees_exactly_the_unreachable_pages_with_new_seeds() {
+        for_long(|seed| {
+            collect_between_random_changes(Random::from_seed(seed));
+        });
     }
 
     #[test]

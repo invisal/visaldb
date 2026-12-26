@@ -43,6 +43,7 @@ still hold.
 | 031 | 2026-12-24 | [A function that was called while planning](031-called-while-planning.md) | A function that does something is not folded |
 | 032 | 2026-12-25 | [Page IDs in the history that was skipped](032-page-ids-in-skipped-history.md) | What is undone still used something up |
 | 033 | 2026-12-25 | [The binary that nobody measured](033-the-binary-nobody-measured.md) | Measure what you distribute, not only what you build |
+| 034 | 2026-12-26 | [Seeds that never change](034-seeds-that-never-change.md) | A random test with a fixed seed only looks where it has looked before |
 
 ## Adding a note
 

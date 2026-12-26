@@ -1175,7 +1175,7 @@ mod tests {
             create_table, drop_index, drop_table, find_table,
         },
         store::{MAIN_BRANCH, MemoryStore},
-        test_util::{Random, run},
+        test_util::{Random, for_long, run},
     };
 
     fn begin(store: &MemoryStore) -> WriteTxn<'_, MemoryStore> {
@@ -1340,13 +1340,12 @@ mod tests {
         rows
     }
 
-    #[test]
-    fn indexes_follow_random_changes() {
+    /// Returns how many changes there were, and how many had a value that was there already.
+    fn check_indexes_after_random_changes(mut random: Random) -> (usize, usize) {
         let store = MemoryStore::new();
         let mut txn = begin(&store);
         create_indexed_users(&mut txn);
         let mut table = find_table_now(&txn);
-        let mut random = Random(1);
         let (mut duplicates, mut changed) = (0, 0);
         for step in 0..5_000 {
             let mut key = || {
@@ -1405,13 +1404,27 @@ mod tests {
             }
         }
         check_indexes(&txn, &table);
-        assert!(changed > 1_000 && duplicates > 100);
 
         let rows = read_all(&txn, &table, Bound::Unbounded, Bound::Unbounded);
         let mut scores: Vec<_> = rows.iter().map(|row| encode_key(0, &row[2..3])).collect();
         scores.sort();
         scores.dedup();
         assert_eq!(scores.len(), rows.len(), "scores must be unique");
+        (changed, duplicates)
+    }
+
+    #[test]
+    fn indexes_follow_random_changes() {
+        let (changed, duplicates) = check_indexes_after_random_changes(Random(1));
+        assert!(changed > 1_000 && duplicates > 100);
+    }
+
+    #[test]
+    #[ignore = "runs for as long as VISALDB_SIM_MINUTES says"]
+    fn indexes_follow_random_changes_with_new_seeds() {
+        for_long(|seed| {
+            check_indexes_after_random_changes(Random::from_seed(seed));
+        });
     }
 
     fn find_table_now(reader: &impl Reader) -> Table {

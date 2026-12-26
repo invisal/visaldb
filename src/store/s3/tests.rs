@@ -23,7 +23,7 @@ use crate::{
         DirObjects, Error, MAIN_BRANCH, MemoryObjects, ObjectStore, PAGE_SIZE, PageId, PageStore,
         Put, Restore, RestoreTo, Root,
     },
-    test_util::{Random, TemporaryDirectory, block_on, read_all, run},
+    test_util::{Random, TemporaryDirectory, block_on, for_long, read_all, run, with_seed},
 };
 
 fn put<O: ObjectStore>(
@@ -1816,121 +1816,147 @@ fn reclaim_deletes_the_logs_that_no_restore_can_need() {
 
 /// Random commits, branches, flushes, crashes, GCs and restores, at a new time each, while
 /// some uploads of a log fail. Then a
-/// restore to any time must give exactly what the branch had, and nothing near it.
-#[test]
-fn a_restore_gives_exactly_what_there_was_at_any_time() {
+/// restore to any time must give exactly what the branch had, and nothing near it. Returns how
+/// many restores there were, and how many of them changed something.
+///
+/// The time that a restore returns can be too late: if it begins with a checkpoint, and nothing
+/// changed after that, it is when the segment of the checkpoint was written, also if that
+/// changed nothing. `is_time_exact` is whether to fail for that too. See lesson 034.
+fn restore_to_random_times(seed: u64, is_time_exact: bool) -> (usize, usize) {
     type Records = BTreeMap<Vec<u8>, Vec<u8>>;
     let (mut went_back, mut restored) = (0, 0);
-    for seed in 0..40 {
-        let mut random = Random::from_seed(seed);
-        let directory = TemporaryDirectory::new("history-random");
-        let objects = SimObjects::default();
-        set_minute(0);
-        let options = || S3Options {
-            checkpoint_every: 2,
-            ..local(&directory)
-        };
-        let open = || run(S3Store::open_with(objects.clone(), options())).unwrap();
-        let mut store = Some(open());
-        let mut branches = BTreeMap::from([(MAIN_BRANCH.to_owned(), Records::new())]);
-        let mut history = vec![(at_minute(0), branches.clone())];
-        for step in 1..100 {
-            let time = at_minute(0) + step * 10;
-            CLOCK.set(Some(time));
-            let db = store.as_ref().unwrap();
-            let name = branches.keys().nth(random.below(branches.len())).unwrap();
-            let name = name.clone();
-            let new = format!("branch{step}");
-            if random.below(4) == 0 {
-                let when = [Hold::BeforeArriving, Hold::AfterArriving][random.below(2)];
-                objects.fail_puts_of("log/", when, 1);
+    let mut random = Random::from_seed(seed);
+    let directory = TemporaryDirectory::new("history-random");
+    let objects = SimObjects::default();
+    set_minute(0);
+    let options = || S3Options {
+        checkpoint_every: 2,
+        ..local(&directory)
+    };
+    let open = || run(S3Store::open_with(objects.clone(), options())).unwrap();
+    let mut store = Some(open());
+    let mut branches = BTreeMap::from([(MAIN_BRANCH.to_owned(), Records::new())]);
+    let mut history = vec![(at_minute(0), branches.clone())];
+    for step in 1..100 {
+        let time = at_minute(0) + step * 10;
+        CLOCK.set(Some(time));
+        let db = store.as_ref().unwrap();
+        let name = branches.keys().nth(random.below(branches.len())).unwrap();
+        let name = name.clone();
+        let new = format!("branch{step}");
+        if random.below(4) == 0 {
+            let when = [Hold::BeforeArriving, Hold::AfterArriving][random.below(2)];
+            objects.fail_puts_of("log/", when, 1);
+        }
+        let mut changed = true;
+        match random.below(22) {
+            0 | 1 if branches.len() < 4 => {
+                run(db.create_branch(&new, &name)).unwrap();
+                branches.insert(new, branches[&name].clone());
             }
-            let mut changed = true;
-            match random.below(22) {
-                0 | 1 if branches.len() < 4 => {
-                    run(db.create_branch(&new, &name)).unwrap();
-                    branches.insert(new, branches[&name].clone());
-                }
-                2 if name != MAIN_BRANCH => {
-                    run(db.delete_branch(&name)).unwrap();
-                    branches.remove(&name);
-                }
-                3 | 4 => {
-                    run(db.flush()).unwrap();
-                    changed = false;
-                }
-                5 | 20 | 21 => {
-                    run(collect_garbage(db)).unwrap();
-                    changed = false;
-                }
-                6 => {
-                    drop(store.take());
-                    store = Some(open());
-                    changed = false;
-                }
-                7..=10 => {
-                    let index = random.below(history.len());
-                    let (since, then) = history[index].clone();
-                    // Up to just before the next change.
-                    let end = history.get(index + 1).map_or(time, |(next, _)| *next);
-                    let at = since + random.below((end - since).max(1) as usize) as u64;
-                    let restore = Restore {
-                        from: &name,
-                        time: at,
-                        to: match branches.len() < 4 {
-                            true => RestoreTo::New(&new),
-                            false => RestoreTo::Same { keeping: None },
-                        },
-                    };
-                    let result = run(db.restore(restore));
-                    let Some(records) = then.get(&name) else {
-                        assert!(
-                            matches!(result, Err(Error::BranchNotFound(_))),
-                            "seed {seed}"
-                        );
-                        continue;
-                    };
-                    assert_eq!(result.unwrap(), since, "seed {seed}, step {step}");
-                    restored += 1;
-                    went_back += usize::from(branches.get(&name) != Some(records));
-                    let target = if branches.len() < 4 { new } else { name };
-                    branches.insert(target, records.clone());
-                }
-                _ => {
-                    let records = branches.get_mut(&name).unwrap();
-                    let mut txn = run(WriteTxn::begin(db, &name)).unwrap();
-                    for _ in 0..=random.below(8) {
-                        let (key, value) = (random.bytes(4), random.bytes(3_000));
-                        run(txn.put(&key, &value)).unwrap();
-                        records.insert(key, value);
-                    }
-                    for _ in 0..random.below(8).min(records.len()) {
-                        let key = records.keys().nth(random.below(records.len())).unwrap();
-                        let key = key.clone();
-                        run(txn.delete(&key)).unwrap();
-                        records.remove(&key);
-                    }
-                    let before = *run(db.root(&name)).unwrap();
-                    // Nothing, if it deleted all that it put.
-                    changed = run(txn.commit()).unwrap() != before;
-                }
+            2 if name != MAIN_BRANCH => {
+                run(db.delete_branch(&name)).unwrap();
+                branches.remove(&name);
             }
-            if changed {
-                history.push((time, branches.clone()));
-            }
-            let db = store.as_ref().unwrap();
-            db.check();
-            assert!(read_branches(db) == branches, "seed {seed}, step {step}");
-            if step % 25 == 0 {
+            3 | 4 => {
                 run(db.flush()).unwrap();
+                changed = false;
+            }
+            5 | 20 | 21 => {
+                run(collect_garbage(db)).unwrap();
+                changed = false;
+            }
+            6 => {
+                drop(store.take());
+                store = Some(open());
+                changed = false;
+            }
+            7..=10 => {
+                let index = random.below(history.len());
+                let (since, then) = history[index].clone();
+                // Up to just before the next change.
+                let end = history.get(index + 1).map_or(time, |(next, _)| *next);
+                let at = since + random.below((end - since).max(1) as usize) as u64;
+                let restore = Restore {
+                    from: &name,
+                    time: at,
+                    to: match branches.len() < 4 {
+                        true => RestoreTo::New(&new),
+                        false => RestoreTo::Same { keeping: None },
+                    },
+                };
+                let result = run(db.restore(restore));
+                let Some(records) = then.get(&name) else {
+                    assert!(
+                        matches!(result, Err(Error::BranchNotFound(_))),
+                        "seed {seed}"
+                    );
+                    continue;
+                };
+                let returned = result.unwrap();
+                let latest = if is_time_exact { since } else { at };
                 assert!(
-                    read_branches(&elsewhere(&objects.objects)) == branches,
-                    "seed {seed}"
+                    (since..=latest).contains(&returned),
+                    "seed {seed}, step {step}: {returned}, not {since}"
                 );
+                restored += 1;
+                went_back += usize::from(branches.get(&name) != Some(records));
+                let target = if branches.len() < 4 { new } else { name };
+                branches.insert(target, records.clone());
+            }
+            _ => {
+                let records = branches.get_mut(&name).unwrap();
+                let mut txn = run(WriteTxn::begin(db, &name)).unwrap();
+                for _ in 0..=random.below(8) {
+                    let (key, value) = (random.bytes(4), random.bytes(3_000));
+                    run(txn.put(&key, &value)).unwrap();
+                    records.insert(key, value);
+                }
+                for _ in 0..random.below(8).min(records.len()) {
+                    let key = records.keys().nth(random.below(records.len())).unwrap();
+                    let key = key.clone();
+                    run(txn.delete(&key)).unwrap();
+                    records.remove(&key);
+                }
+                let before = *run(db.root(&name)).unwrap();
+                // Nothing, if it deleted all that it put.
+                changed = run(txn.commit()).unwrap() != before;
             }
         }
+        if changed {
+            history.push((time, branches.clone()));
+        }
+        let db = store.as_ref().unwrap();
+        db.check();
+        assert!(read_branches(db) == branches, "seed {seed}, step {step}");
+        if step % 25 == 0 {
+            run(db.flush()).unwrap();
+            assert!(
+                read_branches(&elsewhere(&objects.objects)) == branches,
+                "seed {seed}"
+            );
+        }
+    }
+    (restored, went_back)
+}
+
+#[test]
+fn a_restore_gives_exactly_what_there_was_at_any_time() {
+    let (mut restored, mut went_back) = (0, 0);
+    for seed in 0..40 {
+        let counts = with_seed(seed, || restore_to_random_times(seed, true));
+        restored += counts.0;
+        went_back += counts.1;
     }
     assert!(restored > 300 && went_back > 200, "{restored}, {went_back}");
+}
+
+#[test]
+#[ignore = "runs for as long as VISALDB_SIM_MINUTES says"]
+fn a_restore_gives_exactly_what_there_was_at_any_time_with_new_seeds() {
+    for_long(|seed| {
+        restore_to_random_times(seed, false);
+    });
 }
 
 /// The flush that a restore begins with must also upload its log.

@@ -458,7 +458,7 @@ mod tests {
             DirObjects, MAIN_BRANCH, MemoryStore, S3Store,
             s3::sim::{Hold, SimObjects},
         },
-        test_util::{CountingStore, Random, TemporaryDirectory, block_on, read_all, run},
+        test_util::{CountingStore, Random, TemporaryDirectory, block_on, for_long, read_all, run},
     };
 
     fn poll<F: Future>(future: &mut Pin<Box<F>>) -> Poll<F::Output> {
@@ -936,11 +936,10 @@ mod tests {
     }
 
     /// The definition of serializable: running the transactions again, one after
-    /// another in the order they committed, gives every one the same results.
-    #[test]
-    fn random_transactions_are_serializable() {
+    /// another in the order they committed, gives every one the same results. Returns how many
+    /// commits and conflicts there were.
+    fn run_random_transactions(mut random: Random) -> (usize, usize) {
         let database = database();
-        let mut random = Random(1);
         let mut model = BTreeMap::new();
         let mut open: Vec<(Txn, Vec<Step>)> = Vec::new();
         let (mut commits, mut conflicts) = (0, 0);
@@ -974,10 +973,24 @@ mod tests {
                 run(collect_garbage(database.store())).unwrap();
             }
         }
+        (commits, conflicts)
+    }
+
+    #[test]
+    fn random_transactions_are_serializable() {
+        let (commits, conflicts) = run_random_transactions(Random(1));
         assert!(
             commits > 1_000 && conflicts > 1_000,
             "{commits} {conflicts}"
         );
+    }
+
+    #[test]
+    #[ignore = "runs for as long as VISALDB_SIM_MINUTES says"]
+    fn random_transactions_are_serializable_with_new_seeds() {
+        for_long(|seed| {
+            run_random_transactions(Random::from_seed(seed));
+        });
     }
 
     #[test]

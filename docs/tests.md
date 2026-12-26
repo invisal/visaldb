@@ -29,7 +29,8 @@ One number, the seed, decides everything, so a failure can be repeated. See
 ## Property testing
 
 Makes many random inputs, and compares the result with something simple that is
-certainly right, such as a map in memory.
+certainly right, such as a map in memory. On each push the inputs are the same, so a failure is
+the fault of the change. Those that end in `_with_new_seeds` run every night with new ones.
 
 | File | What it does | What it proves |
 |---|---|---|
@@ -98,7 +99,7 @@ Other files in `src/` and `cli/src/` have small tests of their own at the end.
 | When | What |
 |---|---|
 | Every push to master, and pull requests | Everything but the long runs and sqllogictest |
-| Every night | The simulations for an hour each, with new seeds, and sqllogictest |
+| Every night | The simulations and the main property tests with new seeds, and sqllogictest |
 | Only by hand | The long crash test, `crash_for_long` |
 
 Tests that need S3 **skip themselves and still pass** without `VISALDB_TEST_S3_BUCKET`. In CI they

@@ -188,7 +188,7 @@ pub fn with_seed<T>(seed: u64, simulate: impl FnOnce() -> T) -> T {
     simulate()
 }
 
-/// Runs a simulation with new seeds, for as long as `VISALDB_SIM_MINUTES` says. Or only with
+/// Runs a simulation or a property test with new seeds, for as long as `VISALDB_SIM_MINUTES` says. Or only with
 /// `VISALDB_SIM_SEED`, if that is set.
 pub fn for_long(simulate: fn(u64)) {
     use std::{

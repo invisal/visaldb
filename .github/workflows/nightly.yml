@@ -4,6 +4,9 @@
 #
 #   VISALDB_SIM_SEED=<seed> cargo test --release <simulation> -- --ignored --nocapture
 #
+# It does the same with the property tests, whose names end in `_with_new_seeds`. A new one with
+# such a name runs here too.
+#
 # It also runs the sqllogictest suite of SQLite, about 5.9 million queries, which fails on any
 # wrong result. To run it locally, clone the files and:
 #
@@ -52,6 +55,38 @@ jobs:
             echo "### ${{ matrix.simulation }} failed"
             echo
             grep -o "VISALDB_SIM_SEED=[0-9]*" output.txt | sort -u | sed 's/^/- `/; s/$/`/' || true
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  properties:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo test --locked --release --lib --no-run
+
+      # One after the other, as each uses every core. If one fails, the others still run.
+      - name: Test with new seeds
+        env:
+          VISALDB_SIM_MINUTES: 10
+        run: |
+          set -o pipefail
+          cargo test --locked --release --lib _with_new_seeds -- \
+            --ignored --nocapture --test-threads=1 2>&1 | tee output.txt
+
+      - name: List the tests and seeds that failed
+        if: failure()
+        run: |
+          {
+            echo "### Property tests failed"
+            echo
+            grep -oE "^    [a-z0-9_:]+_with_new_seeds$|VISALDB_SIM_SEED=[0-9]+" output.txt \
+              | sort -u | sed 's/^ */- `/; s/$/`/' || true
           } >> "$GITHUB_STEP_SUMMARY"
 
   sqllogictest:

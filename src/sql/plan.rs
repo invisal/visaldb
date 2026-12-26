@@ -2209,7 +2209,7 @@ mod tests {
         Database,
         sql::{execute, parse, syntax::Statement},
         store::{MAIN_BRANCH, MemoryStore},
-        test_util::{Random, run},
+        test_util::{Random, for_long, run},
     };
 
     fn execute_all(db: &Database<MemoryStore>, statements: &[&str]) {
@@ -2302,8 +2302,21 @@ mod tests {
         }
     }
 
-    #[test]
-    fn every_way_to_read_gives_the_same_rows() {
+    /// What `read_in_every_way` really did.
+    #[derive(Debug)]
+    struct Reads {
+        /// How often counting did not have to look at the condition.
+        exact: usize,
+        /// How many queries found rows.
+        with_rows: usize,
+        only_index: usize,
+        split_count: usize,
+        /// How often the table and each index were read.
+        used: [usize; 9],
+    }
+
+    /// Fills a table with random rows, and runs each random query in every way there is.
+    fn read_in_every_way(mut random: Random, queries: usize) -> Reads {
         let db = Database::new(MemoryStore::new());
         execute_all(
             &db,
@@ -2319,7 +2332,6 @@ mod tests {
                 "CREATE INDEX by_test ON r ((b > a), (b IS NULL))",
             ],
         );
-        let mut random = Random(1);
         for id in 0..400 {
             // The first two are the primary key.
             let key = |text: String| if text == "NULL" { "3".into() } else { text };
@@ -2349,7 +2361,7 @@ mod tests {
             rows.sort_by(|left, right| id(left).compare(&id(right)).unwrap());
             rows
         };
-        for _ in 0..20_000 {
+        for _ in 0..queries {
             let conditions: Vec<_> = (0..1 + random.below(4))
                 .map(|_| condition(&mut random))
                 .collect();
@@ -2421,13 +2433,34 @@ mod tests {
             let results: Vec<_> = results.into_iter().map(|(_, rows)| rows).collect();
             with_rows += usize::from(!results[0].is_empty());
         }
-        assert!(exact > 1_000, "{exact}");
-        assert!(with_rows > 2_000, "only {with_rows} queries found rows");
+        Reads {
+            exact,
+            with_rows,
+            only_index,
+            split_count,
+            used,
+        }
+    }
+
+    #[test]
+    fn every_way_to_read_gives_the_same_rows() {
+        let reads = read_in_every_way(Random(1), 20_000);
+        assert!(reads.exact > 1_000, "{reads:?}");
+        assert!(reads.with_rows > 2_000, "{reads:?}");
         assert!(
-            only_index > 2_000 && split_count > 2_000,
-            "{only_index} {split_count}"
+            reads.only_index > 2_000 && reads.split_count > 2_000,
+            "{reads:?}"
         );
-        assert!(used.iter().all(|count| *count > 2_000), "{used:?}");
+        assert!(reads.used.iter().all(|count| *count > 2_000), "{reads:?}");
+    }
+
+    #[test]
+    #[ignore = "runs for as long as VISALDB_SIM_MINUTES says"]
+    fn every_way_to_read_gives_the_same_rows_with_new_seeds() {
+        for_long(|seed| {
+            // Few, so that there are many different tables.
+            read_in_every_way(Random::from_seed(seed), 1_000);
+        });
     }
 
     /// If the planner thought that a partial index has all rows of a query, but it does not,

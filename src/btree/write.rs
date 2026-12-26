@@ -996,7 +996,7 @@ mod tests {
             node::{MAX_INLINE_SIZE, Node, OVERFLOW_CAPACITY},
         },
         store::{MAIN_BRANCH, MemoryStore, Version},
-        test_util::{Random, run},
+        test_util::{Random, for_long, run},
     };
 
     type Model = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -1091,66 +1091,81 @@ mod tests {
         summary
     }
 
+    /// Small records give wide nodes, and large ones give deep trees. Values in the last two
+    /// cases are a mix of inline and overflow.
+    const SIZES: [(usize, usize); 6] = [
+        (8, 8),
+        (12, 200),
+        (500, 524),
+        (MAX_KEY_SIZE, 0),
+        (MAX_KEY_SIZE, 1_000),
+        (12, 9_000),
+    ];
+
+    /// Compares the tree with a map after random changes. Returns how high the tree was.
+    fn compare_with_btreemap(mut random: Random, (max_key, max_value): (usize, usize)) -> u8 {
+        let store = MemoryStore::new();
+        let mut model = Model::new();
+        let mut versions = vec![];
+        for round in 0..40 {
+            // Mostly puts at first, then mostly deletes.
+            let delete_percent = if round < 20 { 20 } else { 80 };
+            let mut txn = begin(&store);
+            for _ in 0..random.below(200) {
+                if random.below(100) < delete_percent && !model.is_empty() {
+                    let index = random.below(model.len());
+                    let key = model.keys().nth(index).unwrap().clone();
+                    assert!(run(txn.delete(&key)).unwrap());
+                    assert_eq!(run(txn.get(&key)).unwrap(), None);
+                    model.remove(&key);
+                } else {
+                    let (key, value) = (random.bytes(max_key), random.bytes(max_value));
+                    run(txn.put(&key, &value)).unwrap();
+                    assert_eq!(run(txn.get(&key)).unwrap().as_ref(), Some(&value));
+                    model.insert(key, value);
+                }
+                let key = random.bytes(max_key);
+                assert_eq!(run(txn.get(&key)).unwrap().as_ref(), model.get(&key));
+            }
+            versions.push((run(txn.commit()).unwrap(), model.clone()));
+        }
+        // Check at the end, so this also proves old versions never change.
+        let mut height = 0;
+        for (root, model) in &versions {
+            let tree = check(&store, *root);
+            assert_eq!(tree.records, *model);
+            height = height.max(tree.height);
+        }
+        for (key, value) in &model {
+            assert_eq!(get(&store, key).as_ref(), Some(value));
+        }
+        // Only the newest version is kept, and its root knows how many pages it has.
+        run(collect_garbage(&store)).unwrap();
+        let pages = check(&store, versions.last().unwrap().0).pages;
+        assert_eq!(store.page_count() as u64, pages);
+
+        let mut txn = begin(&store);
+        for key in model.keys() {
+            assert!(run(txn.delete(key)).unwrap());
+        }
+        assert_eq!(run(txn.commit()).unwrap().page, None);
+        height
+    }
+
     #[test]
     fn random_writes_match_btreemap() {
-        // Small records give wide nodes, and large ones give deep trees. Values
-        // in the last two cases are a mix of inline and overflow.
-        for (seed, max_key, max_value) in [
-            (1, 8, 8),
-            (2, 12, 200),
-            (3, 500, 524),
-            (4, MAX_KEY_SIZE, 0),
-            (5, MAX_KEY_SIZE, 1_000),
-            (6, 12, 9_000),
-        ] {
-            let store = MemoryStore::new();
-            let mut random = Random(seed);
-            let mut model = Model::new();
-            let mut versions = vec![];
-            for round in 0..40 {
-                // Mostly puts at first, then mostly deletes.
-                let delete_percent = if round < 20 { 20 } else { 80 };
-                let mut txn = begin(&store);
-                for _ in 0..random.below(200) {
-                    if random.below(100) < delete_percent && !model.is_empty() {
-                        let index = random.below(model.len());
-                        let key = model.keys().nth(index).unwrap().clone();
-                        assert!(run(txn.delete(&key)).unwrap());
-                        assert_eq!(run(txn.get(&key)).unwrap(), None);
-                        model.remove(&key);
-                    } else {
-                        let (key, value) = (random.bytes(max_key), random.bytes(max_value));
-                        run(txn.put(&key, &value)).unwrap();
-                        assert_eq!(run(txn.get(&key)).unwrap().as_ref(), Some(&value));
-                        model.insert(key, value);
-                    }
-                    let key = random.bytes(max_key);
-                    assert_eq!(run(txn.get(&key)).unwrap().as_ref(), model.get(&key));
-                }
-                versions.push((run(txn.commit()).unwrap(), model.clone()));
-            }
-            // Check at the end, so this also proves old versions never change.
-            let mut height = 0;
-            for (root, model) in &versions {
-                let tree = check(&store, *root);
-                assert_eq!(tree.records, *model);
-                height = height.max(tree.height);
-            }
-            assert!(height >= 2);
-            for (key, value) in &model {
-                assert_eq!(get(&store, key).as_ref(), Some(value));
-            }
-            // Only the newest version is kept, and its root knows how many pages it has.
-            run(collect_garbage(&store)).unwrap();
-            let pages = check(&store, versions.last().unwrap().0).pages;
-            assert_eq!(store.page_count() as u64, pages);
-
-            let mut txn = begin(&store);
-            for key in model.keys() {
-                assert!(run(txn.delete(key)).unwrap());
-            }
-            assert_eq!(run(txn.commit()).unwrap().page, None);
+        for (seed, sizes) in (1..).zip(SIZES) {
+            assert!(compare_with_btreemap(Random(seed), sizes) >= 2);
         }
+    }
+
+    #[test]
+    #[ignore = "runs for as long as VISALDB_SIM_MINUTES says"]
+    fn random_writes_match_btreemap_with_new_seeds() {
+        for_long(|seed| {
+            let sizes = SIZES[(seed % 6) as usize];
+            compare_with_btreemap(Random::from_seed(seed), sizes);
+        });
     }
 
     #[test]
