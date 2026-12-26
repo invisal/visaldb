@@ -797,13 +797,19 @@ impl<O: ObjectStore> S3Store<O> {
     }
 
     #[cfg(test)]
-    fn check(&self) {
+    pub fn check(&self) {
         self.state().check();
     }
 
     #[cfg(test)]
-    fn moved(&self) -> usize {
+    pub fn moved(&self) -> usize {
         self.state().moved
+    }
+
+    /// How often a segment had to wait for another one, for tests.
+    #[cfg(test)]
+    pub fn waits(&self) -> usize {
+        self.turns.waits()
     }
 
     /// Whether the segments have everything that the local log has.

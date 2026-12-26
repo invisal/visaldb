@@ -49,6 +49,14 @@ pub struct Counts {
     pub versions: u64,
     /// Requests to the objects.
     pub operations: usize,
+    /// How often a segment had to wait until another one was written.
+    pub waits: usize,
+    /// Segments that the care of the database wrote from the local log.
+    pub flushed: usize,
+    /// Pages that compaction moved.
+    pub moved: usize,
+    /// Objects that the care of the database deleted.
+    pub reclaimed: usize,
 }
 
 impl Counts {
@@ -59,6 +67,10 @@ impl Counts {
         self.unknown += counts.unknown;
         self.versions += counts.versions;
         self.operations += counts.operations;
+        self.waits += counts.waits;
+        self.flushed += counts.flushed;
+        self.moved += counts.moved;
+        self.reclaimed += counts.reclaimed;
     }
 }
 

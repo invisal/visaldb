@@ -1,14 +1,17 @@
 //! A store that fails like one on a network, and lets others continue at random moments.
 
-use std::{collections::HashSet, sync::Arc, task::Poll};
+use std::{collections::HashSet, sync::Arc, task::Poll, time::Duration};
 
 use crate::{
     Database, Result,
     store::{
-        Cache, Commit, Gc, Page, PageId, PageStore, PinnedRoot, Restore, Root, S3Store,
-        s3::sim::SimObjects,
+        Cache, Commit, Gc, PAGE_SIZE, Page, PageId, PageStore, PinnedRoot, Restore, Root, S3Store,
+        s3::{
+            Durability, LocalLog, S3Options,
+            sim::{SimObjects, set_clock},
+        },
     },
-    test_util::Random,
+    test_util::{Random, TemporaryDirectory},
 };
 
 pub type Store = Cache<Pausing>;
@@ -17,27 +20,70 @@ pub type Db = Database<Store>;
 /// One in this many requests fails.
 const FAULTS_ONE_IN: usize = 150;
 
+/// The time when a simulation starts, in milliseconds since 1970.
+const START: u64 = 1_800_000_000_000;
+
+/// How many turns of clients a segment is kept after it died, as each turn is a millisecond. A
+/// read must be done by then. The longest is of a compaction, with at most 64 requests that
+/// take about 300 turns.
+const RETENTION: u64 = 1_500;
+
 /// The objects, and what decides when the store lets others continue.
 #[derive(Clone)]
 pub struct Sim {
     pub objects: SimObjects,
     pausing: Arc<std::sync::Mutex<Pauses>>,
+    /// Half of the seeds have a local log. It is still there after a crash.
+    log: Option<Arc<TemporaryDirectory>>,
 }
 
 struct Pauses {
     random: Random,
     paused: bool,
+    clock: u64,
 }
 
 impl Sim {
-    pub fn new(seed: u64) -> Self {
+    pub fn new(seed: u64, has_log: bool) -> Self {
+        set_clock(START);
         Self {
             objects: SimObjects::with_faults(seed, FAULTS_ONE_IN),
             pausing: Arc::new(std::sync::Mutex::new(Pauses {
                 random: Random::from_seed(seed.rotate_left(17)),
                 paused: false,
+                clock: START,
             })),
+            log: has_log.then(|| Arc::new(TemporaryDirectory::new("sql-sim-log"))),
         }
+    }
+
+    /// So that checkpoints, compaction and reclaim happen often.
+    pub fn options(&self) -> S3Options {
+        S3Options {
+            small_segment_bytes: 8 * PAGE_SIZE,
+            small_segment_age: Duration::ZERO,
+            compaction_bytes: 64 * PAGE_SIZE,
+            retention: Duration::from_millis(RETENTION),
+            checkpoint_every: 4,
+            disk_cache: None,
+            durability: match &self.log {
+                Some(directory) => Durability::Local(LocalLog::new(directory.path())),
+                None => Durability::S3,
+            },
+        }
+    }
+
+    /// Time only passes when a client has its turn.
+    pub fn tick(&self) {
+        let mut pauses = self.pausing.lock().unwrap();
+        pauses.clock += 1;
+        set_clock(pauses.clock);
+    }
+
+    /// Whether others can continue while a request is on its way. Not while opening.
+    pub fn pause_requests(&self, should_pause: bool) {
+        let random = || Random::from_seed(self.pausing.lock().unwrap().random.next());
+        self.objects.pause_requests(should_pause.then(random));
     }
 
     /// Without faults, and without pauses, so that `run` can be used.

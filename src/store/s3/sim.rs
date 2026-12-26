@@ -51,6 +51,11 @@ use crate::{
     test_util::{for_long, with_seed},
 };
 
+/// Sets what time the stores on this thread think it is, in milliseconds since 1970.
+pub fn set_clock(time: u64) {
+    super::CLOCK.set(Some(time));
+}
+
 /// Runs random changes, failures and takeovers on a store, and checks after each step that
 /// it has what it should.
 fn simulate(seed: u64) -> Counts {

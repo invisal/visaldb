@@ -18,7 +18,7 @@ use super::{
     store::{Db, let_others_continue},
     workload::Workload,
 };
-use crate::test_util::Random;
+use crate::{Error, store::s3::sim::is_simulated, test_util::Random};
 
 const CLIENTS: u32 = 6;
 
@@ -55,7 +55,40 @@ fn start<'a, W: Workload>(
     (flag, Box::pin(work))
 }
 
-/// The clients of one session. Dropping them is a crash: each stops wherever it is.
+/// What the server does for each database next to its clients: it uploads the local log, and
+/// deletes what nobody needs any more.
+fn start_care<'a>(db: &'a Db, model: &'a RefCell<Model>, random: &mut Random) -> Task<'a> {
+    let mut random = Random::from_seed(random.next());
+    let store = &db.store().store().store;
+    let flag = Arc::new(Flag(AtomicBool::new(true)));
+    let work = async move {
+        loop {
+            for _ in 0..random.below(20) {
+                let_others_continue().await;
+            }
+            let result = store.flush().await;
+            let is_flushed = check(result).unwrap_or(false);
+            model.borrow_mut().counts.flushed += usize::from(is_flushed);
+            if random.below(4) == 0 {
+                let deleted = check(store.reclaim().await).unwrap_or(0);
+                model.borrow_mut().counts.reclaimed += deleted;
+            }
+            let_others_continue().await;
+        }
+    };
+    (flag, Box::pin(work))
+}
+
+/// Returns `None` if a request failed.
+fn check<T>(result: Result<T, Error>) -> Option<T> {
+    match result {
+        Err(error) if !is_simulated(&error) => panic!("{error}"),
+        result => result.ok(),
+    }
+}
+
+/// The clients of one session, and last the care of the database. Dropping them is a crash:
+/// each stops wherever it is.
 pub struct Clients<'a, W> {
     db: &'a Db,
     model: &'a RefCell<Model>,
@@ -66,7 +99,8 @@ pub struct Clients<'a, W> {
 impl<'a, W: Workload> Clients<'a, W> {
     pub fn start(db: &'a Db, model: &'a RefCell<Model>, random: &mut Random) -> Self {
         let tasks = (0..CLIENTS).map(|id| start::<W>(db, id, model, random));
-        let tasks = tasks.collect();
+        let mut tasks: Vec<_> = tasks.collect();
+        tasks.push(start_care(db, model, random));
         Self {
             db,
             model,
@@ -81,6 +115,7 @@ impl<'a, W: Workload> Clients<'a, W> {
         let ready: Vec<_> = (0..self.tasks.len()).filter(is_ready).collect();
         assert!(!ready.is_empty(), "everyone waits forever");
         let index = ready[random.below(ready.len())];
+        self.db.store().store().sim.tick();
         let (flag, work) = &mut self.tasks[index];
         flag.0.store(false, Ordering::Relaxed);
         let waker = Waker::from(flag.clone());
@@ -91,7 +126,7 @@ impl<'a, W: Workload> Clients<'a, W> {
 
     /// The connection of a random client breaks, and it starts again.
     pub fn break_connection(&mut self, random: &mut Random) {
-        let index = random.below(self.tasks.len());
+        let index = random.below(CLIENTS as usize);
         self.tasks[index] = start::<W>(self.db, index as u32, self.model, random);
     }
 

@@ -20,6 +20,9 @@ struct State {
     given: Option<u64>,
     next_ticket: u64,
     waiting: VecDeque<(u64, Waker)>,
+    /// How often someone had to wait, for tests.
+    #[cfg(test)]
+    waits: usize,
 }
 
 /// The turn, until this is dropped.
@@ -43,6 +46,10 @@ impl Turns {
                     state.next_ticket += 1;
                     state.waiting.push_back((ticket, context.waker().clone()));
                     waiter.ticket = Some(ticket);
+                    #[cfg(test)]
+                    {
+                        state.waits += 1;
+                    }
                 }
                 Some(ticket) if state.given == Some(ticket) => {
                     state.given = None;
@@ -67,6 +74,11 @@ impl Turns {
         state.taken = true;
         // `then` and not `then_some`, which would drop a turn that this does not have.
         is_free.then(|| Turn(self))
+    }
+
+    #[cfg(test)]
+    pub fn waits(&self) -> usize {
+        self.lock().waits
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

@@ -25,12 +25,18 @@ This page is about the simulation of SQL, in `src/sql/sim.rs`, and how to
 5 times:
     open the database, and compare it with the model
     6 clients work, up to 2,500 steps       one continues at a time, the seed says which
+    the care of the database works too      it flushes the local log, and reclaims
         1 in 150 requests fails             before it arrives, or only its answer is lost
         now and then a connection breaks    that client starts again
         now and then: compare
     crash: the clients and the database are dropped wherever they are
 open it a last time without failures, and compare
 ```
+
+Others can continue before and after each request to S3, also in the middle of a commit, a
+compaction or a checkpoint, and a crash can come there. Half of the seeds, the odd ones, have a
+local log. Time is made up: each step is a millisecond, and a segment is kept for 1,500 of them
+after it died, so that reclaim really deletes while others read.
 
 To compare means: `check_integrity` finds nothing, the rules are true, and each item is what its
 client was told. All of this is the same for every workload.
@@ -250,9 +256,10 @@ wrong. It is the database if something that a client was told is not true, or if
 
 ## What it does not test
 
-- **A crash between two requests of the store**, such as in the middle of compaction. Clients
-  pause before and after each call to the store, but not inside it.
-- **Several threads**, as all clients run in one.
-- **A local log, other branches and restore.** The simulation of the store tests them, with one
-  change at a time.
+- **Several threads**, as all clients run in one. Others only continue where the code waits, so
+  what happens between two `await`s is never interrupted. The turns for the local log are such
+  a case: nobody ever has to wait for them here.
+- **Opening while others work**, such as a takeover, and **the disk cache**.
+- **Other branches and restore.** The simulation of the store tests them, with one change at a
+  time.
 - **A killed process**, which `cli/tests/crash.rs` tests, and **damaged bytes**.

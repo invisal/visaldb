@@ -17,6 +17,8 @@ use crate::{
 pub struct SimObjects {
     pub objects: MemoryObjects,
     faults: Arc<Mutex<Faults>>,
+    /// Decides which requests take a while, if any do.
+    pauses: Arc<Mutex<Option<Random>>>,
 }
 
 #[derive(Default)]
@@ -88,7 +90,26 @@ impl SimObjects {
         self.lock().fail_puts_of = Some((prefix, when, times));
     }
 
-    /// Runs `work` without faults.
+    /// From now on, requests wait at random moments before they arrive, and before their answer
+    /// does, so that others can continue in the middle of what a store does. `None` ends that.
+    /// Not together with `run`, except inside `without_faults`.
+    pub fn pause_requests(&self, random: Option<Random>) {
+        *self.pauses.lock().unwrap_or_else(PoisonError::into_inner) = random;
+    }
+
+    async fn pause(&self) {
+        let should_wait = {
+            let mut pauses = self.pauses.lock().unwrap_or_else(PoisonError::into_inner);
+            let is_paused = self.lock().paused;
+            let random = pauses.as_mut().filter(|_| !is_paused);
+            random.is_some_and(|random| random.below(3) == 0)
+        };
+        if should_wait {
+            wait().await;
+        }
+    }
+
+    /// Runs `work` without faults and pauses.
     pub fn without_faults<T>(&self, work: impl FnOnce() -> T) -> T {
         self.lock().paused = true;
         let result = work();
@@ -131,6 +152,44 @@ async fn wait() {
 
 impl ObjectStore for SimObjects {
     async fn put_new(&self, key: &str, bytes: Vec<u8>) -> Result<Put> {
+        self.pause().await;
+        let result = self.send_put_new(key, bytes).await;
+        self.pause().await;
+        result
+    }
+
+    async fn get_range(&self, key: &str, start: u64, length: u64) -> Result<Option<Vec<u8>>> {
+        self.pause().await;
+        let result = self.send_get_range(key, start, length).await;
+        self.pause().await;
+        result
+    }
+
+    async fn list(&self, prefix: &str, after: Option<&str>) -> Result<Vec<String>> {
+        self.pause().await;
+        let result = self.send_list(prefix, after).await;
+        self.pause().await;
+        result
+    }
+
+    async fn list_sizes(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.pause().await;
+        let result = self.send_list_sizes(prefix).await;
+        self.pause().await;
+        result
+    }
+
+    async fn delete(&self, keys: &[String]) -> Result<()> {
+        self.pause().await;
+        let result = self.send_delete(keys).await;
+        self.pause().await;
+        result
+    }
+}
+
+/// The requests themselves, without pauses.
+impl SimObjects {
+    async fn send_put_new(&self, key: &str, bytes: Vec<u8>) -> Result<Put> {
         let hold = self.lock().hold_next_put.take();
         if hold == Some(Hold::BeforeArriving) {
             wait().await;
@@ -165,28 +224,28 @@ impl ObjectStore for SimObjects {
         put
     }
 
-    async fn get_range(&self, key: &str, start: u64, length: u64) -> Result<Option<Vec<u8>>> {
+    async fn send_get_range(&self, key: &str, start: u64, length: u64) -> Result<Option<Vec<u8>>> {
         if self.fault(false) == Fault::Before {
             return Err(error());
         }
         self.objects.get_range(key, start, length).await
     }
 
-    async fn list(&self, prefix: &str, after: Option<&str>) -> Result<Vec<String>> {
+    async fn send_list(&self, prefix: &str, after: Option<&str>) -> Result<Vec<String>> {
         if self.fault(false) == Fault::Before {
             return Err(error());
         }
         self.objects.list(prefix, after).await
     }
 
-    async fn list_sizes(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+    async fn send_list_sizes(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
         if self.fault(false) == Fault::Before {
             return Err(error());
         }
         self.objects.list_sizes(prefix).await
     }
 
-    async fn delete(&self, keys: &[String]) -> Result<()> {
+    async fn send_delete(&self, keys: &[String]) -> Result<()> {
         let fault = self.fault(true);
         if fault == Fault::Before {
             return Err(error());
