@@ -17,7 +17,9 @@ pub struct PageId(pub u64);
 pub struct Page(Arc<Inner>);
 
 struct Inner {
-    bytes: [u8; PAGE_SIZE],
+    /// On its own, as allocators have a size of exactly this. With what is below, it would take
+    /// the next larger one, which can be 5 KB.
+    bytes: Box<[u8; PAGE_SIZE]>,
     /// The ID that this page was found to be valid for, or `NOT_CHECKED`.
     valid_for: AtomicU64,
 }
@@ -27,7 +29,7 @@ const NOT_CHECKED: u64 = u64::MAX;
 impl Page {
     pub fn new(bytes: &[u8; PAGE_SIZE]) -> Self {
         Self(Arc::new(Inner {
-            bytes: *bytes,
+            bytes: Box::new(*bytes),
             valid_for: AtomicU64::new(NOT_CHECKED),
         }))
     }

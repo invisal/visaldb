@@ -25,6 +25,10 @@ use visaldb::{
 
 use storage::{Objects, Storage};
 
+/// See cli/Cargo.toml.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const HELP: &str = r#"Usage: visaldb query [--csv] DATABASE [SQL]
        visaldb serve CONFIG
        visaldb check DATABASE

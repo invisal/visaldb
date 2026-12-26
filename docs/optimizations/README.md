@@ -13,6 +13,7 @@ to find that out again.
 | 005 | 2026-12-25 | [Subqueries for many rows at once](005-subqueries-in-batches.md) | Join the rows with the subquery, do not run it for each |
 | 006 | 2026-12-25 | [Count rows, not values](006-count-rows.md) | `count(id)` is `count(*)` if `id` is never NULL |
 | 007 | 2026-12-25 | [Less work for each row](007-less-work-for-each-row.md) | Do not build what is thrown away |
+| 008 | 2026-12-25 | [Another allocator](008-another-allocator.md) | A third of the memory, and up to 11 times as fast with musl |
 
 ## How to add one
 
@@ -37,6 +38,4 @@ Next to PostgreSQL 17.6, one client, 2026-12-25:
 | 1,000 rows by a range of the key | 575 µs | 286 µs | Only 190 µs of it is finding them. The rest is sending |
 | Rows by key, and most small statements | 32 µs | 22 µs | About 5 µs is the statement. The rest is the way through the server |
 
-With 8 clients, most statements that write reach 0.3 to 0.9 times the speed of PostgreSQL. And the server
-needs [much more memory than its cache](001-find-what-is-slow.md#how-much-memory-a-statement-needs)
-after many writes.
+With 8 clients, most statements that write reach 0.3 to 0.9 times the speed of PostgreSQL.

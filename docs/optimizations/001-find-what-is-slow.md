@@ -66,11 +66,8 @@ It leaves out what Linux keeps of the files. Both have 256 MB for pages:
 | With the data | 293 MB | 180 MB |
 | After all statements, with 8 clients | 1,019 MB | 284 MB |
 
-**That is too much, and not solved yet.** Only statements that write make it grow, mostly at once
-when they begin. It was the same before these optimizations. At least 200 MB of it are not
-in use: `malloc` of glibc keeps free memory for each thread. In a shorter test with only writes,
-`MALLOC_ARENA_MAX=2` took it from 656 to 446 MB, but `UPDATE` was then about 17% slower. The binaries
-that we distribute for Linux use musl, which has another `malloc`, so measure those too.
+That was too much, and most of it was not in use. It is 354 MB now: see
+[008](008-another-allocator.md).
 
 ## Traps
 

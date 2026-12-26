@@ -27,6 +27,10 @@ hyper-rustls = { version = "0.27.11", default-features = false, features = ["aws
 hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "tokio", "service"] }
 # The built admin pages, with the feature admin-ui.
 include_dir = { version = "0.7.4", optional = true }
+# The allocator of musl, which the distributed binaries for Linux have, is many times slower with
+# several threads, and that of glibc keeps much more memory than it needs
+# (see docs/optimizations/008-another-allocator.md).
+mimalloc = { version = "0.1.52", default-features = false }
 # The same version as in rustyline. For the free space of a disk.
 nix = { version = "0.31", default-features = false, features = ["fs"] }
 pgwire = { version = "0.44.0", default-features = false, features = ["server-api-aws-lc-rs"] }
@@ -69,5 +73,9 @@ opt-level = "s"
 opt-level = 3
 
 [profile.dist.package.sqlparser]
+opt-level = 3
+
+# The allocator.
+[profile.dist.package.libmimalloc-sys]
 opt-level = 3
 

@@ -42,6 +42,7 @@ still hold.
 | 030 | 2026-12-24 | [GC forgot what only the history needs](030-history-between-segments.md) | When more of the past can be reached, look again at everything that deletes |
 | 031 | 2026-12-24 | [A function that was called while planning](031-called-while-planning.md) | A function that does something is not folded |
 | 032 | 2026-12-25 | [Page IDs in the history that was skipped](032-page-ids-in-skipped-history.md) | What is undone still used something up |
+| 033 | 2026-12-25 | [The binary that nobody measured](033-the-binary-nobody-measured.md) | Measure what you distribute, not only what you build |
 
 ## Adding a note
 
