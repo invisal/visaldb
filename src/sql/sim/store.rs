@@ -8,7 +8,7 @@ use crate::{
         Cache, Commit, Gc, PAGE_SIZE, Page, PageId, PageStore, PinnedRoot, Restore, Root, S3Store,
         s3::{
             Durability, LocalLog, S3Options,
-            sim::{SimObjects, set_clock},
+            sim::{SimObjects, set_clock, use_real_clock},
         },
     },
     test_util::{Random, TemporaryDirectory},
@@ -26,6 +26,8 @@ const START: u64 = 1_800_000_000_000;
 /// How many turns of clients a segment is kept after it died, as each turn is a millisecond. A
 /// read must be done by then. The longest is of a compaction, with at most 64 requests that
 /// take about 300 turns.
+///
+/// With real threads it is real time, and a read of these objects takes microseconds.
 const RETENTION: u64 = 1_500;
 
 /// The objects, and what decides when the store lets others continue.
@@ -55,6 +57,15 @@ impl Sim {
             })),
             log: has_log.then(|| Arc::new(TemporaryDirectory::new("sql-sim-log"))),
         }
+    }
+
+    /// For real threads: nothing fails or pauses, and time is real.
+    pub fn for_threads(has_log: bool) -> Self {
+        let mut sim = Self::new(0, has_log);
+        use_real_clock();
+        sim.objects = SimObjects::default();
+        sim.pausing.lock().unwrap().paused = true;
+        sim
     }
 
     /// So that checkpoints, compaction and reclaim happen often.

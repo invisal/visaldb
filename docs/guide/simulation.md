@@ -258,7 +258,8 @@ wrong. It is the database if something that a client was told is not true, or if
 
 - **Several threads**, as all clients run in one. Others only continue where the code waits, so
   what happens between two `await`s is never interrupted. The turns for the local log are such
-  a case: nobody ever has to wait for them here.
+  a case: nobody ever has to wait for them here. `src/sql/sim/threads.rs` lets real threads
+  move money in the same bank, without failures. No seed can repeat what it finds.
 - **Opening while others work**, such as a takeover, and **the disk cache**.
 - **Other branches and restore.** The simulation of the store tests them, with one change at a
   time.

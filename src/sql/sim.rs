@@ -20,7 +20,7 @@
 //!
 //! # What it does not test
 //!
-//! - Several threads.
+//! - Several threads. `threads` does, but only for transfers, and without failures.
 //! - Opening while others work, and the disk cache.
 //! - Other branches and restore. `store::s3::sim` does that.
 //! - Damaged bytes.
@@ -41,6 +41,7 @@
 //! - `model`: what the database must have.
 //! - `scheduler`: who continues next.
 //! - `store`: the store that fails, and lets others continue.
+//! - `threads`: the same bank with real threads. That is no simulation: no seed repeats it.
 
 mod bank;
 mod client;
@@ -48,6 +49,7 @@ mod model;
 mod queue;
 mod scheduler;
 mod store;
+mod threads;
 mod workload;
 
 use std::cell::RefCell;

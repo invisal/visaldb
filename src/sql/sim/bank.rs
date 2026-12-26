@@ -18,7 +18,7 @@ use crate::{
     store::{MAIN_BRANCH, s3::sim::is_simulated},
 };
 
-const ACCOUNTS: i64 = 6;
+pub const ACCOUNTS: i64 = 6;
 /// The balance of each account at the beginning, in cents.
 const START: i64 = 10_000;
 
@@ -188,27 +188,8 @@ impl Client<'_> {
         let numbers = RefCell::new(Vec::new());
         let is_saved = self
             .change(key, None, Some(1), async || {
-                let mut connection = self.db.connect(MAIN_BRANCH);
-                execute(&mut connection, "BEGIN", &[]).await?;
-                let insert = "INSERT INTO transfers VALUES (?, ?)";
-                execute(&mut connection, insert, &own).await?;
-                for (account, amount) in [(from, -amount), (to, amount)] {
-                    add(&mut connection, account, amount).await?;
-                }
-                let insert = "INSERT INTO entries (client, seq, account, amount)
-                              VALUES (?1, ?2, ?3, ?4), (?1, ?2, ?5, ?6) RETURNING id";
-                let [client, seq] = own.clone();
-                let values = [
-                    client,
-                    seq,
-                    Value::Integer(from),
-                    cents(-amount),
-                    Value::Integer(to),
-                    cents(amount),
-                ];
-                let rows = execute(&mut connection, insert, &values).await?;
-                *numbers.borrow_mut() = rows.iter().map(|row| to_integer(&row[0])).collect();
-                commit(&mut connection).await
+                *numbers.borrow_mut() = transfer(self.db, &own, from, to, amount).await?;
+                Ok(())
             })
             .await;
         if is_saved {
@@ -224,18 +205,7 @@ impl Client<'_> {
         };
         let own = [integer(key.1), integer(key.2)];
         self.change(key, before, None, async || {
-            let mut connection = self.db.connect(MAIN_BRANCH);
-            execute(&mut connection, "BEGIN", &[]).await?;
-            let select = "SELECT account, amount FROM entries WHERE client = ? AND seq = ?";
-            let rows = execute(&mut connection, select, &own).await?;
-            assert_eq!(rows.len(), 2, "entries of {key:?}");
-            for row in rows {
-                add(&mut connection, to_integer(&row[0]), -to_cents(&row[1])).await?;
-            }
-            // This deletes the entries too.
-            let delete = "DELETE FROM transfers WHERE client = ? AND seq = ?";
-            execute(&mut connection, delete, &own).await?;
-            commit(&mut connection).await
+            undo_transfer(self.db, &own).await
         })
         .await;
     }
@@ -312,6 +282,54 @@ impl Client<'_> {
             Err(error) => panic!("{sql}: {error}"),
         }
     }
+}
+
+/// Moves money in one transaction. `own` is the client and its number for it. Returns the
+/// numbers of the two entries.
+pub async fn transfer(
+    db: &Db,
+    own: &[Value; 2],
+    from: i64,
+    to: i64,
+    amount: i64,
+) -> Attempt<Vec<i64>> {
+    let mut connection = db.connect(MAIN_BRANCH);
+    execute(&mut connection, "BEGIN", &[]).await?;
+    let insert = "INSERT INTO transfers VALUES (?, ?)";
+    execute(&mut connection, insert, own).await?;
+    for (account, amount) in [(from, -amount), (to, amount)] {
+        add(&mut connection, account, amount).await?;
+    }
+    let insert = "INSERT INTO entries (client, seq, account, amount)
+                  VALUES (?1, ?2, ?3, ?4), (?1, ?2, ?5, ?6) RETURNING id";
+    let [client, seq] = own.clone();
+    let values = [
+        client,
+        seq,
+        Value::Integer(from),
+        cents(-amount),
+        Value::Integer(to),
+        cents(amount),
+    ];
+    let rows = execute(&mut connection, insert, &values).await?;
+    commit(&mut connection).await?;
+    Ok(rows.iter().map(|row| to_integer(&row[0])).collect())
+}
+
+/// Moves the money of a transfer back, and deletes it.
+pub async fn undo_transfer(db: &Db, own: &[Value; 2]) -> Attempt<()> {
+    let mut connection = db.connect(MAIN_BRANCH);
+    execute(&mut connection, "BEGIN", &[]).await?;
+    let select = "SELECT account, amount FROM entries WHERE client = ? AND seq = ?";
+    let rows = execute(&mut connection, select, own).await?;
+    assert_eq!(rows.len(), 2, "entries of {own:?}");
+    for row in rows {
+        add(&mut connection, to_integer(&row[0]), -to_cents(&row[1])).await?;
+    }
+    // This deletes the entries too.
+    let delete = "DELETE FROM transfers WHERE client = ? AND seq = ?";
+    execute(&mut connection, delete, own).await?;
+    commit(&mut connection).await
 }
 
 async fn add(connection: &mut Connection<'_, Store>, account: i64, amount: i64) -> Attempt<()> {

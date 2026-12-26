@@ -56,6 +56,11 @@ pub fn set_clock(time: u64) {
     super::CLOCK.set(Some(time));
 }
 
+/// Stores on this thread use the real time again.
+pub fn use_real_clock() {
+    super::CLOCK.set(None);
+}
+
 /// Runs random changes, failures and takeovers on a store, and checks after each step that
 /// it has what it should.
 fn simulate(seed: u64) -> Counts {
