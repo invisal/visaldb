@@ -348,6 +348,15 @@ pub fn show_schema(table: &Table, parents: &[Table], is_name: &impl Fn(&str) -> 
             }
         );
     }
+    for search in &table.searches {
+        let _ = writeln!(
+            text,
+            "CREATE INDEX {} ON {} USING gin ({});",
+            quote(&search.index.name),
+            quote(&table.name),
+            search.text(table),
+        );
+    }
     text
 }
 

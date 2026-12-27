@@ -16,7 +16,7 @@ use std::{borrow::Cow, collections::HashSet, ops::Bound};
 
 use super::{
     Check, Column, Condition, DefaultValue, ForeignKey, Index, KeyPart, Numbering, OnDelete, Row,
-    Series, Size, Table, Type, UnknownFields, Value, encode_key, encode_row,
+    Search, Series, Size, Table, Type, UnknownFields, Value, encode_key, encode_row,
     fields::{DAMAGED, Fields, Writer},
     prefix_range, rows,
     sequence::drop_sequences_of,
@@ -25,6 +25,7 @@ use super::{
 use crate::{
     Error, Result,
     btree::{Order, Reader, WriteTxn},
+    search::RULES,
     store::PageStore,
 };
 
@@ -178,6 +179,7 @@ async fn create<S: PageStore>(
         columns,
         primary_key,
         indexes: Vec::new(),
+        searches: Vec::new(),
         computed: Vec::new(),
         foreign_keys: Vec::new(),
         referenced_by: Vec::new(),
@@ -324,8 +326,8 @@ pub async fn drop_tables<S: PageStore>(
             }
         }
         delete_all(txn, table.id).await?;
-        for index in &table.indexes {
-            delete_all(txn, index.id).await?;
+        for id in table.entry_ids() {
+            delete_all(txn, id).await?;
         }
         if let Some(series) = &table.series {
             delete_all(txn, series.blocks).await?;
@@ -464,11 +466,10 @@ pub(super) async fn adjust_indexes<S: PageStore>(
             continue;
         }
         let (columns, mut free_name, mut number) = (columns.clone(), name.clone(), 1);
-        while find_index(txn, &free_name).await?.is_some()
+        while is_index_name(txn, &free_name).await?
             || table
-                .indexes
-                .iter()
-                .any(|index| index.name.eq_ignore_ascii_case(&free_name))
+                .index_names()
+                .any(|name| name.eq_ignore_ascii_case(&free_name))
         {
             number += 1;
             free_name = format!("{}_{number}", table.foreign_keys[key].name);
@@ -582,6 +583,9 @@ async fn new_index<S: PageStore>(
             return Err(Error::IndexExists(name.to_owned()));
         }
     }
+    if find_search(txn, name).await?.is_some() {
+        return Err(Error::IndexExists(name.to_owned()));
+    }
     let condition = condition.map(|text| Condition::new(text.to_owned(), &table));
     let index = Index {
         condition: condition.transpose()?,
@@ -597,6 +601,49 @@ async fn new_index<S: PageStore>(
     fill_index(txn, &table, &index).await?;
     table.indexes.push(index);
     adjust_indexes(txn, &mut table).await?;
+    store(txn, &table).await?;
+    Ok(table)
+}
+
+/// Creates a full-text index for the documents that `text` calculates from a row, which is
+/// `to_tsvector(...)` as in SQL, and adds all existing rows to it. Returns the new table
+/// definition.
+///
+/// If this fails, the transaction must not be committed.
+pub async fn create_search_index<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    name: &str,
+    table_name: &str,
+    text: &str,
+) -> Result<Table> {
+    let mut table = find_table(txn, table_name).await?;
+    table.refuse_series("have an index")?;
+    if name.is_empty() {
+        return Err(Error::InvalidTable("the index name is empty".into()));
+    }
+    if is_index_name(txn, name).await? {
+        return Err(Error::IndexExists(name.to_owned()));
+    }
+    let column = table.add_computed(text.to_owned())?;
+    let index = Index {
+        id: next_id(txn).await?,
+        name: name.to_owned(),
+        columns: vec![column],
+        orders: vec![Order::Ascending],
+        ..Index::default()
+    };
+    let search = Search::new(index, &table, RULES, UnknownFields::default())?;
+    let mut last_key = None;
+    loop {
+        let batch = next_rows(txn, &table, &mut last_key).await?;
+        if batch.is_empty() {
+            break;
+        }
+        for row in &batch {
+            rows::add_to_search(txn, &table, &search, row).await?;
+        }
+    }
+    table.searches.push(search);
     store(txn, &table).await?;
     Ok(table)
 }
@@ -666,6 +713,12 @@ pub(super) async fn next_rows<S: PageStore>(
 /// it, an automatic one takes its place. If this fails, the transaction must not be
 /// committed.
 pub async fn drop_index<S: PageStore>(txn: &mut WriteTxn<'_, S>, name: &str) -> Result<()> {
+    if let Some((mut table, position)) = find_search(txn, name).await? {
+        let search = table.searches.remove(position);
+        delete_all(txn, search.index.id).await?;
+        // Its computed value may not be needed any more.
+        return store(txn, &table.rebind()?).await;
+    }
     let Some((mut table, position)) = find_index(txn, name).await? else {
         return Err(Error::IndexNotFound(name.to_owned()));
     };
@@ -707,6 +760,24 @@ async fn find_index(reader: &impl Reader, name: &str) -> Result<Option<(Table, u
         let position = indexes.position(|index| index.name.eq_ignore_ascii_case(name))?;
         Some((table, position))
     }))
+}
+
+/// Returns the table with this full-text index, and the position of the index in it.
+async fn find_search(reader: &impl Reader, name: &str) -> Result<Option<(Table, usize)>> {
+    let tables = list_tables(reader).await?;
+    Ok(tables.into_iter().find_map(|table| {
+        let mut searches = table.searches.iter();
+        let is_called = |search: &Search| search.index.name.eq_ignore_ascii_case(name);
+        let position = searches.position(is_called)?;
+        Some((table, position))
+    }))
+}
+
+/// Returns whether an index of any kind has this name.
+async fn is_index_name(reader: &impl Reader, name: &str) -> Result<bool> {
+    let tables = list_tables(reader).await?;
+    let mut names = tables.iter().flat_map(Table::index_names);
+    Ok(names.any(|each| each.eq_ignore_ascii_case(name)))
 }
 
 /// Deletes every key of a table or index.
@@ -934,11 +1005,7 @@ pub async fn add_column<S: PageStore>(
         }
     }
     // The computed values come after all columns.
-    for column in table
-        .indexes
-        .iter_mut()
-        .flat_map(|index| &mut index.columns)
-    {
+    for column in table.index_columns_mut() {
         if *column >= position {
             *column += 1;
         }
@@ -972,8 +1039,9 @@ pub async fn add_primary_key<S: PageStore>(
     let mut new = old.clone();
     // It is the last one, so the others keep their positions.
     new.columns.pop();
-    for column in new.indexes.iter_mut().flat_map(|index| &mut index.columns) {
-        if *column >= new.columns.len() {
+    let count = new.columns.len();
+    for column in new.index_columns_mut() {
+        if *column >= count {
             *column -= 1; // The computed values come after all columns.
         }
     }
@@ -1004,6 +1072,9 @@ pub(super) async fn rebuild<S: PageStore>(
     for index in &mut new.indexes {
         index.id = next_id(txn).await?;
     }
+    for search in &mut new.searches {
+        search.index.id = next_id(txn).await?;
+    }
     txn.reset_numbers(new.id);
     let mut last_key = None;
     loop {
@@ -1016,8 +1087,8 @@ pub(super) async fn rebuild<S: PageStore>(
         }
     }
     delete_all(txn, old.id).await?;
-    for index in &old.indexes {
-        delete_all(txn, index.id).await?;
+    for id in old.entry_ids() {
+        delete_all(txn, id).await?;
     }
     if let Some(highest) = txn.get_untracked(&numbers_key(old.id)).await? {
         txn.delete(&numbers_key(old.id)).await?;

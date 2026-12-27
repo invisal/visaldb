@@ -5,6 +5,8 @@
 //! [index ID][indexed columns][primary key columns]  -> empty
 //! ```
 //!
+//! A full-text index has many entries for a row, see `search`.
+//!
 //! A row is a list with one value for each column, in table order. Functions
 //! that change rows check everything first, so after an error about the row
 //! itself, such as a duplicate key, the transaction is unchanged.
@@ -16,7 +18,7 @@ mod groups;
 use std::{borrow::Cow, collections::BTreeSet, ops::Bound, time::SystemTime};
 
 use super::{
-    Column, ForeignKey, Index, Size, Table, Type, Value, blocks,
+    Column, ForeignKey, Index, Search, Size, Table, Type, Value, blocks,
     catalog::numbers_key,
     decode_row, encode_key, encode_row,
     key::{
@@ -60,6 +62,9 @@ pub async fn insert<S: PageStore>(
     }
     for key in new.index_keys.iter().flatten() {
         txn.put(key, &[]).await?;
+    }
+    for (key, value) in &new.search_entries {
+        txn.put(key, value).await?;
     }
     Ok(new.row)
 }
@@ -229,7 +234,8 @@ pub async fn update<S: PageStore>(
     series::refuse_update(table)?;
     let old_key = full_key(table, primary_key)?;
     let new = encode(table, row)?;
-    let Some(old_index_keys) = stored_index_keys(txn, table, &old_key).await? else {
+    let Some((old_index_keys, old_search_entries)) = stored_entries(txn, table, &old_key).await?
+    else {
         return Ok(false);
     };
     if new.key != old_key && txn.contains(&new.key).await? {
@@ -251,6 +257,11 @@ pub async fn update<S: PageStore>(
             }
         }
     }
+    let (gone, added) = changed_entries(old_search_entries, &new.search_entries);
+    remove(txn, gone).await?;
+    for (key, value) in added {
+        txn.put(key, value).await?;
+    }
     if new.key != old_key {
         let new = new.row.get(table.primary_key[0]);
         numbers_changed(txn, table, primary_key.first().into_iter(), new.into_iter()).await?;
@@ -266,11 +277,14 @@ pub async fn delete<S: PageStore>(
 ) -> Result<bool> {
     series::refuse_delete(table)?;
     let key = full_key(table, primary_key)?;
-    let Some(index_keys) = stored_index_keys(txn, table, &key).await? else {
+    let Some((index_keys, search_entries)) = stored_entries(txn, table, &key).await? else {
         return Ok(false);
     };
     txn.delete(&key).await?;
     for key in index_keys.iter().flatten() {
+        txn.delete(key).await?;
+    }
+    for (key, _) in &search_entries {
         txn.delete(key).await?;
     }
     numbers_changed(txn, table, primary_key.first().into_iter(), [].iter()).await?;
@@ -293,19 +307,58 @@ pub(super) async fn add_to_index<S: PageStore>(
     txn.put(&key, &[]).await
 }
 
-/// Returns the key of each index entry of a stored row, or `None` if there is no
-/// such row.
-async fn stored_index_keys<S: PageStore>(
+/// Adds an existing row to a new full-text index.
+pub(super) async fn add_to_search<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    table: &Table,
+    search: &Search,
+    row: &[Value],
+) -> Result<()> {
+    for (key, value) in search.entries(table, row)? {
+        txn.put(&key, &value).await?;
+    }
+    Ok(())
+}
+
+/// Returns the key of each index entry of a stored row, and its entries in the full-text
+/// indexes, or `None` if there is no such row.
+async fn stored_entries<S: PageStore>(
     txn: &WriteTxn<'_, S>,
     table: &Table,
     key: &[u8],
-) -> Result<Option<IndexKeys>> {
-    if table.indexes.is_empty() {
+) -> Result<Option<(IndexKeys, SearchEntries)>> {
+    if table.indexes.is_empty() && table.searches.is_empty() {
         // Without indexes there is no need to read the row.
-        return Ok(txn.contains(key).await?.then(Vec::new));
+        return Ok(txn.contains(key).await?.then(Default::default));
     }
-    let decode = |value: &[u8]| index_keys(table, &decode(table, key, value)?);
+    let decode = |value: &[u8]| {
+        let row = decode(table, key, value)?;
+        Ok((
+            index_keys(table, &row)?,
+            search_entries(&table.searches, table, &row)?,
+        ))
+    };
     txn.read(key, decode).await
+}
+
+/// Returns what to do to make the entries of a row in full-text indexes those of the row
+/// that replaces it: the keys to delete, and the entries to write. Most words of a document
+/// are often the same after a change, and their entries are left alone.
+fn changed_entries(
+    old: SearchEntries,
+    new: &SearchEntries,
+) -> (Vec<Vec<u8>>, impl Iterator<Item = &(Vec<u8>, Vec<u8>)>) {
+    let find = |entries: &SearchEntries, key: &[u8]| {
+        let found = entries.binary_search_by(|(each, _)| each.as_slice().cmp(key));
+        found.ok().map(|position| entries[position].1.clone())
+    };
+    let added: Vec<_> = new
+        .iter()
+        .filter(|(key, value)| find(&old, key).as_ref() != Some(value))
+        .collect();
+    let gone = old.into_iter().map(|(key, _)| key);
+    let gone = gone.filter(|key| find(new, key).is_none()).collect();
+    (gone, added.into_iter())
 }
 
 /// Checks all unique indexes for a new row. `old_index_keys` are the entries of
@@ -429,6 +482,23 @@ pub async fn find_match(
     Ok(found.unwrap_or(false))
 }
 
+/// Like `find_match`, for a primary key as it is at the end of an entry of an index.
+pub async fn find_match_at(
+    reader: &impl Reader,
+    finder: &mut Finder,
+    table: &Table,
+    primary_key: &[u8],
+    columns: &Columns,
+    row: &mut [Value],
+    mut matches: impl FnMut(&[Value]) -> Result<bool> + Send,
+) -> Result<bool> {
+    let key = [&table.id.to_be_bytes(), primary_key].concat();
+    let decode = |value: &[u8]| columns.decode(table, &key, value, row, &mut matches);
+    let found = reader.read_near(finder, &key, decode).await?;
+    rows_read::add(found.is_some().into());
+    Ok(found.unwrap_or(false))
+}
+
 /// Returns about how many rows `scan` would find, without reading them all.
 pub async fn estimate(
     reader: &impl Reader,
@@ -518,7 +588,9 @@ pub struct Change {
 /// columns in which the rows can differ. `delete_all` needs the same as if all of them
 /// changed.
 pub fn old_columns(table: &Table, changed: &[usize]) -> Option<Vec<bool>> {
-    let indexes: Vec<_> = changed_indexes(table, changed).collect();
+    let indexes = changed_indexes(table, changed);
+    let searches = changed_searches(table, changed).map(|search| &search.index);
+    let indexes: Vec<_> = indexes.chain(searches).collect();
     if indexes.is_empty() && !changes_key(table, changed) {
         return None;
     }
@@ -537,6 +609,18 @@ fn changed_indexes<'t>(table: &'t Table, changed: &[usize]) -> impl Iterator<Ite
     let all = changes_key(table, changed);
     let indexes = table.indexes.iter();
     indexes.filter(move |index| all || index.used_columns(table).any(|c| changed.contains(c)))
+}
+
+/// Returns the full-text indexes whose entries can change.
+fn changed_searches<'t>(table: &'t Table, changed: &[usize]) -> impl Iterator<Item = &'t Search> {
+    let all = changes_key(table, changed);
+    let uses = move |search: &&Search| {
+        all || search
+            .index
+            .used_columns(table)
+            .any(|c| changed.contains(c))
+    };
+    table.searches.iter().filter(uses)
 }
 
 fn changes_key(table: &Table, changed: &[usize]) -> bool {
@@ -564,8 +648,17 @@ pub async fn update_all<S: PageStore>(
     let mut new_records = Vec::new();
     let mut new_rows = Vec::new();
     let mut entries: Vec<_> = indexes.iter().map(|_| Entries::default()).collect();
+    let searches: Vec<Search> = changed_searches(table, changed).cloned().collect();
+    let (mut gone, mut added) = (Vec::new(), Vec::new());
     for (position, Change { old, new }) in changes.into_iter().enumerate() {
         let (key, value, new) = encode_record(table, new)?;
+        if !searches.is_empty() {
+            let before = search_entries(&searches, table, &old)?;
+            let after = search_entries(&searches, table, &new)?;
+            let (old_keys, new_entries) = changed_entries(before, &after);
+            gone.extend(old_keys);
+            added.extend(new_entries.cloned());
+        }
         for (index, entries) in indexes.iter().zip(&mut entries) {
             let (before, after) = (
                 index_key(table, index, &old)?,
@@ -611,6 +704,12 @@ pub async fn update_all<S: PageStore>(
             txn.put(key, &[]).await?;
         }
     }
+    // A row can get the key that another one had, so first all that is old goes away.
+    remove(txn, gone).await?;
+    added.sort_unstable();
+    for (key, value) in &added {
+        txn.put(key, value).await?;
+    }
     numbers_changed(txn, table, old_numbers.iter(), new_numbers.iter()).await
 }
 
@@ -640,6 +739,14 @@ pub async fn delete_all<S: PageStore>(
         let keys = rows.iter().map(|row| index_key(table, index, row));
         let keys = keys.filter_map(Result::transpose);
         remove(txn, keys.collect::<Result<_>>()?).await?;
+    }
+    for search in &table.searches {
+        let mut keys = Vec::new();
+        for row in rows {
+            let entries = search.entries(table, row)?.into_iter();
+            keys.extend(entries.map(|(key, _)| key));
+        }
+        remove(txn, keys).await?;
     }
     let old = rows.iter().map(|row| &row[table.primary_key[0]]);
     numbers_changed(txn, table, old, [].iter()).await
@@ -970,16 +1077,34 @@ pub(super) struct Encoded {
     pub key: Vec<u8>,
     value: Vec<u8>,
     pub index_keys: IndexKeys,
+    search_entries: SearchEntries,
 }
 
 /// The key of a row in each index of its table, or `None` if a partial index does not have
 /// the row.
 type IndexKeys = Vec<Option<Vec<u8>>>;
 
+/// The keys and values of a row in full-text indexes, sorted by key.
+type SearchEntries = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Returns the entries of a row in these full-text indexes of its table.
+fn search_entries(searches: &[Search], table: &Table, row: &[Value]) -> Result<SearchEntries> {
+    let mut entries = Vec::new();
+    for search in searches {
+        entries.extend(search.entries(table, row)?);
+    }
+    // Each has its own ID, and they may not be in the order of those.
+    if searches.len() > 1 {
+        entries.sort_unstable();
+    }
+    Ok(entries)
+}
+
 pub(super) fn encode(table: &Table, row: Vec<Value>) -> Result<Encoded> {
     let (key, value, row) = encode_record(table, row)?;
     Ok(Encoded {
         index_keys: index_keys(table, &row)?,
+        search_entries: search_entries(&table.searches, table, &row)?,
         row,
         key,
         value,

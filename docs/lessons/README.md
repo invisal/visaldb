@@ -53,6 +53,7 @@ still hold.
 | 041 | 2026-12-27 | [A planted mistake that stayed](041-a-planted-mistake-that-stayed.md) | A mistake put in on purpose must be undone by the next run too, as a killed script undoes nothing. Search for it before a commit |
 | 042 | 2026-12-27 | [Decide before the work, not after](042-decide-before-the-work.md) | A function that can say "not me" must say so before it reads anything. A fallback gives right results, so test what it costs |
 | 043 | 2026-12-27 | [A late upload with a new name](043-a-late-upload-with-a-new-name.md) | A name that others calculate with is decided when the thing is made, not when it is sent |
+| 044 | 2026-12-27 | [An index that no test read](044-an-index-that-no-test-read.md) | A test of a fast way must show that the fast way ran. With a small table the planner reads all rows, and both ways agree |
 | 045 | 2026-12-27 | [A record has no size of its own](045-a-record-has-no-size-of-its-own.md) | With a prefix for each node, what a record takes depends on its neighbors. A split or a merge builds the node to know that it fits |
 
 ## Adding a note

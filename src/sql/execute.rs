@@ -613,6 +613,27 @@ fn is_kept_time(kept: Option<(usize, Timestamp)>, time: &Value) -> bool {
     kept.is_none_or(|(_, cutoff)| relational::series::is_kept(cutoff, time))
 }
 
+/// Returns a filter without one of the conditions that all have to be true, or `None` if it
+/// is only that one. If it is not found there, the filter stays as it is.
+fn without(filter: &Expression, condition: &Expression) -> Option<Expression> {
+    match filter {
+        found if found == condition => None,
+        Expression::And(all) if all.contains(condition) => {
+            let mut rest: Vec<_> = all
+                .iter()
+                .filter(|each| *each != condition)
+                .cloned()
+                .collect();
+            match rest.len() {
+                0 => None,
+                1 => rest.pop(),
+                _ => Some(Expression::And(rest)),
+            }
+        }
+        other => Some(other.clone()),
+    }
+}
+
 /// Passes the matching rows of a table to `output`, without the first `skip` ones.
 async fn read_source(
     reader: &impl Reader,
@@ -634,8 +655,9 @@ async fn read_source(
         kept.is_none_or(|(time, cutoff)| relational::series::is_kept(cutoff, &row[time]))
     };
     let filter_all = matches;
-    let matches =
-        |filter: Option<&Expression>, row: &[Value]| Ok(is_kept(row) && filter_all(filter, row)?);
+    let matches = |filter: Option<&Expression>, row: &[Value]| -> Result<bool> {
+        Ok(is_kept(row) && filter_all(filter, row)?)
+    };
     // Recent rows cannot be counted or skipped without their time then, and the time is
     // read before anything is asked of a row.
     let is_exact_in_tree = is_exact && kept.is_none();
@@ -674,6 +696,8 @@ async fn read_source(
         // Each row is returned by the first part that it belongs to. The ranges of a part
         // can have rows that belong only to other parts.
         let is_only = parts.len() == 1 && part.condition.is_none();
+        let access = &part.access;
+        let matches_filter = &matches;
         let matches = |row: &[Value]| {
             if is_only {
                 return matches(filter, row);
@@ -682,9 +706,59 @@ async fn read_source(
                 && !is_in_any(&parts[..position], row)?
                 && is_in_any(std::slice::from_ref(part), row)?)
         };
-        let access = &part.access;
         let read_columns = with_time(&access.columns);
-        let index = access.index.map(|index| &table.indexes[index]);
+        // A full-text index says which rows to read, from all terms of the query.
+        if let (Some(search), Some(asked)) = (access.search, &access.query) {
+            let found = table.searches[search].find(reader, &asked.query).await?;
+            let Some(keys) = found else {
+                let reason = "a full-text index for a query that most rows match";
+                return Err(Error::Unsupported(reason.into()));
+            };
+            // Without a phrase, these are exactly the rows that match it. So the texts of
+            // the rows are not made into terms again, only the rest of the filter is checked.
+            let knows = is_only && !asked.query.has_phrase();
+            let rest = match (knows, filter) {
+                (true, Some(filter)) => without(filter, &asked.condition),
+                _ => filter.cloned(),
+            };
+            let mut keys = keys.into_iter();
+            if knows && rest.is_none() {
+                let skipped = skip.min(keys.len());
+                keys.by_ref().take(skipped).for_each(drop);
+                skip -= skipped;
+                if let Some(add_rows) = output.counter() {
+                    add_rows(keys.len());
+                    continue;
+                }
+            }
+            let mut finder = crate::btree::Finder::default();
+            for key in keys {
+                interrupt::check()?;
+                let check = |row: &[Value]| match knows {
+                    true => matches_filter(rest.as_ref(), row),
+                    false => matches(row),
+                };
+                let columns = &read_columns;
+                let found =
+                    rows::find_match_at(reader, &mut finder, table, &key, columns, &mut row, check);
+                if !found.await? {
+                    continue;
+                }
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+                output.add(&mut row)?;
+                if output.is_full() {
+                    output.flush().await?;
+                    if output.is_done() {
+                        return Ok(());
+                    }
+                }
+            }
+            continue;
+        }
+        let index = access.index(table);
         let count = access.ranges.len();
         for position in 0..count {
             let range = match access.order {
@@ -1650,15 +1724,23 @@ async fn create_index<S: PageStore>(
             0 => name.clone(),
             number => format!("{name}{number}"),
         };
-        let result = relational::create_partial_index(
-            txn,
-            &name,
-            &create.table,
-            &create.columns,
-            create.unique,
-            create.condition.as_deref(),
-        );
-        match result.await {
+        let result = match (create.is_full_text, &create.columns[..]) {
+            (true, [(KeyPart::Column(text) | KeyPart::Expression(text), _)]) => {
+                relational::create_search_index(txn, &name, &create.table, text).await
+            }
+            _ => {
+                let result = relational::create_partial_index(
+                    txn,
+                    &name,
+                    &create.table,
+                    &create.columns,
+                    create.unique,
+                    create.condition.as_deref(),
+                );
+                result.await
+            }
+        };
+        match result {
             // This fails before it changes anything.
             Err(Error::IndexExists(_)) if create.name.is_none() => number += 1,
             Err(Error::IndexExists(_)) if create.if_not_exists => break,

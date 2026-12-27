@@ -1,7 +1,7 @@
 use std::{borrow::Cow, fmt};
 
 use super::{
-    Computed, Condition, Trigger, UnknownFields, Value,
+    Computed, Condition, Search, Trigger, UnknownFields, Value,
     fields::{DAMAGED, Fields, Writer, blob},
     series,
 };
@@ -175,6 +175,9 @@ pub struct Table {
     /// Indexes into `columns`, in the order they have in the key.
     pub primary_key: Vec<usize>,
     pub indexes: Vec<Index>,
+    /// The full-text indexes. They are not in `indexes`, as a row has many entries in them,
+    /// and nothing that an index is used for works with that.
+    pub searches: Vec<Search>,
     /// What the indexes have besides columns.
     pub computed: Vec<Computed>,
     pub foreign_keys: Vec<ForeignKey>,
@@ -311,7 +314,7 @@ pub enum OnDelete {
     SetNull,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Index {
     /// The keys of all entries start with this.
     pub id: u32,
@@ -467,6 +470,8 @@ impl Type {
 /// Table:    0 ID | 1 name | 2 list of columns | 3 list of primary key column numbers
 ///           | 4 list of indexes | 5 list of foreign keys | 6 list of referencing tables
 ///           | 7 list of checks | 8 list of triggers, each if there are any
+///           | 9 what makes it a time series, if it is one
+///           | 10 list of full-text indexes, if any, see `Search::encode`
 /// Column:   0 name | 1 type | 2 true if not null | 3 default if it is a constant but not NULL
 ///           | 4 size, see `Size::code`, if limited | 5 numbering, if it has numbers
 ///           | 6 kind of default if it is not a constant: 1 time, 2 random UUID
@@ -537,7 +542,35 @@ impl Table {
                 self.indexes[position].condition = Some(condition);
             }
         }
+        for position in 0..self.searches.len() {
+            self.searches[position] = self.searches[position].rebound(self)?;
+        }
         Ok(())
+    }
+
+    /// Returns the IDs of everything that has entries for the rows: the indexes of both
+    /// kinds.
+    pub(super) fn entry_ids(&self) -> impl Iterator<Item = u32> {
+        let indexes = self.indexes.iter().map(|index| index.id);
+        indexes.chain(self.searches.iter().map(|search| search.index.id))
+    }
+
+    /// Returns the positions of the columns and computed values of all indexes, of both
+    /// kinds, to change them when the columns of the table move.
+    pub(super) fn index_columns_mut(&mut self) -> impl Iterator<Item = &mut usize> {
+        let indexes = self.indexes.iter_mut();
+        let searches = self.searches.iter_mut().map(|search| &mut search.index);
+        indexes.chain(searches).flat_map(|index| &mut index.columns)
+    }
+
+    /// Returns the name of each index, of both kinds.
+    pub(super) fn index_names(&self) -> impl Iterator<Item = &str> {
+        let indexes = self.indexes.iter().map(|index| index.name.as_str());
+        indexes.chain(
+            self.searches
+                .iter()
+                .map(|search| search.index.name.as_str()),
+        )
     }
 
     /// Returns the column at a position in an index, or what a computed value would be as a
@@ -626,6 +659,8 @@ impl Table {
         if let Some(series) = &self.series {
             fields.add(9, series.encode());
         }
+        // An older version cannot keep these indexes right, so it must not know the table.
+        fields.add_list(10, self.searches.iter().map(|search| search.encode(self)));
         fields.finish()
     }
 
@@ -639,6 +674,7 @@ impl Table {
         let (referenced_by, checks) = (fields.texts(6)?, fields.list(7)?);
         let triggers = fields.list(8)?;
         let series = fields.take(9);
+        let search_list = fields.list(10)?;
         // Before the parts, as they can have what only makes sense with an unknown field.
         let unknown = fields.finish(&name)?;
         if primary_key.is_empty() {
@@ -677,6 +713,7 @@ impl Table {
             columns,
             primary_key,
             indexes,
+            searches: Vec::new(),
             computed: Vec::new(),
             foreign_keys,
             referenced_by,
@@ -686,20 +723,35 @@ impl Table {
             unknown,
         };
         for (position, texts) in texts.into_iter().enumerate() {
-            let first = table.columns.len();
-            let computed = texts.computed.into_iter();
-            let computed = computed.map(|text| table.add_computed(text));
-            let computed = computed.collect::<Result<Vec<_>>>()?;
-            for column in &mut table.indexes[position].columns {
-                if *column >= first {
-                    *column = computed[*column - first];
-                }
-            }
-            if let Some(text) = texts.condition {
-                table.indexes[position].condition = Some(Condition::new(text, &table)?);
-            }
+            let mut index = std::mem::take(&mut table.indexes[position]);
+            table.bind_index(&mut index, texts)?;
+            table.indexes[position] = index;
+        }
+        for search in search_list {
+            let (mut index, texts, rules, unknown) =
+                Search::decode(&blob(search)?, table.columns.len(), &table.name)?;
+            table.bind_index(&mut index, texts)?;
+            let search = Search::new(index, &table, rules, unknown)?;
+            table.searches.push(search);
         }
         Ok(table)
+    }
+
+    /// Gives an index that was just read its computed values and its condition.
+    fn bind_index(&mut self, index: &mut Index, texts: IndexTexts) -> Result<()> {
+        let first = self.columns.len();
+        let computed = texts.computed.into_iter();
+        let computed = computed.map(|text| self.add_computed(text));
+        let computed = computed.collect::<Result<Vec<_>>>()?;
+        for column in &mut index.columns {
+            if *column >= first {
+                *column = computed[*column - first];
+            }
+        }
+        if let Some(text) = texts.condition {
+            index.condition = Some(Condition::new(text, self)?);
+        }
+        Ok(())
     }
 }
 
@@ -1012,7 +1064,7 @@ impl Check {
 }
 
 /// The parts of an index that are SQL.
-struct IndexTexts {
+pub(super) struct IndexTexts {
     condition: Option<String>,
     computed: Vec<String>,
 }
@@ -1054,7 +1106,7 @@ impl Index {
             })
     }
 
-    fn encode(&self, table: &Table) -> Value {
+    pub(super) fn encode(&self, table: &Table) -> Value {
         // Each index has its own list of expressions, so they are counted anew.
         let first = table.columns.len();
         let mut texts = Vec::new();
@@ -1088,7 +1140,11 @@ impl Index {
 
     /// Also returns its texts, which are only read when the table is known. Until then, its
     /// columns count its own expressions.
-    fn decode(bytes: &[u8], column_count: usize, table: &str) -> Result<(Self, IndexTexts)> {
+    pub(super) fn decode(
+        bytes: &[u8],
+        column_count: usize,
+        table: &str,
+    ) -> Result<(Self, IndexTexts)> {
         let mut fields = Fields::open(bytes)?;
         let id = fields.integer(0)?.ok_or(DAMAGED)?;
         let computed = fields.texts(6)?;

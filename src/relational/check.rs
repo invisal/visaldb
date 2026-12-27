@@ -64,7 +64,9 @@ fn check_names(tables: &[Table], problems: &mut Vec<String>) {
     let mut names = HashSet::new();
     for table in tables {
         let name = &table.name;
-        let indexes = table.indexes.iter().map(|index| (index.id, &index.name));
+        let indexes = table.indexes.iter();
+        let indexes = indexes.chain(table.searches.iter().map(|search| &search.index));
+        let indexes = indexes.map(|index| (index.id, &index.name));
         if !ids.insert(table.id) {
             problems.push(format!("table {name:?}: its ID is used twice"));
         }
@@ -127,11 +129,11 @@ async fn check_keys(
     }
     drop(cursor);
 
-    let indexes = tables.iter().flat_map(|table| &table.indexes);
+    let indexes = tables.iter().flat_map(Table::entry_ids);
     let known: HashSet<_> = tables
         .iter()
         .map(|table| table.id)
-        .chain(indexes.map(|index| index.id))
+        .chain(indexes)
         .chain(
             tables
                 .iter()
@@ -159,6 +161,7 @@ async fn check_table(
 ) -> Result<()> {
     let name = &table.name;
     let mut entry_counts = vec![0_u64; table.indexes.len()];
+    let mut search_counts = vec![0_u64; table.searches.len()];
     let mut cursor = reader
         .scan(prefix_range(encode_key(table.id, &[])), Order::Ascending)
         .await?;
@@ -189,6 +192,28 @@ async fn check_table(
                 problems.push(format!("{} is missing in index {index:?}", shown()));
             }
         }
+        for (search, count) in table.searches.iter().zip(&mut search_counts) {
+            let entries = match search.entries(table, &row) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    problems.push(format!("{} has no document: {error}", shown()));
+                    continue;
+                }
+            };
+            *count += entries.len() as u64;
+            for (key, value) in entries {
+                let found = reader.get(&key).await?;
+                if found.as_deref() != Some(value.as_slice()) {
+                    let index = &search.index.name;
+                    let what = match found {
+                        Some(_) => "has a wrong number",
+                        None => "misses a word",
+                    };
+                    problems.push(format!("{} {what} in index {index:?}", shown()));
+                    break;
+                }
+            }
+        }
         for key in &table.foreign_keys {
             let values: Vec<_> = key.columns.iter().map(|column| &row[*column]).collect();
             let Some(parent) = tables.iter().find(|parent| key.is_to(parent)) else {
@@ -214,6 +239,16 @@ async fn check_table(
         }
         if index.unique {
             check_unique(reader, table, index, problems).await?;
+        }
+    }
+    for (search, expected) in table.searches.iter().zip(search_counts) {
+        // As above: every row has its entries, so with the same number there are no others.
+        let count = counts.get(&search.index.id).copied().unwrap_or(0);
+        if count != expected && problems.len() < MAX_PROBLEMS {
+            let index = &search.index.name;
+            problems.push(format!(
+                "index {index:?} has {count} entries, and the rows have {expected} words"
+            ));
         }
     }
     Ok(())

@@ -2,7 +2,8 @@
 
 use super::{
     branch::BranchStatement, copy::Copy, like::Like, pg::Level, pg::functions::PgFunction,
-    sequence::SequenceStatement, text::TextFunction, time::TimeFunction, trigger::TriggerStatement,
+    search::SearchFunction, sequence::SequenceStatement, text::TextFunction, time::TimeFunction,
+    trigger::TriggerStatement,
 };
 use crate::{
     btree::Order,
@@ -313,6 +314,8 @@ pub struct CreateIndex {
     pub condition: Option<String>,
     pub unique: bool,
     pub if_not_exists: bool,
+    /// `USING gin`: a full-text index. Its only column is `to_tsvector(...)`.
+    pub is_full_text: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -511,6 +514,8 @@ pub enum Expression {
     Text(TextFunction, Vec<Expression>),
     /// A function of PostgreSQL for its catalog, or one that reads it.
     Pg(PgFunction, Vec<Expression>),
+    /// A function of full-text search, or `@@`.
+    Search(SearchFunction, Vec<Expression>),
     /// The size in bytes of the database, or of what the argument names.
     Size(SizeFunction, Box<Expression>),
     /// A member of a JSON object or array: `->`.
@@ -620,6 +625,7 @@ impl Expression {
             | Expression::Or(all)
             | Expression::Coalesce(all)
             | Expression::Text(_, all)
+            | Expression::Search(_, all)
             | Expression::Pg(_, all) => {
                 all.iter_mut().for_each(|each| each.for_each_query(visit));
             }

@@ -84,6 +84,10 @@ async fn measure_table(reader: &impl Reader, table: &Table) -> Result<TableSize>
     for index in &table.indexes {
         indexes.push((index.name.clone(), size_of(reader, index.id).await?));
     }
+    for search in &table.searches {
+        let index = &search.index;
+        indexes.push((index.name.clone(), size_of(reader, index.id).await?));
+    }
     Ok(TableSize {
         name: table.name.clone(),
         rows,

@@ -180,6 +180,8 @@ and each index gets its own, from 100 up.
 | 5 to 99 | | Free |
 | of a table | Primary key values | The other columns, as a [row](#row-encoding) |
 | of an index | Indexed values, then primary key values | Empty |
+| of a [full-text index](06-full-text-search.md) | A term, then primary key values | How often the row has the term |
+| of a full-text index | NULL, then primary key values | How many words the row has |
 | of the blocks of a time series | 0, seal number | Of each block of the seal: rows, least and greatest time, first and last series |
 | of the blocks of a time series | 1, seal number, block, column | The values of that column in the block, [encoded](05-timeseries.md) |
 
