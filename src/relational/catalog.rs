@@ -125,9 +125,27 @@ pub async fn create_series_table<S: PageStore>(
     mut columns: Vec<Column>,
     series: &[&str],
     time: &str,
+    keep: Option<series::Keep>,
 ) -> Result<Table> {
-    let series = series::define(&mut columns, series, time)?;
-    create(txn, name, columns, &[], Some(series)).await
+    let (series, time) = series::define(&mut columns, series, time)?;
+    create(txn, name, columns, &[], Some((series, time, keep))).await
+}
+
+/// Changes how long a time series keeps its rows. `None` is forever. Rows that are too old
+/// now are gone for every reader from here on, and are deleted later.
+pub async fn set_keep<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    name: &str,
+    keep: Option<series::Keep>,
+) -> Result<()> {
+    let mut table = find_table(txn, name).await?;
+    let now = txn.started().into();
+    let Some(series) = &mut table.series else {
+        let reason = format!("{name} is no time series, so it keeps all its rows");
+        return Err(Error::InvalidTable(reason));
+    };
+    series.set_keep(keep, now);
+    store(txn, &table).await
 }
 
 async fn create<S: PageStore>(
@@ -135,7 +153,7 @@ async fn create<S: PageStore>(
     name: &str,
     mut columns: Vec<Column>,
     primary_key: &[&str],
-    series: Option<(Vec<usize>, usize)>,
+    series: Option<(Vec<usize>, usize, Option<series::Keep>)>,
 ) -> Result<Table> {
     let primary_key = check_definition(name, &mut columns, primary_key)?;
     let key = table_key(name);
@@ -144,10 +162,12 @@ async fn create<S: PageStore>(
     }
     let id = next_id(txn).await?;
     let series = match series {
-        Some((columns, time)) => Some(Series {
+        Some((columns, time, keep)) => Some(Series {
             blocks: next_id(txn).await?,
             columns,
             time,
+            keep,
+            floor: None,
             unknown: UnknownFields::default(),
         }),
         None => None,
@@ -1086,7 +1106,7 @@ mod tests {
             column("time", Type::Instant),
             column("device", Type::Integer),
         ];
-        let created = create_series_table(&mut txn, "readings", columns, &["DEVICE"], "Time");
+        let created = create_series_table(&mut txn, "readings", columns, &["DEVICE"], "Time", None);
         let table = run(created).unwrap();
         let series = table.series.clone().unwrap();
         assert_eq!((series.columns, series.time), (vec![1], 0));
@@ -1128,7 +1148,15 @@ mod tests {
         let store = MemoryStore::new();
         let mut txn = begin(&store, MAIN_BRANCH);
         let columns = vec![column("time", Type::Instant), column("n", Type::Integer)];
-        let table = run(create_series_table(&mut txn, "t", columns, &[], "time")).unwrap();
+        let table = run(create_series_table(
+            &mut txn,
+            "t",
+            columns,
+            &[],
+            "time",
+            None,
+        ))
+        .unwrap();
         let time = Value::Instant(crate::relational::Timestamp::new(0).unwrap());
         let row = vec![time, Value::Integer(1), Value::Null];
         let stored = run(rows::insert(&mut txn, &table, row)).unwrap();

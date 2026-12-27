@@ -41,9 +41,9 @@ use crate::{
     btree::{Order, Reader, WriteTxn},
     interrupt,
     relational::{
-        self, Column, DefaultValue, Defaults, Event, KeyPart, NewForeignKey, Type, Value, blocks,
-        encode_equal,
-        rows::{self, Change},
+        self, Column, DefaultValue, Defaults, Event, KeyPart, NewForeignKey, Timestamp, Type,
+        Value, blocks, encode_equal,
+        rows::{self, Change, Columns},
     },
     store::PageStore,
 };
@@ -530,6 +530,11 @@ async fn read(
     }
 }
 
+/// Returns whether a time is not before the one from which a time series has rows.
+fn is_kept_time(kept: Option<(usize, Timestamp)>, time: &Value) -> bool {
+    kept.is_none_or(|(_, cutoff)| relational::series::is_kept(cutoff, time))
+}
+
 /// Passes the matching rows of a table to `output`, without the first `skip` ones.
 async fn read_source(
     reader: &impl Reader,
@@ -541,6 +546,29 @@ async fn read_source(
     // Then all rows in the ranges match.
     let is_exact = matches!(&parts[..], [part] if part.is_exact());
     let mut row = vec![Value::Null; table.columns.len()];
+    // A time series can have rows that are too old, and not deleted yet. They are not there
+    // for anyone, wherever they are stored.
+    let kept = table.series.as_ref().and_then(|series| {
+        let cutoff = series.cutoff(reader.started().into())?;
+        Some((series.time, cutoff))
+    });
+    let is_kept = |row: &[Value]| {
+        kept.is_none_or(|(time, cutoff)| relational::series::is_kept(cutoff, &row[time]))
+    };
+    let filter_all = matches;
+    let matches =
+        |filter: Option<&Expression>, row: &[Value]| Ok(is_kept(row) && filter_all(filter, row)?);
+    // Recent rows cannot be counted or skipped without their time then, and the time is
+    // read before anything is asked of a row.
+    let is_exact_in_tree = is_exact && kept.is_none();
+    let with_time = |columns: &Columns| match kept {
+        Some((time, _)) => {
+            let mut wanted = columns.wanted(table.columns.len());
+            wanted[time] = true;
+            Columns::new(table, &wanted, &wanted)
+        }
+        None => columns.clone(),
+    };
     if let Some(rows) = &table.rows {
         // Without ranges, the condition is never true.
         let is_possible = parts.iter().any(|part| !part.access.ranges.is_empty());
@@ -577,6 +605,7 @@ async fn read_source(
                 && is_in_any(std::slice::from_ref(part), row)?)
         };
         let access = &part.access;
+        let read_columns = with_time(&access.columns);
         let index = access.index.map(|index| &table.indexes[index]);
         let count = access.ranges.len();
         for position in 0..count {
@@ -587,7 +616,7 @@ async fn read_source(
             let (start, end) = (range.start(), range.end());
             let cursor = rows::scan(reader, table, index, start, end, access.order);
             let mut cursor = cursor.await?;
-            if is_exact {
+            if is_exact_in_tree {
                 skip -= cursor.skip(skip).await?;
                 if let Some(add_rows) = output.counter() {
                     add_rows(cursor.skip(usize::MAX).await?);
@@ -599,7 +628,7 @@ async fn read_source(
                     skip -= 1;
                     Ok(skip > 0)
                 };
-                let columns = &access.skip_columns;
+                let columns = &with_time(&access.skip_columns);
                 let skipping = cursor.for_each_match(columns, &mut row, matches, count_down);
                 skipping.await?;
             }
@@ -613,7 +642,7 @@ async fn read_source(
                     is_full = output.is_full();
                     Ok(!is_full)
                 };
-                let reading = cursor.for_each_match(&access.columns, &mut row, matches, add);
+                let reading = cursor.for_each_match(&read_columns, &mut row, matches, add);
                 reading.await?;
                 if !is_full {
                     break;
@@ -628,7 +657,7 @@ async fn read_source(
         let (Some(limits), false) = (&access.blocks, access.ranges.is_empty()) else {
             continue;
         };
-        let wanted = access.columns.wanted(table.columns.len());
+        let wanted = read_columns.wanted(table.columns.len());
         let Some(series) = &table.series else {
             continue;
         };
@@ -644,6 +673,12 @@ async fn read_source(
                 if !limits.can_have(block) {
                     continue;
                 }
+                // Whether all of its rows are kept, or none of them.
+                let is_old = |time: &Value| !is_kept_time(kept, time);
+                if is_old(&block.time.1) {
+                    continue;
+                }
+                let is_exact = is_exact && !is_old(&block.time.0);
                 // All of its rows match, so they can be counted without reading them.
                 if is_exact && skip >= block.rows {
                     skip -= block.rows;
@@ -1149,7 +1184,16 @@ async fn create_table<S: PageStore>(
     let created = match &create.series {
         Some(series) => {
             let (name, time) = (&create.name, &series.time);
-            relational::create_series_table(txn, name, columns, &names(&series.columns), time).await
+            let series_columns = names(&series.columns);
+            let created = relational::create_series_table(
+                txn,
+                name,
+                columns,
+                &series_columns,
+                time,
+                series.keep,
+            );
+            created.await
         }
         None => {
             relational::create_table(txn, &create.name, columns, &names(&create.primary_key)).await
@@ -1283,6 +1327,7 @@ async fn alter_table<S: PageStore>(
             TableChange::RenameColumn { old, new } => {
                 relational::rename_column(txn, name, old, new).await?;
             }
+            TableChange::Keep(keep) => relational::set_keep(txn, name, *keep).await?,
             TableChange::RenameTable(new) => {
                 relational::rename_table(txn, name, new).await?;
                 name.clone_from(new);
@@ -1346,6 +1391,7 @@ fn check_series_change(table: &relational::Table, change: &TableChange) -> Resul
         TableChange::AddColumn { checks, .. } if checks.is_empty() => Ok(()),
         TableChange::AddColumn { .. } => table.refuse_series(later),
         TableChange::RenameColumn { .. }
+        | TableChange::Keep(_)
         | TableChange::RenameTable(_)
         | TableChange::SetDefault { .. }
         | TableChange::DropConstraint { .. }

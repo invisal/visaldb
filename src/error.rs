@@ -111,6 +111,9 @@ pub enum Error {
         allowed: String,
     },
     /// The column with this name cannot be NULL.
+    /// A new row of a time series has a time that the table does not keep any more. This
+    /// is the whole message.
+    RowTooOld(String),
     NullNotAllowed(String),
     WrongValueCount {
         expected: usize,
@@ -303,6 +306,7 @@ impl fmt::Display for Error {
                     "text for column {column:?} has more than {max} characters"
                 )
             }
+            Error::RowTooOld(reason) => write!(f, "{reason}"),
             Error::NumberTooLarge { column, allowed } => {
                 write!(
                     f,

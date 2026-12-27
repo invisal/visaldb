@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     btree::Order,
-    relational::{KeyPart, Numbering, OnDelete, Size, Type, Value},
+    relational::{KeyPart, Numbering, OnDelete, Size, Type, Value, series::Keep},
 };
 
 /// Deepest expression. Builds without optimization need about 10 KB of stack for
@@ -130,6 +130,7 @@ impl Statement {
                     | TableChange::RenameTable(_)
                     | TableChange::SetNotNull { .. }
                     | TableChange::SetDefault { .. }
+                    | TableChange::Keep(_)
                     | TableChange::RenameConstraint { .. } => false,
                 })
             }
@@ -200,6 +201,8 @@ pub struct SeriesDefinition {
     pub columns: Vec<String>,
     /// The column with the time of a row.
     pub time: String,
+    /// `KEEP 30 DAYS`: how long rows are kept. Without it, forever.
+    pub keep: Option<Keep>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -212,6 +215,8 @@ pub struct AlterTable {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TableChange {
+    /// `KEEP 90 DAYS` or `KEEP FOREVER`, for a time series.
+    Keep(Option<Keep>),
     AddColumn {
         column: ColumnDefinition,
         if_not_exists: bool,

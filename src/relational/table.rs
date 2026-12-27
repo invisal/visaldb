@@ -3,6 +3,7 @@ use std::{borrow::Cow, fmt};
 use super::{
     Computed, Condition, Trigger, UnknownFields, Value,
     fields::{DAMAGED, Fields, Writer, blob},
+    series,
 };
 use crate::{Error, Result, btree::Order, sql::Expression};
 
@@ -201,6 +202,11 @@ pub struct Series {
     pub columns: Vec<usize>,
     /// The column with the time of a row.
     pub time: usize,
+    /// How long rows are kept. Without it, forever.
+    pub keep: Option<series::Keep>,
+    /// Rows from before this time are not there, however long rows are kept. It is set
+    /// when `keep` changes, see `Series::set_keep`.
+    pub floor: Option<Timestamp>,
     pub unknown: UnknownFields,
 }
 
@@ -210,6 +216,14 @@ impl Series {
         fields.add(0, Value::Integer(self.blocks.into()));
         fields.add(1, Value::Integer(self.time as i64));
         fields.add_numbers(2, self.columns.iter().copied());
+        if let Some(keep) = self.keep {
+            let (count, unit) = keep.stored();
+            fields.add(3, Value::Integer(count));
+            fields.add(4, Value::Integer(unit));
+        }
+        if let Some(floor) = self.floor {
+            fields.add(5, Value::Integer(floor.micros()));
+        }
         Value::Blob(fields.finish())
     }
 
@@ -218,6 +232,17 @@ impl Series {
         let blocks = fields.integer(0)?.ok_or(DAMAGED)?;
         let time = fields.integer(1)?.ok_or(DAMAGED)?;
         let columns = fields.numbers(2, column_count)?;
+        let keep = match (fields.integer(3)?, fields.integer(4)?) {
+            (None, None) => None,
+            (Some(count), Some(unit)) => {
+                Some(series::Keep::from_stored(count, unit).ok_or(DAMAGED)?)
+            }
+            _ => return Err(DAMAGED),
+        };
+        let floor = match fields.integer(5)? {
+            Some(micros) => Some(Timestamp::new(micros).ok_or(DAMAGED)?),
+            None => None,
+        };
         let unknown = fields.finish(table)?;
         let time = usize::try_from(time).map_err(|_| DAMAGED)?;
         if time >= column_count || columns.contains(&time) {
@@ -227,6 +252,8 @@ impl Series {
             blocks: u32::try_from(blocks).map_err(|_| DAMAGED)?,
             columns,
             time,
+            keep,
+            floor,
             unknown,
         })
     }

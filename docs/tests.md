@@ -42,6 +42,7 @@ the fault of the change. Those that end in `_with_new_seeds` run every night wit
 | [src/btree/gc.rs](../src/btree/gc.rs) | GC in the middle of random changes | GC deletes all garbage, and nothing that is in use |
 | [src/series/tests.rs](../src/series/tests.rs) | Encodes random columns of a time series, and decodes them | Every value comes back with the same bits, in every encoding |
 | [src/sql/tests/blocks.rs](../src/sql/tests/blocks.rs) | The same random rows in a time series and in a normal table, with seals of 1 to 300 rows, and random queries on both | Sealing changes no result: conditions, `count`, `OFFSET`, groups and joins give the same |
+| [src/sql/tests/keep.rs](../src/sql/tests/keep.rs) | The same random rows in a time series with `KEEP` and in a normal table, where rows are deleted when `KEEP` changes | Rows that are too old are gone at once, wherever they are stored, and never come back |
 | [src/relational/rows.rs](../src/relational/rows.rs) | Random inserts, updates and deletes | Indexes always fit their table |
 | [src/store/s3/tests.rs](../src/store/s3/tests.rs) | Random commits, crashes and GC, then a restore to a random time | A restore gives exactly what was there |
 | [src/store/s3/log.rs](../src/store/s3/log.rs) | Leaves out random parts of the last write, as a power failure can | The last commit is there completely or not at all |

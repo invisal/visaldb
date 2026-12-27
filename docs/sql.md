@@ -352,7 +352,12 @@ CREATE TIMESERIES TABLE readings (
   are not read. A condition on another column reads everything.
 - Rows come in no order. `ORDER BY time` sorts them.
 - A table with fewer than 128,000 rows gains nothing from being a time series.
-- `KEEP`, which deletes old rows, is refused until it is built.
+- `KEEP 30 DAYS` after the columns says how long rows are kept: a whole number of `HOURS`, `DAYS`,
+  `WEEKS`, `MONTHS` or `YEARS`. Without it, forever. A row whose time is older is gone for every
+  query at once, and its space is given back later. A new row that is too old already is
+  refused.
+- `ALTER TABLE readings KEEP 90 DAYS` and `KEEP FOREVER` change it. Rows that were too old do
+  not come back when rows are kept for longer.
 
 ### Indexes
 

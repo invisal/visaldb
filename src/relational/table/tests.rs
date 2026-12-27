@@ -234,6 +234,8 @@ fn series_table() -> Table {
             blocks: 201,
             columns: vec![2],
             time: 1,
+            keep: None,
+            floor: None,
             unknown: UnknownFields::default(),
         }),
         ..small_table()
@@ -506,4 +508,31 @@ fn changes_of_a_table_keep_what_newer_versions_stored() {
     view.unknown = UnknownFields::default();
     run(create_view(txn, &view, true)).unwrap();
     assert_eq!(run(find_view(txn, "names")).unwrap().unwrap().unknown, new);
+}
+
+/// How long a time series keeps its rows is in its definition, and a table without it is
+/// stored as before.
+#[test]
+fn how_long_rows_are_kept_is_stored() {
+    use crate::relational::series::Keep;
+    let floor = Timestamp::parse("2026-03-01 12:00:00");
+    for (count, unit) in [
+        (1, "hour"),
+        (30, "days"),
+        (2, "weeks"),
+        (18, "months"),
+        (1000, "years"),
+    ] {
+        for floor in [None, floor] {
+            let mut table = series_table();
+            series(&mut table).keep = Keep::new(count, unit);
+            assert!(series(&mut table).keep.is_some());
+            series(&mut table).floor = floor;
+            assert_eq!(Table::decode(&table.encode()).unwrap(), table);
+            assert_ne!(hex(&table.encode()), SERIES_TABLE);
+        }
+    }
+    let mut table = series_table();
+    series(&mut table).floor = floor;
+    assert_eq!(Table::decode(&table.encode()).unwrap(), table);
 }

@@ -316,14 +316,6 @@ fn what_a_time_series_cannot_be() {
             "",
         ),
         (
-            "CREATE TIMESERIES TABLE t (time TIMESTAMPTZ, SERIES (time)) KEEP 30 DAYS",
-            "KEEP",
-        ),
-        (
-            "CREATE TIMESERIES TABLE t (time TIMESTAMPTZ, SERIES (time)) keep 1 year;",
-            "KEEP",
-        ),
-        (
             "CREATE TIMESERIES TABLE t (time TIMESTAMPTZ, SERIES (time)) FOREVER",
             "",
         ),
@@ -545,7 +537,6 @@ fn what_a_time_series_cannot_get_later() {
             "CREATE TRIGGER log AFTER INSERT ON readings FOR EACH ROW EXECUTE FUNCTION log()",
             "readings is a time series, which cannot have a trigger",
         ),
-        ("ALTER TABLE readings KEEP 30 DAYS", ""),
     ] {
         let found = error(&db, sql);
         assert!(found.contains(reason), "{sql}: {found}");

@@ -23,12 +23,12 @@ pub use alter::{
     change_column, drop_column, drop_constraint, rename_column, rename_constraint, rename_table,
     set_default, set_not_null,
 };
-pub use catalog::create_series_table;
 pub use catalog::{
     NewForeignKey, View, add_check, add_column, add_foreign_key, add_primary_key, create_index,
     create_partial_index, create_table, create_unique_constraint, create_view, drop_index,
     drop_table, drop_tables, drop_view, find_table, find_view, list_tables, list_views,
 };
+pub use catalog::{create_series_table, set_keep};
 pub use check::check_integrity;
 pub use condition::{Computed, Condition};
 pub use decimal::Decimal;

@@ -50,6 +50,7 @@ still hold.
 | 038 | 2026-12-26 | [A number used again](038-a-number-used-again.md) | Creating a number shows who was first only if none is deleted |
 | 039 | 2026-12-27 | [The first words of a statement](039-first-words-of-a-statement.md) | What rewrites a statement runs before anything looks at its words |
 | 040 | 2026-12-27 | [A delete is also a read](040-a-delete-is-a-read.md) | Many deletes in one transaction count the whole table as read. Keys that were scanned are deleted without a second read |
+| 041 | 2026-12-27 | [A planted mistake that stayed](041-a-planted-mistake-that-stayed.md) | A mistake put in on purpose must be undone by the next run too, as a killed script undoes nothing. Search for it before a commit |
 
 ## Adding a note
 

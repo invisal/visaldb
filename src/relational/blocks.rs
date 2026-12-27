@@ -581,6 +581,42 @@ fn present_starts(starts: &[usize], nulls: &[bool]) -> Vec<usize> {
     present
 }
 
+/// The most seals that one transaction deletes. A seal is up to 256 keys, and a transaction
+/// that writes too many keys is a conflict for every other one.
+pub const MAX_SEALS_DELETED: usize = 32;
+
+/// Deletes seals of which every row is from before `cutoff`, and returns how many. Call it
+/// again if that is `MAX_SEALS_DELETED`.
+///
+/// A seal is deleted whole, or not at all. Rows that are too old in a seal that stays are
+/// left out by who reads them.
+pub async fn delete_old<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    table: &Table,
+    cutoff: Timestamp,
+) -> Result<usize> {
+    let blocks_id = blocks_id(table)?;
+    let is_old = |block: &Block| matches!(&block.time.1, Value::Instant(time) if *time < cutoff);
+    let mut deleted = 0;
+    for seal in seals(&*txn, table).await? {
+        if deleted == MAX_SEALS_DELETED {
+            break;
+        }
+        if !seal.blocks.iter().all(is_old) {
+            continue;
+        }
+        for block in 0..seal.blocks.len() {
+            for column in 0..seal.columns {
+                txn.delete(&column_key(blocks_id, seal.number, block, column))
+                    .await?;
+            }
+        }
+        txn.delete(&seal_key(blocks_id, seal.number)).await?;
+        deleted += 1;
+    }
+    Ok(deleted)
+}
+
 /// Returns the number for a new seal. This reads the last one, so that of two seals at the
 /// same time, one gets a conflict.
 async fn next_seal<S: PageStore>(txn: &WriteTxn<'_, S>, blocks: u32) -> Result<i64> {

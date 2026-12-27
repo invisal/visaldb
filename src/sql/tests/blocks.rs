@@ -10,7 +10,7 @@ use crate::{
 
 /// What the column is that says which series a row belongs to.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Kind {
+pub(super) enum Kind {
     Integer,
     Text,
     Uuid,
@@ -19,9 +19,9 @@ enum Kind {
 }
 
 /// A time series `s` and a normal table `n` with the same rows, and `devices` to join.
-struct Pair {
-    db: Db,
-    random: Random,
+pub(super) struct Pair {
+    pub db: Db,
+    pub random: Random,
     kind: Kind,
     /// The devices, as they are written in SQL.
     devices: Vec<String>,
@@ -30,17 +30,21 @@ struct Pair {
     rows: usize,
     /// The columns that were added later.
     added: usize,
+    /// If set, times are not one after the other. They are this time, in seconds, less a
+    /// number of hours below `limit`, less half an hour. So no row is near a whole hour.
+    pub grid: Option<i64>,
+    pub limit: usize,
 }
 
 const START: i64 = 1_723_716_000; // 2024-08-15 10:00
 
-fn time(seconds: i64) -> String {
+pub(super) fn time(seconds: i64) -> String {
     let time = Timestamp::new(seconds * 1_000_000).unwrap();
     format!("TIMESTAMPTZ '{time}+00'")
 }
 
 impl Pair {
-    fn new(seed: u64, kind: Kind, seal_rows: usize, block_rows: usize) -> Self {
+    pub(super) fn new(seed: u64, kind: Kind, seal_rows: usize, block_rows: usize) -> Self {
         let db = Database::new(MemoryStore::new()).with_seal_size(seal_rows, block_rows);
         let (kind_type, series) = match kind {
             Kind::Integer => ("BIGINT", "SERIES (dev, time)"),
@@ -101,6 +105,8 @@ impl Pair {
             time: START,
             rows: 0,
             added: 0,
+            grid: None,
+            limit: 2400,
         }
     }
 
@@ -114,18 +120,28 @@ impl Pair {
     }
 
     fn some_time(&mut self) -> String {
+        if let Some(start) = self.grid {
+            let hours = self.random.below(2500) as i64;
+            return time(start - hours * 3600 - [0, 1800, 3599][self.random.below(3)]);
+        }
         let span = (self.time - START).max(60) as usize;
         time(START - 30 + self.random.below(span + 60) as i64)
     }
 
     /// Returns one row, as it is written in VALUES.
-    fn row(&mut self) -> String {
+    pub(super) fn row(&mut self) -> String {
         let random = &mut self.random;
         // Mostly later than the one before, sometimes the same, and sometimes much earlier.
-        self.time += match random.below(10) {
-            0 => 0,
-            1 => -(random.below(600) as i64),
-            _ => random.below(30) as i64,
+        self.time = match self.grid {
+            Some(start) => start - random.below(self.limit.max(1)) as i64 * 3600 - 1800,
+            None => {
+                self.time
+                    + match random.below(10) {
+                        0 => 0,
+                        1 => -(random.below(600) as i64),
+                        _ => random.below(30) as i64,
+                    }
+            }
         };
         let at = time(self.time);
         let or_null = |value: String, random: &mut Random| match random.below(8) {
@@ -187,7 +203,7 @@ impl Pair {
     }
 
     /// Adds the same rows to both tables.
-    fn insert(&mut self, count: usize) {
+    pub(super) fn insert(&mut self, count: usize) {
         let rows: Vec<String> = (0..count).map(|_| self.row()).collect();
         let rows = rows.join(", ");
         for table in ["s", "n"] {
@@ -199,7 +215,7 @@ impl Pair {
 
     /// Runs a query on both tables, where `{t}` is the table, and compares the rows. They
     /// can come in any order.
-    fn compare(&self, query: &str) {
+    pub(super) fn compare(&self, query: &str) {
         let rows = |table: &str| {
             let sql = query.replace("{t}", table);
             let result = run(&self.db, &sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
@@ -267,7 +283,7 @@ impl Pair {
         all
     }
 
-    fn query(&mut self) -> String {
+    pub(super) fn query(&mut self) -> String {
         let condition = self.conditions();
         let order = "dev, time, n, small, r, ok, name, id, day, price, other";
         let (limit, offset) = (self.random.below(12), self.random.below(12));
@@ -397,12 +413,12 @@ fn a_time_series_in_blocks_answers_like_a_normal_table_with_new_seeds() {
     for_long(|seed| both_tables_answer_the_same(seed, 60));
 }
 
-fn series_table(db: &Db) -> crate::relational::Table {
+pub(super) fn series_table(db: &Db) -> crate::relational::Table {
     let snapshot = wait(db.read(MAIN_BRANCH)).unwrap();
     wait(find_table(&snapshot, "s")).unwrap()
 }
 
-fn seals(db: &Db) -> Vec<blocks::Seal> {
+pub(super) fn seals(db: &Db) -> Vec<blocks::Seal> {
     let snapshot = wait(db.read(MAIN_BRANCH)).unwrap();
     wait(blocks::seals(&snapshot, &series_table(db))).unwrap()
 }
@@ -583,7 +599,7 @@ fn a_column_that_is_added_later_has_its_default_in_older_blocks() {
     check_integrity(&db);
 }
 
-fn all(db: &Db, statements: &[&str]) {
+pub(super) fn all(db: &Db, statements: &[&str]) {
     for sql in statements {
         run(db, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
     }

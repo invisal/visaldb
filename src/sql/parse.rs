@@ -31,6 +31,7 @@ use super::text::{Side, TextFunction};
 use super::time::{self, TimeFunction};
 use super::trigger;
 use super::words::Words;
+use crate::relational::series::Keep;
 use crate::{
     Error, Result,
     btree::Order,
@@ -459,10 +460,22 @@ fn take_series(tokens: &mut Vec<TokenWithSpan>) -> Result<Option<SeriesDefinitio
     let Some(end) = end_of(tokens, open) else {
         return Err(Error::Syntax("the list of columns does not end".into()));
     };
-    let after = tokens[end + 1..].iter().find(|token| !is_space(token));
-    if after.is_some_and(|after| is_word(&after.token, "KEEP")) {
-        return unsupported("KEEP, as a time series cannot delete old rows yet");
+    // KEEP comes after the columns, where the parser expects nothing that it could be.
+    let keep = {
+        let mut after = Words::new(&tokens[end + 1..]);
+        match after.take("KEEP") {
+            true => {
+                let keep = keep(&mut after)?;
+                after.end()?;
+                Some(keep)
+            }
+            false => None,
+        }
+    };
+    if keep.is_some() {
+        tokens.truncate(end + 1);
     }
+    let keep = keep.flatten();
     let words = |item: &Range<usize>| {
         let words = tokens[item.clone()].iter().filter(|token| !is_space(token));
         words.map(|token| &token.token).collect::<Vec<_>>()
@@ -492,7 +505,48 @@ fn take_series(tokens: &mut Vec<TokenWithSpan>) -> Result<Option<SeriesDefinitio
         _ => item.clone(),
     };
     tokens.drain(range);
-    Ok(Some(SeriesDefinition { columns, time }))
+    Ok(Some(SeriesDefinition {
+        columns,
+        time,
+        keep,
+    }))
+}
+
+/// Reads what comes after `KEEP`: a number and a unit, or `FOREVER`, which is nothing.
+fn keep(words: &mut Words<'_>) -> Result<Option<Keep>> {
+    const EXAMPLE: &str = "KEEP takes a whole number and HOURS, DAYS, WEEKS, MONTHS or YEARS, \
+                           such as KEEP 30 DAYS, or FOREVER. It is 1000 years at most";
+    if words.take("FOREVER") {
+        return Ok(None);
+    }
+    let invalid = || Error::InvalidTable(EXAMPLE.into());
+    let count = words.integer().map_err(|_| invalid())?;
+    let Some(Token::Word(unit)) = words.next() else {
+        return Err(invalid());
+    };
+    Keep::new(count, &unit.value).map(Some).ok_or_else(invalid)
+}
+
+/// Reads `ALTER TABLE readings KEEP 90 DAYS`, which the parser does not know.
+fn keep_statement(tokens: &[TokenWithSpan]) -> Result<Option<Statement>> {
+    let Some(mut words) = Words::after(tokens, &["ALTER", "TABLE"]) else {
+        return Ok(None);
+    };
+    let if_exists = words.take_all(&["IF", "EXISTS"]);
+    // Any other ALTER TABLE is for the parser, also one with a mistake in it.
+    let Ok(name) = words.table_name("a table") else {
+        return Ok(None);
+    };
+    if !words.take("KEEP") {
+        return Ok(None);
+    }
+    let keep = keep(&mut words)?;
+    words.end()?;
+    Ok(Some(Statement::AlterTable(AlterTable {
+        name,
+        if_exists,
+        changes: vec![TableChange::Keep(keep)],
+    })))
 }
 
 /// Reads the statements that the parser does not know.
@@ -502,6 +556,9 @@ fn other_statement(sql: &str, tokens: &[TokenWithSpan]) -> Result<Option<Stateme
     }
     if let Some(statement) = sequence::parse(tokens)? {
         return Ok(Some(Statement::Sequence(statement)));
+    }
+    if let Some(statement) = keep_statement(tokens)? {
+        return Ok(Some(statement));
     }
     let condition = || conditions(sql, tokens).into_iter().next();
     if let Some(statement) = trigger::parse(tokens, condition)? {

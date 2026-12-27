@@ -1418,6 +1418,7 @@ fn error_code(error: &Error) -> &str {
         Error::TriggerExists { .. } => "42710",
         Error::TextTooLong { .. } => "22001",
         Error::NumberTooLarge { .. } => "22003",
+        Error::RowTooOld(_) => "23514",
         Error::Syntax(_) | Error::WrongValueCount { .. } => "42601",
         Error::Unsupported(_) | Error::NewerFormat { .. } | Error::NewerDefinition(_) => "0A000",
         Error::InvalidQuery(_) => "42000",

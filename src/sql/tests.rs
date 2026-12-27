@@ -11,6 +11,7 @@ mod blocks;
 mod firing;
 mod frameworks;
 mod interrupt;
+mod keep;
 mod plpgsql;
 mod rows_read;
 mod series;

@@ -50,7 +50,7 @@ pub async fn insert<S: PageStore>(
     set_number(txn, table, &mut row).await?;
     check_missing(table, &row)?;
     let new = encode(table, row)?;
-    series::check_row(table, &new.row)?;
+    series::check_row(table, &new.row, txn.started().into())?;
     if table.series.is_some() {
         txn.added_to_series(&table.name);
     }

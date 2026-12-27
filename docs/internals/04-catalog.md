@@ -90,6 +90,9 @@ foreign keys or triggers. See [the plan](../timeseries/plan.md).
 | 0 | ID of its blocks, which is given out as that of an index is | always there |
 | 1 | Position of the column with the time | always there |
 | 2 | Positions of the columns that say which series a row belongs to | one series |
+| 3 | How many units rows are kept | forever |
+| 4 | The unit of that: 0 hours, 1 days, 2 weeks, 3 months, 4 years | forever |
+| 5 | Rows from before this time are not there, in microseconds. Set when 3 and 4 change | no such time |
 
 **Column**
 
