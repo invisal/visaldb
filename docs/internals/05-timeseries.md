@@ -375,48 +375,50 @@ The real ones are downloaded once to `bench/target/datasets`, and the script che
 They are not in the repository: they are 34 and 50 MB, and not ours to give out.
 
 One run of each, on the computer of the measurements above. "TimescaleDB" is with compressed
-chunks. Times in ms.
+chunks. Times in ms, the median of 5.
 
 | | Made up, 5 million | | Sensors | | Taxi | |
 |---|--:|--:|--:|--:|--:|--:|
 | | visaldb | TimescaleDB | visaldb | TimescaleDB | visaldb | TimescaleDB |
-| Rows added in a second | 175,000 | 189,000 | 144,000 | 124,000 | 107,000 | 114,000 |
-| Bytes for each row, without the log | 1.04 | 1.03 | **10.2** | 19.3 | **12.7** | 40.6 |
+| Rows added in a second | 176,000 | 189,000 | 146,000 | 124,000 | 110,000 | 114,000 |
+| Bytes for each row, without the log | 1.0 to 1.5 | 1.03 | **10.5** | 19.3 | **13 to 14** | 40.6 |
 | Bytes of log written for each row | 24 | 153 | 44 | 205 | 51 | 243 |
-| One series, the long time: `count`, `avg` | 2.5 | **0.4** | 2.5 | **1.1** | 2.4 | **1.9** |
-| One series: its last time | 1.7 | **0.5** | 3.2 | **2.1** | 3.0 | **1.6** |
-| All series, the short time: `avg` for each | **10.5** | 30 | 2.1 | **0.6** | 6.7 | **3.4** |
-| All series, the long time by hour: `avg` | **89** | 153 | **11** | 29 | **19** | 27 |
-| All series, the long time by hour: `count(*)` | **18** | 134 | **7.9** | 25 | 14 | **10** |
-| The long time: `count(*)` | **1.0** | 49 | 3.3 | **1.1** | **4.1** | 7.8 |
-| All rows: `count`, `avg`, `max` | 86 | **66** | 28 | **19** | 35 | **33** |
-| All rows: first and last time | **1.1** | 52 | **2.4** | 13 | **2.0** | 13 |
-| The long time, a condition on a value | 55 | **30** | 5.3 | **2.0** | **11** | 12 |
-| The last row of each series | **32** | 108 | **20** | 107 | **19** | 166 |
+| One series, the long time: `count`, `avg` | 2.0 | **0.4** | 2.5 | **1.0** | 2.1 | **1.8** |
+| One series, the long time by hour: `avg` | 2.5 | **0.7** | 2.8 | **1.7** | 2.6 | **2.2** |
+| One series: its last time | 1.8 | **0.5** | 2.8 | **1.7** | 2.7 | **1.6** |
+| All series, the short time: `avg` for each | **9.9** | 29 | 2.2 | **0.5** | 6.5 | **3.2** |
+| All series, the long time by hour: `avg` | **74** | 152 | **11** | 28 | **22** | 27 |
+| All series, the long time by hour: `count(*)` | **14** | 131 | **9.1** | 25 | 12 | **9.7** |
+| The long time: `count(*)` | **1.0** | 47 | 3.3 | **1.1** | **2.6** | 7.5 |
+| All rows: `count`, `avg`, `max` | **56** | 64 | 28 | **19** | 33 | **32** |
+| All rows: first and last time | **1.1** | 56 | **2.4** | 13 | **1.8** | 13 |
+| The long time, a condition on a value | 52 | **28** | 5.1 | **1.8** | **10** | 11 |
+| The last row of each series | **31** | 107 | **20** | 106 | **20** | 160 |
 
 The long time is a day for the made up rows and a week for the real ones, and the short time
 an hour and a day.
 
 What it says:
 
-- **Real rows are 10 to 13 bytes each, not 1.** The made up ones change by a tenth of a degree
+- **Real rows are 10 to 14 bytes each, not 1.** The made up ones change by a tenth of a degree
   at a time. This is the number to tell people.
 - **On real rows we are 2 to 3 times smaller** than TimescaleDB with compressed chunks, and
-  need no step to get there.
-- **On real rows TimescaleDB is faster for one series and for small ranges**, mostly by 1.5 to
-  4 times. We are faster where the seal answers, and for groups by hour over all series.
-- **Groups by hour were slow with real rows, and are not any more**: 103 ms for the taxis,
-  now 19, and 27 in TimescaleDB. A seal has 32 hours of trips there, so a block has 32 groups.
-  Searching for the end of each took more steps than a block may take, and the block was read
-  as rows. Now the end of a group is calculated.
-- **A condition on a value was 5 to 12 times slower, and is up to 3 times now**: 57 ms for the
-  taxis, now 11, and 12 in TimescaleDB. It read rows, and is asked of the column now.
-- **The last row of each series was 4 to 16 times slower, and is 3 to 8 times faster now**:
-  975 ms for the taxis, now 19, and 166 in TimescaleDB. It read and sorted all rows, and
-  now looks for the last ones from the newest seal back.
-- The lines of groups by hour, of the condition and of the last row are measured after these
-  three changes, and the other lines before. They did not change by more than one run differs from the next.
+  need no step to get there. Our size is not the same in two runs with the same rows: 12.7
+  and 14.4 bytes for the taxis. Why is not known.
+- **What reads much is as fast or faster here**: groups by hour over all series, a count, the
+  first and last time, the last row of each series.
+- **What reads little is faster in TimescaleDB**, by 1.2 to 5 times: one series, or a short
+  time. All of these take under 7 ms here. Our fastest query of the table takes 1.0 ms, and
+  theirs 0.4.
 - **Adding rows is as fast**, through SQL as text. The 460,000 above are without SQL.
+
+Three changes came from the first run of this, which was slower:
+
+| | Was | Is | Why |
+|---|--:|--:|---|
+| The taxis, a week by hour: `avg` | 103 ms | 22 ms | A seal has 32 hours of trips, so a block has 32 groups. Searching for the end of each took too many steps, and the block was read as rows. Now the end of a group is calculated |
+| The taxis, a week with a fare over 50 | 57 ms | 10 ms | It read rows. Now it is asked of the column |
+| The taxis, the last trip of each zone | 975 ms | 20 ms | It read and sorted all rows. Now it looks from the newest seal back |
 
 One run each, on one computer. PostgreSQL can use several CPUs for a query, and we use one. We
 keep the log to restore to any commit, and PostgreSQL keeps its own until the next checkpoint.
