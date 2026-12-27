@@ -58,6 +58,47 @@ impl Workload for Meter {
         let read = connection
             .execute("SELECT count(seq) FROM readings", &[])
             .await?;
+        // Some queries are answered from the columns of a block, or from a few of its rows.
+        // The second of each pair asks the same of every row, one after the other, which
+        // `seq + 0` makes it do.
+        let pairs = [
+            (
+                "sums on columns",
+                "SELECT client, count(*), sum(seq), max(seq), avg(level) FROM readings
+                 GROUP BY client ORDER BY client",
+                "SELECT client, count(*), sum(seq), max(seq), avg(level) FROM readings
+                 WHERE seq + 0 >= 0 GROUP BY client ORDER BY client",
+            ),
+            (
+                "groups by time",
+                "SELECT time_bucket('1 minute', time) AS b, count(*), max(seq) FROM readings
+                 GROUP BY b ORDER BY b",
+                "SELECT time_bucket('1 minute', time) AS b, count(*), max(seq) FROM readings
+                 WHERE seq + 0 >= 0 GROUP BY b ORDER BY b",
+            ),
+            (
+                "a condition on a column",
+                "SELECT count(*), sum(seq) FROM readings WHERE seq > 5 AND level <= 10.0",
+                "SELECT count(*), sum(seq) FROM readings WHERE seq + 0 > 5 AND level <= 10.0",
+            ),
+            (
+                "the last row of each series",
+                "SELECT DISTINCT ON (client) client, time, seq FROM readings
+                 ORDER BY client, time DESC, seq DESC",
+                "SELECT DISTINCT ON (client) client, time, seq FROM readings
+                 WHERE seq + 0 >= 0 ORDER BY client, time DESC, seq DESC",
+            ),
+        ];
+        for (what, fast, slow) in pairs {
+            let fast = connection.execute(fast, &[]).await?;
+            let slow = connection.execute(slow, &[]).await?;
+            assert!(
+                fast.rows == slow.rows,
+                "{what}: {:?} and {:?}",
+                fast.rows,
+                slow.rows
+            );
+        }
         connection.execute("COMMIT", &[]).await?;
         assert_eq!(
             counted.rows, read.rows,

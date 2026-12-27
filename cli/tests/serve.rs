@@ -766,6 +766,93 @@ fn pg_dump_files_can_be_read() {
 }
 
 #[test]
+fn copy_adds_rows_to_a_time_series() {
+    let server = Server::start("copy_series");
+    let mut client = server.connect();
+    query(
+        &mut client,
+        "CREATE TIMESERIES TABLE readings (
+             device BIGINT, time TIMESTAMPTZ, temp REAL, note TEXT, SERIES (device, time)
+         )",
+    );
+    // More than a seal has, so that most of them are in blocks after it. Ten devices, with
+    // a reading from each every second.
+    let count = 130_000;
+    let mut rows = String::new();
+    for row in 0..count {
+        let (minute, second) = (row / 10 / 60 % 60, row / 10 % 60);
+        let hour = row / 10 / 3600;
+        let note = if row % 7 == 0 {
+            "\\N".to_owned()
+        } else {
+            format!("n{row}")
+        };
+        rows += &format!(
+            "{}\t2024-08-15 {hour:02}:{minute:02}:{second:02}+00\t{}.5\t{note}\n",
+            row % 10,
+            row % 40
+        );
+    }
+    assert_eq!(
+        copy(&mut client, "COPY readings FROM STDIN", &rows).unwrap(),
+        count
+    );
+    assert_eq!(
+        query(
+            &mut client,
+            "SELECT count(*), count(note), sum(temp), min(time), max(time) FROM readings"
+        ),
+        "130000|111428|2600000|2024-08-15 00:00:00+00|2024-08-15 03:36:39+00 (1)"
+    );
+    assert_eq!(
+        query(
+            &mut client,
+            "SELECT DISTINCT ON (device) device, temp, note FROM readings
+             WHERE device >= 8 ORDER BY device, time DESC"
+        ),
+        "8|38.5|n129998 9|39.5|n129999 (2)"
+    );
+    assert_eq!(
+        query(
+            &mut client,
+            "SELECT count(*), max(note) FROM readings
+             WHERE device = 3 AND time >= '2024-08-15 03:00:00+00' AND temp > 20"
+        ),
+        "1100|n129993 (1)"
+    );
+    // Only some columns: the time is the current one. And a row that is wrong adds nothing.
+    assert_eq!(
+        copy(
+            &mut client,
+            "COPY readings (device, temp) FROM STDIN",
+            "77\t1.5\n"
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        query(
+            &mut client,
+            "SELECT count(*) FROM readings WHERE device = 77 AND time > '2025-01-01'"
+        ),
+        "1 (1)"
+    );
+    let error = copy(
+        &mut client,
+        "COPY readings FROM STDIN",
+        "5\t2024-08-16\t1\tx\n5\tnever\t1\tx\n",
+    );
+    assert_eq!(
+        error.unwrap_err().code(),
+        Some(&SqlState::INVALID_TEXT_REPRESENTATION)
+    );
+    assert_eq!(
+        query(&mut client, "SELECT count(*) FROM readings"),
+        "130001 (1)"
+    );
+}
+
+#[test]
 fn a_failed_copy_adds_nothing() {
     let server = Server::start("copy");
     let mut client = server.connect();
