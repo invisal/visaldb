@@ -883,8 +883,11 @@ pub async fn add_column<S: PageStore>(
         series::check_count(table.visible_columns().len() + 1)?;
     }
     let mut rows = txn.scan(prefix_range(encode_key(table.id, &[]))).await?;
-    let has_rows = rows.next().await?.is_some();
+    let mut has_rows = rows.next().await?.is_some();
     drop(rows);
+    if table.series.is_some() {
+        has_rows = has_rows || super::blocks::has_rows(&*txn, &table).await?;
+    }
     if has_rows {
         match column.default {
             DefaultValue::Now | DefaultValue::RandomUuid => {
@@ -1094,13 +1097,27 @@ mod tests {
         let other = create(&mut txn, "other");
         assert!(table.id < series.blocks && series.blocks < other.id);
 
-        let block = encode_key(series.blocks, &[Value::Integer(1)]);
-        run(txn.put(&block, b"a block")).unwrap();
+        for second in 0..5 {
+            let time = crate::relational::Timestamp::new(second * 1_000_000).unwrap();
+            let row = vec![
+                Value::Instant(time),
+                Value::Integer(second % 2),
+                Value::Null,
+            ];
+            run(rows::insert(&mut txn, &table, row)).unwrap();
+        }
+        assert_eq!(
+            run(super::super::blocks::seal(&mut txn, &table, 3, 2)).unwrap(),
+            3
+        );
+        let blocks = prefix_range(encode_key(series.blocks, &[]));
+        // The entry of the seal, and two blocks with two columns each.
+        assert_eq!(run(count_keys(&txn, blocks.clone())), 5);
         let no_problems = Vec::<String>::new();
         assert_eq!(run(check_integrity(&txn)).unwrap(), no_problems);
         run(rename_for_test(&mut txn)).unwrap();
         run(drop_table(&mut txn, "measurements")).unwrap();
-        assert_eq!(run(txn.get(&block)).unwrap(), None);
+        assert_eq!(run(count_keys(&txn, blocks)), 0);
         assert_eq!(run(check_integrity(&txn)).unwrap(), no_problems);
         assert_eq!(table_names(&txn), ["other"]);
     }
@@ -1139,6 +1156,15 @@ mod tests {
             std::slice::from_ref(&stored)
         ))));
         assert!(run(rows::get(&txn, &table, &key)).unwrap().is_some());
+    }
+
+    async fn count_keys(txn: &WriteTxn<'_, MemoryStore>, range: crate::btree::KeyRange) -> usize {
+        let mut cursor = txn.scan(range).await.unwrap();
+        let mut count = 0;
+        while cursor.next().await.unwrap().is_some() {
+            count += 1;
+        }
+        count
     }
 
     async fn rename_for_test(txn: &mut WriteTxn<'_, MemoryStore>) -> Result<Table> {

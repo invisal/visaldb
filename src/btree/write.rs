@@ -48,6 +48,8 @@ pub struct WriteTxn<'a, S> {
     shared_numbers: Option<&'a Numbers>,
     /// The highest row number that this transaction knows of, by table.
     own_numbers: HashMap<u32, i64>,
+    /// The names of the time series that got rows, see `added_to_series`.
+    series: Vec<String>,
     started: SystemTime,
 }
 
@@ -147,6 +149,7 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
             highest: Vec::new(),
             shared_numbers: None,
             own_numbers: HashMap::new(),
+            series: Vec::new(),
             started: SystemTime::now(),
         }
     }
@@ -418,6 +421,19 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
         Cursor::open(self.store, root, self.root, changes, None, range, order).await
     }
 
+    /// Remembers that rows were added to a time series with this name. Who commits looks
+    /// whether it has enough rows to move them into blocks.
+    pub(crate) fn added_to_series(&mut self, table: &str) {
+        if !self.series.iter().any(|name| name == table) {
+            self.series.push(table.to_owned());
+        }
+    }
+
+    /// Returns the names from `added_to_series`.
+    pub(crate) fn take_series(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.series)
+    }
+
     /// Returns whether `take_number` can be called, as `skip_number` was called with the
     /// highest number that is stored.
     pub(crate) fn knows_numbers(&self, table: u32) -> bool {
@@ -473,13 +489,28 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
 
     /// Removes `key`. Returns false, changing nothing, if it does not exist.
     pub async fn delete(&mut self, key: &[u8]) -> Result<bool> {
+        self.remove(key, true).await
+    }
+
+    /// Like `delete`, for a key that a scan of this transaction has returned. The scan
+    /// counts as reading it, so this does not. Otherwise deleting many keys of a table would
+    /// count as reading the whole table, as only so many reads are remembered.
+    ///
+    /// For any other key, a change of it by someone else would go unnoticed.
+    pub(crate) async fn delete_scanned(&mut self, key: &[u8]) -> Result<bool> {
+        self.remove(key, false).await
+    }
+
+    async fn remove(&mut self, key: &[u8], is_read: bool) -> Result<bool> {
         // Look first, because `load_path` marks the whole path as changed. This is not
-        // needed if it changed already.
-        if self.same_leaf(key).is_none() && !self.contains(key).await? {
+        // needed if it changed already, or if a scan has shown that the key is there.
+        if is_read && self.same_leaf(key).is_none() && !self.contains(key).await? {
             return Ok(false);
         }
         let (leaf, found) = self.prepare(key).await?;
-        if let Some(tracker) = &self.tracker {
+        if let Some(tracker) = &self.tracker
+            && is_read
+        {
             tracker.read(key);
         }
         let Ok(index) = found else {

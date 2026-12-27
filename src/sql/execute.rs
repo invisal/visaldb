@@ -41,7 +41,7 @@ use crate::{
     btree::{Order, Reader, WriteTxn},
     interrupt,
     relational::{
-        self, Column, DefaultValue, Defaults, Event, KeyPart, NewForeignKey, Type, Value,
+        self, Column, DefaultValue, Defaults, Event, KeyPart, NewForeignKey, Type, Value, blocks,
         encode_equal,
         rows::{self, Change},
     },
@@ -621,6 +621,69 @@ async fn read_source(
                 output.flush().await?;
                 if output.is_done() {
                     return Ok(());
+                }
+            }
+        }
+        // The rows above are the recent ones of a time series. The others are in blocks.
+        let (Some(limits), false) = (&access.blocks, access.ranges.is_empty()) else {
+            continue;
+        };
+        let wanted = access.columns.wanted(table.columns.len());
+        let Some(series) = &table.series else {
+            continue;
+        };
+        // Only if the condition says which series it wants.
+        let series_column = series
+            .columns
+            .first()
+            .copied()
+            .filter(|_| limits.has_series());
+        for seal in blocks::seals(reader, table).await? {
+            for (number, block) in seal.blocks.iter().enumerate() {
+                interrupt::check()?;
+                if !limits.can_have(block) {
+                    continue;
+                }
+                // All of its rows match, so they can be counted without reading them.
+                if is_exact && skip >= block.rows {
+                    skip -= block.rows;
+                    continue;
+                }
+                if is_exact
+                    && skip == 0
+                    && let Some(add_rows) = output.counter()
+                {
+                    add_rows(block.rows);
+                    continue;
+                }
+                let mut rows = blocks::read_block(reader, table, &seal, number, &wanted).await?;
+                loop {
+                    // Most rows of a block are of other series. This says so from one value,
+                    // and the condition is still checked for the others.
+                    if let Some(column) = series_column
+                        && let Some(series) = rows.peek(column)
+                        && !limits.is_series(&series)
+                    {
+                        rows.skip();
+                        continue;
+                    }
+                    if !rows.next(&wanted, &mut row) {
+                        break;
+                    }
+                    if !matches(&row)? {
+                        continue;
+                    }
+                    if skip > 0 {
+                        skip -= 1;
+                        continue;
+                    }
+                    output.add(&mut row)?;
+                    if output.is_full() {
+                        output.flush().await?;
+                        if output.is_done() {
+                            return Ok(());
+                        }
+                    }
                 }
             }
         }

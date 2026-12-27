@@ -50,6 +50,18 @@ pub struct Database<S> {
     /// Collect garbage once more pages than this are in use.
     gc_above: AtomicU64,
     gc_running: AtomicBool,
+    /// For the tables that are time series, see `crate::relational::blocks`.
+    pub(crate) sealing: Sealing,
+}
+
+/// When the recent rows of a time series are moved into blocks, and how many at once.
+pub(crate) struct Sealing {
+    /// A seal takes this many rows, once a table has them.
+    pub rows: usize,
+    /// How many rows a block has.
+    pub block_rows: usize,
+    /// Only one at a time. A second one would do the same work, and then get a conflict.
+    pub running: AtomicBool,
 }
 
 impl<S: PageStore> Database<S> {
@@ -61,7 +73,20 @@ impl<S: PageStore> Database<S> {
             write_time_limit: WRITE_TIME_LIMIT,
             gc_above: AtomicU64::new(MIN_GC_PAGES),
             gc_running: AtomicBool::new(false),
+            sealing: Sealing {
+                rows: crate::relational::blocks::SEAL_ROWS,
+                block_rows: crate::relational::blocks::BLOCK_ROWS,
+                running: AtomicBool::new(false),
+            },
         }
+    }
+
+    /// Changes after how many recent rows a time series is sealed, and how many rows a block
+    /// has. The defaults are 128,000 and 8,000. Smaller numbers are for tests.
+    pub fn with_seal_size(mut self, rows: usize, block_rows: usize) -> Self {
+        self.sealing.rows = rows.max(1);
+        self.sealing.block_rows = block_rows.max(1);
+        self
     }
 
     /// Changes how long a transaction from `write` can be open. The default is
@@ -241,7 +266,7 @@ impl<S: PageStore> Database<S> {
 }
 
 /// Sets a flag back to false, also if the future that holds this is dropped.
-struct ResetOnDrop<'a>(&'a AtomicBool);
+pub(crate) struct ResetOnDrop<'a>(pub &'a AtomicBool);
 
 impl Drop for ResetOnDrop<'_> {
     fn drop(&mut self) {

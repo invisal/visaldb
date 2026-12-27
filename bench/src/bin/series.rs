@@ -36,16 +36,28 @@ fn main() {
     let rows: i64 = rows.map_or(1_000_000, |n| n.parse().expect("number of rows"));
     let moments = rows / DEVICES;
     let rows = moments * DEVICES;
-    for (name, key) in [
-        ("key (device_id, time)", ", PRIMARY KEY (device_id, time)"),
-        ("no key, in the order of arrival", ""),
+    let only = std::env::args().nth(2);
+    for (name, kind, key) in [
+        (
+            "key (device_id, time)",
+            "",
+            ", PRIMARY KEY (device_id, time)",
+        ),
+        ("no key, in the order of arrival", "", ""),
+        ("time series", "TIMESERIES", ", SERIES (device_id, time)"),
     ] {
+        if only
+            .as_ref()
+            .is_some_and(|only| !name.contains(only.as_str()))
+        {
+            continue;
+        }
         println!("\n== {name}: {rows} rows of {DEVICES} devices, {moments} commits\n");
-        measure(key, moments);
+        measure(kind, key, moments);
     }
 }
 
-fn measure(key: &str, moments: i64) {
+fn measure(kind: &str, key: &str, moments: i64) {
     let rows = moments * DEVICES;
     // Not in /tmp, which is often in memory.
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/data-series");
@@ -55,7 +67,7 @@ fn measure(key: &str, moments: i64) {
     let database = open(&directory);
     let run = |sql: &str| wait(database.execute(MAIN_BRANCH, sql, &[]));
     run(&format!(
-        "CREATE TABLE readings (
+        "CREATE {kind} TABLE readings (
            device_id BIGINT, time TIMESTAMPTZ, temp REAL, humidity REAL, is_open BOOLEAN{key})"
     ));
 

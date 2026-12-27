@@ -7,6 +7,7 @@ use crate::{
 };
 
 mod alter;
+mod blocks;
 mod firing;
 mod frameworks;
 mod interrupt;

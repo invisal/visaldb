@@ -52,6 +52,7 @@
 
 mod bank;
 mod client;
+mod meter;
 mod model;
 mod queue;
 mod restorer;
@@ -66,6 +67,7 @@ use std::{
 };
 
 use bank::Bank;
+use meter::Meter;
 use model::{Counts, Model};
 use queue::Queue;
 use scheduler::Clients;
@@ -240,7 +242,8 @@ async fn open_later(sim: &Sim) -> Result<Db> {
         store,
         sim: sim.clone(),
     };
-    Ok(Database::new(Cache::new(pausing, 64 * PAGE_SIZE)))
+    // Seals after a few rows, so that a time series is sealed all the time.
+    Ok(Database::new(Cache::new(pausing, 64 * PAGE_SIZE)).with_seal_size(30, 8))
 }
 
 fn create_tables<W: Workload>(db: &Db, sim: &Sim) {
@@ -309,6 +312,7 @@ fn a_seed_always_gives_the_same_run() {
     for seed in 0..5 {
         assert_eq!(simulate::<Bank>(seed), simulate::<Bank>(seed));
         assert_eq!(simulate::<Queue>(seed), simulate::<Queue>(seed));
+        assert_eq!(simulate::<Meter>(seed), simulate::<Meter>(seed));
     }
 }
 
@@ -343,5 +347,22 @@ fn simulate_queue() {
 fn simulate_queue_for_long() {
     for_long(|seed| {
         simulate::<Queue>(seed);
+    });
+}
+
+#[test]
+fn simulate_meter() {
+    let all = simulate_seeds::<Meter>(0..40);
+    // Nothing conflicts: clients only add rows, and one seal runs at a time.
+    assert!(all.commits > 10_000 && all.unknown > 100, "{all:?}");
+    assert!(all.lost > 20 && all.taken_over > 25, "{all:?}");
+    assert!(all.restored > 600 && all.went_back > 600, "{all:?}");
+}
+
+#[test]
+#[ignore = "runs for as long as VISALDB_SIM_MINUTES says"]
+fn simulate_meter_for_long() {
+    for_long(|seed| {
+        simulate::<Meter>(seed);
     });
 }

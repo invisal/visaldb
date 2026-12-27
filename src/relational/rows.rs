@@ -16,7 +16,7 @@ mod groups;
 use std::{borrow::Cow, collections::BTreeSet, ops::Bound, time::SystemTime};
 
 use super::{
-    Column, ForeignKey, Index, Size, Table, Type, Value,
+    Column, ForeignKey, Index, Size, Table, Type, Value, blocks,
     catalog::numbers_key,
     decode_row, encode_key, encode_row,
     key::{
@@ -51,6 +51,9 @@ pub async fn insert<S: PageStore>(
     check_missing(table, &row)?;
     let new = encode(table, row)?;
     series::check_row(table, &new.row)?;
+    if table.series.is_some() {
+        txn.added_to_series(&table.name);
+    }
     check_unique(txn, table, &new, None).await?;
     if !txn.insert(&new.key, &new.value).await? {
         return Err(Error::DuplicateKey(table.name.clone()));
@@ -435,7 +438,12 @@ pub async fn estimate(
     end: Bound<&[Value]>,
 ) -> Result<u64> {
     let range = key_range(table, index, start, end)?;
-    reader.estimate(&range).await
+    let rows = reader.estimate(&range).await?;
+    // The range is of the recent rows of a time series. The others are in blocks.
+    match (index, &table.series) {
+        (None, Some(_)) => Ok(rows + blocks::estimate(reader, table).await?),
+        _ => Ok(rows),
+    }
 }
 
 /// Returns the range of keys between values of the first columns of an index, or of the
@@ -734,6 +742,19 @@ impl Columns {
 
     pub fn only_index(&self) -> bool {
         self.only_index
+    }
+
+    /// Returns for each of the first `count` columns of the table whether it is decoded.
+    pub fn wanted(&self, count: usize) -> Vec<bool> {
+        let mut wanted = vec![false; count];
+        let parts = [&self.condition, &self.rest];
+        let lists = parts.iter().flat_map(|part| [&part.key, &part.value]);
+        for column in lists.flatten().flatten() {
+            if let Some(wanted) = wanted.get_mut(*column) {
+                *wanted = true;
+            }
+        }
+        wanted
     }
 
     /// Returns whether all of them are in the keys, of an index or of the table.

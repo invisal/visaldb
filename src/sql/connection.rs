@@ -261,7 +261,7 @@ impl<'a, S: PageStore> Connection<'a, S> {
                     let reason = "permission denied: a reader cannot change anything";
                     return Err(Error::NotAllowed(reason.to_owned()));
                 }
-                txn.commit().await?;
+                self.database.commit_sql(&self.branch, *txn).await?;
             }
             (Transaction::Open(mut txn), statement) if *statement != Statement::Rollback => {
                 let given = given(parameters, &self.session, &self.messages);
@@ -327,7 +327,7 @@ impl<'a, S: PageStore> Connection<'a, S> {
                 let mut txn = self.database.write_exclusive(&self.branch).await?;
                 let given = given(&[], &self.session, &self.messages);
                 let count = copy::run(&mut txn, copy, data, known, given).await?;
-                txn.commit().await?;
+                self.database.commit_sql(&self.branch, txn).await?;
                 Ok(count)
             }
             Transaction::None => {
@@ -336,8 +336,8 @@ impl<'a, S: PageStore> Connection<'a, S> {
                     let mut txn = self.database.begin_attempt(&self.branch, attempt).await?;
                     let given = given(&[], &self.session, &self.messages);
                     let count = copy::run(&mut txn, copy, data, known, given).await?;
-                    match txn.commit().await {
-                        Ok(_) => return Ok(count),
+                    match self.database.commit_sql(&self.branch, txn).await {
+                        Ok(()) => return Ok(count),
                         Err(error) => self.database.check_retry(error, &mut attempt)?,
                     }
                 }

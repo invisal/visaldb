@@ -19,6 +19,7 @@ mod plan;
 mod plpgsql;
 mod prepared;
 mod rename;
+mod seal;
 mod sequence;
 mod size;
 mod split;
@@ -112,7 +113,7 @@ impl<S: PageStore> Database<S> {
                 // These can take long, and change a lot.
                 let mut txn = self.write_exclusive(branch).await?;
                 let result = execute::run(&mut txn, prepared, given).await?;
-                txn.commit().await?;
+                self.commit_sql(branch, txn).await?;
                 Ok(result)
             }
             _ => {
@@ -122,8 +123,8 @@ impl<S: PageStore> Database<S> {
                     given.messages.take();
                     let mut txn = self.begin_attempt(branch, attempt).await?;
                     let result = execute::run(&mut txn, prepared, given).await?;
-                    match txn.commit().await {
-                        Ok(_) => return Ok(result),
+                    match self.commit_sql(branch, txn).await {
+                        Ok(()) => return Ok(result),
                         Err(error) => self.check_retry(error, &mut attempt)?,
                     }
                 }

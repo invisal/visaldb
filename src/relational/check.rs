@@ -28,6 +28,9 @@ pub async fn check_integrity(reader: &impl Reader) -> Result<Vec<String>> {
     check_names(&tables, &mut problems);
     let counts = check_keys(reader, &tables, &mut problems).await?;
     for table in &tables {
+        if table.series.is_some() {
+            super::blocks::check(reader, table, &mut problems).await?;
+        }
         check_table(reader, &tables, table, &counts, &mut problems).await?;
     }
     problems.truncate(MAX_PROBLEMS);

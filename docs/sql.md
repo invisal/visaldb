@@ -322,9 +322,10 @@ add a key, a foreign key or a column with numbers.
 
 ### Time series
 
-A table for rows that only arrive, such as readings and events. **Its rows are not stored in a
-smaller form yet**, so today it is a table without a primary key that refuses changes. See
-[the plan](timeseries/plan.md).
+A table for rows that only arrive, such as readings and events. New rows are stored as in a
+table without a primary key. When there are 128,000 of them, they are sorted by series and time
+and stored as columns, which is about 30 times smaller. A query cannot tell where a row is. See
+[the plan](timeseries/plan.md) and [what was measured](timeseries/5-sealing.md).
 
 ```sql
 CREATE TIMESERIES TABLE readings (
@@ -347,6 +348,10 @@ CREATE TIMESERIES TABLE readings (
 - No indexes, foreign keys, triggers or columns with numbers.
 - `ALTER TABLE` can add a column, rename, set a default and drop a check. `CHECK` and `NOT NULL`
   are written in `CREATE`.
+- A condition on the series column or the time is fast: blocks of other devices and other times
+  are not read. A condition on another column reads everything.
+- Rows come in no order. `ORDER BY time` sorts them.
+- A table with fewer than 128,000 rows gains nothing from being a time series.
 - `KEEP`, which deletes old rows, is refused until it is built.
 
 ### Indexes

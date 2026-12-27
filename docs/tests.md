@@ -24,6 +24,7 @@ One number, the seed, decides everything, so a failure can be repeated. See
 |---|---|---|
 | [src/sql/sim.rs](../src/sql/sim.rs), bank | Clients move money, write notes and change the schema, while servers crash, lose their disk or are replaced, and others restore | No confirmed change is lost, except with the disk since the last flush, restores are exact, none is half done, the sum of the money stays the same, and indexes fit their tables |
 | [src/sql/sim.rs](../src/sql/sim.rs), queue | Clients add jobs and take them | No job is lost or done twice |
+| [src/sql/sim.rs](../src/sql/sim.rs), meter | Clients add readings to a time series that seals every 30 rows | No reading is lost or there twice, in the tree or in a block, also after a crash and in a restore |
 | [src/store/s3/sim.rs](../src/store/s3/sim.rs) | Random commits, branches, restores and GC, while other servers take over | The store always has what it should, and a server that was replaced can never write again |
 | [src/store/s3/sim/every_step.rs](../src/store/s3/sim/every_step.rs) | No seed: fixed stories with flushes, GC, reclaim and restores, where each request to S3 and each operation of the local disk fails once, or the server crashes there, and then the power may fail | After any single failure, the same machine has every confirmed change, another one has at least the last flush, and restores are right |
 | [src/store/s3/log/on_fake_disk.rs](../src/store/s3/log/on_fake_disk.rs) | The local log on a disk that fails, and that forgets what was not synced when the power fails | Every confirmed change is there, and one that failed is there completely or not at all |
@@ -40,6 +41,7 @@ the fault of the change. Those that end in `_with_new_seeds` run every night wit
 | [src/btree/write.rs](../src/btree/write.rs) | Random changes, compared with a map | The tree stores what it was given, and old versions never change |
 | [src/btree/gc.rs](../src/btree/gc.rs) | GC in the middle of random changes | GC deletes all garbage, and nothing that is in use |
 | [src/series/tests.rs](../src/series/tests.rs) | Encodes random columns of a time series, and decodes them | Every value comes back with the same bits, in every encoding |
+| [src/sql/tests/blocks.rs](../src/sql/tests/blocks.rs) | The same random rows in a time series and in a normal table, with seals of 1 to 300 rows, and random queries on both | Sealing changes no result: conditions, `count`, `OFFSET`, groups and joins give the same |
 | [src/relational/rows.rs](../src/relational/rows.rs) | Random inserts, updates and deletes | Indexes always fit their table |
 | [src/store/s3/tests.rs](../src/store/s3/tests.rs) | Random commits, crashes and GC, then a restore to a random time | A restore gives exactly what was there |
 | [src/store/s3/log.rs](../src/store/s3/log.rs) | Leaves out random parts of the last write, as a power failure can | The last commit is there completely or not at all |

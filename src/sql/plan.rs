@@ -47,6 +47,7 @@ use crate::{
     relational::{
         Column, Date, Decimal, Event, Index, MAX_SMALL_DIGITS, Numbering, Rounding, Size, Table,
         Type, Value,
+        blocks::Block,
         rows::{self, Columns},
     },
 };
@@ -233,6 +234,85 @@ pub struct Access {
     has_limits: bool,
     /// About how many rows will be read.
     rows: u64,
+    /// For a time series: which of its blocks can have rows that match.
+    pub blocks: Option<BlockLimits>,
+}
+
+/// What the condition says about the two columns that the blocks of a time series are
+/// sorted by. A block whose rows are all outside of one of them is not read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockLimits {
+    pub time: ColumnLimit,
+    /// Of the column that says what a row belongs to, if the table has one.
+    pub series: Option<ColumnLimit>,
+}
+
+impl BlockLimits {
+    fn new(limits: &Limits<'_>) -> Option<Self> {
+        let series = limits.table.series.as_ref()?;
+        let of = |column: &usize| limits.columns[*column].clone();
+        Some(Self {
+            time: of(&series.time),
+            series: series.columns.first().map(of),
+        })
+    }
+
+    /// Returns whether the condition says anything about the series of a row.
+    pub fn has_series(&self) -> bool {
+        self.series.as_ref().is_some_and(|limit| {
+            limit.values.is_some()
+                || limit.start != Bound::Unbounded
+                || limit.end != Bound::Unbounded
+        })
+    }
+
+    /// Returns whether a row of this series can match.
+    pub fn is_series(&self, series: &Value) -> bool {
+        let limit = self.series.as_ref();
+        limit.is_none_or(|limit| limit.can_have(series, series))
+    }
+
+    /// Returns whether a block can have a row that matches.
+    pub fn can_have(&self, block: &Block) -> bool {
+        let (least, greatest) = &block.time;
+        let in_series = match (&self.series, &block.series) {
+            (Some(limit), Some((first, last))) => limit.can_have(first, last),
+            _ => true,
+        };
+        in_series && self.time.can_have(least, greatest)
+    }
+}
+
+impl ColumnLimit {
+    /// Returns whether a value from `least` to `greatest`, which are not NULL, can be within
+    /// the limit. What cannot be compared counts as possible.
+    fn can_have(&self, least: &Value, greatest: &Value) -> bool {
+        let is = |a: &Value, b: &Value, wanted: &[Ordering]| {
+            a.compare(b).is_none_or(|order| wanted.contains(&order))
+        };
+        let (less, more) = (Ordering::Less, Ordering::Greater);
+        let after_start = match &self.start {
+            Bound::Unbounded => true,
+            Bound::Included(start) => is(greatest, start, &[more, Ordering::Equal]),
+            Bound::Excluded(start) => is(greatest, start, &[more]),
+        };
+        let before_end = match &self.end {
+            Bound::Unbounded => true,
+            Bound::Included(end) => is(least, end, &[less, Ordering::Equal]),
+            Bound::Excluded(end) => is(least, end, &[less]),
+        };
+        let is_inside = |value: &Value| {
+            // The columns are never NULL.
+            *value != Value::Null
+                && is(least, value, &[less, Ordering::Equal])
+                && is(greatest, value, &[more, Ordering::Equal])
+        };
+        let has_value = self
+            .values
+            .as_ref()
+            .is_none_or(|values| values.iter().any(is_inside));
+        after_start && before_end && has_value
+    }
 }
 
 /// The values of the first columns of a primary key or index.
@@ -1507,7 +1587,9 @@ fn way(limits: &Limits<'_>, needed: &Needed, position: Option<usize>) -> Option<
     let of_rows = |output| Columns::new(table, condition, output);
     let Some(index) = position.map(|position| &table.indexes[position]) else {
         let (read, skip) = (of_rows(output), of_rows(&nothing));
-        return Some(limits.access(None, &table.primary_key, &[], read, skip));
+        let mut access = limits.access(None, &table.primary_key, &[], read, skip);
+        access.blocks = BlockLimits::new(limits);
+        return Some(access);
     };
     if !limits.has_all_rows(index, &[]) {
         return None;
@@ -1602,8 +1684,8 @@ pub struct Limits<'t> {
 }
 
 /// A column can only have these values. All of them fit the type of the column.
-#[derive(Clone)]
-struct ColumnLimit {
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColumnLimit {
     /// Sorted, and without duplicates.
     values: Option<Vec<Value>>,
     start: Bound<Value>,
@@ -1931,6 +2013,7 @@ impl<'t> Limits<'t> {
             equal: 0,
             has_limits: false,
             rows: 0,
+            blocks: None,
         };
         // Every combination of the known values of the first columns.
         let mut prefixes = vec![Vec::new()];

@@ -1,6 +1,7 @@
 //! Tables, rows and indexes, stored as keys and values in the B-tree.
 
 mod alter;
+pub mod blocks;
 pub(crate) mod catalog;
 mod check;
 mod condition;
