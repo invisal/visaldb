@@ -180,7 +180,7 @@ fn without_users_the_pages_are_open_on_this_computer() {
 
     let me = server.get("/api/me", &[API]);
     assert_eq!(me.status, 200, "{}", me.body);
-    assert_eq!(me.body, r#"{"admin":true,"has_users":false,"user":null}"#);
+    assert_eq!(me.body, r#"{"admin":true,"has_users":false,"in_config":false,"user":null}"#);
     let databases = server.get("/api/databases", &[API]);
     let databases: serde_json::Value = serde_json::from_str(&databases.body).unwrap();
     assert_eq!(databases["storage"], "files");
@@ -266,7 +266,7 @@ fn users_log_in_with_the_password_of_the_config() {
     assert!(!set.contains("Secure"), "{set}");
     let cookie = format!("Cookie: {}", answer.cookie());
     let me = server.get("/api/me", &[API, &cookie]);
-    assert_eq!(me.body, r#"{"admin":true,"has_users":true,"user":"app"}"#);
+    assert_eq!(me.body, r#"{"admin":true,"has_users":true,"in_config":true,"user":"app"}"#);
     let databases = server.get("/api/databases", &[API, &cookie]);
     assert_eq!(databases.status, 200);
     assert!(databases.body.contains("postgres"));
@@ -855,7 +855,10 @@ fn each_user_sees_what_they_may() {
 
     let ana = log_in("ana", "first").unwrap();
     let me = ask(&ana, "GET", "/api/me", "").body;
-    assert_eq!(me, r#"{"admin":false,"has_users":true,"user":"ana"}"#);
+    assert_eq!(
+        me,
+        r#"{"admin":false,"has_users":true,"in_config":false,"user":"ana"}"#
+    );
     let databases = ask(&ana, "GET", "/api/databases", "").body;
     assert!(databases.contains("shop") && databases.contains("\"level\":\"editor\""));
     assert!(!databases.contains("hidden") && !databases.contains("postgres"));
@@ -922,6 +925,62 @@ fn each_user_sees_what_they_may() {
     assert_eq!(ask(&admin, "DELETE", "/api/roles/ana", "").status, 204);
     assert_eq!(ask(&ana, "GET", "/api/me", "").status, 401);
     assert_eq!(ask(&admin, "DELETE", "/api/roles/app", "").status, 409);
+}
+
+#[test]
+fn users_change_their_own_password() {
+    let directory = Directory::new("own-password");
+    let config = directory.config(&format!(
+        r#""admin": {{ "listen": "127.0.0.1:0" }}, {USERS}"#
+    ));
+    let server = Server::start(&config, true);
+    let log_in = |user: &str, password: &str| {
+        let body = format!(r#"{{"user": "{user}", "password": "{password}"}}"#);
+        let answer = server.request("POST", "/api/login", &[API], &body);
+        (answer.status == 200).then(|| format!("Cookie: {}", answer.cookie()))
+    };
+    let ask = |cookie: &str, method: &str, path: &str, body: &str| {
+        server.request(method, path, &[API, cookie], body)
+    };
+    let change = |cookie: &str, current: &str, password: &str| {
+        let body = format!(r#"{{"current": "{current}", "password": "{password}"}}"#);
+        ask(cookie, "POST", "/api/me/password", &body)
+    };
+    let admin = log_in("app", "secret").unwrap();
+    let role = r#"{"name": "ana", "password": "first", "admin": false,
+                   "all_databases": "reader", "databases": []}"#;
+    assert_eq!(ask(&admin, "POST", "/api/roles", role).status, 201);
+    let here = log_in("ana", "first").unwrap();
+    let elsewhere = log_in("ana", "first").unwrap();
+
+    // Not without a login, and not without the password of now.
+    assert_eq!(change("Cookie: none=1", "first", "second").status, 401);
+    assert_eq!(ask(&here, "POST", "/api/me/password", "{}").status, 400);
+    assert_eq!(change(&here, "wrong", "second").status, 403);
+    assert_eq!(change(&here, "first", "").status, 400);
+    assert_eq!(ask(&here, "GET", "/api/me", "").status, 200);
+    assert!(log_in("ana", "second").is_none());
+
+    let changed = change(&here, "first", "second");
+    assert_eq!(changed.status, 204, "{}", changed.body);
+    // The browser that changed it stays logged in. The others have to log in again.
+    assert_eq!(ask(&here, "GET", "/api/me", "").status, 200);
+    assert_eq!(ask(&elsewhere, "GET", "/api/me", "").status, 401);
+    assert!(log_in("ana", "first").is_none());
+    assert!(log_in("ana", "second").is_some());
+    // Nothing else of the user changed.
+    let list: Json = serde_json::from_str(&ask(&admin, "GET", "/api/roles", "").body).unwrap();
+    assert_eq!(list[0]["name"], "ana");
+    assert_eq!(list[0]["all_databases"], "reader");
+
+    // Only the config changes the users that are in it, and the pages know.
+    let me = ask(&admin, "GET", "/api/me", "").body;
+    assert_eq!(
+        me,
+        r#"{"admin":true,"has_users":true,"in_config":true,"user":"app"}"#
+    );
+    assert_eq!(change(&admin, "secret", "other").status, 409);
+    assert!(log_in("app", "secret").is_some());
 }
 
 #[test]

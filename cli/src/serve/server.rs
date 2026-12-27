@@ -496,6 +496,16 @@ impl Server {
         Ok(())
     }
 
+    /// For the admin pages: a user gives themselves another password, as with ALTER ROLE.
+    pub fn set_password(&self, name: &str, password: &str) -> Result<(), Refusal> {
+        self.check_changeable()?;
+        let names = [name.to_owned()];
+        self.roles
+            .update(&names, |role| role.set_password(password))?;
+        self.end_outdated(None);
+        Ok(())
+    }
+
     pub fn drop_role(&self, name: &str) -> Result<(), Refusal> {
         self.check_changeable()?;
         self.roles.remove(&[name.to_owned()], false)?;

@@ -44,6 +44,8 @@ export type Me = {
   /** May do everything, as everyone may when the server has no users. */
   admin: boolean;
   has_users: boolean;
+  /** The user is in the config of the server, so only that changes the password. */
+  in_config: boolean;
 };
 
 /** What a user may do in a database. A reader only reads. */
@@ -79,6 +81,10 @@ export const login = (user: string, password: string) =>
   api<{ user: string }>("/login", { method: "POST", body: JSON.stringify({ user, password }) });
 
 export const logout = () => api<void>("/logout", { method: "POST" });
+
+/** The password of who is logged in. This login stays, and the others of the user end. */
+export const changePassword = (current: string, password: string) =>
+  api<void>("/me/password", { method: "POST", body: JSON.stringify({ current, password }) });
 
 export type Storage = "files" | "s3";
 
