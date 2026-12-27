@@ -211,9 +211,12 @@ It is decided for each block. Recent rows, and a block with very many groups, ar
   values. So values are added in the order of the rows, to the sum that the group has so far.
   A query gives the same before and after its rows are sealed.
 - **The group of a row is not calculated for each row.** `time_bucket` never gets less when the
-  time gets greater. So the times of a block are cut into parts with one group each, by asking
-  for the group of a few times. If that takes too many cuts, the block is read as rows, and
-  that is decided before anything is read. [Lesson 042](../lessons/042-decide-before-the-work.md).
+  time gets greater. So the times of a block are cut into parts with one group each. Where a
+  part ends is calculated from the function, and then checked by asking for the group of the
+  time before and at that end: two questions for each part. A guess that is wrong, as for a
+  function inside another one, is searched for instead, which takes about 30. If all of it
+  takes too many steps, the block is read as rows, and that is decided before anything is
+  read. [Lesson 042](../lessons/042-decide-before-the-work.md).
 
 ### Joins
 
@@ -345,8 +348,8 @@ chunks. Times in ms.
 | One series, the long time: `count`, `avg` | 2.5 | **0.4** | 2.5 | **1.1** | 2.4 | **1.9** |
 | One series: its last time | 1.7 | **0.5** | 3.2 | **2.1** | 3.0 | **1.6** |
 | All series, the short time: `avg` for each | **10.5** | 30 | 2.1 | **0.6** | 6.7 | **3.4** |
-| All series, the long time by hour: `avg` | **89** | 153 | 38 | **29** | 103 | **27** |
-| All series, the long time by hour: `count(*)` | **18** | 134 | 29 | **25** | 93 | **10** |
+| All series, the long time by hour: `avg` | **89** | 153 | **11** | 29 | **19** | 27 |
+| All series, the long time by hour: `count(*)` | **18** | 134 | **7.9** | 25 | 14 | **10** |
 | The long time: `count(*)` | **1.0** | 49 | 3.3 | **1.1** | **4.1** | 7.8 |
 | All rows: `count`, `avg`, `max` | 86 | **66** | 28 | **19** | 35 | **33** |
 | All rows: first and last time | **1.1** | 52 | **2.4** | 13 | **2.0** | 13 |
@@ -362,12 +365,13 @@ What it says:
   at a time. This is the number to tell people.
 - **On real rows we are 2 to 3 times smaller** than TimescaleDB with compressed chunks, and
   need no step to get there.
-- **On real rows TimescaleDB is faster for most queries**, mostly by 1.5 to 4 times. We are
-  faster where the seal answers: the first and last time, and a count.
-- **Groups by hour over all series are slow with real rows**: 103 ms and 27 for the taxis. A
-  seal has 32 hours of trips there, so a block has 32 groups, which is more cuts than a block
-  may take, and the block is read as rows. With the made up rows a seal has 21 minutes. The
-  edge of a group could be calculated and not searched for.
+- **On real rows TimescaleDB is faster for one series and for small ranges**, mostly by 1.5 to
+  4 times. We are faster where the seal answers, and for groups by hour over all series.
+- **Groups by hour were slow with real rows, and are not any more**: 103 ms for the taxis,
+  now 19, and 27 in TimescaleDB. A seal has 32 hours of trips there, so a block has 32 groups.
+  Searching for the end of each took more steps than a block may take, and the block was read
+  as rows. Now the end of a group is calculated. The two lines above are measured after that,
+  and the other lines before.
 - **A condition on a value, and the last row of each series, are 4 to 16 times slower**
   everywhere. Both read rows here.
 - **Adding rows is as fast**, through SQL as text. The 460,000 above are without SQL.
@@ -387,7 +391,6 @@ keep the log to restore to any commit, and PostgreSQL keeps its own until the ne
 | One device over months | 3 times slower than with a key for a day, and more seals for each day | Merging seals |
 | Very many devices | With 100,000, a device has one row in a seal | Merging seals |
 | `DECIMAL`, and `sum` of an expression | Rows are read | |
-| Groups by hour, when a seal has many hours | The block is read as rows: 103 ms for a week of taxi trips, and 27 in TimescaleDB | Calculate the edges of the groups, and do not search for them |
 | A join | Reads all blocks, unless the query has a condition on the series or time | Skipping blocks by the values of the other table |
 
 **Missing**

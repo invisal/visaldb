@@ -205,6 +205,27 @@ impl Unit {
             _ => return None,
         })
     }
+
+    /// How long one of it is.
+    pub fn length(self) -> Interval {
+        let (months, days, micros) = match self {
+            Unit::Microsecond => (0, 0, 1),
+            Unit::Millisecond => (0, 0, 1000),
+            Unit::Second => (0, 0, SECOND),
+            Unit::Minute => (0, 0, MINUTE),
+            Unit::Hour => (0, 0, HOUR),
+            Unit::Day => (0, 1, 0),
+            Unit::Week => (0, 7, 0),
+            Unit::Month => (1, 0, 0),
+            Unit::Quarter => (3, 0, 0),
+            Unit::Year => (12, 0, 0),
+        };
+        Interval {
+            months,
+            days,
+            micros,
+        }
+    }
 }
 
 impl Timestamp {

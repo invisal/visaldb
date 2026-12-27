@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    relational::{DecimalSum, Table, Type, Value, encode_equal},
+    relational::{DecimalSum, Table, Timestamp, Type, Value, encode_equal},
 };
 
 /// How to turn rows into groups. The result has a row for each group, with the keys
@@ -348,6 +348,18 @@ impl<'p> Groups<'p> {
             encode_equal(&mut encoded, &*key.evaluate(row)?);
         }
         Ok(encoded)
+    }
+
+    /// Returns a guess of the first time after `micros` at which a row is in another group,
+    /// if nothing but the time of the row changes. It is right for `time_bucket` and
+    /// `date_trunc` of the time itself. Who asks must check it, as it is wrong for other keys.
+    pub fn next_edge(&self, micros: i64) -> Option<i64> {
+        let time = Timestamp::new(micros)?;
+        let edges = self.grouping.keys.iter().filter_map(|key| match key {
+            Expression::Time(function, _) => Some(function.next_edge(time)?.micros()),
+            _ => None,
+        });
+        edges.min()
     }
 
     /// Returns the number of the group that a row belongs to, which is a new one if it is the

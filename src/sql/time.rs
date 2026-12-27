@@ -51,6 +51,17 @@ impl TimeFunction {
         })
     }
 
+    /// Returns the first time after `time` for which this gives another result than for
+    /// `time`, if it is one that cuts time into pieces. `None` if there is no such time in
+    /// the years that a time can have.
+    pub fn next_edge(self, time: Timestamp) -> Option<Timestamp> {
+        match self {
+            TimeFunction::Shift(_) => None,
+            TimeFunction::Truncate(unit) => time.truncated(unit)?.plus(unit.length()),
+            TimeFunction::Bucket(width) => time.bucket(width)?.plus(width),
+        }
+    }
+
     /// How an error calls it.
     pub fn name(self) -> &'static str {
         match self {

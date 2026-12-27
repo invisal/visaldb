@@ -853,6 +853,16 @@ fn sums_and_averages_of_a_block_are_calculated_on_its_columns() {
             10
         )
     );
+    // Many groups in a block: one of 100 rows has 17 minutes. The end of a minute is
+    // calculated, and not searched for, which would take too long.
+    assert_eq!(
+        read(
+            "SELECT count(*), sum(c), max(n) FROM (SELECT time_bucket('1 minute', time) AS m, \
+             count(*) AS c, max(n) AS n FROM s GROUP BY m) q"
+                .to_owned()
+        ),
+        found("85|6060|6059", 60)
+    );
     // What is not of this shape reads rows.
     for sql in [
         "SELECT sum(n + 1) FROM s",

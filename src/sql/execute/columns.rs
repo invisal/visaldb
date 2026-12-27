@@ -88,13 +88,14 @@ pub async fn add_block(
     let time_value = |micros: i64| blocks::from_integer(&table.columns[time], micros);
     let ends = match by_time {
         true => {
+            let edge = |micros: i64| output.next_edge(micros);
             let mut keys = |micros: i64| {
                 row[time] = time_value(micros);
                 output.keys_of(row)
             };
-            // A cut takes about as long as a row. With many groups in a block, rows are
-            // not slower.
-            match parts(first, last, block.rows / 4 + 64, &mut keys) {
+            // A part takes about as long as a few rows. With many groups in a block, rows
+            // are not slower.
+            match parts(first, last, block.rows / 4 + 64, &mut keys, &edge) {
                 Ok(Some(ends)) => ends,
                 // Or the keys cannot be calculated for a time, which a row may have or not.
                 _ => return Ok(false),
@@ -285,41 +286,60 @@ fn numbers_by_row<'b>(rows: &'b BlockRows<'_>, column: usize) -> Option<ByRow<'b
 }
 
 /// Cuts the times from `first` to `last` into parts of which all times have the same keys, and
-/// returns the last time of each, in order. `keys` never gets less for a later time, so two
-/// times with the same keys have only such times between them.
+/// returns the last time of each, in order. `keys` never gets less for a later time, so the
+/// times with the same keys are one after the other.
 ///
-/// Returns `None` if that takes more than `budget` cuts.
+/// `edge` is a guess of where the part of a time ends: the first time after it with other
+/// keys. A right guess costs two calls of `keys`, and a wrong one is searched for, which costs
+/// one for each bit of the time. Returns `None` if all that takes more than `budget` steps.
 fn parts(
     first: i64,
     last: i64,
     mut budget: usize,
     keys: &mut impl FnMut(i64) -> Result<Vec<u8>>,
+    edge: &impl Fn(i64) -> Option<i64>,
 ) -> Result<Option<Vec<i64>>> {
-    let mut ends: Vec<i64> = Vec::new();
-    // The keys of the part before.
-    let mut before: Option<Vec<u8>> = None;
-    // The later ones are below, so that the parts come in order.
-    let mut left = vec![(first, keys(first)?, last, keys(last)?)];
-    while let Some((first, of_first, last, of_last)) = left.pop() {
-        if of_first == of_last {
-            // A cut can be between two times of the same group.
-            match (ends.last_mut(), &before) {
-                (Some(end), Some(before)) if *before == of_first => *end = last,
-                _ => ends.push(last),
-            }
-            before = Some(of_first);
-            continue;
-        }
+    let mut ends = Vec::new();
+    let of_last = keys(last)?;
+    let (mut start, mut of_start) = (first, keys(first)?);
+    while of_start != of_last {
         if budget == 0 {
             return Ok(None);
         }
         budget -= 1;
-        // The keys are not the same, so these are two times at least.
-        let middle = first + (last - first) / 2;
-        let (of_middle, of_next) = (keys(middle)?, keys(middle + 1)?);
-        left.push((middle + 1, of_next, last, of_last));
-        left.push((first, of_first, middle, of_middle));
+        // The first time of the next part, and its keys.
+        let mut next = None;
+        if let Some(guess) = edge(start).filter(|guess| *guess > start && *guess <= last)
+            && keys(guess - 1)? == of_start
+        {
+            let of_guess = keys(guess)?;
+            if of_guess != of_start {
+                next = Some((guess, of_guess));
+            }
+        }
+        let (next, of_next) = match next {
+            Some(next) => next,
+            None => {
+                // `same` has the keys of the start, and `other` has not.
+                let (mut same, mut other) = (start, last);
+                while other - same > 1 {
+                    if budget == 0 {
+                        return Ok(None);
+                    }
+                    budget -= 1;
+                    let middle = same + (other - same) / 2;
+                    match keys(middle)? == of_start {
+                        true => same = middle,
+                        false => other = middle,
+                    }
+                }
+                (other, keys(other)?)
+            }
+        };
+        ends.push(next - 1);
+        (start, of_start) = (next, of_next);
     }
+    ends.push(last);
     Ok(Some(ends))
 }
 
@@ -327,26 +347,60 @@ fn parts(
 mod tests {
     use super::*;
 
+    /// Groups of 10.
+    fn keys(time: i64) -> Result<Vec<u8>> {
+        Ok(time.div_euclid(10).to_be_bytes().to_vec())
+    }
+
+    fn ends_of(first: i64, last: i64) -> Vec<i64> {
+        let ends = (first.div_euclid(10)..last.div_euclid(10)).map(|group| group * 10 + 9);
+        ends.chain([last]).collect()
+    }
+
     #[test]
     fn times_are_cut_where_the_keys_change() {
-        // Groups of 10, and each time is asked for less often than there are times.
+        let right = |time: i64| Some(time.div_euclid(10) * 10 + 10);
+        let none = |_: i64| None;
+        // Wrong in every way: too early, too late, not after the time, and past the end.
+        let wrong =
+            |time: i64| Some([time + 1, time + 13, time, time - 5, i64::MAX][time as usize % 5]);
+        for (first, last) in [
+            (-25, 1017),
+            (30, 39),
+            (7, 7),
+            (39, 40),
+            (0, 9),
+            (9, 10),
+            (-1, 0),
+        ] {
+            let expected = ends_of(first, last);
+            for guess in [&right as &dyn Fn(i64) -> Option<i64>, &none, &wrong] {
+                let edge = |time: i64| guess(time);
+                let found = parts(first, last, 100_000, &mut keys, &edge);
+                assert_eq!(found.unwrap(), Some(expected.clone()), "{first} to {last}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_right_guess_takes_few_steps() {
+        let right = |time: i64| Some(time.div_euclid(10) * 10 + 10);
+        let none = |_: i64| None;
+        // 104 parts, in a range of a thousand million.
+        let (first, last) = (500_000_000, 500_001_037);
         let mut asked = 0;
-        let mut keys = |time: i64| {
+        let mut counted = |time: i64| {
             asked += 1;
-            Ok(time.div_euclid(10).to_be_bytes().to_vec())
+            keys(time)
         };
-        let ends = parts(-25, 1017, 1000, &mut keys).unwrap().unwrap();
-        let mut expected: Vec<i64> = (-3..=100).map(|group| group * 10 + 9).collect();
-        expected.push(1017);
-        assert_eq!(ends, expected);
-        assert!(asked < 1043 * 2, "{asked}");
-        // One group is one part, and one time too.
-        let mut keys = |time: i64| Ok(time.div_euclid(10).to_be_bytes().to_vec());
-        assert_eq!(parts(30, 39, 0, &mut keys).unwrap(), Some(vec![39]));
-        assert_eq!(parts(7, 7, 0, &mut keys).unwrap(), Some(vec![7]));
-        assert_eq!(parts(39, 40, 1, &mut keys).unwrap(), Some(vec![39, 40]));
-        // Too many groups.
-        assert_eq!(parts(39, 40, 0, &mut keys).unwrap(), None);
-        assert_eq!(parts(0, 1000, 20, &mut keys).unwrap(), None);
+        let found = parts(first, last, 104, &mut counted, &right).unwrap();
+        assert_eq!(found, Some(ends_of(first, last)));
+        assert!(asked <= 2 + 2 * 104, "{asked}");
+        // One step too few. And without a guess, each part is searched for.
+        assert_eq!(parts(first, last, 102, &mut keys, &right).unwrap(), None);
+        assert_eq!(parts(first, last, 104, &mut keys, &none).unwrap(), None);
+        // One group needs no step at all.
+        assert_eq!(parts(30, 39, 0, &mut keys, &none).unwrap(), Some(vec![39]));
+        assert_eq!(parts(39, 40, 0, &mut keys, &right).unwrap(), None);
     }
 }

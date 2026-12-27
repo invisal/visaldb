@@ -494,6 +494,11 @@ pub trait Target {
         Ok(Vec::new())
     }
 
+    /// As `Groups::next_edge`.
+    fn next_edge(&self, _micros: i64) -> Option<i64> {
+        None
+    }
+
     /// As `Groups::group_of`.
     fn group_of(&mut self, _row: &[Value]) -> Result<usize> {
         Ok(0)
@@ -542,6 +547,10 @@ impl Target for Groups<'_> {
 
     fn keys_of(&self, row: &[Value]) -> Result<Vec<u8>> {
         self.keys_of(row)
+    }
+
+    fn next_edge(&self, micros: i64) -> Option<i64> {
+        self.next_edge(micros)
     }
 
     fn group_of(&mut self, row: &[Value]) -> Result<usize> {
