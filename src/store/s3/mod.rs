@@ -277,6 +277,8 @@ struct State {
     /// The first file of the local log that no segment has completely, as far as this store
     /// flushed.
     flushed_through: u64,
+    /// The segment of that flush. Its log has this number, also if it is uploaded later.
+    flushed_at: u64,
     /// The time of the last flush since the store opened, in milliseconds since 1970.
     last_flush: Option<u64>,
     /// What the local log has that no segment has yet.
@@ -1187,7 +1189,11 @@ impl<O: ObjectStore> S3Store<O> {
         // Only after the pages can be found, so that a GC that begins now keeps them.
         self.space.committed(header.pages.into_iter());
         if let Kind::Flush { through } = kind {
-            self.state_mut().flushed_through = through;
+            {
+                let mut state = self.state_mut();
+                state.flushed_through = through;
+                state.flushed_at = header.sequence;
+            }
             // If this fails, the files stay, and the next flush uploads them with its own. A
             // restore only needs that they are in the first log after its time.
             let _ = self.upload_log().await;
@@ -1200,9 +1206,12 @@ impl<O: ObjectStore> S3Store<O> {
     /// nothing if there are none. The caller has the turn.
     async fn upload_log(&self) -> Result<()> {
         // Never those after it, although they are not written to any more if a flush failed.
+        // With the number of the flush, and not of the newest segment: a restore takes the
+        // first log after a segment for the changes after it, and these are from before the
+        // flush (see docs/lessons/043-a-late-upload-with-a-new-name.md).
         let (sequence, through) = {
             let state = self.state();
-            (state.sequence, state.flushed_through)
+            (state.flushed_at, state.flushed_through)
         };
         let history = self.log().history_before(through)?;
         if let Some(history) = history {
@@ -1716,6 +1725,7 @@ async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
                 unsure: None,
                 taken_over: false,
                 flushed_through: 0,
+                flushed_at: 0,
                 last_flush: None,
                 local: None,
                 #[cfg(test)]
@@ -1746,6 +1756,7 @@ async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
                 unsure: None,
                 taken_over: false,
                 flushed_through: 0,
+                flushed_at: 0,
                 last_flush: None,
                 local: None,
                 #[cfg(test)]
@@ -1830,6 +1841,7 @@ async fn create(objects: &impl ObjectStore, writer: u64, log: u64) -> Result<Opt
         unsure: None,
         taken_over: false,
         flushed_through: 0,
+        flushed_at: 0,
         last_flush: None,
         local: None,
         #[cfg(test)]

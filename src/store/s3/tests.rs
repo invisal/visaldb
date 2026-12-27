@@ -2080,6 +2080,42 @@ fn a_restore_is_exact_or_fails_if_the_log_cannot_be_uploaded() {
     assert_eq!(get(&store, "older", b"a"), Some(vec![8]));
 }
 
+/// A log that is uploaded later than its flush keeps the number of that flush. A restore uploads
+/// it after its own flush, and a commit and a compaction can come in between. With the number of
+/// the newest segment, a restore took it for the changes after the flush, and had none of them.
+#[test]
+fn a_log_that_is_uploaded_late_is_not_taken_for_later_changes() {
+    let directory = TemporaryDirectory::new("history-late");
+    let objects = SimObjects::default();
+    set_minute(0);
+    let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+    change_each_minute(&store, 1, &[]);
+    set_minute(2);
+    objects.fail_puts_of("log/", Hold::BeforeArriving, 1);
+    run(store.flush()).unwrap();
+    set_minute(3);
+    put(&store, MAIN_BRANCH, b"a", &[3]).unwrap();
+    set_minute(4);
+    // A segment that is no flush, as of a compaction.
+    let pages = {
+        let state = store.state();
+        let pages = state.pages.iter();
+        pages.map(|(id, location)| (*id, *location)).collect()
+    };
+    assert!(run(store.move_pages(pages)).unwrap() > 0);
+    // What a restore does once it has the turn again.
+    run(store.upload_log()).unwrap();
+
+    set_minute(5);
+    for (name, minute) in [("first", 1), ("flushed", 2), ("second", 3), ("moved", 4)] {
+        let changed = at_minute(if minute < 3 { 1 } else { 3 });
+        assert_eq!(run(store.restore(to_new(name, minute))).unwrap(), changed);
+        let value = if minute < 3 { 1 } else { 3 };
+        assert_eq!(get(&store, name, b"a"), Some(vec![value]));
+    }
+    store.check();
+}
+
 /// GC must not forget the pages of a branch that a restore made and that no segment had yet:
 /// another restore can go back to when it was there. Also if a crash came in between, and the
 /// branch is gone again, so that nothing seems to be in the log.
