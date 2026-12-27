@@ -783,6 +783,12 @@ impl Columns {
     fn needs_value(&self) -> bool {
         !(self.condition.value.is_empty() && self.rest.value.is_empty())
     }
+
+    /// Returns whether any column comes from the key. If none does, `decode` does not look
+    /// at the key.
+    fn needs_key(&self) -> bool {
+        !(self.condition.key.is_empty() && self.rest.key.is_empty())
+    }
 }
 
 fn targets(columns: &[usize], needed: &dyn Fn(usize) -> bool) -> Vec<Option<usize>> {
@@ -868,10 +874,11 @@ impl<R: Reader> RowCursor<'_, R> {
         mut add: impl FnMut(&mut [Value]) -> Result<bool> + Send,
     ) -> Result<()> {
         let needs_value = columns.needs_value();
+        let needs_key = columns.needs_key();
         let needs_table = self.index.is_some() && !columns.only_index;
         loop {
             // All that are left in a page, without waiting in between.
-            while !needs_table && let Some((key, value)) = self.cursor.next_loaded() {
+            while !needs_table && let Some((key, value)) = self.cursor.next_loaded(needs_key) {
                 self.count.one();
                 if columns.decode(self.table, key, value, row, &mut matches)? && !add(row)? {
                     return Ok(());

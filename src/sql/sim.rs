@@ -336,7 +336,9 @@ fn simulate_sql_for_long() {
 
 #[test]
 fn simulate_queue() {
-    let all = simulate_seeds::<Queue>(0..40);
+    // Enough seeds for more than 20 failures: fewer pages are written since the keys of a
+    // page store their start once, and each write is one chance to fail.
+    let all = simulate_seeds::<Queue>(0..55);
     assert!(all.commits > 5_000 && all.conflicts > 500, "{all:?}");
     assert!(all.unknown > 100 && all.failures > 20, "{all:?}");
     assert_store_was_busy(&all);

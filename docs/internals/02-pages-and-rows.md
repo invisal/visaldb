@@ -32,7 +32,7 @@ Every page starts with the same header of 12 bytes.
 | 1 | 1 | Format version | Always 2 |
 | 2 | 2 | Record count | How many records the page has. 0 in an overflow page |
 | 4 | 2 | Records start | Where the lowest record begins. 4096 if there are none |
-| 6 | 2 | Prefix length | Kept for prefix compression. Always 0 for now |
+| 6 | 2 | Prefix length | How many bytes all keys of the node start with, see [below](#the-prefix-of-a-node). 0 in an overflow page |
 | 8 | 4 | Checksum | CRC-32 of the page's own ID (8 bytes), then of the page without the checksum |
 
 The checksum has the page ID in it, so an intact page that was read from the wrong place is
@@ -45,20 +45,52 @@ Leaves and internal nodes are laid out the same way. Only their records are diff
 | Part | Size | Description |
 |---|---|---|
 | Header | 12 | As above |
+| Prefix | prefix length | What all keys of the node start with |
 | Offsets | 2 for each record | The position of each record in the page, sorted by key |
 | Free space | the rest | Gets smaller from both sides |
 | Records | varies | New records go right below the lowest one, in any key order |
 
 Removed records leave unused bytes behind.
 
+### The prefix of a node
+
+The keys of a page are neighbors, so they mostly start with the same bytes: the ID of the
+table or index, then the first columns. In a full-text index, a page mostly has the rows of one
+term. The node stores that start once, and each record has only the rest of its key. The key
+length of a record is the length of that rest.
+
+- **The prefix is what the smallest and the greatest key share.** All keys between them start
+  with it too.
+- **A node gets its prefix when it runs out of space, and not before.** A page that never fills
+  up has a prefix of 0 bytes, and a reader gets its keys without copying. When a record does
+  not fit, the node is written again with the longest prefix its keys have, and the record is
+  tried once more. Only if that fails is the node split.
+- **Only if the prefix frees an eighth of the page**, 510 bytes. Reading a key of a node with a
+  prefix copies it, which made reading many rows about a tenth slower. The rows of a table are
+  large next to what their keys share: 35 rows of 100 bytes with keys that count up free 245
+  bytes. Such a page stays without a prefix. A page of an index frees a third or more.
+- **Each node decides for itself**, so one table or index has nodes with a prefix next to nodes
+  without. A reader needs only the prefix length in the header of the node it reads.
+- **A key that does not start with the prefix makes it shorter.** The node is written again,
+  and every record gets the bytes that the prefix lost.
+- **Searching compares the prefix once.** Then only the rests are compared.
+- **The first key of an internal node has no part in it.** That key is empty whatever its
+  record holds.
+- **How much a node takes depends on its neighbors in it.** So a split builds both halves to
+  see that they fit, and a merge builds the node to see that it fits. Adding up the sizes of
+  the records is wrong, see [lesson 045](../lessons/045-a-record-has-no-size-of-its-own.md).
+
+A server from before prefixes refuses a page that has one, with "prefix compression is not
+supported". Pages from such a server have a prefix of 0 and are read as they are.
+
 ### Leaf records
 
 | Offset | Size | Field | Description |
 |---|---|---|---|
 | 0 | 1 | Flags | Bit 0 (`OVERFLOW`): the value is in overflow pages. The other bits are 0 |
-| 1 | 2 | Key length | At most 1008 |
+| 1 | 2 | Key length | Of the key without the prefix. The whole key is at most 1008 |
 | 3 | 2 | Value length | 16 if the value is in overflow pages |
-| 5 | key length | Key | |
+| 5 | key length | Key | Without the prefix |
 | 5 + key length | value length | Value | The value, or a pointer to its overflow pages |
 
 ### Internal records
@@ -67,8 +99,8 @@ Removed records leave unused bytes behind.
 |---|---|---|---|
 | 0 | 8 | Child page ID | The page below |
 | 8 | 12 | Summary | What is under the child, see below |
-| 20 | 2 | Key length | |
-| 22 | key length | Key | The lowest key that can be under the child |
+| 20 | 2 | Key length | Of the key without the prefix |
+| 22 | key length | Key | The lowest key that can be under the child, without the prefix |
 
 The first record has an empty key, which sorts before every other one.
 
@@ -243,7 +275,7 @@ Each layer has its own number, and refuses a number it does not know:
 
 | Where | Number now |
 |---|---|
-| header of a tree node | 2 |
+| header of a tree node | 2. A node with a [prefix](#the-prefix-of-a-node) has the same number, and a program from before prefixes refuses it by its prefix length |
 | segment, checkpoint and local log, each its own, see [03](03-segments.md) | 1 each |
 
 Definitions have no number yet, see [the catalog](04-catalog.md#versions).

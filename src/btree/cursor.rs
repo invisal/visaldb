@@ -5,7 +5,7 @@ use std::{
 
 use super::{
     load, load_value,
-    node::{Internal, InternalRef, Leaf, LeafRef, Node, ValueRef},
+    node::{Internal, InternalRef, Key, Leaf, LeafRef, Node, ValueRef},
     track::{Tracker, next_key, normalize},
     write::Changes,
 };
@@ -39,6 +39,8 @@ pub struct Cursor<'a, S> {
     /// number of children that are left.
     path: Vec<(Children<'a>, usize)>,
     leaf: Option<Position<'a>>,
+    /// The key of the last record, if its page stores what its keys share only once.
+    key: Vec<u8>,
     /// Where to report what was read.
     scan: Option<Scan<'a>>,
 }
@@ -193,6 +195,7 @@ impl<'a, S: PageStore> Cursor<'a, S> {
             order,
             path: Vec::new(),
             leaf: None,
+            key: Vec::new(),
             scan: tracker.map(|tracker| {
                 tracker.begin_scan();
                 let (start, end) = normalize(&range);
@@ -252,7 +255,7 @@ impl<'a, S: PageStore> Cursor<'a, S> {
         }
         Ok(Some(Entry {
             store: self.store,
-            key,
+            key: key.in_one_of_node(&mut self.key),
             value,
         }))
     }
@@ -261,8 +264,12 @@ impl<'a, S: PageStore> Cursor<'a, S> {
     /// `None`, and `next` has to be used for one record.
     ///
     /// This is much faster for reading many records.
+    ///
+    /// Without `with_key`, the key that it returns is empty. A page that stores what its
+    /// keys start with once has no key in one piece, and making one for a caller that does
+    /// not look at it costs about a tenth of the time of a scan.
     #[inline]
-    pub(crate) fn next_loaded(&mut self) -> Option<(&[u8], &[u8])> {
+    pub(crate) fn next_loaded(&mut self, with_key: bool) -> Option<(&[u8], &[u8])> {
         let leaf = self.leaf.as_mut().filter(|leaf| leaf.left() > 0)?;
         let index = match self.order {
             Order::Ascending => leaf.start,
@@ -275,6 +282,10 @@ impl<'a, S: PageStore> Cursor<'a, S> {
             Order::Ascending => leaf.start += 1,
             Order::Descending => leaf.end -= 1,
         }
+        let key = match with_key {
+            true => key.in_one_of_node(&mut self.key),
+            false => &[],
+        };
         Some((key, value))
     }
 
@@ -383,7 +394,10 @@ impl<'a, S: PageStore> Cursor<'a, S> {
                     let first = first.min(children.view().len());
                     self.path.push((children, first));
                 }
-                Opened::Leaf(leaf) => self.leaf = Some(Position::new(leaf, start, end)),
+                Opened::Leaf(leaf) => {
+                    self.key.clear(); // It has the prefix of the last leaf.
+                    self.leaf = Some(Position::new(leaf, start, end));
+                }
             }
         }
     }
@@ -400,7 +414,7 @@ impl<S> Drop for Cursor<'_, S> {
             let records = leaf.records.view();
             match self.order {
                 Order::Ascending if leaf.start > 0 => {
-                    end = Some(next_key(records.get(leaf.start - 1).0));
+                    end = Some(next_key(&records.get(leaf.start - 1).0.to_vec()));
                 }
                 Order::Descending if leaf.end < records.len() => {
                     start = records.get(leaf.end).0.to_vec();
@@ -425,32 +439,32 @@ fn has_whole_child(
         (Order::Ascending, _, Bound::Unbounded) => true,
         // The keys are smaller than the first one of the next child.
         (Order::Ascending, _, Bound::Included(end) | Bound::Excluded(end)) => {
-            index + 1 < node.len() && node.get(index + 1).0 <= end.as_slice()
+            index + 1 < node.len() && node.get(index + 1).0.compare(end).is_le()
         }
         (Order::Descending, Bound::Unbounded, _) => true,
         // The first child of a node can have smaller keys than the node says.
         (Order::Descending, Bound::Included(start), _) => {
-            index > 0 && node.get(index).0 >= start.as_slice()
+            index > 0 && node.get(index).0.compare(start).is_ge()
         }
         (Order::Descending, Bound::Excluded(start), _) => {
-            index > 0 && node.get(index).0 > start.as_slice()
+            index > 0 && node.get(index).0.compare(start).is_gt()
         }
     }
 }
 
 /// Returns whether all keys smaller than `key` come before the start of the range.
-fn is_before(start: &Bound<Vec<u8>>, key: &[u8]) -> bool {
+fn is_before(start: &Bound<Vec<u8>>, key: Key<'_>) -> bool {
     match start {
-        Bound::Included(start) | Bound::Excluded(start) => key <= start.as_slice(),
+        Bound::Included(start) | Bound::Excluded(start) => key.compare(start).is_le(),
         Bound::Unbounded => false,
     }
 }
 
 /// Returns whether `key` comes after the end of the range.
-fn is_past(end: &Bound<Vec<u8>>, key: &[u8]) -> bool {
+fn is_past(end: &Bound<Vec<u8>>, key: Key<'_>) -> bool {
     match end {
-        Bound::Included(end) => key > end.as_slice(),
-        Bound::Excluded(end) => key >= end.as_slice(),
+        Bound::Included(end) => key.compare(end).is_gt(),
+        Bound::Excluded(end) => key.compare(end).is_ge(),
         Bound::Unbounded => false,
     }
 }
@@ -482,7 +496,8 @@ mod tests {
         Ok(records)
     }
 
-    /// Keys 0..10,000 with 100-byte values: 35 per leaf, in a 3-level tree.
+    /// Keys 0..10,000 with 100-byte values: 35 per leaf, in a 3-level tree. The keys of a
+    /// leaf share too little next to its values for a prefix.
     fn numbers() -> CountingStore {
         let store = CountingStore::default();
         let mut txn = run(WriteTxn::begin(&store, MAIN_BRANCH)).unwrap();

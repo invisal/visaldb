@@ -3470,7 +3470,7 @@ mod tests {
             ),
             (
                 "DISTINCT age FROM p WHERE city = 3 ORDER BY age DESC LIMIT 4",
-                "search p by index by_city_age (city =), without reading the table, backwards, about 1429 rows; hop from one group to the next, about 103 of them; remove duplicates; stop after the first 4 rows",
+                "search p by index by_city_age (city =), without reading the table, backwards, about 1429 rows; hop from one group to the next, about 99 of them; remove duplicates; stop after the first 4 rows",
             ),
             (
                 "city, max(age), count(*) FROM p GROUP BY city",

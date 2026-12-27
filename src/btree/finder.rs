@@ -74,7 +74,7 @@ impl Finder {
             // The first child can have smaller keys than the node says.
             if index > 0 {
                 self.start.clear();
-                self.start.extend_from_slice(children.get(index).0);
+                children.get(index).0.write_to(&mut self.start);
             }
             if index + 1 < children.len() {
                 self.end = Some(children.get(index + 1).0.to_vec());

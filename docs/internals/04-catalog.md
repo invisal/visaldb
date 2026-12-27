@@ -229,7 +229,7 @@ What protects a database from a version that does not know its format:
 | Layer | If it is newer than the program |
 |---|---|
 | Segment, checkpoint | Refused: `made by a newer version of visaldb` |
-| Tree node | Refused: `unknown format version` |
+| Tree node | Refused: `unknown format version`, or `prefix compression is not supported` for a node that stores the start of its keys once |
 | Branch with a higher number in `[1]["format"]` | Refused: `changed by a newer version of visaldb`, or only read |
 | Definition with an unknown field below 1000 | Refused: `uses a feature of a newer version of visaldb` |
 | Definition with an unknown field from 1000 on | Accepted. The field is kept |

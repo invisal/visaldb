@@ -567,6 +567,7 @@ def main():
     parser.add_argument("--terminals", type=int, default=8, help="clients at once")
     parser.add_argument("--seconds", type=int, default=1, help="for each measurement")
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--no-build", action="store_true", help="use the server as it is built")
     parser.add_argument("--only", default="", help="those with this in the name, such as UPDATE")
     parser.add_argument("--memory", action="store_true",
                         help="instead, show the memory and the rows read for each, only visaldb")
@@ -580,7 +581,8 @@ def main():
         memory(options)
         return 0
 
-    subprocess.run(["cargo", "build", "--locked", "--release"], cwd=ROOT / "cli", check=True)
+    if not options.no_build:
+        subprocess.run(["cargo", "build", "--locked", "--release"], cwd=ROOT / "cli", check=True)
     shutil.rmtree(WORK, ignore_errors=True)
     results, used = {}, {}
     for database in [Visaldb, Postgres]:
