@@ -276,6 +276,30 @@ impl BlockLimits {
         self.is_exact && all_series && self.time.has_all(least, greatest)
     }
 
+    /// Returns the least and the greatest time that a row can have, in microseconds, if the
+    /// condition is the same as: the time is from one to the other, and the series is within
+    /// its limit. `None` if it says more, or something else.
+    pub fn time_range(&self) -> Option<(i64, i64)> {
+        if !self.is_exact || self.time.values.is_some() {
+            return None;
+        }
+        let micros = |value: &Value| match value {
+            Value::Instant(time) => Some(time.micros()),
+            _ => None,
+        };
+        let least = match &self.time.start {
+            Bound::Unbounded => i64::MIN,
+            Bound::Included(start) => micros(start)?,
+            Bound::Excluded(start) => micros(start)?.checked_add(1)?,
+        };
+        let greatest = match &self.time.end {
+            Bound::Unbounded => i64::MAX,
+            Bound::Included(end) => micros(end)?,
+            Bound::Excluded(end) => micros(end)?.checked_sub(1)?,
+        };
+        Some((least, greatest))
+    }
+
     /// Returns whether the condition says anything about the series of a row.
     pub fn has_series(&self) -> bool {
         self.series.as_ref().is_some_and(ColumnLimit::is_limited)

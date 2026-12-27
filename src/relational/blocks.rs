@@ -237,6 +237,25 @@ impl BlockRows<'_> {
         self.rows
     }
 
+    /// Returns a column as it was read, for all rows of the block. `None` if it was not asked
+    /// for, or the block is from before the column was added.
+    pub fn column(&self, column: usize) -> Option<&series::Column> {
+        self.columns.get(column)?.as_ref()
+    }
+
+    /// Returns a value of a column that was read as a row has it, by its position among those
+    /// that are not NULL.
+    pub fn value(&self, column: usize, at: usize) -> Option<Value> {
+        let values = &self.column(column)?.values;
+        let has = match values {
+            Values::Booleans(values) => at < values.len(),
+            Values::Reals(values) => at < values.len(),
+            Values::Integers(values) => at < values.len(),
+            Values::Bytes(values) => at < values.len(),
+        };
+        has.then(|| value_at(&self.table.columns[column], values, at))
+    }
+
     /// Returns the value that the next row has in a column, if the column was read and there
     /// is a next row. NULL is a value.
     pub fn peek(&self, column: usize) -> Option<Value> {
@@ -321,7 +340,8 @@ fn value_at(column: &Column, values: &Values, at: usize) -> Value {
     }
 }
 
-fn from_integer(column: &Column, number: i64) -> Value {
+/// Returns the value that a number of a block is in a row of this column.
+pub fn from_integer(column: &Column, number: i64) -> Value {
     match (column.column_type, column.size) {
         (Type::Decimal, Size::Digits { scale, .. }) => Value::Decimal(Decimal::new(number, scale)),
         (Type::Instant, _) => Value::Instant(Timestamp::stored(number)),

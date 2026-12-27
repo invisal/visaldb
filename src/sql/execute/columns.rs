@@ -1,0 +1,352 @@
+//! Adds the rows of a block of a time series to groups as whole columns, and not one row after
+//! the other. The result is the same to the last bit: values are added in the order of the
+//! rows. See `docs/timeseries/8-columns.md`.
+//!
+//! It is for one shape of query, see `Grouping::array_shape`, and for a condition that is only
+//! about the time and the series. Everything else reads rows.
+
+use std::{borrow::Cow, collections::HashMap};
+
+use super::Target;
+use crate::{
+    Result,
+    btree::Reader,
+    relational::{
+        Table, Value,
+        blocks::{self, BlockRows, Seal},
+    },
+    series::Values,
+    sql::{
+        group::{Array, ArrayKey, ArrayShape, NO_GROUP, Numbers},
+        plan::BlockLimits,
+    },
+};
+
+/// What is asked of each block.
+pub struct Columnar<'p> {
+    pub shape: &'p ArrayShape,
+    pub limits: &'p BlockLimits,
+    /// Only rows with a time from the first to the second match, in microseconds.
+    pub times: (i64, i64),
+}
+
+/// The numbers of a column, with one for each row.
+enum ByRow<'b> {
+    Integers(Cow<'b, [i64]>),
+    Reals(Cow<'b, [f64]>),
+}
+
+/// Adds the rows that match of a block, which is a seal and its number there, to `output`.
+/// `is_whole` says that all of them match. Returns `false` if nothing was added, because this
+/// block needs to be read as rows.
+pub async fn add_block(
+    reader: &impl Reader,
+    table: &Table,
+    (seal, number): (&Seal, usize),
+    is_whole: bool,
+    columnar: &Columnar<'_>,
+    row: &mut [Value],
+    output: &mut impl Target,
+) -> Result<bool> {
+    let Columnar {
+        shape,
+        limits,
+        times: (least, greatest),
+    } = *columnar;
+    let (Some(series), Some(block)) = (&table.series, seal.blocks.get(number)) else {
+        return Ok(false);
+    };
+    let (Value::Instant(first), Value::Instant(last)) = &block.time else {
+        return Ok(false);
+    };
+    // The times that a row of this block can have, if it matches.
+    let (first, last) = (first.micros().max(least), last.micros().min(greatest));
+    if first > last {
+        return Ok(true);
+    }
+    let time = series.time;
+    let series_column = series.columns.first().copied();
+    let by_series = shape.keys.contains(&ArrayKey::Series);
+    let by_time = shape.keys.contains(&ArrayKey::Time);
+    let check_series = !is_whole && limits.has_series();
+    let check_time = !is_whole;
+    let mut needed = vec![false; table.columns.len()];
+    for column in shape.columns.iter().flatten() {
+        needed[*column] = true;
+    }
+    needed[time] |= by_time || check_time;
+    if let Some(column) = series_column {
+        needed[column] |= by_series || check_series;
+    }
+    // A column that was added after the seal has its default, which rows know how to read.
+    let is_missing = |(column, needed): (usize, &bool)| *needed && column >= seal.columns;
+    if needed.iter().enumerate().any(is_missing) {
+        return Ok(false);
+    }
+    // The times of the block in parts, with the last time of each. All times of a part are
+    // in the same group.
+    let time_value = |micros: i64| blocks::from_integer(&table.columns[time], micros);
+    let ends = match by_time {
+        true => {
+            let mut keys = |micros: i64| {
+                row[time] = time_value(micros);
+                output.keys_of(row)
+            };
+            // A cut takes about as long as a row. With many groups in a block, rows are
+            // not slower.
+            match parts(first, last, block.rows / 4 + 64, &mut keys) {
+                Ok(Some(ends)) => ends,
+                // Or the keys cannot be calculated for a time, which a row may have or not.
+                _ => return Ok(false),
+            }
+        }
+        false => vec![i64::MAX],
+    };
+    let rows = blocks::read_block(reader, table, seal, number, &needed).await?;
+    let count = rows.rows();
+    let times = match needed[time] {
+        true => match integers(&rows, time) {
+            Some(times) => times,
+            None => return Ok(false),
+        },
+        false => &[],
+    };
+    // Where each series begins. Without one, all rows are one.
+    let series_values = series_column.filter(|column| needed[*column]);
+    let runs = match series_values.map(|column| runs(&rows, column)) {
+        Some(Some(runs)) => runs,
+        Some(None) => return Ok(false),
+        None => vec![0],
+    };
+    let run_end = |run: usize| runs.get(run + 1).copied().unwrap_or(count);
+
+    // Which rows match.
+    let mut of_rows = vec![0_u32; count];
+    if check_time {
+        for (of_row, time) in of_rows.iter_mut().zip(times) {
+            if *time < first || *time > last {
+                *of_row = NO_GROUP;
+            }
+        }
+    }
+    if let (true, Some(column)) = (check_series, series_values) {
+        for (run, start) in runs.iter().enumerate() {
+            let Some(value) = rows.value(column, *start) else {
+                return Ok(false);
+            };
+            if !limits.is_series(&value) {
+                of_rows[*start..run_end(run)].fill(NO_GROUP);
+            }
+        }
+    }
+
+    // Which group each of them is in.
+    let mut numbers = Vec::new();
+    if shape.keys.is_empty() {
+        numbers.push(output.group_of(row)?);
+    } else {
+        let mut by_number = HashMap::new();
+        let mut of_parts = vec![NO_GROUP; ends.len()];
+        for (run, start) in runs.iter().enumerate() {
+            of_parts.fill(NO_GROUP);
+            let mut part = 0;
+            for position in *start..run_end(run) {
+                if of_rows[position] == NO_GROUP {
+                    continue;
+                }
+                if by_time {
+                    let time = times[position];
+                    if time < first || time > last {
+                        return Ok(false); // The seal is wrong about its block.
+                    }
+                    if time > ends[part] || part > 0 && time <= ends[part - 1] {
+                        part = ends.partition_point(|end| *end < time);
+                    }
+                }
+                if of_parts[part] == NO_GROUP {
+                    if by_time {
+                        row[time] = time_value(times[position]);
+                    }
+                    if let (true, Some(column)) = (by_series, series_values) {
+                        let Some(value) = rows.value(column, *start) else {
+                            return Ok(false);
+                        };
+                        row[column] = value;
+                    }
+                    let number = output.group_of(row)?;
+                    // Two parts can be in the same group.
+                    of_parts[part] = *by_number.entry(number).or_insert_with(|| {
+                        numbers.push(number);
+                        numbers.len() as u32 - 1
+                    });
+                }
+                of_rows[position] = of_parts[part];
+            }
+        }
+    }
+
+    // The columns of the aggregates.
+    let mut by_row: Vec<Option<ByRow<'_>>> = table.columns.iter().map(|_| None).collect();
+    for column in shape.columns.iter().flatten() {
+        if by_row[*column].is_none() {
+            let Some(numbers) = numbers_by_row(&rows, *column) else {
+                return Ok(false);
+            };
+            by_row[*column] = Some(numbers);
+        }
+    }
+    let values = table.columns.iter();
+    let values = values.map(|column| move |number: i64| blocks::from_integer(column, number));
+    let values: Vec<_> = values.collect();
+    let arrays = shape.columns.iter().map(|column| {
+        let column = (*column)?;
+        Some(Array {
+            numbers: match by_row[column].as_ref()? {
+                ByRow::Integers(numbers) => Numbers::Integers(numbers),
+                ByRow::Reals(numbers) => Numbers::Reals(numbers),
+            },
+            nulls: &rows.column(column)?.nulls,
+            value: &values[column],
+        })
+    });
+    let arrays: Vec<_> = arrays.collect();
+    output.add_arrays(&of_rows, &numbers, &arrays);
+    #[cfg(test)]
+    BLOCKS.with(|blocks| blocks.set(blocks.get() + 1));
+    Ok(true)
+}
+
+#[cfg(test)]
+thread_local! {
+    static BLOCKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns how many blocks this thread has read and added as columns.
+#[cfg(test)]
+pub fn blocks_added() -> u64 {
+    BLOCKS.with(std::cell::Cell::get)
+}
+
+/// Returns a column of whole numbers of which no row is NULL.
+fn integers<'b>(rows: &'b BlockRows<'_>, column: usize) -> Option<&'b [i64]> {
+    match rows.column(column)? {
+        column if !column.nulls.is_empty() => None,
+        column => match &column.values {
+            Values::Integers(values) if values.len() == rows.rows() => Some(values),
+            _ => None,
+        },
+    }
+}
+
+/// Returns the rows at which the value of a column is another one than in the row before,
+/// with the first row. `None` if a row is NULL, which a series never is.
+fn runs(rows: &BlockRows<'_>, column: usize) -> Option<Vec<usize>> {
+    fn starts<T: PartialEq>(values: &[T]) -> Vec<usize> {
+        let is_start =
+            |position: &usize| *position == 0 || values[*position] != values[*position - 1];
+        (0..values.len()).filter(is_start).collect()
+    }
+    let column = rows.column(column)?;
+    let starts = match &column.values {
+        Values::Integers(values) if values.len() == rows.rows() => starts(values),
+        Values::Bytes(values) if values.len() == rows.rows() => starts(values),
+        _ => return None,
+    };
+    column.nulls.is_empty().then_some(starts)
+}
+
+/// Returns the numbers of a column with one for each row. A row that is NULL gets 0.
+fn numbers_by_row<'b>(rows: &'b BlockRows<'_>, column: usize) -> Option<ByRow<'b>> {
+    fn spread<'b, T: Copy + Default>(
+        values: &'b [T],
+        nulls: &[bool],
+        rows: usize,
+    ) -> Option<Cow<'b, [T]>> {
+        if nulls.is_empty() {
+            return (values.len() == rows).then_some(Cow::Borrowed(values));
+        }
+        let mut values = values.iter();
+        let mut all = Vec::with_capacity(rows);
+        for is_null in nulls {
+            all.push(match is_null {
+                true => T::default(),
+                false => *values.next()?,
+            });
+        }
+        (all.len() == rows).then_some(Cow::Owned(all))
+    }
+    let count = rows.rows();
+    let column = rows.column(column)?;
+    Some(match &column.values {
+        Values::Integers(values) => ByRow::Integers(spread(values, &column.nulls, count)?),
+        Values::Reals(values) => ByRow::Reals(spread(values, &column.nulls, count)?),
+        _ => return None,
+    })
+}
+
+/// Cuts the times from `first` to `last` into parts of which all times have the same keys, and
+/// returns the last time of each, in order. `keys` never gets less for a later time, so two
+/// times with the same keys have only such times between them.
+///
+/// Returns `None` if that takes more than `budget` cuts.
+fn parts(
+    first: i64,
+    last: i64,
+    mut budget: usize,
+    keys: &mut impl FnMut(i64) -> Result<Vec<u8>>,
+) -> Result<Option<Vec<i64>>> {
+    let mut ends: Vec<i64> = Vec::new();
+    // The keys of the part before.
+    let mut before: Option<Vec<u8>> = None;
+    // The later ones are below, so that the parts come in order.
+    let mut left = vec![(first, keys(first)?, last, keys(last)?)];
+    while let Some((first, of_first, last, of_last)) = left.pop() {
+        if of_first == of_last {
+            // A cut can be between two times of the same group.
+            match (ends.last_mut(), &before) {
+                (Some(end), Some(before)) if *before == of_first => *end = last,
+                _ => ends.push(last),
+            }
+            before = Some(of_first);
+            continue;
+        }
+        if budget == 0 {
+            return Ok(None);
+        }
+        budget -= 1;
+        // The keys are not the same, so these are two times at least.
+        let middle = first + (last - first) / 2;
+        let (of_middle, of_next) = (keys(middle)?, keys(middle + 1)?);
+        left.push((middle + 1, of_next, last, of_last));
+        left.push((first, of_first, middle, of_middle));
+    }
+    Ok(Some(ends))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_are_cut_where_the_keys_change() {
+        // Groups of 10, and each time is asked for less often than there are times.
+        let mut asked = 0;
+        let mut keys = |time: i64| {
+            asked += 1;
+            Ok(time.div_euclid(10).to_be_bytes().to_vec())
+        };
+        let ends = parts(-25, 1017, 1000, &mut keys).unwrap().unwrap();
+        let mut expected: Vec<i64> = (-3..=100).map(|group| group * 10 + 9).collect();
+        expected.push(1017);
+        assert_eq!(ends, expected);
+        assert!(asked < 1043 * 2, "{asked}");
+        // One group is one part, and one time too.
+        let mut keys = |time: i64| Ok(time.div_euclid(10).to_be_bytes().to_vec());
+        assert_eq!(parts(30, 39, 0, &mut keys).unwrap(), Some(vec![39]));
+        assert_eq!(parts(7, 7, 0, &mut keys).unwrap(), Some(vec![7]));
+        assert_eq!(parts(39, 40, 1, &mut keys).unwrap(), Some(vec![39, 40]));
+        // Too many groups.
+        assert_eq!(parts(39, 40, 0, &mut keys).unwrap(), None);
+        assert_eq!(parts(0, 1000, 20, &mut keys).unwrap(), None);
+    }
+}

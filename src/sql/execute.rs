@@ -1,4 +1,5 @@
 pub mod change;
+pub mod columns;
 mod combine;
 pub mod foreign;
 mod hops;
@@ -13,7 +14,7 @@ use super::{
     bind::{self, Context, Inputs, OuterColumn, Parameters, SubqueryInfo, evaluate},
     check::{self, Checks},
     expression::Expression,
-    group::{Grouping, Groups},
+    group::{Array, ArrayShape, Grouping, Groups},
     pg::{Session, catalog::Snapshot},
     plan::{
         Part, RowNumber, SelectPlan, SortKey, Source, analyze, assigned_columns, check_inserted,
@@ -481,6 +482,25 @@ pub trait Target {
     ) -> Result<bool> {
         Ok(false)
     }
+
+    /// Returns how the rows of a block of this time series can be added as columns, with
+    /// `add_arrays`, if they can. Only then the three after it are called.
+    fn array_shape(&self, _table: &relational::Table) -> Option<ArrayShape> {
+        None
+    }
+
+    /// Returns the keys of the group of a row, encoded.
+    fn keys_of(&self, _row: &[Value]) -> Result<Vec<u8>> {
+        Ok(Vec::new())
+    }
+
+    /// As `Groups::group_of`.
+    fn group_of(&mut self, _row: &[Value]) -> Result<usize> {
+        Ok(0)
+    }
+
+    /// As `Groups::add_arrays`.
+    fn add_arrays(&mut self, _of_rows: &[u32], _numbers: &[usize], _arrays: &[Option<Array<'_>>]) {}
 }
 
 impl Target for Groups<'_> {
@@ -514,6 +534,22 @@ impl Target for Groups<'_> {
         count: usize,
     ) -> Result<bool> {
         self.add_range(row, column, range, count)
+    }
+
+    fn array_shape(&self, table: &relational::Table) -> Option<ArrayShape> {
+        self.grouping().array_shape(table)
+    }
+
+    fn keys_of(&self, row: &[Value]) -> Result<Vec<u8>> {
+        self.keys_of(row)
+    }
+
+    fn group_of(&mut self, row: &[Value]) -> Result<usize> {
+        self.group_of(row)
+    }
+
+    fn add_arrays(&mut self, of_rows: &[u32], numbers: &[usize], arrays: &[Option<Array<'_>>]) {
+        self.add_arrays(of_rows, numbers, arrays);
     }
 }
 
@@ -689,6 +725,17 @@ async fn read_source(
             .first()
             .copied()
             .filter(|_| limits.has_series());
+        // For some queries, the rows of a block are added as columns.
+        let shape = output.array_shape(table).filter(|_| is_only);
+        let columnar = shape.as_ref().zip(limits.time_range());
+        let columnar = columnar.map(|(shape, (least, greatest))| columns::Columnar {
+            shape,
+            limits,
+            times: (
+                kept.map_or(least, |(_, cutoff)| least.max(cutoff.micros())),
+                greatest,
+            ),
+        });
         for seal in blocks::seals(reader, table).await? {
             for (number, block) in seal.blocks.iter().enumerate() {
                 interrupt::check()?;
@@ -716,6 +763,21 @@ async fn read_source(
                     if output.add_range(&mut row, series.time, range, block.rows)? {
                         continue;
                     }
+                }
+                if skip == 0
+                    && let Some(columnar) = &columnar
+                    && columns::add_block(
+                        reader,
+                        table,
+                        (&seal, number),
+                        is_whole,
+                        columnar,
+                        &mut row,
+                        output,
+                    )
+                    .await?
+                {
+                    continue;
                 }
                 let mut rows = blocks::read_block(reader, table, &seal, number, &wanted).await?;
                 loop {

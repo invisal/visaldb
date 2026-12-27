@@ -377,6 +377,7 @@ fn keeping_answers_like_deleting(seed: u64, steps: usize) {
         for _ in 0..5 {
             let query = pair.query();
             pair.compare(&query);
+            pair.compare_both_ways();
         }
     }
     pair.compare("SELECT * FROM {t}");

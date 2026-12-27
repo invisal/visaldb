@@ -306,6 +306,75 @@ impl Pair {
         format!("{time} AND {device}")
     }
 
+    /// Returns two queries on the time series that must give the same: one that can add the
+    /// rows of a block as columns, and one that cannot, as it calculates with each value. A
+    /// sum of reals depends on the order of the rows, so the normal table is no help here.
+    pub(super) fn both_ways(&mut self) -> (String, String) {
+        let condition = match self.random.below(4) {
+            0 => self.conditions(),
+            _ => self.limits(),
+        };
+        let (keys, group) = match self.random.below(6) {
+            0 => ("dev, ", "GROUP BY dev"),
+            1 => ("time_bucket('5 minutes', time) AS b, ", "GROUP BY b"),
+            2 => ("dev, date_trunc('hour', time) AS b, ", "GROUP BY dev, b"),
+            3 => ("time, ", "GROUP BY time"),
+            _ => ("", ""),
+        };
+        let added = match self.added {
+            0 => "",
+            _ => ", sum({c1}), avg({c1}), count({c1}), max({c1})",
+        };
+        let query = format!(
+            "SELECT {keys}count(*), sum({{r}}), avg({{r}}), min({{r}}), max({{r}}), count({{r}}), \
+             sum({{n}}), avg({{n}}), min({{n}}), max({{small}}), avg({{small}}), min({{day}}), \
+             max({{other}}), count({{other}}), min({{time}}), count({{dev}}){added} \
+             FROM s WHERE {condition} {group}"
+        );
+        // Times and devices are the same when they are read from a row.
+        let (mut columns, mut rows) = (query.clone(), query);
+        for (name, calculated) in [
+            ("r", "r * 1"),
+            ("n", "n + 0"),
+            ("small", "small + 0"),
+            ("c1", "c1 + 0"),
+            ("day", "coalesce(day, day)"),
+            ("other", "coalesce(other, other)"),
+            ("time", "coalesce(time, time)"),
+            ("dev", "coalesce(dev, dev)"),
+        ] {
+            columns = columns.replace(&format!("{{{name}}}"), name);
+            rows = rows.replace(&format!("{{{name}}}"), calculated);
+        }
+        (columns, rows)
+    }
+
+    /// Runs both queries of `both_ways`, and compares their rows to the last bit.
+    pub(super) fn compare_both_ways(&mut self) {
+        let (columns, by_row) = self.both_ways();
+        let found = |sql: &str| {
+            let result = run(&self.db, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+            let rows = result.rows.iter().map(|row| {
+                let values = row.iter().map(|value| match value {
+                    Value::Real(real) => format!("{:016x}", real.to_bits()),
+                    value => show(value),
+                });
+                values.collect::<Vec<_>>().join("|")
+            });
+            let mut rows: Vec<String> = rows.collect();
+            rows.sort();
+            rows
+        };
+        assert_eq!(
+            found(&columns),
+            found(&by_row),
+            "{columns}\n{:?}, {} rows, {:?}",
+            self.kind,
+            self.rows,
+            self.places()
+        );
+    }
+
     pub(super) fn query(&mut self) -> String {
         let condition = match self.random.below(3) {
             0 => self.limits(),
@@ -313,7 +382,19 @@ impl Pair {
         };
         let order = "dev, time, n, small, r, ok, name, id, day, price, other";
         let (limit, offset) = (self.random.below(12), self.random.below(12));
-        match self.random.below(27) {
+        match self.random.below(31) {
+            27 => format!(
+                "SELECT count(*), count(n), sum(n), avg(n), min(n), max(n), sum(small), min(day), max(other), count(r) FROM {{t}} WHERE {condition}"
+            ),
+            28 => format!(
+                "SELECT dev, count(*), sum(n), min(time), max(small), avg(n) FROM {{t}} WHERE {condition} GROUP BY dev"
+            ),
+            29 => format!(
+                "SELECT time_bucket('5 minutes', time) AS b, dev, avg(n), count(small), max(day) FROM {{t}} WHERE {condition} GROUP BY b, dev"
+            ),
+            30 => format!(
+                "SELECT date_trunc('hour', time) AS b, sum(n), count(*) FROM {{t}} WHERE {condition} GROUP BY b HAVING count(*) > {limit}"
+            ),
             22 => format!(
                 "SELECT count(*), min(time), max(time), count(time) FROM {{t}} WHERE {condition}"
             ),
@@ -428,6 +509,9 @@ fn both_tables_answer_the_same(seed: u64, steps: usize) {
         for _ in 0..6 {
             let query = pair.query();
             pair.compare(&query);
+        }
+        for _ in 0..3 {
+            pair.compare_both_ways();
         }
     }
     pair.compare("SELECT * FROM {t}");
@@ -709,6 +793,80 @@ fn a_block_whose_rows_all_match_is_answered_from_its_seal() {
         )),
         found("1260", 1360)
     );
+}
+
+#[test]
+fn sums_and_averages_of_a_block_are_calculated_on_its_columns() {
+    use crate::sql::execute::columns::blocks_added;
+
+    let db = small();
+    // Five seals of 12 blocks, each of one device, and 60 recent rows.
+    readings(&db, 0, 6060);
+    let read = |sql: String| {
+        let before = blocks_added();
+        let result = rows(&db, &sql);
+        (result, blocks_added() - before)
+    };
+    let found = |result: &str, blocks: u64| (result.to_owned(), blocks);
+    assert_eq!(
+        read("SELECT sum(n), avg(n), min(n), max(n), count(n), count(*) FROM s".to_owned()),
+        found("18358770|3029.5|0|6059|6060|6060", 60)
+    );
+    // Blocks of other devices and other times are not read at all.
+    assert_eq!(
+        read("SELECT sum(n), count(*) FROM s WHERE dev = 7".to_owned()),
+        found("1530655|505", 5)
+    );
+    let from = time(START + 1000);
+    let middle = time(START + 3500);
+    assert_eq!(
+        read(format!(
+            "SELECT max(n) FROM s WHERE time >= {from} AND time < {middle}"
+        )),
+        found("4199", 36)
+    );
+    // In groups: by the device, by the time, and by both.
+    assert_eq!(
+        read("SELECT dev, max(n) FROM s WHERE dev IN (2, 7) GROUP BY dev ORDER BY dev".to_owned()),
+        found("2|6050, 7|6055", 10)
+    );
+    assert_eq!(
+        read(
+            "SELECT date_trunc('hour', time) AS hour, count(n), max(n) FROM s GROUP BY hour \
+             ORDER BY hour"
+                .to_owned()
+        ),
+        found(
+            "2024-08-15 10:00:00+00|4320|4319, 2024-08-15 11:00:00+00|1740|6059",
+            60
+        )
+    );
+    assert_eq!(
+        read(
+            "SELECT dev, time_bucket('1 hour', time) AS hour, sum(n) FROM s WHERE dev < 2 \
+             GROUP BY dev, hour ORDER BY dev, hour"
+                .to_owned()
+        ),
+        found(
+            "0|2024-08-15 10:00:00+00|775440, 0|2024-08-15 11:00:00+00|751680, \
+             1|2024-08-15 10:00:00+00|775800, 1|2024-08-15 11:00:00+00|751825",
+            10
+        )
+    );
+    // What is not of this shape reads rows.
+    for sql in [
+        "SELECT sum(n + 1) FROM s",
+        "SELECT count(DISTINCT n) FROM s",
+        "SELECT sum(n) FROM s WHERE n > 5",
+        "SELECT n % 2, sum(n) FROM s GROUP BY n % 2",
+        "SELECT sum(n) FROM s WHERE dev = 7 OR n = 3",
+        "SELECT string_agg(n::text, ',') FROM s WHERE dev = 99",
+        // A group for each time is too many for a block.
+        "SELECT time, sum(n) FROM s GROUP BY time",
+    ] {
+        let (_, blocks) = read(sql.to_owned());
+        assert_eq!(blocks, 0, "{sql}");
+    }
 }
 
 #[test]

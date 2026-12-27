@@ -51,6 +51,7 @@ still hold.
 | 039 | 2026-12-27 | [The first words of a statement](039-first-words-of-a-statement.md) | What rewrites a statement runs before anything looks at its words |
 | 040 | 2026-12-27 | [A delete is also a read](040-a-delete-is-a-read.md) | Many deletes in one transaction count the whole table as read. Keys that were scanned are deleted without a second read |
 | 041 | 2026-12-27 | [A planted mistake that stayed](041-a-planted-mistake-that-stayed.md) | A mistake put in on purpose must be undone by the next run too, as a killed script undoes nothing. Search for it before a commit |
+| 042 | 2026-12-27 | [Decide before the work, not after](042-decide-before-the-work.md) | A function that can say "not me" must say so before it reads anything. A fallback gives right results, so test what it costs |
 
 ## Adding a note
 

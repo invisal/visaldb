@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    relational::{DecimalSum, Value, encode_equal},
+    relational::{DecimalSum, Table, Type, Value, encode_equal},
 };
 
 /// How to turn rows into groups. The result has a row for each group, with the keys
@@ -84,6 +84,90 @@ impl Grouping {
         !self.only_first
             && self.keys.iter().all(|key| never_falls(key, column))
             && self.aggregates.iter().all(is_enough)
+    }
+}
+
+/// A key of a grouping that can be calculated for many rows of a block at once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ArrayKey {
+    /// The column that says what a row belongs to. A block is sorted by it.
+    Series,
+    /// Something that never gets less when the time gets greater.
+    Time,
+}
+
+/// How a grouping takes the rows of a block as columns, and not one row after the other.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArrayShape {
+    pub keys: Vec<ArrayKey>,
+    /// For each aggregate, the column that it is of. `None` for `count(*)`.
+    pub columns: Vec<Option<usize>>,
+}
+
+/// The values of one column for all rows of a block, also for rows that are NULL, which have
+/// any value.
+#[derive(Clone, Copy)]
+pub enum Numbers<'a> {
+    Integers(&'a [i64]),
+    Reals(&'a [f64]),
+}
+
+/// A column of a block for an aggregate.
+#[derive(Clone, Copy)]
+pub struct Array<'a> {
+    pub numbers: Numbers<'a>,
+    /// Whether each row is NULL. Empty if none is.
+    pub nulls: &'a [bool],
+    /// The value that a number of the column is in a row.
+    pub value: &'a dyn Fn(i64) -> Value,
+}
+
+/// In `Groups::add_arrays`: the row is not added.
+pub const NO_GROUP: u32 = u32::MAX;
+
+impl Grouping {
+    /// Returns how the rows of a block of this time series can be added as columns, if they
+    /// can: every key is the series column or follows the time, and every aggregate is a
+    /// count, a sum, an average, the least or the greatest of one column of numbers.
+    pub fn array_shape(&self, table: &Table) -> Option<ArrayShape> {
+        let series = table.series.as_ref()?;
+        if self.only_first || self.is_sorted {
+            return None;
+        }
+        let key = |key: &Expression| match key {
+            Expression::Column(column) if series.columns.first() == Some(column) => {
+                Some(ArrayKey::Series)
+            }
+            key if never_falls(key, series.time) => Some(ArrayKey::Time),
+            _ => None,
+        };
+        let column = |aggregate: &Aggregate| {
+            if aggregate.distinct || !aggregate.order.is_empty() {
+                return None;
+            }
+            let Some(argument) = &aggregate.argument else {
+                return (aggregate.function == Function::Count).then_some(None);
+            };
+            let Expression::Column(column) = argument else {
+                return None;
+            };
+            let column_type = table.columns.get(*column)?.column_type;
+            let is_number = matches!(
+                column_type,
+                Type::Integer | Type::Int32 | Type::Int16 | Type::Real
+            );
+            let is_time = matches!(column_type, Type::Instant | Type::Date);
+            let fits = match aggregate.function {
+                Function::Sum | Function::Average => is_number,
+                Function::Count | Function::Min | Function::Max => is_number || is_time,
+                _ => false,
+            };
+            fits.then_some(Some(*column))
+        };
+        Some(ArrayShape {
+            keys: self.keys.iter().map(key).collect::<Option<_>>()?,
+            columns: self.aggregates.iter().map(column).collect::<Option<_>>()?,
+        })
     }
 }
 
@@ -250,6 +334,141 @@ impl<'p> Groups<'p> {
         let extremes: Vec<_> = extremes.collect();
         self.add_same(row, count, &extremes)?;
         Ok(true)
+    }
+
+    pub fn grouping(&self) -> &'p Grouping {
+        self.grouping
+    }
+
+    /// Returns the keys of the group of a row, encoded. Two rows are in the same group if
+    /// these are the same.
+    pub fn keys_of(&self, row: &[Value]) -> Result<Vec<u8>> {
+        let mut encoded = Vec::new();
+        for key in &self.grouping.keys {
+            encode_equal(&mut encoded, &*key.evaluate(row)?);
+        }
+        Ok(encoded)
+    }
+
+    /// Returns the number of the group that a row belongs to, which is a new one if it is the
+    /// first row of it.
+    pub fn group_of(&mut self, row: &[Value]) -> Result<usize> {
+        self.find_group(row)
+    }
+
+    /// Adds the rows of a block, as for `add`, in their order. `of_rows` has a position in
+    /// `numbers` for each row, where the number of its group is, or `NO_GROUP` if the row is
+    /// not added. No two elements of `numbers` are the same. `arrays` has an element for each
+    /// aggregate, as `Grouping::array_shape` says.
+    pub fn add_arrays(&mut self, of_rows: &[u32], numbers: &[usize], arrays: &[Option<Array<'_>>]) {
+        let width = self.grouping.aggregates.len();
+        let aggregates = self.grouping.aggregates.iter().zip(arrays).enumerate();
+        for (position, (aggregate, array)) in aggregates {
+            let states = &mut self.states;
+            let at = |local: usize| numbers[local] * width + position;
+            // Which rows count: those that are added and not NULL.
+            let nulls = array.map_or(&[][..], |array| array.nulls);
+            let rows = of_rows.iter().enumerate();
+            let rows = rows.filter(|(row, local)| {
+                **local != NO_GROUP && !nulls.get(*row).copied().unwrap_or(false)
+            });
+            let rows = rows.map(|(row, local)| (row, *local as usize));
+            let mut counts = vec![0_i64; numbers.len()];
+            match (
+                aggregate.function,
+                array.map(|array| (array.numbers, array.value)),
+            ) {
+                (Function::Count, _) => rows.for_each(|(_, local)| counts[local] += 1),
+                (Function::Sum | Function::Average, Some((Numbers::Reals(values), _))) => {
+                    // As `Sum::add`, with the same result to the last bit.
+                    let start = |local| match states[at(local)].result.sum() {
+                        Some(Sum::Real(sum, lost)) => (*sum, *lost, true),
+                        _ => (0.0, 0.0, false),
+                    };
+                    let mut sums: Vec<(f64, f64, bool)> = (0..numbers.len()).map(start).collect();
+                    for (row, local) in rows {
+                        let value = values[row];
+                        let (sum, lost, has_value) = &mut sums[local];
+                        counts[local] += 1;
+                        if !*has_value {
+                            (*sum, *lost, *has_value) = (value, 0.0, true);
+                            continue;
+                        }
+                        let total = *sum + value;
+                        *lost += match sum.abs() >= value.abs() {
+                            true => (*sum - total) + value,
+                            false => (value - total) + *sum,
+                        };
+                        *sum = total;
+                    }
+                    for (local, (sum, lost, has_value)) in sums.into_iter().enumerate() {
+                        if has_value && let Some(state) = states[at(local)].result.sum() {
+                            *state = Sum::Real(sum, lost);
+                        }
+                    }
+                }
+                (Function::Sum | Function::Average, Some((Numbers::Integers(values), _))) => {
+                    let start = |local| match states[at(local)].result.sum() {
+                        Some(Sum::Integer(sum)) => *sum,
+                        _ => 0,
+                    };
+                    let mut sums: Vec<i128> = (0..numbers.len()).map(start).collect();
+                    for (row, local) in rows {
+                        sums[local] += i128::from(values[row]);
+                        counts[local] += 1;
+                    }
+                    for (local, sum) in sums.into_iter().enumerate() {
+                        if counts[local] > 0
+                            && let Some(state) = states[at(local)].result.sum()
+                        {
+                            *state = Sum::Integer(sum);
+                        }
+                    }
+                }
+                (Function::Min | Function::Max, Some((Numbers::Integers(values), value))) => {
+                    let is_max = aggregate.function == Function::Max;
+                    let mut best: Vec<Option<i64>> = vec![None; numbers.len()];
+                    for (row, local) in rows {
+                        let found = values[row];
+                        let is_better = |best: i64| (found > best) == is_max && found != best;
+                        if best[local].is_none_or(is_better) {
+                            best[local] = Some(found);
+                        }
+                    }
+                    for (local, best) in best.into_iter().enumerate() {
+                        if let Some(best) = best {
+                            states[at(local)].result.add(&value(best));
+                        }
+                    }
+                }
+                (Function::Min | Function::Max, Some((Numbers::Reals(values), _))) => {
+                    let wanted = match aggregate.function {
+                        Function::Max => Ordering::Greater,
+                        _ => Ordering::Less,
+                    };
+                    // The first of those that are equal, as -0 and 0 are, like `Partial::add`.
+                    let mut best: Vec<Option<f64>> = vec![None; numbers.len()];
+                    for (row, local) in rows {
+                        let found = Value::Real(values[row]);
+                        let is_better =
+                            |best: f64| found.compare(&Value::Real(best)) == Some(wanted);
+                        if best[local].is_none_or(is_better) {
+                            best[local] = Some(values[row]);
+                        }
+                    }
+                    for (local, best) in best.into_iter().enumerate() {
+                        if let Some(best) = best {
+                            states[at(local)].result.add(&Value::Real(best));
+                        }
+                    }
+                }
+                // `array_shape` allows nothing else.
+                _ => {}
+            }
+            for (local, count) in counts.into_iter().enumerate() {
+                states[at(local)].result.add_count(count);
+            }
+        }
     }
 
     pub fn only_counts(&self) -> bool {
@@ -445,6 +664,21 @@ impl Partial {
     fn add_rows(&mut self, rows: usize) {
         if let Partial::Count(count) = self {
             *count += rows as i64;
+        }
+    }
+
+    /// The sum so far, if this is one.
+    fn sum(&mut self) -> Option<&mut Sum> {
+        match self {
+            Partial::Sum(sum) | Partial::Average(sum, _) => Some(sum),
+            _ => None,
+        }
+    }
+
+    /// Counts values that were added in another way: for a count and for an average.
+    fn add_count(&mut self, values: i64) {
+        if let Partial::Count(count) | Partial::Average(_, count) = self {
+            *count += values;
         }
     }
 

@@ -352,6 +352,9 @@ CREATE TIMESERIES TABLE readings (
   are not read. A condition on another column reads everything.
 - `count(*)`, `min(time)` and `max(time)` are answered without reading rows, if the condition is
   only about the time and the series column. Also in groups of `time_bucket` or `date_trunc`.
+- `count`, `sum`, `avg`, `min` and `max` of a column of numbers are fast with such a condition,
+  also in groups of the series column, `time_bucket` or `date_trunc`. Of an expression, as
+  `sum(temp * 2)`, or with a condition on another column, they are several times slower.
 - Rows come in no order. `ORDER BY time` sorts them.
 - A table with fewer than 128,000 rows gains nothing from being a time series.
 - `KEEP 30 DAYS` after the columns says how long rows are kept: a whole number of `HOURS`, `DAYS`,
