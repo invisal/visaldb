@@ -10,6 +10,7 @@ mod alter;
 mod blocks;
 mod firing;
 mod frameworks;
+mod guides;
 mod interrupt;
 mod keep;
 mod plpgsql;

@@ -5,7 +5,8 @@ than a normal table, takes rows much faster than one with a key, and answers the
 dashboard quickly. It gives up `UPDATE`, `DELETE`, keys and indexes for that.
 
 This page says what the syntax is, how the rows are stored, what makes reading fast, what is not
-done, and what is kept free for later.
+done, and what is kept free for later. To use one, see
+[the guide and its examples](../guide/timeseries/README.md).
 
 ## In short
 
