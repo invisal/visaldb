@@ -5,7 +5,8 @@
 #
 # The report is the summary of the run. GitHub gives each run another machine, which it shares
 # with others, so compare the two databases in one report, not the numbers of two reports.
-# bench/benchbase.py says how it works, and runs it locally. bench.yml compares with SQLite.
+# bench/benchbase.py says how it works, and runs it locally. bench.yml compares single
+# statements with PostgreSQL, and time series with TimescaleDB.
 
 name: BenchBase
 

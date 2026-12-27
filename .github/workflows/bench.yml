@@ -1,12 +1,17 @@
-# Compares the database with SQLite, and each kind of statement with PostgreSQL, on
-# the same machine and disk. bench/statements.py is the second part. Only runs when someone starts
-# it: Actions, Benchmark, Run workflow. Or:
+# Two comparisons, each on its own machine at the same time:
 #
-#   gh workflow run bench.yml -f rows=100000 -f runs=3
+#   postgres     Each kind of statement on visaldb and on PostgreSQL. bench/statements.py
+#   timescaledb  A time series table of visaldb and a hypertable of TimescaleDB.
+#                bench/timeseries.py
 #
-# The report is the summary of the run. GitHub gives each run another machine, which it shares
-# with others, so compare the columns of one report, not the numbers of two reports. A result
-# that differs much between the runs of one report says little.
+# Only runs when someone starts it: Actions, Benchmark, Run workflow. Or:
+#
+#   gh workflow run bench.yml -f rows=2000000 -f runs=3
+#
+# The report of each is in the summary of the run. GitHub gives each job another machine, which
+# it shares with others. So compare the columns of one report, and not the numbers of two reports,
+# nor of the two jobs. Both databases of a comparison run on the same machine, one after the other.
+# benchbase.yml compares whole transactions with PostgreSQL.
 
 name: Benchmark
 
@@ -14,22 +19,20 @@ on:
   workflow_dispatch:
     inputs:
       rows:
-        description: Rows in the table of the first benchmark
-        default: "100000"
+        description: Rows of the time series
+        default: "2000000"
       runs:
-        description: How many times to run each benchmark
+        description: How many times to run each statement and each query
         default: "3"
 
 permissions:
   contents: read
 
 jobs:
-  bench:
+  postgres:
+    name: visaldb and PostgreSQL
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    defaults:
-      run:
-        working-directory: bench
     steps:
       - uses: actions/checkout@v7
 
@@ -37,63 +40,56 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            bench
-            cli
-
-      - name: Build
-        run: cargo build --locked --release
-
-      # One after the other, so that they do not slow each other down.
-      - name: Run
-        env:
-          ROWS: ${{ inputs.rows }}
-          RUNS: ${{ inputs.runs }}
-        run: |
-          set -o pipefail
-          for run in $(seq 1 "$RUNS"); do
-            echo "== Run $run of $RUNS"
-            cargo run --locked --release --bin bench -- "$ROWS" 2>&1 | tee "bench-$run.txt"
-            cargo run --locked --release --bin threads 2>&1 | tee "threads-$run.txt"
-          done
+          workspaces: cli
 
       - name: Statements
-        run: python3 statements.py --rounds "$RUNS"
+        run: python3 bench/statements.py --rounds "$RUNS"
         env:
           RUNS: ${{ inputs.runs }}
 
-      # Also after a failure, with what there is. Only the tables: the rest is in the files.
+      # Also after a failure, with what there is.
       - name: Report
         if: always()
-        run: |
-          {
-            echo "### Benchmark of \`${GITHUB_SHA:0:7}\`"
-            echo
-            echo "$(nproc) CPUs, $(lscpu | sed -n 's/^Model name: *//p')." \
-              "All numbers are per second, so higher is better, except the retries."
-            for name in bench threads; do
-              for file in "$name"-*.txt; do
-                [ -f "$file" ] || continue
-                run=${file#"$name-"}
-                echo
-                echo "**$name, run ${run%.txt}**"
-                echo
-                echo '```'
-                sed -n '/ per second$/,$p' "$file"
-                echo '```'
-              done
-            done
-            echo
-            cat target/statements/report.md || true
-          } | tee report.md >> "$GITHUB_STEP_SUMMARY"
+        run: cat bench/target/statements/report.md >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: benchmark
+          name: postgres
           path: |
-            bench/report.md
-            bench/bench-*.txt
-            bench/threads-*.txt
+            bench/target/statements/report.md
             bench/target/statements/*/server.txt
+          retention-days: 90
+
+  timescaledb:
+    name: visaldb and TimescaleDB
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli
+
+      - name: Time series
+        run: python3 bench/timeseries.py --rows "$ROWS" --runs "$RUNS"
+        env:
+          ROWS: ${{ inputs.rows }}
+          RUNS: ${{ inputs.runs }}
+
+      # Also after a failure, with what there is.
+      - name: Report
+        if: always()
+        run: cat bench/target/timeseries/report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: timescaledb
+          path: |
+            bench/target/timeseries/report.md
+            bench/target/timeseries/*/server.txt
           retention-days: 90

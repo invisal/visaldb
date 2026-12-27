@@ -208,7 +208,11 @@ fn open(directory: &Path) -> Database<Store> {
         CACHE_BYTES,
     ));
     // To measure other sizes of a seal and of a block: SEAL_ROWS=128000 BLOCK_ROWS=1000.
-    let size = |name: &str| std::env::var(name).ok().map(|size| size.parse::<usize>().unwrap());
+    let size = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .map(|size| size.parse::<usize>().unwrap())
+    };
     match (size("SEAL_ROWS"), size("BLOCK_ROWS")) {
         (None, None) => database,
         (seal, block) => database.with_seal_size(seal.unwrap_or(128_000), block.unwrap_or(2_000)),

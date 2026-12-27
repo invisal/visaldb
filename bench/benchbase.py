@@ -87,6 +87,9 @@ class Visaldb:
 
 class Postgres:
     name = "PostgreSQL"
+    image = POSTGRES
+    # More settings of the container, as `-e` and a value each.
+    environment = []
 
     def __init__(self, directory):
         self.port = free_port()
@@ -97,7 +100,7 @@ class Postgres:
         subprocess.run([
             "docker", "run", "-d", "--name", self.container, "--network", "host",
             "-e", "POSTGRES_USER=admin", "-e", "POSTGRES_PASSWORD=password",
-            "-e", "POSTGRES_DB=postgres", POSTGRES,
+            "-e", "POSTGRES_DB=postgres", *self.environment, self.image,
             "-c", "listen_addresses=127.0.0.1", "-c", f"port={self.port}",
             "-c", f"shared_buffers={CACHE}",
         ], check=True, stdout=subprocess.DEVNULL)

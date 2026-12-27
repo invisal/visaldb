@@ -267,6 +267,7 @@ blocks alive as it does with any page. A seal runs on the branch whose commit st
 | `src/sql/execute/columns.rs` | Aggregates on columns |
 | `src/sql/time.rs` | Intervals, `date_trunc`, `time_bucket` |
 | `bench/src/bin/series.rs` | The measurement. `SEAL_ROWS` and `BLOCK_ROWS` in the environment change the sizes |
+| `bench/timeseries.py` | The same rows and queries on our server and on TimescaleDB, see [against TimescaleDB](#against-timescaledb) |
 
 ## Tests
 
@@ -309,6 +310,52 @@ cargo run --release --bin series -j2 -- 10000000 "time series"
 How the reading got there, for a day of all devices by hour: 1,100 ms with blocks read as rows,
 142 ms with aggregates on columns and blocks of 8,000, 155 ms with blocks of 2,000. For one
 device and a day: 17 ms, then 10, then 3.8.
+
+## Against TimescaleDB
+
+`bench/timeseries.py` gives the same rows to our server and to TimescaleDB 2.32 in Docker, with
+the same statements through psql, and runs the same queries on both. TimescaleDB is measured
+with its rows as they arrive, and again after `compress_chunk` by device and time, which is the
+state to compare with. The job `timescaledb` of the workflow Benchmark runs it.
+
+```sh
+python3 bench/timeseries.py --rows 5000000 --runs 5
+```
+
+5 million rows on the computer of the measurements above. Times in ms, the median of 5 runs.
+
+| | visaldb | TimescaleDB | TimescaleDB, compressed |
+|---|--:|--:|--:|
+| Rows added in a second | 175,000 | 189,000 | |
+| Seconds to compress | | | 2.2 |
+| Bytes for each row, without the log | 1.04 | 68.5 | 1.03 |
+| Bytes of log written for each row | 24 | 152 | 153 |
+| One device, one day: `count`, `avg` | 2.5 | 66 | **0.4** |
+| One device, a day by hour: `avg` | 2.7 | 66 | **0.7** |
+| One device: its last time | 1.7 | 0.5 | **0.5** |
+| All devices, one hour: `avg` for each | **10.5** | 19 | 30 |
+| All devices, a day by hour: `avg` | **89** | 188 | 153 |
+| All devices, a day by hour: `count(*)` | **18** | 168 | 134 |
+| A day: `count(*)` | **1.0** | 89 | 49 |
+| All rows: `count`, `avg`, `max` | 86 | 98 | **66** |
+| All rows: first and last time | **1.1** | 83 | 52 |
+| A day, a condition on a value: `count` | 366 | 81 | **30** |
+| The last row of each device | 1,698 | 1,489 | **108** |
+
+What it says:
+
+- **The size is the same**, 1 byte for each row, and we need no step to get there.
+- **We are faster where a seal or the columns answer**: counts, first and last time, and
+  averages over many devices, by 2 to 50 times.
+- **TimescaleDB is 4 to 6 times faster for one device.** Its compressed rows are stored by
+  device, and found by an index. We read the recent rows as rows, and a block of each seal.
+- **A condition on a value, and the last row of each device, are 12 and 16 times slower.**
+  Both read rows here. Both are in [not done](#not-done).
+- **Adding rows is as fast**, through SQL as text. The 460,000 above are without SQL.
+
+It is one run on one computer, with rows that are made up. PostgreSQL can use several CPUs for a
+query, and we use one. We keep the log to restore to any commit, and PostgreSQL keeps its own
+until the next checkpoint.
 
 ## Not done
 

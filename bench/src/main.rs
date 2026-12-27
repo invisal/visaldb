@@ -1,5 +1,7 @@
-//! Compares the database with SQLite on the same work. Run it with
-//! `cargo run --release`, optionally followed by the number of rows.
+//! Measures the database without its server and without SQL: rows that are added, read and
+//! changed through its own functions. Run it with `cargo run --release`, optionally followed
+//! by the number of rows. `statements.py` compares with PostgreSQL, and `timeseries.py` with
+//! TimescaleDB.
 //!
 //! Every row is `(id INTEGER PRIMARY KEY, name TEXT, email TEXT, age INTEGER)`
 //! with a unique index on `email`.
@@ -12,7 +14,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rusqlite::{Connection, params};
 use visaldb::{
     btree::{Order, Snapshot, WriteTxn, collect_garbage},
     relational::{Column, Numbering, Size, Table, Type, Value, create_index, create_table, rows},
@@ -32,26 +33,11 @@ fn main() {
     std::fs::create_dir_all(&directory).unwrap();
 
     let ours = run(&mut Ours::new(directory.join("ours")), rows);
-    let sqlite = run(
-        &mut Sqlite::new(directory.join("sqlite.db"), "DELETE"),
-        rows,
-    );
-    let wal = run(&mut Sqlite::new(directory.join("wal.db"), "WAL"), rows);
 
     println!("\n{rows} rows, operations per second\n");
-    println!(
-        "{:<34}{:>12}{:>12}{:>12}",
-        "", "ours", "SQLite", "SQLite WAL"
-    );
-    for ((ours, sqlite), wal) in ours.iter().zip(&sqlite).zip(&wal) {
-        let rates = [ours, sqlite, wal].map(|result| {
-            let rate = result.count as f64 / result.time.as_secs_f64();
-            format!("{rate:.0}")
-        });
-        println!(
-            "{:<34}{:>12}{:>12}{:>12}",
-            ours.name, rates[0], rates[1], rates[2]
-        );
+    for result in &ours {
+        let rate = result.count as f64 / result.time.as_secs_f64();
+        println!("{:<34}{rate:>12.0}", result.name);
     }
     std::fs::remove_dir_all(&directory).unwrap();
 }
@@ -337,94 +323,5 @@ impl Database for Ours {
             "ours       GC ran {} times, {:?}",
             self.gc_count, self.gc_time
         );
-    }
-}
-
-struct Sqlite(Connection, PathBuf);
-
-impl Sqlite {
-    fn new(path: PathBuf, journal: &str) -> Self {
-        let connection = Connection::open(&path).unwrap();
-        // FULL makes a commit as durable as ours.
-        connection
-            .execute_batch(&format!(
-                "PRAGMA journal_mode = {journal};
-                 PRAGMA synchronous = FULL;
-                 PRAGMA cache_size = -{};
-                 CREATE TABLE users (
-                     id INTEGER PRIMARY KEY, name TEXT NOT NULL,
-                     email TEXT NOT NULL, age INTEGER NOT NULL
-                 );
-                 CREATE UNIQUE INDEX by_email ON users (email);",
-                CACHE_BYTES / 1024
-            ))
-            .unwrap();
-        Self(connection, path)
-    }
-
-    /// Reads every column, as our database does.
-    fn get<P: rusqlite::ToSql>(&self, condition: &str, keys: impl Iterator<Item = P>) -> i64 {
-        let sql = format!("SELECT id, name, email, age FROM users WHERE {condition} = ?");
-        // One transaction for all reads, like our snapshot. Otherwise SQLite locks
-        // the file again for each of them.
-        let txn = self.0.unchecked_transaction().unwrap();
-        let mut statement = txn.prepare(&sql).unwrap();
-        keys.map(|key| statement.query_row([key], read_row).unwrap())
-            .sum()
-    }
-}
-
-fn read_row(row: &rusqlite::Row) -> rusqlite::Result<i64> {
-    std::hint::black_box((
-        row.get::<_, i64>(0)?,
-        row.get::<_, String>(1)?,
-        row.get::<_, String>(2)?,
-    ));
-    row.get(3)
-}
-
-impl Database for Sqlite {
-    fn path(&self) -> &Path {
-        &self.1
-    }
-
-    fn insert(&mut self, ids: &[i64]) {
-        let txn = self.0.transaction().unwrap();
-        {
-            let sql = "INSERT INTO users VALUES (?, ?, ?, ?)";
-            let mut statement = txn.prepare_cached(sql).unwrap();
-            for id in ids {
-                let row = params![id, name(*id), email(*id), age(*id)];
-                statement.execute(row).unwrap();
-            }
-        }
-        txn.commit().unwrap();
-    }
-
-    fn get_by_id(&mut self, ids: &[i64]) -> i64 {
-        self.get("id", ids.iter())
-    }
-
-    fn get_by_email(&mut self, ids: &[i64]) -> i64 {
-        self.get("email", ids.iter().map(|id| email(*id)))
-    }
-
-    fn scan(&mut self) -> i64 {
-        let sql = "SELECT id, name, email, age FROM users";
-        let mut statement = self.0.prepare(sql).unwrap();
-        let rows = statement.query_map([], read_row).unwrap();
-        rows.map(Result::unwrap).sum()
-    }
-
-    fn update(&mut self, ids: &[i64], age: i64) {
-        let txn = self.0.transaction().unwrap();
-        {
-            let sql = "UPDATE users SET age = ? WHERE id = ?";
-            let mut statement = txn.prepare(sql).unwrap();
-            for id in ids {
-                statement.execute(params![age, id]).unwrap();
-            }
-        }
-        txn.commit().unwrap();
     }
 }

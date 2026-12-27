@@ -4,11 +4,11 @@ version = "0.1.0"
 edition = "2024"
 default-run = "bench"
 
-# Separate from the database, so that SQLite is not one of its dependencies.
+# Separate from the database, so that what only a measurement needs is not one of its
+# dependencies.
 [workspace]
 
 [dependencies]
-rusqlite = { version = "0.44.0", features = ["bundled"] }
 visaldb = { path = ".." }
 
 [profile.release]

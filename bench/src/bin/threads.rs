@@ -14,7 +14,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rusqlite::{Connection, TransactionBehavior, params};
 use visaldb::{
     Database, Error,
     btree::Order,
@@ -34,8 +33,8 @@ fn main() {
     for (commits, pause) in [(4_000, 0), (1_000, 1)] {
         println!("\n{commits} commits of one row, open for {pause} ms, commits per second\n");
         println!(
-            "{:<9}{:>12}{:>12}{:>12}{:>12}{:>12}",
-            "threads", "write", "(retries)", "exclusive", "SQLite", "SQLite WAL"
+            "{:<9}{:>12}{:>12}{:>12}",
+            "threads", "write", "(retries)", "exclusive"
         );
         let pause = Duration::from_millis(pause);
         for threads in [1, 2, 4, 8] {
@@ -47,11 +46,7 @@ fn main() {
             };
             let (shared, retries) = ours(file("shared"), &work, false);
             let (exclusive, _) = ours(file("exclusive"), &work, true);
-            let delete = sqlite(&file("sqlite"), &work, "DELETE");
-            let wal = sqlite(&file("wal"), &work, "WAL");
-            println!(
-                "{threads:<9}{shared:>12.0}{retries:>12}{exclusive:>12.0}{delete:>12.0}{wal:>12.0}"
-            );
+            println!("{threads:<9}{shared:>12.0}{retries:>12}{exclusive:>12.0}");
         }
     }
     std::fs::remove_dir_all(&directory).unwrap();
@@ -212,53 +207,4 @@ fn row(id: i64) -> Vec<Value> {
         Value::Text(email(id)),
         Value::Integer(id % 60),
     ]
-}
-
-fn sqlite(path: &Path, work: &Work, journal: &str) -> f64 {
-    let open = || {
-        let connection = Connection::open(path).unwrap();
-        connection.busy_timeout(Duration::from_secs(60)).unwrap();
-        let cache = CACHE_BYTES / 1024;
-        let sql = format!(
-            "PRAGMA journal_mode = {journal}; PRAGMA synchronous = FULL;
-             PRAGMA cache_size = -{cache};"
-        );
-        connection.execute_batch(&sql).unwrap();
-        connection
-    };
-    let insert = |connection: &mut Connection, ids: &mut dyn Iterator<Item = i64>, pause: bool| {
-        // Takes the write lock at the start, like `write_exclusive`.
-        let behavior = TransactionBehavior::Immediate;
-        let txn = connection.transaction_with_behavior(behavior).unwrap();
-        {
-            let sql = "INSERT INTO users VALUES (?, ?, ?, ?)";
-            let mut statement = txn.prepare_cached(sql).unwrap();
-            for id in ids {
-                let row = params![id, name(id), email(id), id % 60];
-                statement.execute(row).unwrap();
-            }
-        }
-        if pause {
-            work.pause();
-        }
-        txn.commit().unwrap();
-    };
-    let mut connection = open();
-    let sql = "CREATE TABLE users (
-                   id INTEGER PRIMARY KEY, name TEXT NOT NULL,
-                   email TEXT NOT NULL, age INTEGER NOT NULL
-               );
-               CREATE UNIQUE INDEX by_email ON users (email);";
-    connection.execute_batch(sql).unwrap();
-    insert(&mut connection, &mut (0..ROWS), false);
-    let rate = measure(work, |ids| {
-        let mut connection = open();
-        for id in ids {
-            insert(&mut connection, &mut std::iter::once(id), true);
-        }
-    });
-    let sql = "SELECT count(*) FROM users";
-    let count: i64 = connection.query_row(sql, [], |row| row.get(0)).unwrap();
-    assert_eq!(count, ROWS + work.commits);
-    rate
 }

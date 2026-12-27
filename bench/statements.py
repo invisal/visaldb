@@ -5,8 +5,7 @@
 
 benchbase.py says how fast whole transactions are. This says which statements are slow. Both
 run on this computer and its disk, one after the other, with prepared statements and pgbench as
-the client. SQLite is not here, as it is a library and nothing goes to a server and back:
-src/main.rs compares with it, without our server.
+the client. timeseries.py compares time series tables with TimescaleDB.
 
 With --memory, it shows instead how much memory each statement of visaldb needs, and how many rows
 it reads. That needs no Docker, and takes a few seconds. Add --plans to see why.
