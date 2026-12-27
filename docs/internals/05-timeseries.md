@@ -319,7 +319,8 @@ blocks alive as it does with any page. A seal runs on the branch whose commit st
 | `src/sql/tests/blocks.rs`, directed | How many rows and blocks a query may read. Comparing results cannot show that nothing is skipped |
 | `src/sql/tests/series.rs` | Every rule of the table, without a seal |
 | `src/series/tests.rs` | Any column comes back with the same bits, damage is found, and readings stay below a size |
-| `simulate_meter` in `src/sql/sim` | Crashes, branches and restores with small seals: no reading is lost or there twice |
+| `simulate_meter` in `src/sql/sim` | Crashes, branches and restores with small seals: no reading is lost or there twice. And sums on columns, groups by time, a condition on a column and the last row of each series give the same as reading every row |
+| `copy_adds_rows_to_a_time_series` in `cli/tests/serve.rs` | `COPY` of more rows than a seal has, through the server |
 
 Mistakes were put in on purpose after each part, more than 60 in all. The ones that no test found
 were fixed with a new test, or were guards that the planner already makes sure of.
@@ -404,7 +405,7 @@ What it says:
   at a time. This is the number to tell people.
 - **On real rows we are 2 to 3 times smaller** than TimescaleDB with compressed chunks, and
   need no step to get there. Our size is not the same in two runs with the same rows: 12.7
-  and 14.4 bytes for the taxis. Why is not known.
+  and 14.4 bytes for the taxis. That is garbage that waits to be collected, see below.
 - **What reads much is as fast or faster here**: groups by hour over all series, a count, the
   first and last time, the last row of each series.
 - **What reads little is faster in TimescaleDB**, by 1.2 to 5 times: one series, or a short
@@ -450,14 +451,19 @@ keep the log to restore to any commit, and PostgreSQL keeps its own until the ne
 
 **Not known**
 
-- **The size on disk differs between runs** of the same rows: 6.5 to 11 MB of segments for 10
-  million rows. The reason is not found.
+- **The size on disk differs between runs** of the same rows through the server: 12.7 and 14.4
+  bytes for each taxi trip. What is measured is what is on the disk, and that has garbage:
+  pages of rows that were sealed since, which are freed when a quarter more pages are in use
+  than are live, and segments that are deleted some time after their last page died. Measured
+  without the server, 5 million made up rows have 9.2 MB of pages in use at the end, of which
+  5.8 MB are live, and two runs are the same to the byte. With the server, when garbage is
+  collected depends on the clock. That it is all of the difference is not proved. It is the
+  same for normal tables.
 - Real rows were measured once, see [against TimescaleDB](#against-timescaledb). Every other
   number of this page is of made up readings, which compress ten times better.
 - 100 million rows, 100,000 devices, and whether 128,000 rows are the right size of a seal.
 - How long one seal takes. Over a run, seals cost about a fifth of the speed of adding rows.
-- `COPY FROM` into a time series is not tested.
-- The simulation has no `KEEP`, and no queries that use the seal or the columns.
+- The simulation has no `KEEP`. The random test of `KEEP` has no crashes.
 
 ## Kept free for later
 
