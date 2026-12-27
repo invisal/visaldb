@@ -83,7 +83,7 @@ For example, `CREATE TABLE t (a TEXT)`, which has a hidden key, is:
 | 9 | Time series, see below | a normal table |
 
 **Time series**, in a table. Its primary key is always the hidden key, and it has no indexes,
-foreign keys or triggers. See [the plan](../timeseries/plan.md).
+foreign keys or triggers. See [time series tables](05-timeseries.md).
 
 | Number | Content | If missing |
 |---|---|---|

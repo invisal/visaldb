@@ -7,7 +7,7 @@ Found in December 2026 while writing the seal of a time series, before it ran on
 
 A seal reads the oldest 128,000 rows of a table, writes them into blocks, and deletes them. It
 reads only up to a last row, so that rows which come meanwhile are outside of what it read, and
-are no conflict. [seal.md](../timeseries/seal.md) says so, and I had written the scan that way.
+are no conflict. [The page on time series](../internals/05-timeseries.md#a-seal) says so, and I had written the scan that way.
 
 Then the seal deletes its 128,000 keys with `delete`. And `delete` remembers each key as read,
 because it returns whether the key was there. A transaction remembers 10,000 keys and ranges for

@@ -325,7 +325,7 @@ add a key, a foreign key or a column with numbers.
 A table for rows that only arrive, such as readings and events. New rows are stored as in a
 table without a primary key. When there are 128,000 of them, they are sorted by series and time
 and stored as columns, which is about 30 times smaller. A query cannot tell where a row is. See
-[the plan](timeseries/plan.md) and [what was measured](timeseries/5-sealing.md).
+[how it works, and what was measured](internals/05-timeseries.md).
 
 ```sql
 CREATE TIMESERIES TABLE readings (

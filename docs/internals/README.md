@@ -8,6 +8,7 @@ How visaldb works inside. Read them in order: each one builds on those before it
 | [02 Pages and rows](02-pages-and-rows.md) | What is in a page, and how tables, rows and keys become bytes. The same in every store |
 | [03 Segments](03-segments.md) | How pages get to S3 or a directory: segments, checkpoints, the local log, compaction, history and restore |
 | [04 The catalog](04-catalog.md) | How definitions are stored, what older and newer versions do with them, and how to add triggers, materialized views and the like |
+| [05 Time series tables](05-timeseries.md) | A table for rows that only arrive: its syntax, how recent rows become blocks of columns, what makes reading fast, and what is not done |
 
 For traps that I fell into, see [lessons](../lessons/README.md).
 For what made it faster, and what is still slow, see [optimizations](../optimizations/README.md).

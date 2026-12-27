@@ -149,7 +149,7 @@ and each index gets its own, from 100 up.
 | of a table | Primary key values | The other columns, as a [row](#row-encoding) |
 | of an index | Indexed values, then primary key values | Empty |
 | of the blocks of a time series | 0, seal number | Of each block of the seal: rows, least and greatest time, first and last series |
-| of the blocks of a time series | 1, seal number, block, column | The values of that column in the block, [encoded](../timeseries/2-encoder.md) |
+| of the blocks of a time series | 1, seal number, block, column | The values of that column in the block, [encoded](05-timeseries.md) |
 
 The names and values in a key are written with the [key encoding](#key-encoding).
 

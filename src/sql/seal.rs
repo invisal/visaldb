@@ -1,5 +1,5 @@
 //! Moves the recent rows of time series into blocks, after a commit that added rows to them.
-//! See `docs/timeseries/seal.md`.
+//! See `docs/internals/05-timeseries.md`.
 //!
 //! There is no job and no schedule. A table that gets no rows needs no sealing.
 

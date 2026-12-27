@@ -1,4 +1,4 @@
-//! The rules of a table that is a time series. See `docs/timeseries/plan.md`.
+//! The rules of a table that is a time series. See `docs/internals/05-timeseries.md`.
 //!
 //! Its rows are only added. Old rows are stored by column, and each type of column needs an
 //! encoding in `crate::series`. So the types are few, and what is refused here can be allowed

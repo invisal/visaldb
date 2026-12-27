@@ -1,6 +1,6 @@
 //! Adds the rows of a block of a time series to groups as whole columns, and not one row after
 //! the other. The result is the same to the last bit: values are added in the order of the
-//! rows. See `docs/timeseries/8-columns.md`.
+//! rows. See `docs/internals/05-timeseries.md`.
 //!
 //! It is for one shape of query, see `Grouping::array_shape`, and for a condition that is only
 //! about the time and the series. Everything else reads rows.

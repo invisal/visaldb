@@ -1,5 +1,5 @@
 //! The blocks of a time series: its older rows, sorted by series and time, with each column
-//! stored on its own. See `docs/timeseries/seal.md`.
+//! stored on its own. See `docs/internals/05-timeseries.md`.
 //!
 //! ```text
 //! [blocks ID][0][seal]                  -> what each block of the seal has, see `Seal`
@@ -28,7 +28,7 @@ pub const SEAL_ROWS: usize = 128_000;
 
 /// How many rows a block has. The last one of a seal can have fewer. With more, a query for
 /// one series decodes more rows of other series, and with fewer, reading everything is slower:
-/// see `docs/timeseries/9-block-size.md`. A seal says how many rows each of its blocks has,
+/// see `docs/internals/05-timeseries.md`. A seal says how many rows each of its blocks has,
 /// so this can change, and blocks of the size before are read as they are.
 pub const BLOCK_ROWS: usize = 2_000;
 
