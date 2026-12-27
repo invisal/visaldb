@@ -24,7 +24,7 @@ pub async fn read_groups(
         return Ok(());
     };
     let access = &part.access;
-    let index = access.index.map(|index| &table.indexes[index]);
+    let index = access.index(table);
     let mut row = vec![Value::Null; table.columns.len()];
     let mut found = row.clone();
     let mut left = hops.most;

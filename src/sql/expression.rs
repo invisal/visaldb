@@ -5,6 +5,7 @@ use std::{borrow::Cow, cmp::Ordering, sync::Arc};
 use super::{
     like::Like,
     pg::functions::{CatalogRef, PgFunction},
+    search::SearchFunction,
     syntax::{Arithmetic, Comparison},
     text::TextFunction,
     time::TimeFunction,
@@ -57,6 +58,8 @@ pub enum Expression {
     Text(TextFunction, Vec<Expression>),
     /// A function of PostgreSQL, with the catalog if it reads it.
     Pg(PgFunction, Vec<Expression>, Option<CatalogRef>),
+    /// A function of full-text search, or `@@`.
+    Search(SearchFunction, Vec<Expression>),
     /// A member of a JSON object or array, by its name or position.
     Member(Box<Expression>, Box<Expression>),
     /// Like `Member`, but as a text.
@@ -236,6 +239,7 @@ impl Expression {
                 let arguments = arguments.collect::<Result<Vec<_>>>()?;
                 function.call(&arguments, catalog.as_ref().map(|catalog| &*catalog.0))?
             }
+            Expression::Search(function, arguments) => function.call(arguments, row)?,
             Expression::Cast(value, to, size) => cast(value.evaluate(row)?, *to, *size)?,
             Expression::Arithmetic(operator, left, right) => {
                 calculate(*operator, &*left.evaluate(row)?, &*right.evaluate(row)?)?
@@ -306,6 +310,7 @@ impl Expression {
             | Expression::Member(..)
             | Expression::MemberText(..)
             | Expression::Text(..)
+            | Expression::Search(..)
             | Expression::Pg(..)
             | Expression::Time(..)
             | Expression::Absolute(_) => match *self.evaluate(row)? {
@@ -335,6 +340,7 @@ impl Expression {
             | Expression::Or(all)
             | Expression::Coalesce(all)
             | Expression::Text(_, all)
+            | Expression::Search(_, all)
             | Expression::Pg(_, all, _) => {
                 all.iter().for_each(visit);
             }
@@ -477,6 +483,10 @@ impl Expression {
             Expression::Pg(function, all, catalog) => {
                 let all = all.into_iter().map(replace);
                 Expression::Pg(function, all.collect::<Result<_>>()?, catalog)
+            }
+            Expression::Search(function, all) => {
+                let all = all.into_iter().map(replace);
+                Expression::Search(function, all.collect::<Result<_>>()?)
             }
             Expression::Coalesce(all) => {
                 Expression::Coalesce(all.into_iter().map(replace).collect::<Result<_>>()?)

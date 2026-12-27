@@ -283,9 +283,11 @@ def main():
         "--scale", type=int, default=1, help="how much data; for tpcc, warehouses for each client"
     )
     parser.add_argument("--load-seconds", type=int, default=600, help="limit for loading")
+    parser.add_argument("--no-build", action="store_true", help="use the server as it is built")
     options = parser.parse_args()
 
-    subprocess.run(["cargo", "build", "--locked", "--release"], cwd=ROOT / "cli", check=True)
+    if not options.no_build:
+        subprocess.run(["cargo", "build", "--locked", "--release"], cwd=ROOT / "cli", check=True)
     shutil.rmtree(WORK, ignore_errors=True)
     WORK.mkdir(parents=True)
     results = {}

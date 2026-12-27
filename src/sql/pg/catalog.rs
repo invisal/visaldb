@@ -35,6 +35,7 @@ const FIRST_OTHER_ROLE: i32 = 14_000;
 const PLPGSQL: i32 = 13_500;
 const HEAP: i32 = 2;
 const BTREE: i32 = 403;
+const GIN: i32 = 2742;
 /// The collation of texts, as `pg_collation` has it.
 const DEFAULT_COLLATION: i32 = 100;
 /// Where the OIDs of tables and indexes start, as in PostgreSQL.
@@ -87,6 +88,7 @@ static DEFINITIONS: LazyLock<HashMap<&'static str, Definition>> = LazyLock::new(
                 primary_key: vec![columns.len() - 1],
                 columns,
                 indexes: Vec::new(),
+                searches: Vec::new(),
                 series: None,
                 computed: Vec::new(),
                 foreign_keys: Vec::new(),
@@ -275,10 +277,20 @@ struct IndexInfo<'a> {
     /// The index of a UNIQUE constraint.
     is_constraint: bool,
     condition: Option<String>,
+    /// A full-text index. Its only column is `to_tsvector(...)`.
+    is_full_text: bool,
 }
 
 impl IndexInfo<'_> {
     fn definition(&self) -> String {
+        if self.is_full_text {
+            return format!(
+                "CREATE INDEX {} ON public.{} USING gin ({})",
+                quote(&self.name),
+                quote(&self.table.name),
+                self.column_definition(1),
+            );
+        }
         let unique = if self.unique { "UNIQUE " } else { "" };
         let parts = self
             .columns
@@ -540,6 +552,7 @@ impl Snapshot {
                     primary: true,
                     is_constraint: false,
                     condition: None,
+                    is_full_text: false,
                 });
             }
             // Those for foreign keys are not there in PostgreSQL, so tools would drop them.
@@ -556,6 +569,21 @@ impl Snapshot {
                     primary: false,
                     is_constraint: index.is_constraint,
                     condition: index.condition.as_ref().map(|each| each.text().to_owned()),
+                    is_full_text: false,
+                });
+            }
+            for search in &table.searches {
+                all.push(IndexInfo {
+                    oid: FIRST_OID + search.index.id as i32,
+                    name: search.index.name.clone(),
+                    table,
+                    columns: search.index.columns.clone(),
+                    descending: vec![false],
+                    unique: false,
+                    primary: false,
+                    is_constraint: false,
+                    condition: None,
+                    is_full_text: true,
                 });
             }
         }
@@ -951,6 +979,11 @@ impl Snapshot {
                     ("amname", text("btree")),
                     ("amtype", text("i")),
                 ]);
+                rows.add(&[
+                    ("oid", int(GIN)),
+                    ("amname", text("gin")),
+                    ("amtype", text("i")),
+                ]);
             }
             "pg_tablespace" => {
                 for (oid, name) in [(1663, "pg_default"), (1664, "pg_global")] {
@@ -1077,7 +1110,10 @@ impl Snapshot {
                         ("schemaname", text("public")),
                         ("tablename", text(&table.name)),
                         ("tableowner", text(&session.user)),
-                        ("hasindexes", yes(!table.indexes.is_empty())),
+                        (
+                            "hasindexes",
+                            yes(!table.indexes.is_empty() || !table.searches.is_empty()),
+                        ),
                     ]);
                 }
             }
@@ -1252,7 +1288,7 @@ impl Snapshot {
                 index.oid,
                 &index.name,
                 "i",
-                BTREE,
+                if index.is_full_text { GIN } else { BTREE },
                 &[("relnatts", int(index.columns.len() as i32))],
             ));
         }

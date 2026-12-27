@@ -15,6 +15,7 @@ mod interrupt;
 mod keep;
 mod plpgsql;
 mod rows_read;
+mod search;
 mod series;
 mod times;
 mod triggers;

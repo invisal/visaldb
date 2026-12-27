@@ -212,6 +212,18 @@ pub async fn drop_column<S: PageStore>(
         }
     }
     table.indexes = indexes;
+    let mut searches = Vec::new();
+    for search in std::mem::take(&mut table.searches) {
+        let uses = search
+            .index
+            .used_columns(&old)
+            .any(|used| *used == position);
+        match uses {
+            true => delete_all(txn, search.index.id).await?,
+            false => searches.push(search),
+        }
+    }
+    table.searches = searches;
     let mut checks = Vec::new();
     for check in std::mem::take(&mut table.checks) {
         let condition = sql::read_condition(&old, &check.condition)?;
@@ -225,11 +237,7 @@ pub async fn drop_column<S: PageStore>(
 
     table.columns.remove(position);
     table.primary_key.iter_mut().for_each(shift);
-    let index_columns = table
-        .indexes
-        .iter_mut()
-        .flat_map(|index| &mut index.columns);
-    index_columns.for_each(shift);
+    table.index_columns_mut().for_each(shift);
     for key in &mut table.foreign_keys {
         key.columns.iter_mut().for_each(shift);
         if key.is_to(&old) {

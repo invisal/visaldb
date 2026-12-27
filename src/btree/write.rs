@@ -9,7 +9,7 @@ use super::{
     Cursor, Finder, KeyRange, Located, Order, count, find, load, load_value,
     node::{
         CAPACITY, Child, InternalRef, MAX_KEY_SIZE, NodeBuf, OFFSET_SIZE, Overflow, Summary,
-        ValueRef, internal_record, leaf_record, needs_overflow, overflow_pages,
+        ValueRef, internal_record, leaf_record, needs_overflow, overflow_pages, record_key,
     },
     sample, size,
     track::{Keys, Tracked, Tracker},
@@ -587,13 +587,25 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
         let path = || self.path.iter().rev();
         let mut lower = path().filter(|(_, index)| *index > 0);
         if let Some((node, index)) = lower.next()
-            && key < self.changes.internal(*node).get(*index).0
+            && self
+                .changes
+                .internal(*node)
+                .get(*index)
+                .0
+                .compare(key)
+                .is_gt()
         {
             return None;
         }
         let mut upper = path().filter(|(node, index)| index + 1 < self.changes.nodes[*node].len());
         if let Some((node, index)) = upper.next()
-            && key >= self.changes.internal(*node).get(index + 1).0
+            && self
+                .changes
+                .internal(*node)
+                .get(index + 1)
+                .0
+                .compare(key)
+                .is_le()
         {
             return None;
         }
@@ -763,41 +775,45 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
         let level = parent.level() - 1;
         let separator = parent.get(left + 1).0.to_vec();
         let mut ids = [parent.page(left), parent.page(left + 1)];
-        // The separator moves down into a merged internal node.
-        let mut size = if level > 0 { separator.len() } else { 0 };
+        // No node with all the records takes less than this, as its keys share no more
+        // than those of each child do.
+        let mut least = 0;
         let mut loaded = None;
         for (position, id) in ids.into_iter().enumerate() {
-            size += match self.changes.node(id) {
-                Some(child) => child.size(),
+            least += match self.changes.node(id) {
+                Some(child) => child.least_size(),
                 None => {
                     let child = NodeBuf::copy_of(&load(self.store, id, Some(level)).await?);
-                    let size = child.size();
+                    let least = child.least_size();
                     loaded = Some((position, child));
-                    size
+                    least
                 }
             };
         }
-        if size > CAPACITY {
+        if least > CAPACITY {
             return Ok(false);
         }
 
+        // What they take together depends on what all the keys share, so the way to know
+        // is to try.
+        let merged = {
+            let child = |position: usize| match &loaded {
+                Some((at, child)) if *at == position => child,
+                _ => self.changes.node(ids[position]).expect("it is in memory"),
+            };
+            merge(child(0), child(1), level, &separator)
+        };
+        let Some(merged) = merged else {
+            return Ok(false);
+        };
+
+        // As before the merge was tried: a stored child becomes a copy that is changed.
         if let Some((position, child)) = loaded {
             ids[position] = self.changes.add_copy(child, ids[position]);
             self.changes.set_page(node, left + position, ids[position]);
         }
-        let indexes = ids.map(|id| changed_index(id).expect("both nodes are in memory"));
-        let nodes = self.changes.nodes.get_disjoint_mut(indexes);
-        let [to, from] = nodes.expect("children are different nodes");
-        for index in 0..from.len() {
-            let end = to.len();
-            let fits = if level > 0 && index == 0 {
-                // This key is empty only in the first child of a node.
-                to.insert_child(end, &separator, from.internal().get(0).1)
-            } else {
-                to.insert(end, from.record(index))
-            };
-            assert!(fits, "the size was checked");
-        }
+        let to = changed_index(ids[0]).expect("the left node is in memory");
+        self.changes.nodes[to] = merged;
         self.changes.nodes[node].remove(left + 1);
         Ok(true)
     }
@@ -835,43 +851,75 @@ impl Changes {
     /// measured in bytes.
     fn split_node(&mut self, node: usize, index: usize, record: &[u8]) -> (Vec<u8>, NodeBuf) {
         let old = &self.nodes[node];
+        let level = old.level();
         let count = old.len() + 1;
-        let get = |i: usize| match i.cmp(&index) {
-            std::cmp::Ordering::Less => old.record(i),
-            std::cmp::Ordering::Equal => record,
-            std::cmp::Ordering::Greater => old.record(i - 1),
-        };
+        let mut records: Vec<Vec<u8>> = (0..old.len()).map(|i| old.record(i)).collect();
+        records.insert(index, record.to_vec());
         let in_order = index > 0 && old.is_last_insert(index - 1);
-        let sizes = (0..count).map(|i| OFFSET_SIZE + get(i).len());
-        let at = split_index(sizes, in_order.then_some(index));
 
+        // The sizes are those with the start that all keys of the old node share stored
+        // once, which is close to what the parts take.
+        let first = usize::from(level > 0);
+        let shared = match old.len() > first {
+            true => common(&old.key(first), &old.key(old.len() - 1)),
+            false => 0,
+        };
+        let sizes = records.iter().enumerate().map(|(i, record)| {
+            let saved = if i == index { 0 } else { shared };
+            OFFSET_SIZE + record.len() - saved.min(record_key(level, record).len())
+        });
+        let sizes: Vec<usize> = sizes.collect();
+        let preferred = split_index(sizes.iter().copied(), in_order.then_some(index));
+
+        // Returns a part, or `None` if it does not fit in a page.
         let build = |range: std::ops::Range<usize>| {
-            let mut part = NodeBuf::new(old.level());
-            let others = range.clone().filter(|i| *i != index);
+            let mut part = NodeBuf::new(level);
+            // The first record of an internal node has to come first, as its key is dropped.
+            let new_is_first = level > 0 && index == range.start;
+            let others = range.clone().filter(|i| *i != index || new_is_first);
             for (position, i) in others.enumerate() {
-                assert!(part.insert(position, get(i)), "each part fits in a page");
+                if !part.insert(position, &records[i]) {
+                    return None;
+                }
             }
             // Last, so that the next split can see where it was inserted.
-            if range.contains(&index) {
-                assert!(part.insert(index - range.start, record));
+            if range.contains(&index) && !new_is_first {
+                part.insert(index - range.start, record).then_some(())?;
             }
-            part
+            Some(part)
         };
-        let mut right = build(at..count);
-        // Nothing to do if only the new record moves.
-        let left = (at < count - 1 || index < at).then(|| build(0..at));
+        // Nothing to do on the left if only the new record moves.
+        let keeps_left = |at: usize| at == count - 1 && index == at;
+        let try_at = |at: usize| {
+            let right = build(at..count)?;
+            let left = match keeps_left(at) {
+                true => None,
+                false => Some(build(0..at)?),
+            };
+            Some((left, right))
+        };
+        // How much a part takes depends on what its keys share, so the sizes above can be
+        // wrong, most of all for a new key that shares less than the others. Putting the
+        // new record at the edge of a part always works when it is the first or the last,
+        // as the other part is then the old node.
+        let others = [index, index + 1].into_iter().chain(1..count);
+        let places = std::iter::once(preferred).chain(others);
+        let mut places = places.filter(|at| (1..count).contains(at));
+        let (at, (left, right)) = places
+            .find_map(|at| Some((at, try_at(at)?)))
+            .expect("a node with one more record splits into two pages");
         if let Some(left) = left {
             self.nodes[node] = left;
         }
 
-        let separator = if right.level() == 0 {
-            let left = &self.nodes[node];
-            separator(left.key(left.len() - 1), right.key(0))
+        let separator = if level == 0 {
+            separator(
+                record_key(level, &records[at - 1]),
+                record_key(level, &records[at]),
+            )
         } else {
-            // The first key moves up to the parent, leaving an empty one.
-            let key = right.key(0).to_vec();
-            right.clear_first_key();
-            key
+            // The first key moves up to the parent. The part has no key for it.
+            record_key(level, &records[at]).to_vec()
         };
         (separator, right)
     }
@@ -970,9 +1018,32 @@ fn split_index(
     unreachable!("the total is the sum of the sizes")
 }
 
+/// Returns a node with the records of two neighbors at a level, or `None` if they do not
+/// fit in one page. `separator` is the key of `from` in their parent.
+fn merge(to: &NodeBuf, from: &NodeBuf, level: u8, separator: &[u8]) -> Option<NodeBuf> {
+    let mut merged = to.clone();
+    for index in 0..from.len() {
+        let end = merged.len();
+        let fits = if level > 0 && index == 0 {
+            // This key is empty only in the first child of a node. The separator moves
+            // down to be the key.
+            merged.insert_child(end, separator, from.internal().get(0).1)
+        } else {
+            merged.insert(end, &from.record(index))
+        };
+        fits.then_some(())?;
+    }
+    Some(merged)
+}
+
+/// Returns how many bytes two keys start with that are the same.
+fn common(left: &[u8], right: &[u8]) -> usize {
+    left.iter().zip(right).take_while(|(l, r)| l == r).count()
+}
+
 /// Returns the shortest key that is greater than `left` and at most `right`.
 fn separator(left: &[u8], right: &[u8]) -> Vec<u8> {
-    let common = left.iter().zip(right).take_while(|(l, r)| l == r).count();
+    let common = common(left, right);
     right[..common + 1].to_vec()
 }
 
@@ -1083,6 +1154,9 @@ mod tests {
                 assert!(leaf.len() > 0, "empty leaves must not be stored");
                 for i in 0..leaf.len() {
                     let (key, value) = leaf.get(i);
+                    assert_eq!(leaf.search(&key.to_vec()), Ok(i));
+                    let key = key.to_vec();
+                    let key = key.as_slice();
                     assert!(key >= low && high.is_none_or(|high| key < high));
                     if let Some((previous, _)) = tree.records.last_key_value() {
                         assert!(previous.as_slice() < key, "keys out of order");
@@ -1100,12 +1174,14 @@ mod tests {
             }
             Node::Internal(node) => {
                 let node = node.view();
-                assert!(node.get(0).0.is_empty());
+                assert_eq!(node.get(0).0.len(), 0);
                 for i in 0..node.len() {
                     let (key, child) = node.get(i);
-                    let low = if i == 0 { low } else { key };
+                    let (key, next) = (key.to_vec(), node.get((i + 1).min(node.len() - 1)).0);
+                    let next = next.to_vec();
+                    let low = if i == 0 { low } else { key.as_slice() };
                     let high = if i + 1 < node.len() {
-                        Some(node.get(i + 1).0)
+                        Some(next.as_slice())
                     } else {
                         high
                     };
@@ -1133,8 +1209,29 @@ mod tests {
         (12, 9_000),
     ];
 
+    /// Like `SIZES`, for keys that start the same. The nodes of these store that start once,
+    /// and how much a record takes depends on the others in its node.
+    const SHARED_SIZES: [(usize, usize); 3] = [(16, 8), (90, 3), (90, 300)];
+
+    /// Returns a random key. One that is `shared` starts like many others, and the starts
+    /// differ in length, so that a new key often shares less than all keys of its leaf.
+    fn random_key(random: &mut Random, max_key: usize, shared: bool) -> Vec<u8> {
+        if !shared {
+            return random.bytes(max_key);
+        }
+        let mut key = vec![b'k'; [0, 6, 40, 80][random.below(4)].min(max_key / 2)];
+        key.push(random.below(3) as u8);
+        let tail = random.bytes(3);
+        key.extend_from_slice(&tail);
+        key
+    }
+
     /// Compares the tree with a map after random changes. Returns how high the tree was.
-    fn compare_with_btreemap(mut random: Random, (max_key, max_value): (usize, usize)) -> u8 {
+    fn compare_with_btreemap(
+        mut random: Random,
+        (max_key, max_value): (usize, usize),
+        shared: bool,
+    ) -> u8 {
         let store = MemoryStore::new();
         let mut model = Model::new();
         let mut versions = vec![];
@@ -1150,12 +1247,13 @@ mod tests {
                     assert_eq!(run(txn.get(&key)).unwrap(), None);
                     model.remove(&key);
                 } else {
-                    let (key, value) = (random.bytes(max_key), random.bytes(max_value));
+                    let key = random_key(&mut random, max_key, shared);
+                    let value = random.bytes(max_value);
                     run(txn.put(&key, &value)).unwrap();
                     assert_eq!(run(txn.get(&key)).unwrap().as_ref(), Some(&value));
                     model.insert(key, value);
                 }
-                let key = random.bytes(max_key);
+                let key = random_key(&mut random, max_key, shared);
                 assert_eq!(run(txn.get(&key)).unwrap().as_ref(), model.get(&key));
             }
             versions.push((run(txn.commit()).unwrap(), model.clone()));
@@ -1186,7 +1284,15 @@ mod tests {
     #[test]
     fn random_writes_match_btreemap() {
         for (seed, sizes) in (1..).zip(SIZES) {
-            assert!(compare_with_btreemap(Random(seed), sizes) >= 2);
+            assert!(compare_with_btreemap(Random(seed), sizes, false) >= 2);
+        }
+    }
+
+    #[test]
+    fn random_writes_of_keys_that_start_the_same_match_btreemap() {
+        for seed in 1..=12 {
+            let sizes = SHARED_SIZES[seed as usize % 3];
+            assert!(compare_with_btreemap(Random(seed), sizes, true) >= 2);
         }
     }
 
@@ -1194,8 +1300,12 @@ mod tests {
     #[ignore = "runs for as long as VISALDB_SIM_MINUTES says"]
     fn random_writes_match_btreemap_with_new_seeds() {
         for_long(|seed| {
-            let sizes = SIZES[(seed % 6) as usize];
-            compare_with_btreemap(Random::from_seed(seed), sizes);
+            match (seed % 9) as usize {
+                kind @ 0..6 => compare_with_btreemap(Random::from_seed(seed), SIZES[kind], false),
+                kind => {
+                    compare_with_btreemap(Random::from_seed(seed), SHARED_SIZES[kind - 6], true)
+                }
+            };
         });
     }
 
@@ -1217,7 +1327,8 @@ mod tests {
         assert_eq!(tree.records.len(), 5_000);
         // Full leaves would need 143. Without merging there would be 1429.
         assert!(tree.leaves < 200, "{} leaves", tree.leaves);
-        assert_eq!(tree.height, 3);
+        // The keys of the internal nodes share their start too, so one node has all leaves.
+        assert_eq!(tree.height, 2);
 
         // Keep only the first ten, which fit in one leaf.
         let mut txn = begin(&store);
@@ -1261,7 +1372,8 @@ mod tests {
         }
         let tree = check(&store, run(txn.commit()).unwrap());
         assert_eq!(tree.records.len(), 50_000);
-        // A record takes 2 + 5 + 8 + 100 = 115 bytes, so 35 fit in a leaf.
+        // A record takes 2 + 5 + 8 + 100 = 115 bytes, so 35 fit in a leaf. The 7 bytes that
+        // its keys share are too little for a prefix.
         assert_eq!(tree.leaves, 50_000usize.div_ceil(35));
         assert_eq!(tree.height, 3);
     }

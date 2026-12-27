@@ -44,6 +44,7 @@ the fault of the change. Those that end in `_with_new_seeds` run every night wit
 | [src/sql/tests/blocks.rs](../src/sql/tests/blocks.rs) | The same random rows in a time series and in a normal table, with seals of 1 to 300 rows, and random queries on both | Sealing changes no result: conditions, `count`, `OFFSET`, groups and joins give the same. Another test counts the rows that are read, where the seals are enough for the answer. Aggregates on columns give the same bits as on rows |
 | [src/sql/tests/keep.rs](../src/sql/tests/keep.rs) | The same random rows in a time series with `KEEP` and in a normal table, where rows are deleted when `KEEP` changes | Rows that are too old are gone at once, wherever they are stored, and never come back |
 | [src/relational/rows.rs](../src/relational/rows.rs) | Random inserts, updates and deletes | Indexes always fit their table |
+| [src/sql/tests/search.rs](../src/sql/tests/search.rs) | The same random documents in a table with a full-text index and in one without, and random queries on both | The index changes no result, and always fits its table |
 | [src/store/s3/tests.rs](../src/store/s3/tests.rs) | Random commits, crashes and GC, then a restore to a random time | A restore gives exactly what was there |
 | [src/store/s3/log.rs](../src/store/s3/log.rs) | Leaves out random parts of the last write, as a power failure can | The last commit is there completely or not at all |
 | [src/sql/plan.rs](../src/sql/plan.rs) | Runs random queries with every index that could be used | The rows are the same, whatever way the planner chooses |
@@ -92,7 +93,7 @@ Each runs a few statements, and compares them with a result that is written in t
 
 | Files | What they cover |
 |---|---|
-| [src/sql/tests.rs](../src/sql/tests.rs), [src/sql/tests/](../src/sql/tests) | SQL: queries, types, keys, times, time series, `ALTER TABLE`, triggers, PL/pgSQL |
+| [src/sql/tests.rs](../src/sql/tests.rs), [src/sql/tests/](../src/sql/tests) | SQL: queries, types, keys, times, time series, full-text search, `ALTER TABLE`, triggers, PL/pgSQL |
 | [src/sql/tests/guides.rs](../src/sql/tests/guides.rs) | Every statement in the examples of [the guide for time series](guide/timeseries/README.md) runs, and those that it says are refused are refused |
 | [src/sql/parse.rs](../src/sql/parse.rs) | SQL that is not supported is refused, and never ignored |
 | [src/store/s3/tests.rs](../src/store/s3/tests.rs) | Opening, takeovers, GC, the local log and restore, one case at a time |

@@ -19,6 +19,7 @@ use super::branch;
 use super::copy::{Copy, Format};
 use super::like::Like;
 use super::pg::{self, functions::PgFunction};
+use super::search::SearchFunction;
 use super::sequence;
 use super::syntax::{
     AlterTable, Arithmetic, CheckDefinition, ColumnDefinition, Combined, Comparison,
@@ -1506,6 +1507,12 @@ impl Converter {
             let reason = "an index cannot depend on the time or a random value";
             return Err(Error::InvalidTable(reason.into()));
         }
+        let is_plain = index.columns.len() == 1 && !index.unique && index.condition.is_none();
+        if index.is_full_text && !is_plain {
+            return unsupported(
+                "a full-text index that is unique, has a condition or has several columns",
+            );
+        }
         Ok(index)
     }
 
@@ -2500,6 +2507,15 @@ impl Converter {
                 }
                 Expression::Cast(Box::new(parameter), Type::Text, Size::Any)
             }
+            // A `tsvector` or a `tsquery` that is written as PostgreSQL shows them.
+            Expr::Cast {
+                kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
+                expr,
+                data_type,
+                format: None,
+            } if let Some(function) = search_cast(&data_type) => {
+                Expression::Search(function, vec![self.expression(*expr)?])
+            }
             Expr::Cast {
                 kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
                 expr,
@@ -2675,6 +2691,68 @@ impl Converter {
         Ok(Expression::Time(function, Box::new(self.expression(time)?)))
     }
 
+    /// Converts a function of full-text search. The configuration, such as `'english'`, comes
+    /// first if there is one, and must be written as a text.
+    fn search_call(
+        &mut self,
+        name: &str,
+        found: SearchFunction,
+        function: ast::Function,
+    ) -> Result<Expression> {
+        use ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+
+        let ast::Function {
+            uses_odbc_syntax: false,
+            parameters: FunctionArguments::None,
+            args: FunctionArguments::List(list),
+            filter: None,
+            null_treatment: None,
+            over: None,
+            within_group,
+            ..
+        } = function
+        else {
+            return unsupported(format!("this use of {name}"));
+        };
+        if !within_group.is_empty()
+            || !list.clauses.is_empty()
+            || list.duplicate_treatment.is_some()
+        {
+            return unsupported(format!("this use of {name}"));
+        }
+        let mut arguments = Vec::new();
+        for argument in list.args {
+            match argument {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(argument)) => arguments.push(argument),
+                _ => return unsupported(format!("this argument of {name}")),
+            }
+        }
+        // How many arguments there can be without a configuration.
+        let (least, most) = match found {
+            SearchFunction::Rank | SearchFunction::Headline(_) => (2, 3),
+            _ => (1, 1),
+        };
+        let has_config = match found {
+            SearchFunction::Rank => false,
+            // With three arguments, the last can be the options, or the first the
+            // configuration. PostgreSQL knows it from their types.
+            SearchFunction::Headline(_) if arguments.len() == most => {
+                is_search_config(&arguments[0]) && !is_search_query(&arguments[1])
+            }
+            _ => arguments.len() == most + 1,
+        };
+        let mut found = found;
+        if has_config {
+            found = found.with(search_config(&arguments.remove(0))?);
+        }
+        if !(least..=most).contains(&arguments.len()) {
+            let reason = format!("{name} has the wrong number of arguments");
+            return Err(Error::InvalidQuery(reason));
+        }
+        let arguments = arguments.into_iter().map(|each| self.expression(each));
+        Ok(Expression::Search(found, arguments.collect::<Result<_>>()?))
+    }
+
     fn function(&mut self, function: ast::Function) -> Result<Expression> {
         use ast::{DuplicateTreatment, FunctionArg, FunctionArgExpr, FunctionArguments};
 
@@ -2690,6 +2768,9 @@ impl Converter {
         };
         if let Some(found) = pg::functions::find(&lower_name) {
             return self.pg_call(function, found);
+        }
+        if let Some(found) = SearchFunction::named(&lower_name) {
+            return self.search_call(&name, found, function);
         }
         if lower_name == "row_number" {
             return self.row_number(function);
@@ -3285,7 +3366,76 @@ fn combine(left: Expression, op: ast::BinaryOperator, right: Expression) -> Resu
         },
         Op::Arrow => Expression::Member(Box::new(left), Box::new(right)),
         Op::LongArrow => Expression::MemberText(Box::new(left), Box::new(right)),
+        Op::AtAt => Expression::Search(SearchFunction::Matches, vec![left, right]),
         other => return unsupported(format!("operator {other}")),
+    })
+}
+
+/// Returns what a cast to this type does, if it is one of full-text search.
+fn search_cast(data_type: &ast::DataType) -> Option<SearchFunction> {
+    match data_type.to_string().to_ascii_lowercase().as_str() {
+        "tsvector" => Some(SearchFunction::ReadVector),
+        "tsquery" => Some(SearchFunction::ReadQuery),
+        _ => None,
+    }
+}
+
+/// Returns the name of a text search configuration, if the expression is one: `'english'` or
+/// `'english'::regconfig`. Also whether the cast says so.
+fn search_config_name(expression: &Expr) -> Option<(&str, bool)> {
+    match expression {
+        Expr::Nested(inner) => search_config_name(inner),
+        Expr::Cast {
+            expr, data_type, ..
+        } if data_type.to_string().eq_ignore_ascii_case("regconfig") => {
+            Some((search_config_name(expr)?.0, true))
+        }
+        Expr::Value(ast::ValueWithSpan {
+            value: ast::Value::SingleQuotedString(name),
+            ..
+        }) => Some((name, false)),
+        _ => None,
+    }
+}
+
+/// Returns whether the first argument of `ts_headline` is its configuration, and not its
+/// document.
+fn is_search_config(expression: &Expr) -> bool {
+    match search_config_name(expression) {
+        Some((name, is_cast)) => is_cast || crate::search::Config::named(name).is_some(),
+        None => false,
+    }
+}
+
+/// Returns whether an expression is certainly a `tsquery`.
+fn is_search_query(expression: &Expr) -> bool {
+    search_value(expression).is_some_and(SearchFunction::is_query)
+}
+
+/// Returns what makes the `tsvector` or `tsquery` that an expression is, if it is one.
+fn search_value(expression: &Expr) -> Option<SearchFunction> {
+    let found = match expression {
+        Expr::Nested(inner) => return search_value(inner),
+        Expr::Cast { data_type, .. } => search_cast(data_type)?,
+        Expr::Function(function) => {
+            let name = function.name.to_string().to_ascii_lowercase();
+            let name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
+            SearchFunction::named(name)?
+        }
+        _ => return None,
+    };
+    (found.is_vector() || found.is_query()).then_some(found)
+}
+
+fn search_config(expression: &Expr) -> Result<crate::search::Config> {
+    let Some((name, _)) = search_config_name(expression) else {
+        return unsupported("a text search configuration that is not written as a text");
+    };
+    let found = crate::search::Config::named(name);
+    found.ok_or_else(|| {
+        let reason =
+            format!("the text search configuration {name:?}, there are simple and english");
+        Error::Unsupported(reason)
     })
 }
 
@@ -3762,6 +3912,10 @@ fn set_function(relation: ast::TableFactor) -> Result<ast::TableFactor> {
         // The elements of arrays of the catalog, which are texts such as `{a,b}`, next to each
         // other. A shorter one has NULL after its end.
         ("unnest", arrays) => {
+            // It is a text here, and no array.
+            if arrays.iter().any(|array| search_value(array).is_some()) {
+                return unsupported("unnest of a tsvector");
+            }
             let end = pg::functions::SERIES_END as i32;
             let table = pg::catalog::series_name(0, end, 1);
             let table = table.strip_prefix("pg_catalog.").unwrap_or(&table);
@@ -4089,6 +4243,8 @@ fn create_index(mut create: ast::CreateIndex) -> Result<CreateIndex> {
     create
         .using
         .take_if(|using| *using == ast::IndexType::BTree);
+    // A full-text index.
+    let using_gin = create.using.take_if(|using| *using == ast::IndexType::GIN);
     check_rest(&create, &EMPTY.create_index, "CREATE INDEX")?;
     Ok(CreateIndex {
         name: name.map(single_name).transpose()?,
@@ -4097,6 +4253,7 @@ fn create_index(mut create: ast::CreateIndex) -> Result<CreateIndex> {
         condition: None,
         unique,
         if_not_exists,
+        is_full_text: using_gin.is_some(),
     })
 }
 

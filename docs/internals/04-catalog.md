@@ -81,6 +81,7 @@ For example, `CREATE TABLE t (a TEXT)`, which has a hidden key, is:
 | 7 | List of checks | none |
 | 8 | List of triggers | none |
 | 9 | Time series, see below | a normal table |
+| 10 | List of full-text indexes, see below | none |
 
 **Time series**, in a table. Its primary key is always the hidden key, and it has no indexes,
 foreign keys or triggers. See [time series tables](05-timeseries.md).
@@ -123,6 +124,14 @@ Type codes: 1 `BOOLEAN`, 2 `BIGINT`, 3 `REAL`, 4 `TEXT`, 5 `BYTEA`, 6 `DECIMAL`,
 | 6 | Texts of expressions | none |
 | 7 | Is a `UNIQUE` constraint | false |
 | 8 | Condition of a partial index | all rows |
+
+**Full-text index**. See [full-text search](06-full-text-search.md).
+
+| Number | Content | If missing |
+|---|---|---|
+| 0 | An index, as above. Its only position is that of the expression `to_tsvector(...)` in field 6 | always there |
+| 1 | Configuration: 1 `simple`, 2 `english` | always there |
+| 2 | The version of the rules that made its terms | always there |
 
 **Foreign key**
 
@@ -229,7 +238,7 @@ What protects a database from a version that does not know its format:
 | Layer | If it is newer than the program |
 |---|---|
 | Segment, checkpoint | Refused: `made by a newer version of visaldb` |
-| Tree node | Refused: `unknown format version` |
+| Tree node | Refused: `unknown format version`, or `prefix compression is not supported` for a node that stores the start of its keys once |
 | Branch with a higher number in `[1]["format"]` | Refused: `changed by a newer version of visaldb`, or only read |
 | Definition with an unknown field below 1000 | Refused: `uses a feature of a newer version of visaldb` |
 | Definition with an unknown field from 1000 on | Accepted. The field is kept |

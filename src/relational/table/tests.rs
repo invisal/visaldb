@@ -127,6 +127,7 @@ fn full_table() -> Table {
         columns,
         primary_key: vec![0, 7],
         indexes: Vec::new(),
+        searches: Vec::new(),
         computed: Vec::new(),
         foreign_keys: vec![
             ForeignKey {
@@ -196,6 +197,7 @@ fn small_table() -> Table {
         columns: vec![column("a", Type::Text), Column::hidden_key()],
         primary_key: vec![1],
         indexes: Vec::new(),
+        searches: Vec::new(),
         computed: Vec::new(),
         foreign_keys: Vec::new(),
         referenced_by: Vec::new(),

@@ -547,12 +547,14 @@ def main():
     parser.add_argument("--runs", type=int, default=5, help="runs of each query after the first")
     parser.add_argument("--load-seconds", type=int, default=3600, help="limit for adding the rows")
     parser.add_argument("--only", help="visaldb or timescaledb")
+    parser.add_argument("--no-build", action="store_true", help="use the server as it is built")
     options = parser.parse_args()
     if options.dataset == Taxi.name:
         with_pyarrow()
     dataset = ALL[options.dataset](options)
 
-    subprocess.run(["cargo", "build", "--locked", "--release"], cwd=ROOT / "cli", check=True)
+    if not options.no_build:
+        subprocess.run(["cargo", "build", "--locked", "--release"], cwd=ROOT / "cli", check=True)
     work = WORK / dataset.name
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)

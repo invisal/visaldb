@@ -13,6 +13,7 @@ use super::{
     plan::{Applied, Relation},
     plpgsql::Variables,
     prepared::Known,
+    search::SearchFunction,
     size::Sizes,
     syntax::{self, Comparison, Function, MAX_DEPTH, SelectItem, SizeFunction},
     text::{Argument, TextFunction},
@@ -969,6 +970,9 @@ impl Scope<'_> {
                 (Expression::Cast(Box::new(bound), *to, *size), Some(*to))
             }
             Syntax::Text(function, arguments) => self.text_function(*function, arguments, depth)?,
+            Syntax::Search(function, arguments) => {
+                self.search_function(*function, arguments, depth)?
+            }
             Syntax::Size(function, name) => self.size(*function, name, depth)?,
             Syntax::Pg(function, arguments) => self.pg_function(*function, arguments, depth)?,
             Syntax::Absolute(value) => {
@@ -1248,6 +1252,16 @@ impl Scope<'_> {
         let Some(wanted) = function.arguments(arguments.len()) else {
             return invalid("a function for texts has the wrong number of arguments");
         };
+        // They are texts here. A function for texts would answer for the text, which is
+        // not what PostgreSQL answers: its `length` is the number of terms.
+        let is_search = |each: &syntax::Expression| matches!(each, syntax::Expression::Search(of, _) if of.is_vector() || of.is_query());
+        if arguments.iter().any(is_search) {
+            let reason = match function {
+                TextFunction::Join => "|| for a tsvector or a tsquery",
+                _ => "this function for a tsvector or a tsquery",
+            };
+            return Err(Error::Unsupported(reason.into()));
+        }
         let bound = arguments.iter().map(|each| scope.bind(each, depth + 1));
         let bound: Vec<Typed> = bound.collect::<Result<_>>()?;
         let is_blob = |found: &Option<Type>| *found == Some(Type::Blob);
@@ -1311,6 +1325,91 @@ impl Scope<'_> {
         };
         let converted = converted.collect::<Result<_>>()?;
         Ok((Expression::Text(function, converted), Some(result)))
+    }
+
+    /// Binds a function of full-text search, or `@@`. Their documents and queries are texts,
+    /// see `search.rs`, so what kind of text an argument is shows only in how it is written.
+    fn search_function(
+        &self,
+        function: SearchFunction,
+        arguments: &[syntax::Expression],
+        depth: usize,
+    ) -> Result<Typed> {
+        use SearchFunction as F;
+        use syntax::Expression as Syntax;
+
+        let is_vector = |each: &Syntax| matches!(each, Syntax::Search(of, _) if of.is_vector());
+        let is_query = |each: &Syntax| matches!(each, Syntax::Search(of, _) if of.is_query());
+        let text = |each: &Syntax, what: &str| -> Result<Expression> {
+            let (bound, found) = self.bind(each, depth + 1)?;
+            self.learn(each, Some(Type::Text));
+            match found {
+                None | Some(Type::Text | Type::Character) => Ok(bound),
+                Some(found) => invalid(&format!("{what} needs a text, not {found}")),
+            }
+        };
+        // A query that no function made is one that is written as such, like `'a & b'`.
+        let query = |each: &Syntax| -> Result<Expression> {
+            let bound = text(each, "a tsquery")?;
+            Ok(match is_query(each) {
+                true => bound,
+                false => Expression::Search(F::ReadQuery, vec![bound]).fold(),
+            })
+        };
+        let vector = |each: &Syntax, what: &str| -> Result<Expression> {
+            if !is_vector(each) {
+                let reason = format!("{what} without to_tsvector(...) for its document");
+                return Err(Error::Unsupported(reason));
+            }
+            text(each, what)
+        };
+        let options = |rest: &[Syntax], wanted: Type, what: &str| -> Result<Option<Expression>> {
+            let [last] = rest else {
+                return Ok(None);
+            };
+            let (bound, found) = self.bind(last, depth + 1)?;
+            self.learn(last, Some(wanted));
+            let fits = match (wanted, found) {
+                (_, None) => true,
+                (Type::Int32, Some(found)) => found.is_integer(),
+                (_, Some(found)) => matches!(found, Type::Text | Type::Character),
+            };
+            match fits {
+                true => Ok(Some(bound)),
+                false => invalid(&format!("the last argument of {what} has the wrong type")),
+            }
+        };
+        Ok(match (function, arguments) {
+            (F::Vector(_) | F::ReadVector | F::Query(..) | F::ReadQuery, [argument]) => {
+                let argument = text(argument, "a function of full-text search")?;
+                (
+                    Expression::Search(function, vec![argument]),
+                    Some(Type::Text),
+                )
+            }
+            (F::Matches, [left, right]) => {
+                // The document can be on either side.
+                let (document, wanted) = match is_query(left) && is_vector(right) {
+                    true => (right, left),
+                    false => (left, right),
+                };
+                let bound = vec![vector(document, "@@")?, query(wanted)?];
+                (Expression::Search(function, bound), Some(Type::Boolean))
+            }
+            (F::Rank, [document, wanted, rest @ ..]) if rest.len() <= 1 => {
+                let mut bound = vec![vector(document, "ts_rank")?, query(wanted)?];
+                bound.extend(options(rest, Type::Int32, "ts_rank")?);
+                (Expression::Search(function, bound), Some(Type::Real))
+            }
+            (F::Headline(_), [document, wanted, rest @ ..]) if rest.len() <= 1 => {
+                let mut bound = vec![text(document, "ts_headline")?, query(wanted)?];
+                bound.extend(options(rest, Type::Text, "ts_headline")?);
+                (Expression::Search(function, bound), Some(Type::Text))
+            }
+            _ => {
+                return invalid("a function of full-text search has the wrong number of arguments");
+            }
+        })
     }
 
     /// Returns what a subquery found, if it ran already, and the type of its values.

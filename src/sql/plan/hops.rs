@@ -139,6 +139,9 @@ impl SelectPlan {
         aggregates: &[Aggregate],
         mut same: Vec<bool>,
     ) -> Option<Hops> {
+        if access.search.is_some() {
+            return None; // Sorted by term, and a row is there once for each of its terms.
+        }
         let key = table.primary_key.iter().copied();
         let (sorted_by, orders): (Vec<_>, Vec<_>) = match access.index(table) {
             Some(index) => {

@@ -2932,6 +2932,7 @@ dependencies = [
  "lz4_flex",
  "regex-lite",
  "sqlparser",
+ "unicode-segmentation",
 ]
 
 [[package]]

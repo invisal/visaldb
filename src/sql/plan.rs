@@ -13,7 +13,7 @@ mod implied;
 mod join;
 mod subquery;
 
-use std::{borrow::Cow, cell::RefCell, cmp::Ordering, collections::HashMap, ops::Bound};
+use std::{borrow::Cow, cell::RefCell, cmp::Ordering, collections::HashMap, ops::Bound, sync::Arc};
 
 use super::{
     bind::{
@@ -25,6 +25,7 @@ use super::{
     like::{Rest, after_prefix},
     plpgsql::Variables,
     prepared::Known,
+    search::SearchFunction,
     syntax::{
         self, Comparison, Delete, Direction, FromTable, Function, Insert, InsertSource, Select,
         Statement, Subquery, TableReference, Update,
@@ -50,6 +51,7 @@ use crate::{
         blocks::Block,
         rows::{self, Columns},
     },
+    search::{Lookup, Query},
 };
 
 /// Cost of reading one row through an index, where 1 is the cost of the next row
@@ -60,6 +62,8 @@ const INDEX_ROW_COST: u64 = 5;
 
 /// Cost of going down the tree to the start of a range.
 const RANGE_COST: u64 = 5;
+/// Making the text of a row into terms, to check it against a full-text query.
+const TERMS_ROW_COST: u64 = 20;
 
 /// Most ranges to read, as with `a IN (...) AND b IN (...)` each combination is one.
 const MAX_RANGES: usize = 10_000;
@@ -214,10 +218,25 @@ pub struct Part {
 }
 
 /// Which rows to read from a table.
+/// What a full-text index is asked.
+#[derive(Debug, PartialEq)]
+pub struct SearchQuery {
+    pub query: Query,
+    /// The `document @@ query` of the filter that this is from.
+    pub condition: Expression,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Access {
     /// The position of an index in the table, or `None` to read the table itself.
     pub index: Option<usize>,
+    /// The position of a full-text index in the table, if the rows are found by their
+    /// words. Then there is no other index, and each range is for one term or for all that
+    /// start the same.
+    pub search: Option<usize>,
+    /// What that index is asked. The rows come from `Search::find` then, and the ranges
+    /// only say about how many there are.
+    pub query: Option<Arc<SearchQuery>>,
     /// Sorted, and without overlaps, so that no row is read twice. Empty if the
     /// condition can never be true.
     pub ranges: Vec<Range>,
@@ -1424,6 +1443,9 @@ impl Goal {
         if way.ranges.len() <= 1 && way.is_unique(limits.table) {
             return Some(Order::Ascending); // One row is always in order.
         }
+        if way.search.is_some() {
+            return None; // Its entries are sorted by term, which is nothing to sort rows by.
+        }
         let order = self.order.as_ref()?;
         let key = &limits.table.primary_key;
         let of_index = way.index(limits.table).into_iter();
@@ -1617,7 +1639,15 @@ async fn cheapest(
         };
         way.cost(goal.rows.map_or(way.rows, read), read(goal.skipped))
     };
-    let costs = ways.iter().map(cost).collect::<Vec<_>>();
+    // Rows whose text is made into terms to check them: all that are read, unless the index
+    // says which match. This costs far more than reading the row.
+    let checked = |way: &Access| match (&way.query, limits.searches.is_empty()) {
+        (_, true) => 0,
+        (Some(search), _) if !search.query.has_phrase() => 0,
+        _ => way.rows * TERMS_ROW_COST,
+    };
+    let costs = ways.iter().map(|way| cost(way) + checked(way));
+    let costs = costs.collect::<Vec<_>>();
     let best = costs.iter().enumerate().min_by_key(|(_, cost)| **cost);
     let (position, cost) = best.expect("the table can always be read");
     let mut way = ways.swap_remove(position);
@@ -1734,7 +1764,76 @@ fn ways(limits: &Limits<'_>, needed: &Needed, goal: &Goal) -> Vec<Access> {
             ways.push(way);
         }
     }
+    if !limits.is_impossible {
+        for (search, query, lookups) in &limits.searches {
+            let found = lookups.iter();
+            ways.extend(found.map(|lookups| search_way(limits, needed, *search, query, lookups)));
+        }
+    }
     ways
+}
+
+/// Returns how to read the rows that a full-text index finds for a query. The ranges are
+/// those of some terms of which every row that matches has one, so they say at most how many
+/// rows there are. The rows themselves come from all terms of the query.
+fn search_way(
+    limits: &Limits<'_>,
+    needed: &Needed,
+    search: usize,
+    query: &Arc<SearchQuery>,
+    lookups: &[Lookup],
+) -> Access {
+    let table = limits.table;
+    let condition = &needed.condition;
+    let nothing = vec![false; needed.output.len()];
+    // Sorted, and one that asks for the start of a term before one that asks for all of it.
+    let mut lookups: Vec<&Lookup> = lookups.iter().collect();
+    lookups.sort_by(|a, b| (&a.text, !a.is_prefix).cmp(&(&b.text, !b.is_prefix)));
+    let mut ranges = Vec::new();
+    let mut last_start: Option<&str> = None;
+    for lookup in lookups {
+        // Everything with that start is in the range before.
+        if last_start.is_some_and(|start| lookup.text.starts_with(start)) {
+            continue;
+        }
+        let term = vec![Value::Text(lookup.text.clone())];
+        ranges.push(match lookup.is_prefix {
+            false => Range {
+                start: Bound::Included(term.clone()),
+                end: Bound::Included(term),
+            },
+            true => {
+                last_start = Some(&lookup.text);
+                let after = after_prefix(&lookup.text);
+                Range {
+                    // The entries with NULL for the term are no words.
+                    start: match lookup.text.is_empty() {
+                        true => Bound::Excluded(vec![Value::Null]),
+                        false => Bound::Included(term),
+                    },
+                    end: after.map_or(Bound::Unbounded, |after| {
+                        Bound::Excluded(vec![Value::Text(after)])
+                    }),
+                }
+            }
+        });
+    }
+    Access {
+        index: None,
+        search: Some(search),
+        // Without a phrase, the entries say exactly which rows match. So when nothing else
+        // is asked, no row has to be looked at.
+        is_exact: limits.leaves == 1 && !query.query.has_phrase(),
+        query: Some(query.clone()),
+        ranges,
+        columns: Columns::new(table, condition, &needed.output),
+        skip_columns: Columns::new(table, condition, &nothing),
+        order: Order::Ascending,
+        equal: 0,
+        has_limits: false,
+        rows: 0,
+        blocks: None,
+    }
 }
 
 /// Returns how to read the rows within the limits from an index, or from the table itself.
@@ -1779,8 +1878,12 @@ impl Access {
         }
     }
 
-    fn index<'t>(&self, table: &'t Table) -> Option<&'t Index> {
-        self.index.map(|position| &table.indexes[position])
+    /// Returns the index whose entries are read, of either kind.
+    pub fn index<'t>(&self, table: &'t Table) -> Option<&'t Index> {
+        match self.search {
+            Some(position) => Some(&table.searches[position].index),
+            None => self.index.map(|position| &table.indexes[position]),
+        }
     }
 
     async fn count_rows(&self, reader: &impl Reader, table: &Table) -> Result<u64> {
@@ -1813,9 +1916,10 @@ impl Access {
 
     /// Returns the cost of reading this many of the rows, of which some are only skipped.
     fn cost(&self, rows: u64, skipped: u64) -> u64 {
-        let row_cost = |columns: &Columns| match self.index {
-            Some(_) if !columns.only_index() => INDEX_ROW_COST,
-            _ => 1,
+        let has_index = self.index.is_some() || self.search.is_some();
+        let row_cost = |columns: &Columns| match has_index && !columns.only_index() {
+            true => INDEX_ROW_COST,
+            false => 1,
         };
         let skipped = skipped.min(rows);
         self.ranges.len() as u64 * RANGE_COST
@@ -1837,6 +1941,11 @@ pub struct Limits<'t> {
     columns: Vec<ColumnLimit>,
     /// All that has to be true. Only partial indexes need this, so without any, it is empty.
     conditions: Vec<Expression>,
+    /// What a full-text index can find: its position in the table, and the lists of terms
+    /// of which one is enough, see `Query::lookups`.
+    searches: Vec<(usize, Arc<SearchQuery>, Vec<Vec<Lookup>>)>,
+    /// How many conditions were added, without those that are several with AND in between.
+    leaves: usize,
     /// The condition is never true.
     is_impossible: bool,
     /// The limits say the same as the condition, so it is true for all rows within them.
@@ -1916,6 +2025,8 @@ impl<'t> Limits<'t> {
             table,
             columns: vec![limit; table.columns.len() + table.computed.len()],
             conditions: Vec::new(),
+            searches: Vec::new(),
+            leaves: 0,
             is_impossible: false,
             is_exact: true,
         }
@@ -1927,6 +2038,7 @@ impl<'t> Limits<'t> {
         use Expression as E;
 
         let table = self.table;
+        self.leaves += usize::from(!matches!(condition, E::And(_)));
         let position = |value: &E| table.position_of(value);
         let mut indexes = self.table.indexes.iter();
         if indexes.any(|index| index.condition.is_some()) {
@@ -2013,7 +2125,44 @@ impl<'t> Limits<'t> {
                     self.is_exact &= whole.is_some();
                 }
             }
+            E::Search(SearchFunction::Matches, sides) => {
+                self.is_exact = false;
+                self.add_search(sides, condition);
+            }
             _ => self.is_exact &= whole.is_some(),
+        }
+    }
+
+    /// Adds what `to_tsvector(...) @@ query` says, if a full-text index has these documents
+    /// and the query is known.
+    fn add_search(&mut self, sides: &[Expression], condition: &Expression) {
+        let [document, Expression::Constant(query)] = sides else {
+            return;
+        };
+        let Value::Text(query) = query else {
+            self.is_impossible = true; // NULL matches nothing.
+            return;
+        };
+        let column = self.table.position_of(document);
+        let searches = self.table.searches.iter();
+        let found = column.and_then(|column| {
+            let mut searches = searches;
+            searches.position(|search| search.index.columns == [column])
+        });
+        match (found, Query::parse(query)) {
+            // A query without terms matches nothing.
+            (_, Ok(None)) => self.is_impossible = true,
+            (Some(search), Ok(Some(query))) => {
+                let lookups = query.lookups();
+                // Not for one such as `!a`, which most rows match.
+                if !lookups.is_empty() && query.is_bounded(false) {
+                    let condition = condition.clone();
+                    let query = Arc::new(SearchQuery { query, condition });
+                    self.searches.push((search, query, lookups));
+                }
+            }
+            // An error is one when a row is checked.
+            _ => {}
         }
     }
 
@@ -2165,6 +2314,8 @@ impl<'t> Limits<'t> {
     ) -> Access {
         let mut access = Access {
             index,
+            search: None,
+            query: None,
             ranges: Vec::new(),
             columns,
             skip_columns,
@@ -2422,6 +2573,10 @@ impl Access {
         }
         if self.order == Order::Descending {
             how += ", backwards";
+        }
+        if let Some(search) = self.search {
+            let index = &table.searches[search].index.name;
+            return format!("search {name} by full-text index {index}, about {rows} rows");
         }
         let (by, columns) = match self.index(table) {
             Some(index) if self.equal == 0 && !self.has_limits => {
@@ -3470,7 +3625,7 @@ mod tests {
             ),
             (
                 "DISTINCT age FROM p WHERE city = 3 ORDER BY age DESC LIMIT 4",
-                "search p by index by_city_age (city =), without reading the table, backwards, about 1429 rows; hop from one group to the next, about 103 of them; remove duplicates; stop after the first 4 rows",
+                "search p by index by_city_age (city =), without reading the table, backwards, about 1429 rows; hop from one group to the next, about 99 of them; remove duplicates; stop after the first 4 rows",
             ),
             (
                 "city, max(age), count(*) FROM p GROUP BY city",

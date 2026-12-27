@@ -11,6 +11,7 @@ mod json;
 mod key;
 mod row;
 pub mod rows;
+mod search;
 mod sequence;
 pub mod series;
 mod table;
@@ -25,8 +26,8 @@ pub use alter::{
 };
 pub use catalog::{
     NewForeignKey, View, add_check, add_column, add_foreign_key, add_primary_key, create_index,
-    create_partial_index, create_table, create_unique_constraint, create_view, drop_index,
-    drop_table, drop_tables, drop_view, find_table, find_view, list_tables, list_views,
+    create_partial_index, create_search_index, create_table, create_unique_constraint, create_view,
+    drop_index, drop_table, drop_tables, drop_view, find_table, find_view, list_tables, list_views,
 };
 pub use catalog::{create_series_table, set_keep};
 pub use check::check_integrity;
@@ -38,6 +39,7 @@ pub use json::{Json, Jsonb, json_as_text};
 pub(crate) use key::encode_equal;
 pub use key::{decode_key, encode_key, prefix_range};
 pub use row::{Row, decode_row, encode_row};
+pub use search::{Keys, Search};
 pub use sequence::{
     NewNumbers, Sequence, create_sequence, drop_sequence, find_sequence, list_sequences,
     number_column, own_sequence, set_sequence,

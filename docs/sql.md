@@ -131,6 +131,26 @@ array is a text, as PostgreSQL writes it: `{1,2}`.
 The server reads an array parameter, such as one that Django or Prisma sends, as that text.
 `$1::integer[]` is then an array of numbers: `unnest($1::integer[])` gives integers.
 
+### Full-text search
+
+As in PostgreSQL, for words. See [how it works, and what is different](internals/06-full-text-search.md).
+
+| Function | Notes |
+|---|---|
+| `to_tsvector([config,] text)` | The terms of a text with their positions: `'cat':3 'fat':2` |
+| `to_tsquery([config,] text)` | A query with `&`, `\|`, `!`, `<->`, `<N>`, `:*` and parentheses |
+| `plainto_tsquery([config,] text)` | All words of the text |
+| `phraseto_tsquery([config,] text)` | The words of the text, one after the other |
+| `websearch_to_tsquery([config,] text)` | As search engines read it: `"a phrase"`, `or`, `-word`. Never an error |
+| `document @@ query` | Whether the document matches. The document is `to_tsvector(...)` |
+| `ts_rank(document, query [, normalization])` | How well it matches |
+| `ts_headline([config,] text, query [, options])` | A part of the text with the words of the query marked. Options: `StartSel`, `StopSel`, `MaxWords`, `MinWords`, `ShortWord`, `HighlightAll` |
+| `x::tsvector`, `x::tsquery` | A text that is written as PostgreSQL shows these |
+
+The configuration is `'simple'` or `'english'`, written as a text, and `english` without one.
+`english` drops words such as `the`, and finds `cats` with `cat`. Both values are texts here, so
+a column cannot be a `tsvector`, and weights are not supported.
+
 ### Rows from a function
 
 These can be in FROM, also `WITH ORDINALITY`:
@@ -379,6 +399,15 @@ accepted and change nothing, as every index sorts texts byte by byte anyway.
 An index can have expressions, in their own parentheses as in PostgreSQL, and a condition
 (a partial index). Neither can use the time, a random value, a parameter or a query. NULL is
 always the smallest value, so `NULLS LAST` on an ascending column is not supported.
+
+```sql
+CREATE INDEX [IF NOT EXISTS] [name] ON t USING gin (to_tsvector('english', body));
+```
+
+A [full-text index](internals/06-full-text-search.md). It finds the rows for
+`to_tsvector('english', body) @@ query`, where the left side is written as in the index. The text
+can be any expression of the row, such as `title || ' ' || coalesce(body, '')`. Rows that are
+added with the same words do not conflict with each other.
 
 ### Views
 
