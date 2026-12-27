@@ -8,6 +8,7 @@ use std::{
 use super::{
     expression::{Expression, TOO_MANY_DIGITS},
     syntax::{Direction, Function},
+    time::TimeFunction,
 };
 use crate::{
     Error, Result,
@@ -64,6 +65,37 @@ impl Grouping {
     pub fn only_counts(&self) -> bool {
         let mut aggregates = self.aggregates.iter();
         self.keys.is_empty() && aggregates.all(|aggregate| aggregate.argument.is_none())
+    }
+
+    /// Returns whether the least and the greatest value of a column, and the number of rows,
+    /// are enough for rows that are all in one group. That is so for `count(*)`, and for the
+    /// count, the least and the greatest of the column itself.
+    fn takes_ranges(&self, column: usize) -> bool {
+        let is_column = |argument: &Expression| *argument == Expression::Column(column);
+        let is_enough = |aggregate: &Aggregate| {
+            let of_column = matches!(
+                aggregate.function,
+                Function::Count | Function::Min | Function::Max
+            ) && aggregate.argument.as_ref().is_some_and(is_column);
+            !aggregate.distinct
+                && aggregate.order.is_empty()
+                && (aggregate.argument.is_none() || of_column)
+        };
+        !self.only_first
+            && self.keys.iter().all(|key| never_falls(key, column))
+            && self.aggregates.iter().all(is_enough)
+    }
+}
+
+/// Returns whether this is the column, or something that never gets less when the column gets
+/// greater, and reads nothing else. Then rows between two with the same result have it too.
+fn never_falls(expression: &Expression, column: usize) -> bool {
+    match expression {
+        Expression::Column(found) => *found == column,
+        Expression::Time(TimeFunction::Truncate(_) | TimeFunction::Bucket(_), time) => {
+            never_falls(time, column)
+        }
+        _ => false,
     }
 }
 
@@ -180,6 +212,44 @@ impl<'p> Groups<'p> {
             }
         }
         Ok(())
+    }
+
+    /// Adds `count` rows of which only the least and the greatest value of a column are known,
+    /// and neither is NULL, if that is enough and all of them are in one group. `row` is only
+    /// used to calculate with. Returns whether they were added.
+    pub fn add_range(
+        &mut self,
+        row: &mut [Value],
+        column: usize,
+        (least, greatest): (&Value, &Value),
+        count: usize,
+    ) -> Result<bool> {
+        let grouping = self.grouping;
+        if !grouping.takes_ranges(column) {
+            return Ok(false);
+        }
+        let encode = |row: &[Value]| {
+            let mut encoded = Vec::new();
+            for key in &grouping.keys {
+                encode_equal(&mut encoded, &*key.evaluate(row)?);
+            }
+            Ok::<_, Error>(encoded)
+        };
+        row[column] = greatest.clone();
+        let of_greatest = encode(row)?;
+        row[column] = least.clone();
+        if encode(row)? != of_greatest {
+            return Ok(false);
+        }
+        let aggregates = grouping.aggregates.iter();
+        let extremes = aggregates.map(|aggregate| match aggregate.function {
+            Function::Min => Some(least.clone()),
+            Function::Max => Some(greatest.clone()),
+            _ => None,
+        });
+        let extremes: Vec<_> = extremes.collect();
+        self.add_same(row, count, &extremes)?;
+        Ok(true)
     }
 
     pub fn only_counts(&self) -> bool {

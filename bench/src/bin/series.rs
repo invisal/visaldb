@@ -146,6 +146,40 @@ fn measure(kind: &str, key: &str, moments: i64) {
             "all rows",
             "SELECT count(*), avg(temp), max(humidity) FROM readings".to_owned(),
         ),
+        // What a seal says about its blocks can be the whole answer, for a time series.
+        (
+            "a day: how many rows",
+            format!(
+                "SELECT count(*) FROM readings WHERE time >= '{}' AND time < '{}'",
+                text(day),
+                text(end)
+            ),
+        ),
+        (
+            "the same, with count(temp)",
+            format!(
+                "SELECT count(temp) FROM readings WHERE time >= '{}' AND time < '{}'",
+                text(day),
+                text(end)
+            ),
+        ),
+        (
+            "a day: rows in each hour",
+            format!(
+                "SELECT time_bucket('1 hour', time) AS hour, count(*) FROM readings
+                 WHERE time >= '{}' AND time < '{}' GROUP BY hour",
+                text(day),
+                text(end)
+            ),
+        ),
+        (
+            "first and last time",
+            "SELECT min(time), max(time), count(*) FROM readings".to_owned(),
+        ),
+        (
+            "last time of one device",
+            "SELECT max(time) FROM readings WHERE device_id = 7".to_owned(),
+        ),
     ];
     println!("{:<28}{:>12}{:>12}{:>10}", "", "first", "again", "rows");
     for (name, sql) in queries {

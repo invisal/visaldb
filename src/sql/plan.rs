@@ -245,25 +245,40 @@ pub struct BlockLimits {
     pub time: ColumnLimit,
     /// Of the column that says what a row belongs to, if the table has one.
     pub series: Option<ColumnLimit>,
+    /// The two limits say the same as the condition, so it is true for all rows within them.
+    is_exact: bool,
 }
 
 impl BlockLimits {
     fn new(limits: &Limits<'_>) -> Option<Self> {
         let series = limits.table.series.as_ref()?;
         let of = |column: &usize| limits.columns[*column].clone();
+        let first = series.columns.first();
+        let others = limits.columns.iter().enumerate();
+        let mut others =
+            others.filter(|(column, _)| *column != series.time && Some(column) != first);
         Some(Self {
             time: of(&series.time),
-            series: series.columns.first().map(of),
+            series: first.map(of),
+            is_exact: limits.is_exact && others.all(|(_, limit)| !limit.is_limited()),
         })
+    }
+
+    /// Returns whether all rows of a block match the condition, so that what is known about
+    /// the block is enough, and its rows are not read. `false` if that is not sure.
+    pub fn has_all(&self, block: &Block) -> bool {
+        let (least, greatest) = &block.time;
+        let all_series = match (&self.series, &block.series) {
+            (Some(limit), Some((first, last))) => limit.has_all(first, last),
+            (Some(limit), None) => !limit.is_limited(),
+            (None, _) => true,
+        };
+        self.is_exact && all_series && self.time.has_all(least, greatest)
     }
 
     /// Returns whether the condition says anything about the series of a row.
     pub fn has_series(&self) -> bool {
-        self.series.as_ref().is_some_and(|limit| {
-            limit.values.is_some()
-                || limit.start != Bound::Unbounded
-                || limit.end != Bound::Unbounded
-        })
+        self.series.as_ref().is_some_and(ColumnLimit::is_limited)
     }
 
     /// Returns whether a row of this series can match.
@@ -284,6 +299,39 @@ impl BlockLimits {
 }
 
 impl ColumnLimit {
+    /// Returns whether it says anything.
+    fn is_limited(&self) -> bool {
+        self.values.is_some() || self.start != Bound::Unbounded || self.end != Bound::Unbounded
+    }
+
+    /// Returns whether every value from `least` to `greatest`, which are not NULL, is within
+    /// the limit. What cannot be compared counts as outside.
+    fn has_all(&self, least: &Value, greatest: &Value) -> bool {
+        let is = |a: &Value, b: &Value, wanted: &[Ordering]| {
+            a.compare(b).is_some_and(|order| wanted.contains(&order))
+        };
+        let (less, more) = (Ordering::Less, Ordering::Greater);
+        let after_start = match &self.start {
+            Bound::Unbounded => true,
+            Bound::Included(start) => is(least, start, &[more, Ordering::Equal]),
+            Bound::Excluded(start) => is(least, start, &[more]),
+        };
+        let before_end = match &self.end {
+            Bound::Unbounded => true,
+            Bound::Included(end) => is(greatest, end, &[less, Ordering::Equal]),
+            Bound::Excluded(end) => is(greatest, end, &[less]),
+        };
+        // Only a block of one value can be all within a list of them.
+        let is_value = |value: &Value| {
+            is(least, value, &[Ordering::Equal]) && is(greatest, value, &[Ordering::Equal])
+        };
+        let is_listed = self
+            .values
+            .as_ref()
+            .is_none_or(|values| values.iter().any(is_value));
+        after_start && before_end && is_listed
+    }
+
     /// Returns whether a value from `least` to `greatest`, which are not NULL, can be within
     /// the limit. What cannot be compared counts as possible.
     fn can_have(&self, least: &Value, greatest: &Value) -> bool {

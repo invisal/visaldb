@@ -350,6 +350,8 @@ CREATE TIMESERIES TABLE readings (
   are written in `CREATE`.
 - A condition on the series column or the time is fast: blocks of other devices and other times
   are not read. A condition on another column reads everything.
+- `count(*)`, `min(time)` and `max(time)` are answered without reading rows, if the condition is
+  only about the time and the series column. Also in groups of `time_bucket` or `date_trunc`.
 - Rows come in no order. `ORDER BY time` sorts them.
 - A table with fewer than 128,000 rows gains nothing from being a time series.
 - `KEEP 30 DAYS` after the columns says how long rows are kept: a whole number of `HOURS`, `DAYS`,

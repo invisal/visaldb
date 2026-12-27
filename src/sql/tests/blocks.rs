@@ -283,11 +283,52 @@ impl Pair {
         all
     }
 
+    /// A condition that can be true for all rows of a block: only the time and the device.
+    fn limits(&mut self) -> String {
+        let (a, b) = (self.device(), self.device());
+        let (from, to) = (self.some_time(), self.some_time());
+        let time = match self.random.below(7) {
+            0 => format!("time >= {from}"),
+            1 => format!("time > {from} AND time <= {to}"),
+            2 => format!("time BETWEEN {from} AND {to}"),
+            3 => format!("time < {from}"),
+            4 => format!("time = {from}"),
+            5 => format!("time >= {from} AND time < {to} AND time <> {from}"),
+            _ => "true".to_owned(),
+        };
+        let device = match self.random.below(8) {
+            0 => format!("dev = {a}"),
+            1 => format!("dev IN ({a}, {b})"),
+            2 => format!("dev >= {a}"),
+            3 => format!("dev = {a} AND dev < {b}"),
+            _ => "true".to_owned(),
+        };
+        format!("{time} AND {device}")
+    }
+
     pub(super) fn query(&mut self) -> String {
-        let condition = self.conditions();
+        let condition = match self.random.below(3) {
+            0 => self.limits(),
+            _ => self.conditions(),
+        };
         let order = "dev, time, n, small, r, ok, name, id, day, price, other";
         let (limit, offset) = (self.random.below(12), self.random.below(12));
-        match self.random.below(22) {
+        match self.random.below(27) {
+            22 => format!(
+                "SELECT count(*), min(time), max(time), count(time) FROM {{t}} WHERE {condition}"
+            ),
+            23 => format!(
+                "SELECT time_bucket('5 minutes', time) AS b, count(*), min(time), max(time) FROM {{t}} WHERE {condition} GROUP BY b"
+            ),
+            24 => format!(
+                "SELECT date_trunc('hour', time_bucket('90 seconds', time)) AS b, count(time), max(time) FROM {{t}} WHERE {condition} GROUP BY b HAVING count(*) > {limit}"
+            ),
+            25 => format!(
+                "SELECT time, count(*), max(time) FROM {{t}} WHERE {condition} GROUP BY time"
+            ),
+            26 => format!(
+                "SELECT max(time), count(DISTINCT time), min(time + INTERVAL '1 hour') FROM {{t}} WHERE {condition}"
+            ),
             0 | 1 => format!("SELECT * FROM {{t}} WHERE {condition}"),
             2 => format!("SELECT time, r, name FROM {{t}} WHERE {condition}"),
             3 | 4 => format!("SELECT count(*) FROM {{t}} WHERE {condition}"),
@@ -493,15 +534,15 @@ fn blocks_that_cannot_match_are_not_read() {
     assert_eq!(read("SELECT count(n) FROM s"), ("6000".to_owned(), 6000));
     // One device is one block in each seal.
     assert_eq!(
-        read("SELECT count(*) FROM s WHERE dev = 7"),
+        read("SELECT count(n) FROM s WHERE dev = 7"),
         ("500".to_owned(), 500)
     );
     assert_eq!(
-        read("SELECT count(*) FROM s WHERE dev IN (2, 7)"),
+        read("SELECT count(n) FROM s WHERE dev IN (2, 7)"),
         ("1000".to_owned(), 1000)
     );
     assert_eq!(
-        read("SELECT count(*) FROM s WHERE dev > 10"),
+        read("SELECT count(n) FROM s WHERE dev > 10"),
         ("500".to_owned(), 500)
     );
     assert_eq!(
@@ -546,6 +587,128 @@ fn blocks_that_cannot_match_are_not_read() {
     let (count, read_rows) = read("SELECT count(*) FROM devices d JOIN s ON s.dev = d.id");
     assert_eq!(count, "1500");
     assert!(read_rows <= 6003, "{read_rows}");
+}
+
+#[test]
+fn a_block_whose_rows_all_match_is_answered_from_its_seal() {
+    let db = small();
+    // Five seals of 1000 seconds each, and 60 recent rows.
+    readings(&db, 0, 6060);
+    assert_eq!(seals(&db).len(), 5);
+    let read = |sql: String| {
+        let before = rows_read();
+        let result = rows(&db, &sql);
+        (result, rows_read() - before)
+    };
+    let found = |result: &str, read_rows: u64| (result.to_owned(), read_rows);
+    let from = time(START + 1000);
+    let to = time(START + 3000);
+    // Three seals are from the time on, and all of two are before the end. The recent rows
+    // are always read.
+    assert_eq!(
+        read(format!("SELECT count(*) FROM s WHERE time >= {from}")),
+        found("4860", 60)
+    );
+    assert_eq!(
+        read(format!(
+            "SELECT count(*) FROM s WHERE time >= {from} AND time < {to}"
+        )),
+        found("2400", 60)
+    );
+    // An end in the middle of a seal: that one is read.
+    let middle = time(START + 3500);
+    assert_eq!(
+        read(format!(
+            "SELECT count(*) FROM s WHERE time >= {from} AND time < {middle}"
+        )),
+        found("3000", 1260)
+    );
+    // The edges: a block whose greatest time is the end is not all before it.
+    let last = time(START + 2990);
+    assert_eq!(
+        read(format!("SELECT count(*) FROM s WHERE time < {last}")),
+        found("3588", 1260)
+    );
+    assert_eq!(
+        read(format!("SELECT count(*) FROM s WHERE time <= {last}")),
+        found("3600", 60)
+    );
+    assert_eq!(
+        read(format!("SELECT count(*) FROM s WHERE time > {from}")),
+        found("4848", 1260)
+    );
+    // The first and the last time, and how many, are known for each block.
+    assert_eq!(
+        read("SELECT min(time), max(time), count(time), count(*) FROM s".to_owned()),
+        found(
+            "2024-08-15 10:00:00+00|2024-08-15 11:24:00+00|6060|6060",
+            60
+        )
+    );
+    assert_eq!(
+        read(format!(
+            "SELECT min(time), max(time) FROM s WHERE time >= {from} AND time < {to}"
+        )),
+        found("2024-08-15 10:16:40+00|2024-08-15 10:49:50+00", 60)
+    );
+    // A block of one device, for that device.
+    assert_eq!(
+        read("SELECT count(*), max(time) FROM s WHERE dev = 7".to_owned()),
+        found("505|2024-08-15 11:24:00+00", 60)
+    );
+    assert_eq!(
+        read(format!(
+            "SELECT count(*) FROM s WHERE dev IN (2, 7) AND time >= {from}"
+        )),
+        found("810", 60)
+    );
+    // Groups by the time: a block whose rows are all in one group is not read. An hour has
+    // three whole seals, and those around its end are read.
+    assert_eq!(
+        read(
+            "SELECT count(*), min(time) FROM s GROUP BY date_trunc('hour', time) ORDER BY 2"
+                .to_owned()
+        ),
+        found(
+            "4320|2024-08-15 10:00:00+00, 1740|2024-08-15 11:00:00+00",
+            1260
+        )
+    );
+    assert_eq!(
+        read("SELECT count(*) FROM s GROUP BY time_bucket('1 day', time)".to_owned()),
+        found("6060", 60)
+    );
+    // What needs more than that reads the rows.
+    for (sql, result) in [
+        ("SELECT count(n) FROM s", "6060"),
+        ("SELECT count(DISTINCT time) FROM s", "505"),
+        ("SELECT max(n) FROM s", "6059"),
+        (
+            "SELECT min(time + INTERVAL '1 hour') FROM s",
+            "2024-08-15 11:00:00+00",
+        ),
+        ("SELECT count(*) FROM s WHERE n >= 0", "6060"),
+        (
+            "SELECT count(*) FROM s WHERE time >= TIMESTAMPTZ '2024-01-01 00:00:00+00' AND n >= 0",
+            "6060",
+        ),
+        (
+            "SELECT count(*) FROM s WHERE dev = 7 OR time < TIMESTAMPTZ '2024-01-01 00:00:00+00'",
+            "505",
+        ),
+    ] {
+        let (found, read_rows) = read(sql.to_owned());
+        assert_eq!(found, result, "{sql}");
+        assert!(read_rows >= 500, "{sql}: {read_rows}");
+    }
+    // Blocks that are skipped as a whole are not read: only the one where the skipping ends,
+    // and those whose rows are returned.
+    assert_eq!(
+        read(format!(
+            "SELECT count(*) FROM (SELECT 1 FROM s WHERE time >= {from} OFFSET 3600) q"
+        )),
+        found("1260", 1360)
+    );
 }
 
 #[test]

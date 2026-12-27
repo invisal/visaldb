@@ -469,6 +469,18 @@ pub trait Target {
     fn counter(&mut self) -> Option<impl FnOnce(usize)> {
         None::<fn(usize)>
     }
+
+    /// Adds rows of which only the number is known, and the least and the greatest value of
+    /// a column, as for `Groups::add_range`. Returns whether that was enough.
+    fn add_range(
+        &mut self,
+        _row: &mut [Value],
+        _column: usize,
+        _range: (&Value, &Value),
+        _count: usize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 impl Target for Groups<'_> {
@@ -492,6 +504,16 @@ impl Target for Groups<'_> {
     fn counter(&mut self) -> Option<impl FnOnce(usize)> {
         let only_counts = self.only_counts();
         only_counts.then_some(|count| self.add_rows(count))
+    }
+
+    fn add_range(
+        &mut self,
+        row: &mut [Value],
+        column: usize,
+        range: (&Value, &Value),
+        count: usize,
+    ) -> Result<bool> {
+        self.add_range(row, column, range, count)
     }
 }
 
@@ -678,18 +700,22 @@ async fn read_source(
                 if is_old(&block.time.1) {
                     continue;
                 }
-                let is_exact = is_exact && !is_old(&block.time.0);
-                // All of its rows match, so they can be counted without reading them.
-                if is_exact && skip >= block.rows {
+                // All of its rows match, so what the seal says about it can be enough.
+                let is_whole =
+                    (is_exact || is_only && limits.has_all(block)) && !is_old(&block.time.0);
+                if is_whole && skip >= block.rows {
                     skip -= block.rows;
                     continue;
                 }
-                if is_exact
-                    && skip == 0
-                    && let Some(add_rows) = output.counter()
-                {
-                    add_rows(block.rows);
-                    continue;
+                if is_whole && skip == 0 {
+                    if let Some(add_rows) = output.counter() {
+                        add_rows(block.rows);
+                        continue;
+                    }
+                    let range = (&block.time.0, &block.time.1);
+                    if output.add_range(&mut row, series.time, range, block.rows)? {
+                        continue;
+                    }
                 }
                 let mut rows = blocks::read_block(reader, table, &seal, number, &wanted).await?;
                 loop {
