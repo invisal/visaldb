@@ -1175,7 +1175,7 @@ fn a_block_that_does_not_fit_its_seal_is_an_error() {
 
 /// With the sizes that a database has if nothing else is said.
 #[test]
-fn a_seal_has_128_000_rows_in_blocks_of_8_000() {
+fn a_seal_has_128_000_rows_in_blocks_of_2_000() {
     let db = Database::new(MemoryStore::new());
     all(
         &db,
@@ -1204,7 +1204,7 @@ fn a_seal_has_128_000_rows_in_blocks_of_8_000() {
             .iter()
             .map(|block| block.rows)
             .collect::<Vec<_>>(),
-        [8000; 16]
+        [2000; 64]
     );
     let query =
         "SELECT count(*), count(DISTINCT dev), sum(temp), max(time) FROM {t} WHERE dev < 500";

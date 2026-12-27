@@ -82,7 +82,7 @@ impl<S: PageStore> Database<S> {
     }
 
     /// Changes after how many recent rows a time series is sealed, and how many rows a block
-    /// has. The defaults are 128,000 and 8,000. Smaller numbers are for tests.
+    /// has. The defaults are 128,000 and 2,000. Smaller numbers are for tests.
     pub fn with_seal_size(mut self, rows: usize, block_rows: usize) -> Self {
         self.sealing.rows = rows.max(1);
         self.sealing.block_rows = block_rows.max(1);

@@ -203,10 +203,16 @@ fn open(directory: &Path) -> Database<Store> {
         durability: Durability::Local(LocalLog::new(directory.join("log"))),
         ..S3Options::default()
     };
-    Database::new(Cache::new(
+    let database = Database::new(Cache::new(
         wait(S3Store::open_with(objects, options)),
         CACHE_BYTES,
-    ))
+    ));
+    // To measure other sizes of a seal and of a block: SEAL_ROWS=128000 BLOCK_ROWS=1000.
+    let size = |name: &str| std::env::var(name).ok().map(|size| size.parse::<usize>().unwrap());
+    match (size("SEAL_ROWS"), size("BLOCK_ROWS")) {
+        (None, None) => database,
+        (seal, block) => database.with_seal_size(seal.unwrap_or(128_000), block.unwrap_or(2_000)),
+    }
 }
 
 /// Adds the rows of each moment in one transaction.

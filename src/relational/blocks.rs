@@ -26,8 +26,11 @@ use crate::{
 /// A seal takes this many rows, once a table has them.
 pub const SEAL_ROWS: usize = 128_000;
 
-/// How many rows a block has. The last one of a seal can have fewer.
-pub const BLOCK_ROWS: usize = 8_000;
+/// How many rows a block has. The last one of a seal can have fewer. With more, a query for
+/// one series decodes more rows of other series, and with fewer, reading everything is slower:
+/// see `docs/timeseries/9-block-size.md`. A seal says how many rows each of its blocks has,
+/// so this can change, and blocks of the size before are read as they are.
+pub const BLOCK_ROWS: usize = 2_000;
 
 /// How the entry of a seal is written. Another number is from a newer version.
 const FORMAT: i64 = 1;
