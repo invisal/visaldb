@@ -303,7 +303,24 @@ impl Pair {
             3 => format!("dev = {a} AND dev < {b}"),
             _ => "true".to_owned(),
         };
-        format!("{time} AND {device}")
+        // A condition on another column is asked of each value of the column.
+        let number = self.random.below(2000) as i64 - 1000;
+        let value = match self.random.below(16) {
+            0 => format!(" AND n < {number}"),
+            1 => " AND r > 21.6".to_owned(),
+            2 => " AND small IN (1, 3)".to_owned(),
+            3 => " AND ok".to_owned(),
+            4 => format!(" AND n BETWEEN {number} AND {}", number + 500),
+            5 => " AND r IS NULL".to_owned(),
+            6 => " AND price > 5 AND r <= 21.5".to_owned(),
+            7 => " AND NOT ok AND small = 2".to_owned(),
+            8 => " AND day >= DATE '2024-03-15'".to_owned(),
+            9 => " AND r = 0.0".to_owned(),
+            10 => " AND name = 'kitchen'".to_owned(),
+            11 => format!(" AND other > {from}"),
+            _ => String::new(),
+        };
+        format!("{time} AND {device}{value}")
     }
 
     /// Returns two queries on the time series that must give the same: one that can add the
@@ -863,11 +880,24 @@ fn sums_and_averages_of_a_block_are_calculated_on_its_columns() {
         ),
         found("85|6060|6059", 60)
     );
+    // A condition on another column is asked of each value of that column.
+    assert_eq!(
+        read("SELECT count(*), sum(n) FROM s WHERE n > 5 AND n <= 3000".to_owned()),
+        found("2995|4501485", 60)
+    );
+    assert_eq!(
+        read(format!(
+            "SELECT count(*) FROM s WHERE dev = 7 AND time >= {from} AND n IN (1207, 1208, 5)"
+        )),
+        found("1", 4)
+    );
     // What is not of this shape reads rows.
     for sql in [
         "SELECT sum(n + 1) FROM s",
         "SELECT count(DISTINCT n) FROM s",
-        "SELECT sum(n) FROM s WHERE n > 5",
+        "SELECT sum(n) FROM s WHERE n IS NULL",
+        "SELECT sum(n) FROM s WHERE n > 5 OR n < 2",
+        "SELECT sum(n) FROM s WHERE n + 1 > 5",
         "SELECT n % 2, sum(n) FROM s GROUP BY n % 2",
         "SELECT sum(n) FROM s WHERE dev = 7 OR n = 3",
         "SELECT string_agg(n::text, ',') FROM s WHERE dev = 99",

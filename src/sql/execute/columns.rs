@@ -5,20 +5,20 @@
 //! It is for one shape of query, see `Grouping::array_shape`, and for a condition that is only
 //! about the time and the series. Everything else reads rows.
 
-use std::{borrow::Cow, collections::HashMap};
+use std::{borrow::Cow, cmp::Ordering, collections::HashMap, ops::Bound};
 
 use super::Target;
 use crate::{
     Result,
     btree::Reader,
     relational::{
-        Table, Value,
+        Table, Type, Value,
         blocks::{self, BlockRows, Seal},
     },
     series::Values,
     sql::{
         group::{Array, ArrayKey, ArrayShape, NO_GROUP, Numbers},
-        plan::BlockLimits,
+        plan::{BlockLimits, ColumnLimit},
     },
 };
 
@@ -26,6 +26,8 @@ use crate::{
 pub struct Columnar<'p> {
     pub shape: &'p ArrayShape,
     pub limits: &'p BlockLimits,
+    /// What the condition says about other columns than the time and the series.
+    pub others: &'p [(usize, ColumnLimit)],
     /// Only rows with a time from the first to the second match, in microseconds.
     pub times: (i64, i64),
 }
@@ -37,13 +39,11 @@ enum ByRow<'b> {
 }
 
 /// Adds the rows that match of a block, which is a seal and its number there, to `output`.
-/// `is_whole` says that all of them match. Returns `false` if nothing was added, because this
-/// block needs to be read as rows.
+/// Returns `false` if nothing was added, because this block needs to be read as rows.
 pub async fn add_block(
     reader: &impl Reader,
     table: &Table,
     (seal, number): (&Seal, usize),
-    is_whole: bool,
     columnar: &Columnar<'_>,
     row: &mut [Value],
     output: &mut impl Target,
@@ -51,6 +51,7 @@ pub async fn add_block(
     let Columnar {
         shape,
         limits,
+        others,
         times: (least, greatest),
     } = *columnar;
     let (Some(series), Some(block)) = (&table.series, seal.blocks.get(number)) else {
@@ -60,7 +61,8 @@ pub async fn add_block(
         return Ok(false);
     };
     // The times that a row of this block can have, if it matches.
-    let (first, last) = (first.micros().max(least), last.micros().min(greatest));
+    let (block_first, block_last) = (first.micros(), last.micros());
+    let (first, last) = (block_first.max(least), block_last.min(greatest));
     if first > last {
         return Ok(true);
     }
@@ -68,10 +70,14 @@ pub async fn add_block(
     let series_column = series.columns.first().copied();
     let by_series = shape.keys.contains(&ArrayKey::Series);
     let by_time = shape.keys.contains(&ArrayKey::Time);
-    let check_series = !is_whole && limits.has_series();
-    let check_time = !is_whole;
+    // A column that is not needed is not read: mostly, all times of a block match.
+    let check_series = limits.has_series() && !limits.has_all_series(block);
+    let check_time = first != block_first || last != block_last;
     let mut needed = vec![false; table.columns.len()];
     for column in shape.columns.iter().flatten() {
+        needed[*column] = true;
+    }
+    for (column, _) in others {
         needed[*column] = true;
     }
     needed[time] |= by_time || check_time;
@@ -138,6 +144,42 @@ pub async fn add_block(
             if !limits.is_series(&value) {
                 of_rows[*start..run_end(run)].fill(NO_GROUP);
             }
+        }
+    }
+    for (column, limit) in others {
+        let Some(values) = rows.column(*column) else {
+            return Ok(false);
+        };
+        // Numbers are compared as they are, which is several times faster.
+        let reals = limit.bounds(|value| match value {
+            Value::Real(real) => Some(*real),
+            _ => None,
+        });
+        let integers = limit.bounds(|value| match value {
+            Value::Integer(integer) => Some(*integer),
+            _ => None,
+        });
+        let is_integer = matches!(
+            table.columns[*column].column_type,
+            Type::Integer | Type::Int32 | Type::Int16
+        );
+        let is_right = match (&values.values, reals, integers) {
+            (Values::Reals(numbers), Some(bounds), _) => keep(&mut of_rows, &values.nulls, |at| {
+                let number = *numbers.get(at)?;
+                Some(is_within(&bounds, |bound| compare_reals(number, *bound)))
+            }),
+            (Values::Integers(numbers), _, Some(bounds)) if is_integer => {
+                keep(&mut of_rows, &values.nulls, |at| {
+                    let number = *numbers.get(at)?;
+                    Some(is_within(&bounds, |bound| number.cmp(bound)))
+                })
+            }
+            _ => keep(&mut of_rows, &values.nulls, |at| {
+                Some(limit.has(&rows.value(*column, at)?))
+            }),
+        };
+        if !is_right {
+            return Ok(false);
         }
     }
 
@@ -226,6 +268,50 @@ thread_local! {
 #[cfg(test)]
 pub fn blocks_added() -> u64 {
     BLOCKS.with(std::cell::Cell::get)
+}
+
+/// Takes out the rows for which `matches` is not true, and those that are NULL. It gets the
+/// position of the value of a row among those that are not NULL. Returns `false` if it has no
+/// answer for a row, which is when the column is not as long as the block.
+fn keep(of_rows: &mut [u32], nulls: &[bool], matches: impl Fn(usize) -> Option<bool>) -> bool {
+    let mut at = 0;
+    for (row, of_row) in of_rows.iter_mut().enumerate() {
+        if nulls.get(row).copied().unwrap_or(false) {
+            *of_row = NO_GROUP;
+            continue;
+        }
+        if *of_row != NO_GROUP {
+            match matches(at) {
+                Some(true) => {}
+                Some(false) => *of_row = NO_GROUP,
+                None => return false,
+            }
+        }
+        at += 1;
+    }
+    true
+}
+
+/// Returns whether a number is from the first bound to the second. `compare` compares it with
+/// a bound.
+fn is_within<T>((start, end): &(Bound<T>, Bound<T>), compare: impl Fn(&T) -> Ordering) -> bool {
+    let after_start = match start {
+        Bound::Unbounded => true,
+        Bound::Included(start) => compare(start) != Ordering::Less,
+        Bound::Excluded(start) => compare(start) == Ordering::Greater,
+    };
+    let before_end = match end {
+        Bound::Unbounded => true,
+        Bound::Included(end) => compare(end) != Ordering::Greater,
+        Bound::Excluded(end) => compare(end) == Ordering::Less,
+    };
+    after_start && before_end
+}
+
+/// As two values that are reals compare: NaN equals itself, and is greater than all others.
+fn compare_reals(a: f64, b: f64) -> Ordering {
+    let both = Value::Real(a).compare(&Value::Real(b));
+    both.unwrap_or(Ordering::Equal)
 }
 
 /// Returns a column of whole numbers of which no row is NULL.

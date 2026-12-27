@@ -736,10 +736,18 @@ async fn read_source(
             .filter(|_| limits.has_series());
         // For some queries, the rows of a block are added as columns.
         let shape = output.array_shape(table).filter(|_| is_only);
-        let columnar = shape.as_ref().zip(limits.time_range());
-        let columnar = columnar.map(|(shape, (least, greatest))| columns::Columnar {
+        // Conditions on other columns are asked of each value. That is for numbers.
+        let others = limits.others().filter(|others| {
+            let is_number = |(column, _): &(usize, _)| {
+                !matches!(table.columns[*column].column_type, Type::Text | Type::Uuid)
+            };
+            others.iter().all(is_number)
+        });
+        let columnar = shape.as_ref().zip(limits.time_range()).zip(others);
+        let columnar = columnar.map(|((shape, (least, greatest)), others)| columns::Columnar {
             shape,
             limits,
+            others,
             times: (
                 kept.map_or(least, |(_, cutoff)| least.max(cutoff.micros())),
                 greatest,
@@ -779,7 +787,6 @@ async fn read_source(
                         reader,
                         table,
                         (&seal, number),
-                        is_whole,
                         columnar,
                         &mut row,
                         output,

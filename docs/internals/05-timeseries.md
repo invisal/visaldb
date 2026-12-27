@@ -201,7 +201,7 @@ is built:
 | | Must be | Else rows are read |
 |---|---|---|
 | Table | One time series | A join |
-| Condition | Only the time and the series column, with values written in the statement | `WHERE temp > 20` |
+| Condition | Parts with `AND` between them, each on one column with values written in the statement: `=`, `<`, `>`, `BETWEEN`, `IN`. On text, only the series column | `temp > 20 OR is_open`, `temp + 1 > 20`, `temp IS NULL`, `name = 'a'` |
 | `GROUP BY` | Nothing, the series column, `time_bucket` or `date_trunc` of the time, or both | `GROUP BY is_open` |
 | Aggregates | `count`, `sum`, `avg`, `min`, `max` of a column of whole numbers or `REAL`. `count`, `min`, `max` also of a time or date | `sum(temp * 2)`, `DISTINCT`, `DECIMAL` |
 
@@ -217,6 +217,12 @@ It is decided for each block. Recent rows, and a block with very many groups, ar
   function inside another one, is searched for instead, which takes about 30. If all of it
   takes too many steps, the block is read as rows, and that is decided before anything is
   read. [Lesson 042](../lessons/042-decide-before-the-work.md).
+
+- **A condition on a value is asked of the column**, value by value, before any group is
+  looked at: `WHERE temp > 25`. A number between two limits is compared as a number, with
+  nothing built for it. A row that is NULL never matches.
+- **A column that is not needed is not read.** If all times of a block are in the range, its
+  time column is not read, and the same for the series.
 
 ### Joins
 
@@ -353,7 +359,7 @@ chunks. Times in ms.
 | The long time: `count(*)` | **1.0** | 49 | 3.3 | **1.1** | **4.1** | 7.8 |
 | All rows: `count`, `avg`, `max` | 86 | **66** | 28 | **19** | 35 | **33** |
 | All rows: first and last time | **1.1** | 52 | **2.4** | 13 | **2.0** | 13 |
-| The long time, a condition on a value | 366 | **30** | 17 | **2.0** | 57 | **12** |
+| The long time, a condition on a value | 55 | **30** | 5.3 | **2.0** | **11** | 12 |
 | The last row of each series | 1,698 | **108** | 458 | **107** | 975 | **166** |
 
 The long time is a day for the made up rows and a week for the real ones, and the short time
@@ -370,10 +376,12 @@ What it says:
 - **Groups by hour were slow with real rows, and are not any more**: 103 ms for the taxis,
   now 19, and 27 in TimescaleDB. A seal has 32 hours of trips there, so a block has 32 groups.
   Searching for the end of each took more steps than a block may take, and the block was read
-  as rows. Now the end of a group is calculated. The two lines above are measured after that,
-  and the other lines before.
-- **A condition on a value, and the last row of each series, are 4 to 16 times slower**
-  everywhere. Both read rows here.
+  as rows. Now the end of a group is calculated.
+- **A condition on a value was 5 to 12 times slower, and is up to 3 times now**: 57 ms for the
+  taxis, now 11, and 12 in TimescaleDB. It read rows, and is asked of the column now.
+- **The last row of each series is 4 to 16 times slower** everywhere. It reads rows.
+- The lines of groups by hour and of the condition are measured after these two changes, and
+  the other lines before. They did not change by more than one run differs from the next.
 - **Adding rows is as fast**, through SQL as text. The 460,000 above are without SQL.
 
 One run each, on one computer. PostgreSQL can use several CPUs for a query, and we use one. We
@@ -385,7 +393,7 @@ keep the log to restore to any commit, and PostgreSQL keeps its own until the ne
 
 | What | Today | What it needs |
 |---|---|---|
-| A condition on another column | Rows are read, several times slower | The condition on the column |
+| A condition with `OR`, on an expression, on text, or `IS NULL` | Rows are read, several times slower | More kinds of conditions on the column |
 | Recent rows | Up to 128,000 go through the executor as rows, for every query | The same loops on rows that are not sealed |
 | The last row of each device | 3,500 ms: reads and sorts everything | Blocks in the order of time, from the end |
 | One device over months | 3 times slower than with a key for a day, and more seals for each day | Merging seals |

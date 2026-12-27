@@ -245,7 +245,10 @@ pub struct BlockLimits {
     pub time: ColumnLimit,
     /// Of the column that says what a row belongs to, if the table has one.
     pub series: Option<ColumnLimit>,
-    /// The two limits say the same as the condition, so it is true for all rows within them.
+    /// What it says about the other columns, for those that it says something about.
+    others: Vec<(usize, ColumnLimit)>,
+    /// All of these limits together say the same as the condition, so it is true for all rows
+    /// within them, and for no others.
     is_exact: bool,
 }
 
@@ -255,12 +258,19 @@ impl BlockLimits {
         let of = |column: &usize| limits.columns[*column].clone();
         let first = series.columns.first();
         let others = limits.columns.iter().enumerate();
-        let mut others =
-            others.filter(|(column, _)| *column != series.time && Some(column) != first);
+        let others = others.filter(|(column, limit)| {
+            *column != series.time && Some(column) != first && limit.is_limited()
+        });
+        let others: Vec<_> = others
+            .map(|(column, limit)| (column, limit.clone()))
+            .collect();
+        // A limit on something that is no column is not looked at here.
+        let columns = limits.table.columns.len();
         Some(Self {
             time: of(&series.time),
             series: first.map(of),
-            is_exact: limits.is_exact && others.all(|(_, limit)| !limit.is_limited()),
+            is_exact: limits.is_exact && others.iter().all(|(column, _)| *column < columns),
+            others,
         })
     }
 
@@ -268,17 +278,37 @@ impl BlockLimits {
     /// the block is enough, and its rows are not read. `false` if that is not sure.
     pub fn has_all(&self, block: &Block) -> bool {
         let (least, greatest) = &block.time;
-        let all_series = match (&self.series, &block.series) {
+        self.is_exact
+            && self.others.is_empty()
+            && self.has_all_series(block)
+            && self.time.has_all(least, greatest)
+    }
+
+    /// Returns whether the series of every row of a block is within its limit.
+    pub fn has_all_series(&self, block: &Block) -> bool {
+        match (&self.series, &block.series) {
             (Some(limit), Some((first, last))) => limit.has_all(first, last),
             (Some(limit), None) => !limit.is_limited(),
             (None, _) => true,
+        }
+    }
+
+    /// Returns what the condition says about the columns that are neither the time nor the
+    /// series, if a row matches exactly when its time is in `time_range`, its series is
+    /// within its limit, and each of these columns has a value of its limit: see
+    /// `ColumnLimit::has`. `None` if that is not the same as the condition.
+    pub fn others(&self) -> Option<&[(usize, ColumnLimit)]> {
+        // `IS NULL` is a list with NULL, which `has` does not find.
+        let has_null = |(_, limit): &(usize, ColumnLimit)| {
+            let values = limit.values.as_deref().unwrap_or_default();
+            values.contains(&Value::Null)
         };
-        self.is_exact && all_series && self.time.has_all(least, greatest)
+        (self.is_exact && !self.others.iter().any(has_null)).then_some(&self.others[..])
     }
 
     /// Returns the least and the greatest time that a row can have, in microseconds, if the
-    /// condition is the same as: the time is from one to the other, and the series is within
-    /// its limit. `None` if it says more, or something else.
+    /// condition says no more about the time than that it is from one to the other. `None` if
+    /// it says something else. For the other columns, see `others`.
     pub fn time_range(&self) -> Option<(i64, i64)> {
         if !self.is_exact || self.time.values.is_some() {
             return None;
@@ -323,6 +353,27 @@ impl BlockLimits {
 }
 
 impl ColumnLimit {
+    /// Returns whether a value is within the limit. NULL never is.
+    pub fn has(&self, value: &Value) -> bool {
+        self.has_all(value, value)
+    }
+
+    /// Returns the limit as a first and a last number, if it is no more than that, for a
+    /// column whose values are of the kind that `number` takes out of a value.
+    pub fn bounds<T>(&self, number: impl Fn(&Value) -> Option<T>) -> Option<(Bound<T>, Bound<T>)> {
+        let bound = |bound: &Bound<Value>| {
+            Some(match bound {
+                Bound::Unbounded => Bound::Unbounded,
+                Bound::Included(value) => Bound::Included(number(value)?),
+                Bound::Excluded(value) => Bound::Excluded(number(value)?),
+            })
+        };
+        match self.values {
+            Some(_) => None,
+            None => Some((bound(&self.start)?, bound(&self.end)?)),
+        }
+    }
+
     /// Returns whether it says anything.
     fn is_limited(&self) -> bool {
         self.values.is_some() || self.start != Bound::Unbounded || self.end != Bound::Unbounded
