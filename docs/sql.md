@@ -320,6 +320,35 @@ Not supported: `CREATE TABLE ... AS`, temporary tables, generated columns
 `COLLATE`, dropping a primary key, and the other forms of `ALTER TABLE`. `ADD COLUMN` cannot
 add a key, a foreign key or a column with numbers.
 
+### Time series
+
+A table for rows that only arrive, such as readings and events. **Its rows are not stored in a
+smaller form yet**, so today it is a table without a primary key that refuses changes. See
+[the plan](timeseries/plan.md).
+
+```sql
+CREATE TIMESERIES TABLE readings (
+  device_id BIGINT, time TIMESTAMPTZ, temp REAL,
+  SERIES (device_id, time)
+);
+```
+
+- `SERIES` stands where `PRIMARY KEY` would. Its last column is the time, a `TIMESTAMPTZ`. Before
+  it can be one column that says what a row belongs to: an integer, a `TEXT` or a `UUID`.
+  `SERIES (time)` alone is one series.
+- The columns of `SERIES` are `NOT NULL`. The time is the current one if a row has none.
+- Up to 16 columns, of the types `SMALLINT`, `INTEGER`, `BIGINT`, `REAL`, `BOOLEAN`,
+  `TIMESTAMPTZ`, `DATE`, `UUID`, `TEXT`, `VARCHAR(n)` and `DECIMAL(p, s)` with up to 18 digits.
+  A text has 255 characters at most.
+- `INSERT`, `COPY` and all of `SELECT` work, also `JOIN` with other tables, and views.
+- The same row can be added twice. There is no primary key, nothing unique, and no
+  `ON CONFLICT`.
+- `UPDATE` and `DELETE` are refused.
+- No indexes, foreign keys, triggers or columns with numbers.
+- `ALTER TABLE` can add a column, rename, set a default and drop a check. `CHECK` and `NOT NULL`
+  are written in `CREATE`.
+- `KEEP`, which deletes old rows, is refused until it is built.
+
 ### Indexes
 
 ```sql

@@ -434,6 +434,9 @@ pub async fn plan_delete(
 ) -> Result<SelectPlan> {
     let outputs = |scope: &Scope<'_>| {
         let table = scope.tables.first().and_then(ScopeTable::table);
+        if let Some(table) = table {
+            crate::relational::series::refuse_delete(table)?;
+        }
         let every = |table: &Table| (0..table.columns.len()).collect::<Vec<_>>();
         let outputs = table.map_or(Vec::new(), |table| match delete.returning.is_empty() {
             true if !has_trigger(table, Event::Delete) => old_row(table, &every(table)),
@@ -468,6 +471,7 @@ pub async fn plan_update(
         let Some(table) = scope.tables.first().and_then(ScopeTable::table) else {
             return Ok(Shape::unsorted(Vec::new()));
         };
+        crate::relational::series::refuse_update(table)?;
         let assigned = assigned_columns(table, &update.assignments)?;
         let mut outputs = match has_trigger(table, Event::Update) {
             true => (0..table.columns.len())

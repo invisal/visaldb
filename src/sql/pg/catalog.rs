@@ -87,6 +87,7 @@ static DEFINITIONS: LazyLock<HashMap<&'static str, Definition>> = LazyLock::new(
                 primary_key: vec![columns.len() - 1],
                 columns,
                 indexes: Vec::new(),
+                series: None,
                 computed: Vec::new(),
                 foreign_keys: Vec::new(),
                 checks: Vec::new(),

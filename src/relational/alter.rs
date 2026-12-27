@@ -117,6 +117,7 @@ pub async fn drop_column<S: PageStore>(
     cascade: bool,
 ) -> Result<Table> {
     let old = find_table(txn, table_name).await?;
+    old.refuse_series("drop a column")?;
     let position = visible_position(&old, name)?;
     let column_name = old.columns[position].name.clone();
     if old.primary_key.contains(&position) {
@@ -261,6 +262,7 @@ pub async fn set_not_null<S: PageStore>(
     not_null: bool,
 ) -> Result<Table> {
     let mut table = find_table(txn, table_name).await?;
+    table.refuse_series("change whether a column can be NULL")?;
     let position = visible_position(&table, name)?;
     let column_name = table.columns[position].name.clone();
     if !not_null && table.primary_key.contains(&position) {
@@ -332,6 +334,7 @@ pub async fn change_column<S: PageStore>(
     mut convert: impl FnMut(&[Value]) -> Result<Value>,
 ) -> Result<Table> {
     let old = find_table(txn, table_name).await?;
+    old.refuse_series("change the type of a column")?;
     let position = visible_position(&old, name)?;
     let before = &old.columns[position];
     column.name.clone_from(&before.name);

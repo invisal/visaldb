@@ -48,6 +48,7 @@ still hold.
 | 036 | 2026-12-26 | [Between taking and telling](036-between-taking-and-telling.md) | Who takes something says so in the same step |
 | 037 | 2026-12-26 | [A disk that forgets](037-a-disk-that-forgets.md) | What can be read is not what is on the disk |
 | 038 | 2026-12-26 | [A number used again](038-a-number-used-again.md) | Creating a number shows who was first only if none is deleted |
+| 039 | 2026-12-27 | [The first words of a statement](039-first-words-of-a-statement.md) | What rewrites a statement runs before anything looks at its words |
 
 ## Adding a note
 

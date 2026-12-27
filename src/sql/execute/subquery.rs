@@ -188,6 +188,7 @@ fn result_table(subquery: &Subquery, columns: &[ResultColumn]) -> Table {
         checks: Vec::new(),
         triggers: Vec::new(),
         referenced_by: Vec::new(),
+        series: None,
         unknown: crate::relational::UnknownFields::default(),
     }
 }

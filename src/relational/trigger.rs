@@ -238,6 +238,7 @@ pub async fn create_trigger<S: PageStore>(
     replace: bool,
 ) -> Result<Table> {
     let mut table = find_table(txn, table_name).await?;
+    table.refuse_series("have a trigger")?;
     // Reading it also makes sure that nobody drops it at the same time.
     find_function(txn, &trigger.function).await?;
     if trigger.name.is_empty() {

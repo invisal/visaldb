@@ -26,6 +26,7 @@ use super::{
     prefix_range,
     row::decode_some,
     sequence::check_missing,
+    series,
 };
 use crate::{
     Error, Result,
@@ -49,6 +50,7 @@ pub async fn insert<S: PageStore>(
     set_number(txn, table, &mut row).await?;
     check_missing(table, &row)?;
     let new = encode(table, row)?;
+    series::check_row(table, &new.row)?;
     check_unique(txn, table, &new, None).await?;
     if !txn.insert(&new.key, &new.value).await? {
         return Err(Error::DuplicateKey(table.name.clone()));
@@ -221,6 +223,7 @@ pub async fn update<S: PageStore>(
     primary_key: &[Value],
     row: Vec<Value>,
 ) -> Result<bool> {
+    series::refuse_update(table)?;
     let old_key = full_key(table, primary_key)?;
     let new = encode(table, row)?;
     let Some(old_index_keys) = stored_index_keys(txn, table, &old_key).await? else {
@@ -258,6 +261,7 @@ pub async fn delete<S: PageStore>(
     table: &Table,
     primary_key: &[Value],
 ) -> Result<bool> {
+    series::refuse_delete(table)?;
     let key = full_key(table, primary_key)?;
     let Some(index_keys) = stored_index_keys(txn, table, &key).await? else {
         return Ok(false);
@@ -542,6 +546,7 @@ pub async fn update_all<S: PageStore>(
     changed: &[usize],
     changes: Vec<Change>,
 ) -> Result<()> {
+    series::refuse_update(table)?;
     let changes_key = changes_key(table, changed);
     let indexes: Vec<_> = changed_indexes(table, changed).collect();
     let has_unique = indexes.iter().any(|index| index.unique);
@@ -617,6 +622,7 @@ pub async fn delete_all<S: PageStore>(
     table: &Table,
     rows: &[Vec<Value>],
 ) -> Result<()> {
+    series::refuse_delete(table)?;
     let keys = rows.iter().map(|row| {
         let key = table.primary_key.iter().map(|column| &row[*column]);
         encode_key(table.id, key)

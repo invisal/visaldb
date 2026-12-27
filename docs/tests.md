@@ -89,7 +89,7 @@ Each runs a few statements, and compares them with a result that is written in t
 
 | Files | What they cover |
 |---|---|
-| [src/sql/tests.rs](../src/sql/tests.rs), [src/sql/tests/](../src/sql/tests) | SQL: queries, types, keys, times, `ALTER TABLE`, triggers, PL/pgSQL |
+| [src/sql/tests.rs](../src/sql/tests.rs), [src/sql/tests/](../src/sql/tests) | SQL: queries, types, keys, times, time series, `ALTER TABLE`, triggers, PL/pgSQL |
 | [src/sql/parse.rs](../src/sql/parse.rs) | SQL that is not supported is refused, and never ignored |
 | [src/store/s3/tests.rs](../src/store/s3/tests.rs) | Opening, takeovers, GC, the local log and restore, one case at a time |
 | [cli/tests/serve.rs](../cli/tests/serve.rs) | The real server, with a real PostgreSQL client |

@@ -80,6 +80,16 @@ For example, `CREATE TABLE t (a TEXT)`, which has a hidden key, is:
 | 6 | Names of the tables with a foreign key to this one | none |
 | 7 | List of checks | none |
 | 8 | List of triggers | none |
+| 9 | Time series, see below | a normal table |
+
+**Time series**, in a table. Its primary key is always the hidden key, and it has no indexes,
+foreign keys or triggers. See [the plan](../timeseries/plan.md).
+
+| Number | Content | If missing |
+|---|---|---|
+| 0 | ID of its blocks, which is given out as that of an index is | always there |
+| 1 | Position of the column with the time | always there |
+| 2 | Positions of the columns that say which series a row belongs to | one series |
 
 **Column**
 

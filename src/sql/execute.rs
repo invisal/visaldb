@@ -866,6 +866,11 @@ async fn insert<S: PageStore>(
     let outputs = returning(&table, &insert.returning, inputs)?;
     let checks = Checks::new(txn, &table, known)?;
     let on_conflict = insert.on_conflict.as_ref();
+    if table.series.is_some() && on_conflict.is_some() {
+        return Err(Error::InvalidTable(
+            relational::series::NO_DUPLICATES.into(),
+        ));
+    }
     let upsert =
         on_conflict.map(|conflict| Upsert::new(&table, conflict, Parameters::Values(inputs)));
     let upsert = upsert.transpose()?;
@@ -1078,7 +1083,16 @@ async fn create_table<S: PageStore>(
     let columns = create.columns.iter();
     let columns = columns.map(|column| new_column(column, inputs));
     let columns = columns.collect::<Result<_>>()?;
-    match relational::create_table(txn, &create.name, columns, &names(&create.primary_key)).await {
+    let created = match &create.series {
+        Some(series) => {
+            let (name, time) = (&create.name, &series.time);
+            relational::create_series_table(txn, name, columns, &names(&series.columns), time).await
+        }
+        None => {
+            relational::create_table(txn, &create.name, columns, &names(&create.primary_key)).await
+        }
+    };
+    match created {
         Err(Error::TableExists(_)) if create.if_not_exists => return Ok(QueryResult::default()),
         result => result?,
     };
@@ -1155,7 +1169,10 @@ async fn alter_table<S: PageStore>(
             if alter.changes.is_empty()
                 && relational::find_view(txn, &alter.name).await?.is_some() => {}
         result => {
-            result?;
+            let table = result?;
+            for change in &alter.changes {
+                check_series_change(&table, change)?;
+            }
         }
     }
     let views = working_views(txn, &alter.name).await?;
@@ -1253,6 +1270,36 @@ async fn alter_table<S: PageStore>(
         }
     }
     Ok(QueryResult::default())
+}
+
+/// Fails for a change that a time series cannot have. Most of them would have to read or to
+/// write all rows, and the old ones are in blocks.
+fn check_series_change(table: &relational::Table, change: &TableChange) -> Result<()> {
+    if table.series.is_none() {
+        return Ok(());
+    }
+    let later = "get a check after it was created";
+    match change {
+        TableChange::AddColumn { checks, .. } if checks.is_empty() => Ok(()),
+        TableChange::AddColumn { .. } => table.refuse_series(later),
+        TableChange::RenameColumn { .. }
+        | TableChange::RenameTable(_)
+        | TableChange::SetDefault { .. }
+        | TableChange::DropConstraint { .. }
+        | TableChange::RenameConstraint { .. } => Ok(()),
+        TableChange::AddConstraint(Constraint::Check(_)) => table.refuse_series(later),
+        TableChange::AddConstraint(Constraint::ForeignKey(_)) => {
+            table.refuse_series("have a foreign key")
+        }
+        TableChange::AddConstraint(Constraint::PrimaryKey(_) | Constraint::Unique(_)) => Err(
+            Error::InvalidTable(relational::series::NO_DUPLICATES.into()),
+        ),
+        TableChange::DropColumn { .. } => table.refuse_series("drop a column"),
+        TableChange::SetNotNull { .. } => {
+            table.refuse_series("change whether a column can be NULL")
+        }
+        TableChange::SetType { .. } => table.refuse_series("change the type of a column"),
+    }
 }
 
 /// Returns the views that may use a table, and work now. Their queries are only texts, so a

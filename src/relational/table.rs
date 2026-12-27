@@ -183,8 +183,53 @@ pub struct Table {
     pub checks: Vec<Check>,
     /// Sorted by name, as PostgreSQL runs them in this order.
     pub triggers: Vec<Trigger>,
+    /// What makes it a time series, see [`Series`].
+    pub series: Option<Series>,
     /// What a newer version has stored about it, see `fields`.
     pub unknown: UnknownFields,
+}
+
+/// What a table has that is a time series: rows are only added, and old ones are stored in
+/// blocks. Its primary key is the hidden column, so recent rows are in the order of arrival.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Series {
+    /// The keys of all blocks start with this, as those of the recent rows with the ID of the
+    /// table.
+    pub blocks: u32,
+    /// The column that says which series a row belongs to. Without one, the table is one
+    /// series. It is a list, so that there can be several of them one day.
+    pub columns: Vec<usize>,
+    /// The column with the time of a row.
+    pub time: usize,
+    pub unknown: UnknownFields,
+}
+
+impl Series {
+    fn encode(&self) -> Value {
+        let mut fields = Writer::new(&self.unknown);
+        fields.add(0, Value::Integer(self.blocks.into()));
+        fields.add(1, Value::Integer(self.time as i64));
+        fields.add_numbers(2, self.columns.iter().copied());
+        Value::Blob(fields.finish())
+    }
+
+    fn decode(bytes: &[u8], column_count: usize, table: &str) -> Result<Self> {
+        let mut fields = Fields::open(bytes)?;
+        let blocks = fields.integer(0)?.ok_or(DAMAGED)?;
+        let time = fields.integer(1)?.ok_or(DAMAGED)?;
+        let columns = fields.numbers(2, column_count)?;
+        let unknown = fields.finish(table)?;
+        let time = usize::try_from(time).map_err(|_| DAMAGED)?;
+        if time >= column_count || columns.contains(&time) {
+            return Err(DAMAGED);
+        }
+        Ok(Self {
+            blocks: u32::try_from(blocks).map_err(|_| DAMAGED)?,
+            columns,
+            time,
+            unknown,
+        })
+    }
 }
 
 /// What a new index has.
@@ -412,6 +457,17 @@ impl Type {
 ///           | 7 list of arguments, if any | 8 true if disabled
 /// ```
 impl Table {
+    /// Fails if this is a time series, which cannot do `what`, such as "have an index".
+    pub fn refuse_series(&self, what: &str) -> Result<()> {
+        match self.series {
+            Some(_) => Err(Error::InvalidTable(format!(
+                "{} is a time series, which cannot {what}",
+                self.name
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// Returns the positions of columns by name. Each can be used only once.
     pub fn positions<N: AsRef<str>>(&self, names: &[N]) -> Result<Vec<usize>> {
         let names: Vec<_> = names.iter().map(AsRef::as_ref).collect();
@@ -540,6 +596,9 @@ impl Table {
         fields.add_list(6, self.referenced_by.iter().cloned().map(Value::Text));
         fields.add_list(7, self.checks.iter().map(Check::encode));
         fields.add_list(8, self.triggers.iter().map(Trigger::encode));
+        if let Some(series) = &self.series {
+            fields.add(9, series.encode());
+        }
         fields.finish()
     }
 
@@ -552,6 +611,7 @@ impl Table {
         let (index_list, foreign_keys) = (fields.list(4)?, fields.list(5)?);
         let (referenced_by, checks) = (fields.texts(6)?, fields.list(7)?);
         let triggers = fields.list(8)?;
+        let series = fields.take(9);
         // Before the parts, as they can have what only makes sense with an unknown field.
         let unknown = fields.finish(&name)?;
         if primary_key.is_empty() {
@@ -578,6 +638,12 @@ impl Table {
         let triggers =
             triggers.map(|trigger| Trigger::decode(&blob(trigger)?, columns.len(), &name));
         let triggers = triggers.collect::<Result<_>>()?;
+        let series = series.map(|series| Series::decode(&blob(series)?, columns.len(), &name));
+        let series = series.transpose()?;
+        // The rows of a time series are found by their number, and by nothing else.
+        if series.is_some() && !(primary_key.len() == 1 && columns[primary_key[0]].is_hidden()) {
+            return Err(DAMAGED);
+        }
         let mut table = Self {
             id: u32::try_from(id).map_err(|_| DAMAGED)?,
             name,
@@ -589,6 +655,7 @@ impl Table {
             referenced_by,
             checks,
             triggers,
+            series,
             unknown,
         };
         for (position, texts) in texts.into_iter().enumerate() {

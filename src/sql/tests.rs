@@ -12,6 +12,7 @@ mod frameworks;
 mod interrupt;
 mod plpgsql;
 mod rows_read;
+mod series;
 mod times;
 mod triggers;
 

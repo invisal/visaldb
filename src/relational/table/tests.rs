@@ -27,6 +27,11 @@ const TABLE: &str = "\
     5f706172656e7401020303010202506172656e7403020303030004010502080327031a031d031a00746f5f69\
     7473656c66010103010246756c6c0301030006021f1d4368696c6446756c6c07013e040325032100706f7369\
     74697665016964203e2030";
+/// A time series, with a column for the series.
+const SERIES_TABLE: &str = "\
+    0a03040325039c01031a033400c8000172656164696e677302042c3a363204031d03030074656d7001030803\
+    1d0303030203030074696d65010a020601060321030303020064657669636501020208031503030302030300\
+    010202050203010303090603040303031a00c900010102010302";
 const VIEW: &str =
     "06031f033f0320004e616d65730153454c45435420746578742046524f4d2066756c6c02011d6e616d65";
 const SEQUENCE: &str = "08032b031d031903030046756c6c5f69645f7365710146756c6c0269640305";
@@ -150,6 +155,7 @@ fn full_table() -> Table {
             unknown: UnknownFields::default(),
         }],
         triggers: Vec::new(),
+        series: None,
         unknown: UnknownFields::default(),
     };
     let lower = table.add_computed("lower(text)".into()).unwrap();
@@ -195,7 +201,42 @@ fn small_table() -> Table {
         referenced_by: Vec::new(),
         checks: Vec::new(),
         triggers: Vec::new(),
+        series: None,
         unknown: UnknownFields::default(),
+    }
+}
+
+fn series(table: &mut Table) -> &mut Series {
+    table.series.as_mut().unwrap()
+}
+
+/// A time series of the readings of devices.
+fn series_table() -> Table {
+    let not_null = |name, column_type| Column {
+        not_null: true,
+        ..column(name, column_type)
+    };
+    let time = Column {
+        default: DefaultValue::Now,
+        ..not_null("time", Type::Instant)
+    };
+    Table {
+        id: 200,
+        name: "readings".into(),
+        columns: vec![
+            column("temp", Type::Real),
+            time,
+            not_null("device", Type::Integer),
+            Column::hidden_key(),
+        ],
+        primary_key: vec![3],
+        series: Some(Series {
+            blocks: 201,
+            columns: vec![2],
+            time: 1,
+            unknown: UnknownFields::default(),
+        }),
+        ..small_table()
     }
 }
 
@@ -281,6 +322,7 @@ fn saved_definitions_can_be_read() {
     assert_eq!(read(TABLE), full_table());
     assert_eq!(read(SMALL_TABLE), small_table());
     assert_eq!(read(TRIGGERS), trigger_table());
+    assert_eq!(read(SERIES_TABLE), series_table());
     assert_eq!(Function::decode(&from_hex(FUNCTION)).unwrap(), function());
     assert_eq!(View::decode(&from_hex(VIEW)).unwrap(), view());
     assert_eq!(Sequence::decode(&from_hex(SEQUENCE)).unwrap(), sequence());
@@ -293,6 +335,7 @@ fn definitions_are_stored_as_before() {
     assert_eq!(hex(&full_table().encode()), TABLE);
     assert_eq!(hex(&small_table().encode()), SMALL_TABLE);
     assert_eq!(hex(&trigger_table().encode()), TRIGGERS);
+    assert_eq!(hex(&series_table().encode()), SERIES_TABLE);
     assert_eq!(hex(&function().encode()), FUNCTION);
     assert_eq!(hex(&view().encode()), VIEW);
     assert_eq!(hex(&sequence().encode()), SEQUENCE);
@@ -330,6 +373,13 @@ fn features_of_newer_versions_are_refused_or_kept() {
     table.triggers[0].unknown = UnknownFields::one(1000);
     assert_eq!(Table::decode(&table.encode()).unwrap(), table);
 
+    let mut table = series_table();
+    series(&mut table).unknown = UnknownFields::one(999);
+    let error = Table::decode(&table.encode()).unwrap_err();
+    assert!(is_refused(error, "readings"));
+    series(&mut table).unknown = UnknownFields::one(1000);
+    assert_eq!(Table::decode(&table.encode()).unwrap(), table);
+
     let mut function = function();
     function.unknown = UnknownFields::one(999);
     let error = Function::decode(&function.encode()).unwrap_err();
@@ -350,6 +400,48 @@ fn features_of_newer_versions_are_refused_or_kept() {
     assert!(is_refused(error, "Full_id_seq"));
     sequence.unknown = UnknownFields::one(1000);
     assert_eq!(Sequence::decode(&sequence.encode()).unwrap(), sequence);
+}
+
+/// A version that does not know time series must not use such a table as a normal one: it
+/// would change and delete rows, and leave the blocks behind when the table is dropped.
+#[test]
+fn a_time_series_is_a_field_that_older_versions_refuse() {
+    let table = series_table();
+    let mut fields = Fields::open(&table.encode()).unwrap();
+    assert!(fields.take(9).is_some());
+    let normal = Table {
+        series: None,
+        ..table
+    };
+    let mut others = Fields::open(&normal.encode()).unwrap();
+    assert!(others.take(9).is_none());
+    for number in 0..9 {
+        assert_eq!(fields.take(number), others.take(number), "{number}");
+    }
+    assert!(fields.finish("").unwrap() == UnknownFields::default());
+}
+
+#[test]
+fn a_time_series_that_makes_no_sense_is_refused() {
+    let is_damaged = |table: &Table| {
+        let error = Table::decode(&table.encode()).unwrap_err();
+        assert!(matches!(error, Error::CorruptRow(_)), "{error}");
+    };
+    for time in [2, 4, 100] {
+        let mut table = series_table();
+        series(&mut table).time = time;
+        is_damaged(&table);
+    }
+    let mut table = series_table();
+    series(&mut table).columns = vec![4];
+    is_damaged(&table);
+    // Its rows are found by their number only.
+    let mut table = series_table();
+    table.primary_key = vec![2];
+    is_damaged(&table);
+    let mut table = series_table();
+    table.primary_key = vec![3, 2];
+    is_damaged(&table);
 }
 
 #[test]

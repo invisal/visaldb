@@ -65,6 +65,13 @@ fn check_names(tables: &[Table], problems: &mut Vec<String>) {
         if !ids.insert(table.id) {
             problems.push(format!("table {name:?}: its ID is used twice"));
         }
+        if let Some(series) = &table.series
+            && !ids.insert(series.blocks)
+        {
+            problems.push(format!(
+                "table {name:?}: the ID of its blocks is used twice"
+            ));
+        }
         for (id, index) in indexes {
             if !ids.insert(id) {
                 problems.push(format!("index {index:?}: its ID is used twice"));
@@ -122,6 +129,11 @@ async fn check_keys(
         .iter()
         .map(|table| table.id)
         .chain(indexes.map(|index| index.id))
+        .chain(
+            tables
+                .iter()
+                .filter_map(|table| Some(table.series.as_ref()?.blocks)),
+        )
         .collect();
     let next = catalog::next_free_id(reader).await?;
     for id in counts.keys().filter(|id| !catalog::is_reserved(**id)) {

@@ -189,6 +189,17 @@ pub struct CreateTable {
     pub unique: Vec<Unique>,
     pub foreign_keys: Vec<ForeignKeyDefinition>,
     pub checks: Vec<CheckDefinition>,
+    /// For `CREATE TIMESERIES TABLE`.
+    pub series: Option<SeriesDefinition>,
+}
+
+/// `SERIES (device_id, time)` in `CREATE TIMESERIES TABLE`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeriesDefinition {
+    /// The columns that say what a row belongs to.
+    pub columns: Vec<String>,
+    /// The column with the time of a row.
+    pub time: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]

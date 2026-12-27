@@ -16,10 +16,11 @@ use std::{borrow::Cow, collections::HashSet, ops::Bound};
 
 use super::{
     Check, Column, Condition, DefaultValue, ForeignKey, Index, KeyPart, Numbering, OnDelete, Row,
-    Size, Table, Type, UnknownFields, Value, encode_key, encode_row,
+    Series, Size, Table, Type, UnknownFields, Value, encode_key, encode_row,
     fields::{DAMAGED, Fields, Writer},
     prefix_range, rows,
     sequence::drop_sequences_of,
+    series,
 };
 use crate::{
     Error, Result,
@@ -110,16 +111,49 @@ pub async fn list_tables(reader: &impl Reader) -> Result<Vec<Table>> {
 pub async fn create_table<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     name: &str,
+    columns: Vec<Column>,
+    primary_key: &[&str],
+) -> Result<Table> {
+    create(txn, name, columns, primary_key, None).await
+}
+
+/// Creates an empty time series, see [`Series`]. `series` has the names of the columns that
+/// say what a row belongs to, and `time` that of the column with its time.
+pub async fn create_series_table<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    name: &str,
+    mut columns: Vec<Column>,
+    series: &[&str],
+    time: &str,
+) -> Result<Table> {
+    let series = series::define(&mut columns, series, time)?;
+    create(txn, name, columns, &[], Some(series)).await
+}
+
+async fn create<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    name: &str,
     mut columns: Vec<Column>,
     primary_key: &[&str],
+    series: Option<(Vec<usize>, usize)>,
 ) -> Result<Table> {
     let primary_key = check_definition(name, &mut columns, primary_key)?;
     let key = table_key(name);
     if txn.get(&key).await?.is_some() || find_view(txn, name).await?.is_some() {
         return Err(Error::TableExists(name.to_owned()));
     }
+    let id = next_id(txn).await?;
+    let series = match series {
+        Some((columns, time)) => Some(Series {
+            blocks: next_id(txn).await?,
+            columns,
+            time,
+            unknown: UnknownFields::default(),
+        }),
+        None => None,
+    };
     let table = Table {
-        id: next_id(txn).await?,
+        id,
         name: name.to_owned(),
         columns,
         primary_key,
@@ -129,6 +163,7 @@ pub async fn create_table<S: PageStore>(
         referenced_by: Vec::new(),
         checks: Vec::new(),
         triggers: Vec::new(),
+        series,
         unknown: UnknownFields::default(),
     };
     txn.reset_numbers(table.id);
@@ -272,6 +307,9 @@ pub async fn drop_tables<S: PageStore>(
         for index in &table.indexes {
             delete_all(txn, index.id).await?;
         }
+        if let Some(series) = &table.series {
+            delete_all(txn, series.blocks).await?;
+        }
         txn.delete(&numbers_key(table.id)).await?;
         drop_sequences_of(txn, &table.name).await?;
         txn.delete(&table_key(name)).await?;
@@ -306,11 +344,13 @@ pub async fn add_foreign_key<S: PageStore>(
         )))
     };
     let mut table = find_table(txn, table_name).await?;
+    table.refuse_series("have a foreign key")?;
     if new.name.is_empty() || table.has_constraint(new.name) {
         return invalid("needs a name that the table does not have yet");
     }
 
     let parent = find_table(txn, new.parent).await?;
+    parent.refuse_series("be the parent of a foreign key")?;
     let columns = find_key_columns(&table.columns, new.columns)?;
     let parent_columns = match new.parent_columns {
         [] if parent.visible_columns().len() < parent.columns.len() => {
@@ -489,6 +529,10 @@ async fn new_index<S: PageStore>(
     condition: Option<&str>,
 ) -> Result<Table> {
     let mut table = find_table(txn, table_name).await?;
+    if unique && table.series.is_some() {
+        return Err(Error::InvalidTable(series::NO_DUPLICATES.into()));
+    }
+    table.refuse_series("have an index")?;
     if name.is_empty() {
         return Err(Error::InvalidTable("the index name is empty".into()));
     }
@@ -834,6 +878,10 @@ pub async fn add_column<S: PageStore>(
         return Err(Error::Unsupported("numbers in a new column".into()));
     }
     check_column(&mut column)?;
+    if table.series.is_some() {
+        series::check_column(&column)?;
+        series::check_count(table.visible_columns().len() + 1)?;
+    }
     let mut rows = txn.scan(prefix_range(encode_key(table.id, &[]))).await?;
     let has_rows = rows.next().await?.is_some();
     drop(rows);
@@ -889,6 +937,9 @@ pub async fn add_primary_key<S: PageStore>(
 ) -> Result<Table> {
     let old = find_table(txn, table_name).await?;
     let invalid = |reason: &str| Err(Error::InvalidTable(reason.into()));
+    if old.series.is_some() {
+        return invalid(series::NO_DUPLICATES);
+    }
     if !old.columns.last().is_some_and(Column::is_hidden) {
         return invalid("there is more than one primary key");
     }
@@ -1019,6 +1070,79 @@ mod tests {
             &["id"],
         ))
         .unwrap()
+    }
+
+    /// The blocks have an ID of their own. It belongs to the table: nothing else gets it,
+    /// `check_integrity` knows it, and what is under it goes with the table.
+    #[test]
+    fn the_blocks_of_a_time_series_belong_to_it() {
+        use crate::relational::check_integrity;
+        let store = MemoryStore::new();
+        let mut txn = begin(&store, MAIN_BRANCH);
+        let columns = vec![
+            column("time", Type::Instant),
+            column("device", Type::Integer),
+        ];
+        let created = create_series_table(&mut txn, "readings", columns, &["DEVICE"], "Time");
+        let table = run(created).unwrap();
+        let series = table.series.clone().unwrap();
+        assert_eq!((series.columns, series.time), (vec![1], 0));
+        assert_eq!(table.primary_key, [2]);
+        assert!(table.columns[0].not_null && table.columns[1].not_null);
+        assert_eq!(table.columns[0].default, DefaultValue::Now);
+        assert_eq!(run(find_table(&txn, "readings")).unwrap(), table);
+        let other = create(&mut txn, "other");
+        assert!(table.id < series.blocks && series.blocks < other.id);
+
+        let block = encode_key(series.blocks, &[Value::Integer(1)]);
+        run(txn.put(&block, b"a block")).unwrap();
+        let no_problems = Vec::<String>::new();
+        assert_eq!(run(check_integrity(&txn)).unwrap(), no_problems);
+        run(rename_for_test(&mut txn)).unwrap();
+        run(drop_table(&mut txn, "measurements")).unwrap();
+        assert_eq!(run(txn.get(&block)).unwrap(), None);
+        assert_eq!(run(check_integrity(&txn)).unwrap(), no_problems);
+        assert_eq!(table_names(&txn), ["other"]);
+    }
+
+    /// The second line: SQL refuses these before it reads a row.
+    #[test]
+    fn rows_of_a_time_series_are_not_changed_below_sql_either() {
+        let store = MemoryStore::new();
+        let mut txn = begin(&store, MAIN_BRANCH);
+        let columns = vec![column("time", Type::Instant), column("n", Type::Integer)];
+        let table = run(create_series_table(&mut txn, "t", columns, &[], "time")).unwrap();
+        let time = Value::Instant(crate::relational::Timestamp::new(0).unwrap());
+        let row = vec![time, Value::Integer(1), Value::Null];
+        let stored = run(rows::insert(&mut txn, &table, row)).unwrap();
+        let key = [stored[2].clone()];
+        let change = || rows::Change {
+            old: stored.clone(),
+            new: stored.clone(),
+        };
+        let is_refused = |result: Result<()>| matches!(result, Err(Error::Unsupported(_)));
+        assert!(is_refused(
+            run(rows::update(&mut txn, &table, &key, stored.clone())).map(|_| ())
+        ));
+        assert!(is_refused(
+            run(rows::delete(&mut txn, &table, &key)).map(|_| ())
+        ));
+        assert!(is_refused(run(rows::update_all(
+            &mut txn,
+            &table,
+            &[1],
+            vec![change()]
+        ))));
+        assert!(is_refused(run(rows::delete_all(
+            &mut txn,
+            &table,
+            std::slice::from_ref(&stored)
+        ))));
+        assert!(run(rows::get(&txn, &table, &key)).unwrap().is_some());
+    }
+
+    async fn rename_for_test(txn: &mut WriteTxn<'_, MemoryStore>) -> Result<Table> {
+        crate::relational::rename_table(txn, "readings", "measurements").await
     }
 
     fn table_names(reader: &impl Reader) -> Vec<String> {

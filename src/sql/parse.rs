@@ -24,8 +24,8 @@ use super::syntax::{
     AlterTable, Arithmetic, CheckDefinition, ColumnDefinition, Combined, Comparison,
     ConflictTarget, ConflictUpdate, Constraint, CreateIndex, CreateTable, CreateView, Delete,
     Direction, Drop, Expression, ForeignKeyDefinition, FromTable, Function, Insert, InsertSource,
-    MAX_DEPTH, OnConflict, Operation, OrderTerm, Parsed, Select, SelectItem, SizeFunction,
-    Statement, Subquery, TableChange, TableReference, Unique, Update, Wanted,
+    MAX_DEPTH, OnConflict, Operation, OrderTerm, Parsed, Select, SelectItem, SeriesDefinition,
+    SizeFunction, Statement, Subquery, TableChange, TableReference, Unique, Update, Wanted,
 };
 use super::text::{Side, TextFunction};
 use super::time::{self, TimeFunction};
@@ -34,7 +34,7 @@ use super::words::Words;
 use crate::{
     Error, Result,
     btree::Order,
-    relational::{Decimal, KeyPart, MAX_DIGITS, Numbering, OnDelete, Size, Type, Value},
+    relational::{Decimal, KeyPart, MAX_DIGITS, Numbering, OnDelete, Size, Type, Value, series},
 };
 
 /// Most tokens in one part of a statement, where commas separate parts. Each could
@@ -57,11 +57,14 @@ pub fn parse(sql: &str) -> Result<Parsed> {
             arrays: Vec::new(),
         });
     }
+    // First, as what follows looks at the first words of the statement.
+    let series = take_series(&mut tokens)?;
     let view_query = view_query(sql, &tokens);
     let conditions = conditions(sql, &tokens);
     name_conflict_expressions(sql, &mut tokens);
     let identities = take_identity_options(&mut tokens)?;
     let mut converter = Converter {
+        series,
         item_names: returned_names(&tokens).into_iter(),
         all_item_names: all_item_names(&tokens),
         start: start(&tokens),
@@ -422,6 +425,74 @@ fn take_identity_options(tokens: &mut Vec<TokenWithSpan>) -> Result<Vec<sequence
     }
     *tokens = kept;
     Ok(found)
+}
+
+/// Makes a normal CREATE TABLE of `CREATE TIMESERIES TABLE t (..., SERIES (a, time))`, which
+/// the parser does not know, and returns what `SERIES` says. It stands where PRIMARY KEY would:
+/// the columns that say what a row belongs to, and then the time.
+fn take_series(tokens: &mut Vec<TokenWithSpan>) -> Result<Option<SeriesDefinition>> {
+    const EXAMPLE: &str = "a time series needs SERIES with its time column once, after the \
+                           columns, such as SERIES (device_id, time)";
+    let is_word = |token: &Token, word: &str| matches!(token, Token::Word(found) if found.quote_style.is_none() && found.value.eq_ignore_ascii_case(word));
+    let is_space = |token: &TokenWithSpan| matches!(token.token, Token::Whitespace(_));
+    let mut words = tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, token)| !is_space(token));
+    let (Some((_, create)), Some((at, mark))) = (words.next(), words.next()) else {
+        return Ok(None);
+    };
+    if !is_word(&create.token, "CREATE") || !is_word(&mark.token, "TIMESERIES") {
+        return Ok(None);
+    }
+    if !words
+        .next()
+        .is_some_and(|(_, next)| is_word(&next.token, "TABLE"))
+    {
+        return Err(Error::Syntax("after CREATE TIMESERIES comes TABLE".into()));
+    }
+    tokens.remove(at);
+    let invalid = || Err(Error::InvalidTable(EXAMPLE.into()));
+    let Some(open) = tokens.iter().position(|token| token.token == Token::LParen) else {
+        return invalid();
+    };
+    let Some(end) = end_of(tokens, open) else {
+        return Err(Error::Syntax("the list of columns does not end".into()));
+    };
+    let after = tokens[end + 1..].iter().find(|token| !is_space(token));
+    if after.is_some_and(|after| is_word(&after.token, "KEEP")) {
+        return unsupported("KEEP, as a time series cannot delete old rows yet");
+    }
+    let words = |item: &Range<usize>| {
+        let words = tokens[item.clone()].iter().filter(|token| !is_space(token));
+        words.map(|token| &token.token).collect::<Vec<_>>()
+    };
+    let is_series = |item: &Range<usize>| matches!(words(item)[..], [word, Token::LParen, ..] if is_word(word, "SERIES"));
+    let found: Vec<_> = items(tokens, open).into_iter().filter(is_series).collect();
+    let [item] = &found[..] else {
+        return invalid();
+    };
+    let [_, _, names @ .., Token::RParen] = &words(item)[..] else {
+        return invalid();
+    };
+    let mut columns = Vec::new();
+    for name in names.split(|token| **token == Token::Comma) {
+        match name {
+            [Token::Word(name)] => columns.push(name.value.clone()),
+            _ => return invalid(),
+        }
+    }
+    let Some(time) = columns.pop() else {
+        return invalid();
+    };
+    // With the comma before it, or the one after it.
+    let range = match tokens[item.end].token {
+        Token::Comma => item.start..item.end + 1,
+        _ if item.start > open + 1 => item.start - 1..item.end,
+        _ => item.clone(),
+    };
+    tokens.drain(range);
+    Ok(Some(SeriesDefinition { columns, time }))
 }
 
 /// Reads the statements that the parser does not know.
@@ -1012,6 +1083,8 @@ struct Converter {
     subqueries: Vec<Subquery>,
     /// For CREATE VIEW, the text of the query.
     view_query: String,
+    /// For CREATE TIMESERIES TABLE, what `take_series` found.
+    series: Option<SeriesDefinition>,
     /// The text of each condition that a table keeps.
     conditions: Vec<String>,
     /// Number of parameters found so far.
@@ -1185,6 +1258,7 @@ impl Converter {
             unique: Vec::new(),
             foreign_keys: Vec::new(),
             checks: Vec::new(),
+            series: self.series.take(),
         };
         let mut has_primary_key = false;
         let mut set_primary_key = |table: &mut CreateTable, columns| {
@@ -1214,6 +1288,15 @@ impl Converter {
                 Constraint::Unique(unique) => table.unique.push(unique),
                 Constraint::ForeignKey(key) => table.foreign_keys.push(key),
                 Constraint::Check(check) => table.checks.push(check),
+            }
+        }
+        if table.series.is_some() {
+            if has_primary_key || !table.unique.is_empty() {
+                return Err(Error::InvalidTable(series::NO_DUPLICATES.into()));
+            }
+            if !table.foreign_keys.is_empty() {
+                let reason = "a time series cannot have a foreign key. A JOIN works without one";
+                return Err(Error::InvalidTable(reason.into()));
             }
         }
         Ok(table)
