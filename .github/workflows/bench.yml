@@ -1,8 +1,9 @@
 # Two comparisons, each on its own machine at the same time:
 #
 #   postgres     Each kind of statement on visaldb and on PostgreSQL. bench/statements.py
-#   timescaledb  A time series table of visaldb and a hypertable of TimescaleDB.
-#                bench/timeseries.py
+#   timescaledb  A time series table of visaldb and a hypertable of TimescaleDB, three times:
+#                with made up readings, with real readings of sensors, and with real taxi
+#                trips. bench/timeseries.py
 #
 # Only runs when someone starts it: Actions, Benchmark, Run workflow. Or:
 #
@@ -19,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       rows:
-        description: Rows of the time series
+        description: Rows of the made up time series
         default: "2000000"
       runs:
         description: How many times to run each statement and each query
@@ -61,10 +62,15 @@ jobs:
             bench/target/statements/*/server.txt
           retention-days: 90
 
+  # Once for each kind of rows. The real ones are downloaded, and kept for the next run.
   timescaledb:
-    name: visaldb and TimescaleDB
+    name: visaldb and TimescaleDB, ${{ matrix.dataset }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        dataset: [generated, sensors, taxi]
     steps:
       - uses: actions/checkout@v7
 
@@ -74,22 +80,32 @@ jobs:
         with:
           workspaces: cli
 
+      # The script checks the hash of what it finds here.
+      - uses: actions/cache@v5
+        if: matrix.dataset != 'generated'
+        with:
+          path: bench/target/datasets
+          key: dataset-${{ matrix.dataset }}
+
       - name: Time series
-        run: python3 bench/timeseries.py --rows "$ROWS" --runs "$RUNS"
+        run: python3 bench/timeseries.py --dataset "$DATASET" --rows "$ROWS" --runs "$RUNS"
         env:
+          DATASET: ${{ matrix.dataset }}
           ROWS: ${{ inputs.rows }}
           RUNS: ${{ inputs.runs }}
 
       # Also after a failure, with what there is.
       - name: Report
         if: always()
-        run: cat bench/target/timeseries/report.md >> "$GITHUB_STEP_SUMMARY"
+        run: cat "bench/target/timeseries/$DATASET/report.md" >> "$GITHUB_STEP_SUMMARY"
+        env:
+          DATASET: ${{ matrix.dataset }}
 
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: timescaledb
+          name: timescaledb-${{ matrix.dataset }}
           path: |
-            bench/target/timeseries/report.md
-            bench/target/timeseries/*/server.txt
+            bench/target/timeseries/*/report.md
+            bench/target/timeseries/*/*/server.txt
           retention-days: 90

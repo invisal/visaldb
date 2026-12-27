@@ -12,7 +12,7 @@ done, and what is kept free for later.
 | | Normal table, key (device, time) | Time series |
 |---|---|---|
 | Rows added in a second | 61,000 | 460,000 |
-| Size in segments, for each row | 30 bytes | **under 1 byte** |
+| Size in segments, for each row | 30 bytes | **1 byte**, and 10 to 13 with real rows |
 | One device, one day | 1.2 ms | 3.8 ms |
 | All devices, one hour, average for each | 1,400 ms | **10 ms** |
 | All devices, a day by hour | 2,120 ms | **155 ms** |
@@ -315,47 +315,65 @@ device and a day: 17 ms, then 10, then 3.8.
 
 `bench/timeseries.py` gives the same rows to our server and to TimescaleDB 2.32 in Docker, with
 the same statements through psql, and runs the same queries on both. TimescaleDB is measured
-with its rows as they arrive, and again after `compress_chunk` by device and time, which is the
-state to compare with. The job `timescaledb` of the workflow Benchmark runs it.
+with its rows as they arrive, and again after `compress_chunk` by series and time, which is the
+state to compare with. The jobs `timescaledb` of the workflow Benchmark run it.
 
 ```sh
-python3 bench/timeseries.py --rows 5000000 --runs 5
+python3 bench/timeseries.py --dataset generated --rows 5000000
+python3 bench/timeseries.py --dataset sensors
+python3 bench/timeseries.py --dataset taxi
 ```
 
-5 million rows on the computer of the measurements above. Times in ms, the median of 5 runs.
+| Rows | What | Where from |
+|---|---|---|
+| `generated` | Readings of 1,000 devices, one from each every 10 seconds | Made up, as above |
+| `sensors` | 2.2 million readings of 54 sensors over five weeks: temperature, humidity, light, voltage. With noise, gaps and broken sensors | The Intel Berkeley Research Lab, 2004 |
+| `taxi` | 2.9 million trips of January 2024 by the zone where they began, with 7 more columns | The yellow taxis of New York |
 
-| | visaldb | TimescaleDB | TimescaleDB, compressed |
-|---|--:|--:|--:|
-| Rows added in a second | 175,000 | 189,000 | |
-| Seconds to compress | | | 2.2 |
-| Bytes for each row, without the log | 1.04 | 68.5 | 1.03 |
-| Bytes of log written for each row | 24 | 152 | 153 |
-| One device, one day: `count`, `avg` | 2.5 | 66 | **0.4** |
-| One device, a day by hour: `avg` | 2.7 | 66 | **0.7** |
-| One device: its last time | 1.7 | 0.5 | **0.5** |
-| All devices, one hour: `avg` for each | **10.5** | 19 | 30 |
-| All devices, a day by hour: `avg` | **89** | 188 | 153 |
-| All devices, a day by hour: `count(*)` | **18** | 168 | 134 |
-| A day: `count(*)` | **1.0** | 89 | 49 |
-| All rows: `count`, `avg`, `max` | 86 | 98 | **66** |
-| All rows: first and last time | **1.1** | 83 | 52 |
-| A day, a condition on a value: `count` | 366 | 81 | **30** |
-| The last row of each device | 1,698 | 1,489 | **108** |
+The real ones are downloaded once to `bench/target/datasets`, and the script checks their hash.
+They are not in the repository: they are 34 and 50 MB, and not ours to give out.
+
+One run of each, on the computer of the measurements above. "TimescaleDB" is with compressed
+chunks. Times in ms.
+
+| | Made up, 5 million | | Sensors | | Taxi | |
+|---|--:|--:|--:|--:|--:|--:|
+| | visaldb | TimescaleDB | visaldb | TimescaleDB | visaldb | TimescaleDB |
+| Rows added in a second | 175,000 | 189,000 | 144,000 | 124,000 | 107,000 | 114,000 |
+| Bytes for each row, without the log | 1.04 | 1.03 | **10.2** | 19.3 | **12.7** | 40.6 |
+| Bytes of log written for each row | 24 | 153 | 44 | 205 | 51 | 243 |
+| One series, the long time: `count`, `avg` | 2.5 | **0.4** | 2.5 | **1.1** | 2.4 | **1.9** |
+| One series: its last time | 1.7 | **0.5** | 3.2 | **2.1** | 3.0 | **1.6** |
+| All series, the short time: `avg` for each | **10.5** | 30 | 2.1 | **0.6** | 6.7 | **3.4** |
+| All series, the long time by hour: `avg` | **89** | 153 | 38 | **29** | 103 | **27** |
+| All series, the long time by hour: `count(*)` | **18** | 134 | 29 | **25** | 93 | **10** |
+| The long time: `count(*)` | **1.0** | 49 | 3.3 | **1.1** | **4.1** | 7.8 |
+| All rows: `count`, `avg`, `max` | 86 | **66** | 28 | **19** | 35 | **33** |
+| All rows: first and last time | **1.1** | 52 | **2.4** | 13 | **2.0** | 13 |
+| The long time, a condition on a value | 366 | **30** | 17 | **2.0** | 57 | **12** |
+| The last row of each series | 1,698 | **108** | 458 | **107** | 975 | **166** |
+
+The long time is a day for the made up rows and a week for the real ones, and the short time
+an hour and a day.
 
 What it says:
 
-- **The size is the same**, 1 byte for each row, and we need no step to get there.
-- **We are faster where a seal or the columns answer**: counts, first and last time, and
-  averages over many devices, by 2 to 50 times.
-- **TimescaleDB is 4 to 6 times faster for one device.** Its compressed rows are stored by
-  device, and found by an index. We read the recent rows as rows, and a block of each seal.
-- **A condition on a value, and the last row of each device, are 12 and 16 times slower.**
-  Both read rows here. Both are in [not done](#not-done).
+- **Real rows are 10 to 13 bytes each, not 1.** The made up ones change by a tenth of a degree
+  at a time. This is the number to tell people.
+- **On real rows we are 2 to 3 times smaller** than TimescaleDB with compressed chunks, and
+  need no step to get there.
+- **On real rows TimescaleDB is faster for most queries**, mostly by 1.5 to 4 times. We are
+  faster where the seal answers: the first and last time, and a count.
+- **Groups by hour over all series are slow with real rows**: 103 ms and 27 for the taxis. A
+  seal has 32 hours of trips there, so a block has 32 groups, which is more cuts than a block
+  may take, and the block is read as rows. With the made up rows a seal has 21 minutes. The
+  edge of a group could be calculated and not searched for.
+- **A condition on a value, and the last row of each series, are 4 to 16 times slower**
+  everywhere. Both read rows here.
 - **Adding rows is as fast**, through SQL as text. The 460,000 above are without SQL.
 
-It is one run on one computer, with rows that are made up. PostgreSQL can use several CPUs for a
-query, and we use one. We keep the log to restore to any commit, and PostgreSQL keeps its own
-until the next checkpoint.
+One run each, on one computer. PostgreSQL can use several CPUs for a query, and we use one. We
+keep the log to restore to any commit, and PostgreSQL keeps its own until the next checkpoint.
 
 ## Not done
 
@@ -369,6 +387,7 @@ until the next checkpoint.
 | One device over months | 3 times slower than with a key for a day, and more seals for each day | Merging seals |
 | Very many devices | With 100,000, a device has one row in a seal | Merging seals |
 | `DECIMAL`, and `sum` of an expression | Rows are read | |
+| Groups by hour, when a seal has many hours | The block is read as rows: 103 ms for a week of taxi trips, and 27 in TimescaleDB | Calculate the edges of the groups, and do not search for them |
 | A join | Reads all blocks, unless the query has a condition on the series or time | Skipping blocks by the values of the other table |
 
 **Missing**
@@ -386,7 +405,8 @@ until the next checkpoint.
 
 - **The size on disk differs between runs** of the same rows: 6.5 to 11 MB of segments for 10
   million rows. The reason is not found.
-- **Real data.** All measurements are of generated readings, which compress too well.
+- Real rows were measured once, see [against TimescaleDB](#against-timescaledb). Every other
+  number of this page is of made up readings, which compress ten times better.
 - 100 million rows, 100,000 devices, and whether 128,000 rows are the right size of a seal.
 - How long one seal takes. Over a run, seals cost about a fifth of the speed of adding rows.
 - `COPY FROM` into a time series is not tested.
