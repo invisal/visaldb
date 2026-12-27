@@ -191,6 +191,7 @@ rows, then the blocks. Five things make it fast, each built on the one before.
 | 3 | **Rows of other series are passed over** before a row is built | A condition on the series | `BlockRows::peek` and `skip` |
 | 4 | **A block is answered from its seal**, and not read | Every row of it matches, and only `count(*)`, `count(time)`, `min(time)`, `max(time)` or `OFFSET` is asked | `BlockLimits::has_all`, `Groups::add_range` |
 | 5 | **Aggregates on the columns**, with no row built | See below | `src/sql/execute/columns.rs`, `Groups::add_arrays` |
+| 6 | **The last row of each series** is looked for from the newest seal back | See below | `src/sql/execute/last.rs`, `SelectPlan::wants_last` |
 
 ### Aggregates on columns
 
@@ -223,6 +224,36 @@ It is decided for each block. Recent rows, and a block with very many groups, ar
   nothing built for it. A row that is NULL never matches.
 - **A column that is not needed is not read.** If all times of a block are in the range, its
   time column is not read, and the same for the series.
+
+### The last row of each series
+
+```sql
+SELECT DISTINCT ON (device_id) device_id, time, temp FROM readings ORDER BY device_id, time DESC;
+```
+
+"What does each device say now" reads every row and sorts them, if nothing is done about it.
+Instead, the rows that can be in the result are found first, and only they are given to the
+query:
+
+1. **From the newest seal to the oldest**, the last time of each series is looked for.
+2. **A block is passed over** if each of its series already has a later time than the last
+   time of the block. A block of one series says which one it is in its seal, so nothing is
+   read for that. For a block of several, its series column is read, which is small.
+3. **Else the times of the block are read**, and no other column.
+4. **Then the blocks that have a last row are read**, in the order that rows are always read
+   in, and the query gets those rows. If several rows of a series have the same last time, it
+   gets all of them, and takes the one that it would take of all rows.
+
+| | Must be | Else all rows are read |
+|---|---|---|
+| `DISTINCT ON` | The series column, and nothing else | `DISTINCT ON (device_id, is_open)` |
+| `ORDER BY` | The series column, then the time with `DESC`, then anything | `ORDER BY device_id, time`: the first row of each |
+| Condition | Only the time and the series column | `WHERE temp > 20` |
+| Others | No join, `GROUP BY` or `row_number()` | |
+
+Recent rows are all given to the query, as before. A device that has stopped long ago is
+still found: its block is one that is not passed over. The series column of every block of
+several series is read, so the time grows with the table, slowly: 32 ms for 5 million rows.
 
 ### Joins
 
@@ -274,6 +305,7 @@ blocks alive as it does with any page. A seal runs on the branch whose commit st
 | `src/sql/seal.rs` | When a seal runs |
 | `src/sql/execute.rs`, `read_source` | Reading recent rows and blocks |
 | `src/sql/execute/columns.rs` | Aggregates on columns |
+| `src/sql/execute/last.rs` | The last row of each series |
 | `src/sql/time.rs` | Intervals, `date_trunc`, `time_bucket` |
 | `bench/src/bin/series.rs` | The measurement. `SEAL_ROWS` and `BLOCK_ROWS` in the environment change the sizes |
 | `bench/timeseries.py` | The same rows and queries on our server and on TimescaleDB, see [against TimescaleDB](#against-timescaledb) |
@@ -360,7 +392,7 @@ chunks. Times in ms.
 | All rows: `count`, `avg`, `max` | 86 | **66** | 28 | **19** | 35 | **33** |
 | All rows: first and last time | **1.1** | 52 | **2.4** | 13 | **2.0** | 13 |
 | The long time, a condition on a value | 55 | **30** | 5.3 | **2.0** | **11** | 12 |
-| The last row of each series | 1,698 | **108** | 458 | **107** | 975 | **166** |
+| The last row of each series | **32** | 108 | **20** | 107 | **19** | 166 |
 
 The long time is a day for the made up rows and a week for the real ones, and the short time
 an hour and a day.
@@ -379,9 +411,11 @@ What it says:
   as rows. Now the end of a group is calculated.
 - **A condition on a value was 5 to 12 times slower, and is up to 3 times now**: 57 ms for the
   taxis, now 11, and 12 in TimescaleDB. It read rows, and is asked of the column now.
-- **The last row of each series is 4 to 16 times slower** everywhere. It reads rows.
-- The lines of groups by hour and of the condition are measured after these two changes, and
-  the other lines before. They did not change by more than one run differs from the next.
+- **The last row of each series was 4 to 16 times slower, and is 3 to 8 times faster now**:
+  975 ms for the taxis, now 19, and 166 in TimescaleDB. It read and sorted all rows, and
+  now looks for the last ones from the newest seal back.
+- The lines of groups by hour, of the condition and of the last row are measured after these
+  three changes, and the other lines before. They did not change by more than one run differs from the next.
 - **Adding rows is as fast**, through SQL as text. The 460,000 above are without SQL.
 
 One run each, on one computer. PostgreSQL can use several CPUs for a query, and we use one. We
@@ -394,8 +428,8 @@ keep the log to restore to any commit, and PostgreSQL keeps its own until the ne
 | What | Today | What it needs |
 |---|---|---|
 | A condition with `OR`, on an expression, on text, or `IS NULL` | Rows are read, several times slower | More kinds of conditions on the column |
-| Recent rows | Up to 128,000 go through the executor as rows, for every query | The same loops on rows that are not sealed |
-| The last row of each device | 3,500 ms: reads and sorts everything | Blocks in the order of time, from the end |
+| Recent rows | Up to 128,000 go through the executor as rows, for every query. Measured with 127,000 of them and with none: one device over a day takes 8.6 ms and 1.7, and all devices over an hour 25 and 9. A row takes 55 ns, so there is not much to win in reading them | Smaller seals that are merged later, which is not planned yet |
+| The last row of each series, of a very large table | The series column of every block of several series is read | What a seal knows about its series |
 | One device over months | 3 times slower than with a key for a day, and more seals for each day | Merging seals |
 | Very many devices | With 100,000, a device has one row in a seal | Merging seals |
 | `DECIMAL`, and `sum` of an expression | Rows are read | |

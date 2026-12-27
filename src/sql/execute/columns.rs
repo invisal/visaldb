@@ -315,7 +315,7 @@ fn compare_reals(a: f64, b: f64) -> Ordering {
 }
 
 /// Returns a column of whole numbers of which no row is NULL.
-fn integers<'b>(rows: &'b BlockRows<'_>, column: usize) -> Option<&'b [i64]> {
+pub(super) fn integers<'b>(rows: &'b BlockRows<'_>, column: usize) -> Option<&'b [i64]> {
     match rows.column(column)? {
         column if !column.nulls.is_empty() => None,
         column => match &column.values {
@@ -327,7 +327,7 @@ fn integers<'b>(rows: &'b BlockRows<'_>, column: usize) -> Option<&'b [i64]> {
 
 /// Returns the rows at which the value of a column is another one than in the row before,
 /// with the first row. `None` if a row is NULL, which a series never is.
-fn runs(rows: &BlockRows<'_>, column: usize) -> Option<Vec<usize>> {
+pub(super) fn runs(rows: &BlockRows<'_>, column: usize) -> Option<Vec<usize>> {
     fn starts<T: PartialEq>(values: &[T]) -> Vec<usize> {
         let is_start =
             |position: &usize| *position == 0 || values[*position] != values[*position - 1];

@@ -1148,6 +1148,43 @@ fn count_rows(aggregates: &mut [Aggregate], tables: &[Joined]) {
 }
 
 impl SelectPlan {
+    /// Returns whether this asks for one row of each series of a time series, and takes the
+    /// one with the greatest time: `DISTINCT ON (device) ... ORDER BY device, time DESC`, with
+    /// anything after that. Then a row is never in the result if another one of its series
+    /// that matches is later. Which rows match is not looked at here.
+    pub fn wants_last(&self, table: &Table) -> bool {
+        let Some(series) = &table.series else {
+            return false;
+        };
+        let Some(by) = series.columns.first() else {
+            return false;
+        };
+        let is_column = |output: usize, column: usize| {
+            let expression = self.outputs.get(output).map(|output| &output.expression);
+            matches!(expression, Some(Expression::Column(found)) if *found == self.start + column)
+        };
+        // Nothing that counts rows, or that needs the others.
+        let is_plain = self.joins.is_empty()
+            && self.applies.is_empty()
+            && self.group.is_none()
+            && self.apart.is_empty()
+            && self.hops.is_none()
+            && self.row_numbers.is_empty()
+            && !self.distinct;
+        let is_each = matches!(&self.distinct_on[..], [key] if is_column(*key, *by));
+        let is_latest = match &self.sort[..] {
+            [first, second, ..] => {
+                self.distinct_on.first() == Some(&first.output)
+                    && second.direction.descending
+                    && is_column(second.output, series.time)
+            }
+            _ => false,
+        };
+        is_plain && is_each && is_latest
+    }
+}
+
+impl SelectPlan {
     /// Returns whether the rows that were read are the rows of the result. Then those
     /// for OFFSET need not be read.
     pub fn is_direct(&self) -> bool {

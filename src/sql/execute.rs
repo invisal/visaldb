@@ -4,6 +4,7 @@ mod combine;
 pub mod foreign;
 mod hops;
 mod join;
+mod last;
 mod subquery;
 pub mod triggers;
 
@@ -506,6 +507,12 @@ pub trait Target {
 
     /// As `Groups::add_arrays`.
     fn add_arrays(&mut self, _of_rows: &[u32], _numbers: &[usize], _arrays: &[Option<Array<'_>>]) {}
+
+    /// Returns whether, of the rows of each series of this time series, only those with the
+    /// greatest time are needed, as for `SelectPlan::wants_last`.
+    fn wants_last(&self, _table: &relational::Table) -> bool {
+        false
+    }
 }
 
 impl Target for Groups<'_> {
@@ -569,6 +576,10 @@ impl Target for Output<'_> {
 
     fn is_done(&self) -> bool {
         self.is_done()
+    }
+
+    fn wants_last(&self, table: &relational::Table) -> bool {
+        self.plan.wants_last(table)
     }
 }
 
@@ -753,7 +764,47 @@ async fn read_source(
                 greatest,
             ),
         });
-        for seal in blocks::seals(reader, table).await? {
+        let seals = blocks::seals(reader, table).await?;
+        // For the last row of each series, the rows that can be it are found first, and
+        // the others are not read. They are added in the order that all rows are read in.
+        let is_last = skip == 0 && is_only && output.wants_last(table);
+        let places = match (is_last, limits.time_range(), limits.others()) {
+            (true, Some((least, greatest)), Some([])) => {
+                let least = kept.map_or(least, |(_, cutoff)| least.max(cutoff.micros()));
+                last::find(reader, table, &seals, limits, (least, greatest)).await?
+            }
+            _ => None,
+        };
+        if let Some(places) = places {
+            for ((seal, number), positions) in places {
+                interrupt::check()?;
+                let rows = blocks::read_block(reader, table, &seals[seal], number, &wanted);
+                let mut rows = rows.await?;
+                let mut at = 0;
+                for position in positions {
+                    while at < position {
+                        rows.skip();
+                        at += 1;
+                    }
+                    if !rows.next(&wanted, &mut row) {
+                        break;
+                    }
+                    at += 1;
+                    if !matches(&row)? {
+                        continue;
+                    }
+                    output.add(&mut row)?;
+                    if output.is_full() {
+                        output.flush().await?;
+                        if output.is_done() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        for seal in seals {
             for (number, block) in seal.blocks.iter().enumerate() {
                 interrupt::check()?;
                 if !limits.can_have(block) {

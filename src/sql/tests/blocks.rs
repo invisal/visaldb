@@ -399,7 +399,17 @@ impl Pair {
         };
         let order = "dev, time, n, small, r, ok, name, id, day, price, other";
         let (limit, offset) = (self.random.below(12), self.random.below(12));
-        match self.random.below(31) {
+        match self.random.below(34) {
+            // The last row of each series, and what looks like it.
+            31 => format!(
+                "SELECT DISTINCT ON (dev) dev, time, n, name FROM {{t}} WHERE {condition} ORDER BY dev, time DESC, {order}"
+            ),
+            32 => format!(
+                "SELECT DISTINCT ON (dev) dev, time FROM {{t}} WHERE {condition} ORDER BY dev DESC, time DESC LIMIT {limit} OFFSET {offset}"
+            ),
+            33 => format!(
+                "SELECT DISTINCT ON (dev) dev, time, n, r FROM {{t}} WHERE {condition} ORDER BY dev, time, {order}"
+            ),
             27 => format!(
                 "SELECT count(*), count(n), sum(n), avg(n), min(n), max(n), sum(small), min(day), max(other), count(r) FROM {{t}} WHERE {condition}"
             ),
@@ -810,6 +820,64 @@ fn a_block_whose_rows_all_match_is_answered_from_its_seal() {
         )),
         found("1260", 1360)
     );
+}
+
+#[test]
+fn the_last_row_of_each_series_is_found_without_reading_the_others() {
+    let db = small();
+    // A device that has one row only, from long ago.
+    let long_ago = time(START - 50);
+    run(&db, &format!("INSERT INTO s VALUES (99, {long_ago}, -1)")).unwrap();
+    // Five seals, each of one block for a device, but for the last block of the first seal,
+    // which has the old device too. And 61 recent rows.
+    readings(&db, 0, 6060);
+    assert_eq!(seals(&db).len(), 5);
+    let read = |sql: String| {
+        let before = rows_read();
+        let result = rows(&db, &sql);
+        (result, rows_read() - before)
+    };
+    // What 12 devices have from a number on, and the old device.
+    let found = |from: usize, read_rows: u64| {
+        let devices: Vec<_> = (0..12)
+            .map(|device| format!("{device}|{}", from + device))
+            .collect();
+        (devices.join(", ") + ", 99|-1", read_rows)
+    };
+    let last = "SELECT DISTINCT ON (dev) dev, n FROM s";
+    // The recent rows, and the times of the newest seal. Older blocks of these devices are
+    // passed over by what their seal says. The block with the old device is read: its
+    // series, its times, and its rows. So are the blocks of the newest seal.
+    assert_eq!(
+        read(format!("{last} ORDER BY dev, time DESC")),
+        found(6048, 61 + 1200 + 100 + 100 + 1200 + 100)
+    );
+    // Until a time: device 11 has its last row in the fourth seal, and the others in the
+    // third.
+    let until = time(START + 3000);
+    assert_eq!(
+        read(format!(
+            "{last} WHERE time < {until} ORDER BY dev, time DESC, n"
+        )),
+        found(3588, 61 + 100 + 1100 + 100 + 100 + 100 + 1100 + 100)
+    );
+    // Some devices: one block of the newest seal, and the block with the old device.
+    assert_eq!(
+        read(format!(
+            "{last} WHERE dev IN (3, 99) ORDER BY dev DESC, time DESC"
+        )),
+        ("99|-1, 3|6051".to_owned(), 61 + 100 + 100 + 100 + 100 + 100)
+    );
+    // The first row of each, or with a condition on a value, reads all rows.
+    assert_eq!(read(format!("{last} ORDER BY dev, time")), found(0, 6061));
+    assert_eq!(
+        read(format!("{last} WHERE n < 3000 ORDER BY dev, time DESC")).1,
+        6061
+    );
+    // And so does what counts the rows of a device: its recent rows and its five blocks.
+    let numbered = "SELECT DISTINCT ON (dev) dev, row_number() OVER (PARTITION BY dev ORDER BY time) \
+                    FROM s WHERE dev = 3 ORDER BY dev, time DESC";
+    assert_eq!(read(numbered.to_owned()), ("3|505".to_owned(), 61 + 500));
 }
 
 #[test]
