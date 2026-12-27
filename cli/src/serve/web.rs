@@ -16,7 +16,7 @@ use std::{
 };
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::Path,
     extract::{Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
@@ -195,6 +195,7 @@ fn router(web: Arc<Web>) -> Router {
         .route("/login", post(login))
         .route("/logout", post(logout))
         .route("/me", get(me))
+        .route("/me/password", post(change_password))
         .route("/connections", get(connections))
         .route("/connections/{pid}", delete(end_connection))
         .route("/connections/{pid}/cancel", post(cancel_statement))
@@ -390,7 +391,60 @@ async fn me(State(web): State<Arc<Web>>, request: Request) -> Json<Value> {
         "user": who.0,
         "admin": roles.is_admin(who.name()),
         "has_users": roles.has_users(),
+        "in_config": roles.is_in_config(who.name()),
     }))
+}
+
+/// `{ "current": "...", "password": "..." }`: a user gives themselves another password. The
+/// old one is asked for again, so that a browser left open is not enough to take the user over.
+/// This login stays, and the others of the user end, as after every change of a password.
+async fn change_password(
+    State(web): State<Arc<Web>>,
+    Extension(Who(who)): Extension<Who>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Response {
+    let (Some(user), Some(users)) = (who, web.server.roles.users()) else {
+        let reason = "this server has no users, so there is no password to change";
+        return failure(StatusCode::BAD_REQUEST, reason);
+    };
+    let field = |key| {
+        let body = body.as_ref()?;
+        body.get(key)?.as_str().map(str::to_owned)
+    };
+    let (Some(current), Some(password)) = (field("current"), field("password")) else {
+        let reason = "send JSON: { \"current\": \"...\", \"password\": \"...\" }";
+        return failure(StatusCode::BAD_REQUEST, reason);
+    };
+    let checked = {
+        let user = user.clone();
+        tokio::task::spawn_blocking(move || users.check(&user, &current)).await
+    };
+    if !matches!(checked, Ok(true)) {
+        // Not 401, which says that there is no login.
+        return failure(StatusCode::FORBIDDEN, "the current password is wrong");
+    }
+    let changed = {
+        let (web, user) = (web.clone(), user.clone());
+        tokio::task::spawn_blocking(move || web.server.set_password(&user, &password)).await
+    };
+    match changed {
+        Ok(Ok(())) => {}
+        Ok(Err(refusal)) => return refused(refusal),
+        Err(_) => return failure(StatusCode::INTERNAL_SERVER_ERROR, "changing it failed"),
+    }
+    // The login of this browser goes on with what checks the new password.
+    let verifier = web
+        .server
+        .roles
+        .users()
+        .and_then(|users| users.verifier(&user));
+    if let (Some(token), Some(verifier)) = (token(&headers), verifier)
+        && let Some(login) = web.sessions().get_mut(token)
+    {
+        login.verifier = verifier;
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn roles(State(web): State<Arc<Web>>) -> Json<Value> {

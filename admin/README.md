@@ -28,6 +28,14 @@ navigation, 16px in buttons. `src/components` has only what the design system do
 pnpm refuses versions that are very new, so `pnpm-workspace.yaml` names the version of the design
 system that may be used at once. Change it there too when you upgrade right after publishing.
 
+## Changing rows
+
+The Data view of a table is the `DataGrid` of the design system. If the table has a primary key,
+cells can be changed, and rows added and deleted. Nothing is sent then: `src/staging.ts` keeps the
+changes beside the rows, and the grid colors them. "Review and save" shows the SQL, in one
+transaction, and runs it only when that is confirmed. The server does not turn text into a date or
+a number, so `toSql` casts every value that is not text or a plain number to the type of its column.
+
 ## In the binary
 
 `cargo build --features admin-ui` in `cli` puts `admin/dist` in the binary, so run `pnpm build`
@@ -41,6 +49,7 @@ All under `/api`, with the header `X-VisalDB`, and the cookie of a login if the 
 |                                               |                                                                                                                                                                                                                          |
 | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `POST /login`, `POST /logout`, `GET /me`      | `{ user, password }`; who is logged in, whether that is an admin, and whether the server has users                                                                                                                       |
+| `POST /me/password`                           | `{ current, password }`: a user changes their own password. This login stays, the others of the user end. Not for a user of the config, which `in_config` of `/me` says                                                  |
 | `GET /roles`, `POST /roles`                   | Admins only, as are `/server`, `/usage`, `/load`, `/samples`, and creating and dropping databases. `{ name, password, admin, all_databases, databases: [{ name, level }] }`, with `reader`, `editor` or `null` as levels |
 | `PUT /roles/{name}`, `DELETE /roles/{name}`   | Replaces everything the user may do. Without `password`, that stays                                                                                                                                                      |
 | `GET /server`                                 | `{ version, listen, tls, users, retention_seconds, storage }`: `storage` has `kind`, `flush`, and the path, or the bucket                                                                                                |

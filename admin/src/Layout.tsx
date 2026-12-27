@@ -3,6 +3,7 @@ import {
   Database20Regular,
   Home20Filled,
   Home20Regular,
+  Key20Regular,
   People20Filled,
   People20Regular,
   PlugConnected20Filled,
@@ -20,10 +21,11 @@ import {
   toast,
   Layout as VisalLayout,
 } from "@visaldb/design";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 import { Link, Navigate, Outlet, useMatch, useNavigate } from "react-router";
 import { getMe, isUnauthorized, logout } from "./api";
 import { Loading } from "./components/Loading";
+import { PasswordDialog } from "./components/PasswordDialog";
 
 /** Who is logged in. The pages after the login can ask, as it is known by then. */
 export const useMe = () => useQuery({ queryKey: ["me"], queryFn: getMe });
@@ -104,11 +106,12 @@ export function MainSidebar() {
   );
 }
 
-/** The top of every page: what it is, then the theme, and logging out if the server has users. */
+/** The top of every page: what it is, then the theme, and for a user their password and logging out. */
 export function PageHeader({ children }: { children: ReactNode }) {
   const me = useMe();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const [password, setPassword] = useState(false);
   const signOut = useMutation({
     mutationFn: logout,
     onSuccess: () => {
@@ -122,6 +125,22 @@ export function PageHeader({ children }: { children: ReactNode }) {
       <SidebarTrigger />
       {children}
       <ThemeSwitcher className="ml-auto" />
+      {/* A user of the config has the password there. */}
+      {me.data?.user && !me.data.in_config && (
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label="Change password"
+          title="Change password"
+          className="[&>svg]:size-5"
+          onClick={() => setPassword(true)}
+        >
+          <Key20Regular />
+        </Button>
+      )}
+      {password && me.data?.user && (
+        <PasswordDialog user={me.data.user} onClosed={() => setPassword(false)} />
+      )}
       {me.data?.has_users && (
         <Button
           variant="ghost"

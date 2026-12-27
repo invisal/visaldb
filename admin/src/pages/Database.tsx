@@ -133,7 +133,8 @@ function Workspace({ database }: { database: string }) {
                   <QueryTab tab={tab} />
                 </Suspense>
               ) : (
-                <TableTab tab={tab} />
+                // Another branch has other rows: the page and what was typed do not go along.
+                <TableTab key={branch} tab={tab} />
               )}
             </TabPanel>
           ))}

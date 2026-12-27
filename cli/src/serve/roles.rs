@@ -230,6 +230,11 @@ impl Roles {
         })
     }
 
+    /// Whether the config has this user, so that nothing here can change it.
+    pub fn is_in_config(&self, name: &str) -> bool {
+        self.config.contains_key(name)
+    }
+
     fn check_not_in_config(&self, name: &str) -> Result<(), Refusal> {
         if !self.config.contains_key(name) {
             return Ok(());
