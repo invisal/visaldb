@@ -28,6 +28,14 @@ navigation, 16px in buttons. `src/components` has only what the design system do
 pnpm refuses versions that are very new, so `pnpm-workspace.yaml` names the version of the design
 system that may be used at once. Change it there too when you upgrade right after publishing.
 
+## Changing rows
+
+The Data view of a table is the `DataGrid` of the design system. If the table has a primary key,
+cells can be changed, and rows added and deleted. Nothing is sent then: `src/staging.ts` keeps the
+changes beside the rows, and the grid colors them. "Review and save" shows the SQL, in one
+transaction, and runs it only when that is confirmed. The server does not turn text into a date or
+a number, so `toSql` casts every value that is not text or a plain number to the type of its column.
+
 ## In the binary
 
 `cargo build --features admin-ui` in `cli` puts `admin/dist` in the binary, so run `pnpm build`

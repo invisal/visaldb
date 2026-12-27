@@ -1,9 +1,8 @@
-import { ChevronLeft16Regular, ChevronRight16Regular, Code16Regular } from "@fluentui/react-icons";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { Code16Regular } from "@fluentui/react-icons";
+import { useQuery } from "@tanstack/react-query";
 import {
   Button,
   LayoutBody,
-  LayoutFooter,
   LayoutHeader,
   Table,
   TableCell,
@@ -14,12 +13,13 @@ import {
 import { type ReactNode, useState } from "react";
 import { useParams } from "react-router";
 import { useBranch } from "../branch";
-import { formatBytes, getRows, getTable, ident, PAGE_SIZE, type TableDetails } from "../catalog";
+import { formatBytes, getTable, ident, type TableDetails } from "../catalog";
 import { Loading } from "../components/Loading";
 import { Notice } from "../components/Notice";
-import { Grid } from "../components/Results";
 import { Segmented } from "../components/Segmented";
+import { NOTHING } from "../staging";
 import { type Tab, useWorkspace } from "../workspace";
+import { TableData } from "./TableData";
 import { useTables } from "./Tables";
 
 const VIEWS = [
@@ -33,32 +33,34 @@ export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
   const branch = useBranch();
   const dispatch = useWorkspace();
   const { table, view } = tab;
+  // Changes to rows that are not saved yet.
+  const [staged, setStaged] = useState(NOTHING);
   const kind = useTables().data?.find((each) => each.name === table)?.kind ?? "table";
   const details = useQuery({
     queryKey: ["table", name, branch, table],
     queryFn: () => getTable(name, table, kind, branch),
   });
 
-  return (
-    <>
-      <LayoutHeader>
-        <Segmented
-          label="View"
-          options={VIEWS}
-          value={view}
-          onChange={(value) => dispatch({ type: "setView", id: tab.id, view: value })}
-        />
-        {kind === "view" && <Tag>view</Tag>}
-        {details.data && (
-          <span className="truncate text-text-muted text-xs">
-            {details.data.rows.toLocaleString()} rows
-            {details.data.size && ` · ${formatBytes(details.data.size.total)}`}
-          </span>
-        )}
+  const header = (actions?: ReactNode) => (
+    <LayoutHeader>
+      <Segmented
+        label="View"
+        options={VIEWS}
+        value={view}
+        onChange={(value) => dispatch({ type: "setView", id: tab.id, view: value })}
+      />
+      {kind === "view" && <Tag>view</Tag>}
+      {details.data && (
+        <span className="truncate text-text-muted text-xs">
+          {details.data.rows.toLocaleString()} rows
+          {details.data.size && ` · ${formatBytes(details.data.size.total)}`}
+        </span>
+      )}
+      <div className="ml-auto flex shrink-0 items-center gap-1">
+        {actions}
         <Button
           size="sm"
           variant="ghost"
-          className="ml-auto"
           onClick={() =>
             dispatch({ type: "newQuery", text: `SELECT * FROM ${ident(table)} LIMIT 100;` })
           }
@@ -66,77 +68,37 @@ export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
           <Code16Regular />
           Open in a query
         </Button>
-      </LayoutHeader>
-      {details.data ? (
-        view === "data" ? (
-          <Data table={table} details={details.data} />
-        ) : (
-          <Structure details={details.data} />
-        )
-      ) : (
-        <LayoutBody className="p-4">
-          {details.isPending && <Loading />}
-          {details.isError && <Notice>{details.error.message}</Notice>}
-        </LayoutBody>
-      )}
-    </>
+      </div>
+    </LayoutHeader>
   );
-}
-
-function Data({ table, details }: { table: string; details: TableDetails }) {
-  const { name = "" } = useParams();
-  const branch = useBranch();
-  const [chosen, setPage] = useState(0);
-  const pages = Math.max(1, Math.ceil(details.rows / PAGE_SIZE));
-  // Rows that were deleted since.
-  const page = Math.min(pages - 1, chosen);
-  const orderBy = details.columns
-    .filter((column) => column.primaryKey)
-    .map((column) => column.name);
-  const rows = useQuery({
-    queryKey: ["rows", name, branch, table, page],
-    queryFn: () => getRows(name, table, branch, orderBy, page),
-    placeholderData: keepPreviousData,
-  });
-  const first = details.rows === 0 ? 0 : page * PAGE_SIZE + 1;
-  const last = Math.min(details.rows, (page + 1) * PAGE_SIZE);
 
   return (
     <>
-      <LayoutBody>
-        {rows.isPending && <Loading className="p-4" />}
-        {rows.isError && (
-          <div className="p-4">
-            <Notice>{rows.error.message}</Notice>
-          </div>
-        )}
-        {rows.data && <Grid result={rows.data} />}
-      </LayoutBody>
-      <LayoutFooter>
-        <Button
-          size="icon-sm"
-          variant="ghost"
-          aria-label="Previous page"
-          disabled={page === 0}
-          onClick={() => setPage(page - 1)}
-        >
-          <ChevronLeft16Regular />
-        </Button>
-        <Button
-          size="icon-sm"
-          variant="ghost"
-          aria-label="Next page"
-          disabled={page + 1 >= pages}
-          onClick={() => setPage(page + 1)}
-        >
-          <ChevronRight16Regular />
-        </Button>
-        <span className="truncate tabular-nums">
-          {first.toLocaleString()}–{last.toLocaleString()} of {details.rows.toLocaleString()}
-          {orderBy.length > 0 ? `, by ${orderBy.join(", ")}` : ""}
-        </span>
-        {rows.isPlaceholderData && <Loading />}
-      </LayoutFooter>
+      {details.data ? (
+        view === "data" ? (
+          <TableData
+            table={table}
+            kind={kind}
+            details={details.data}
+            header={header}
+            staged={staged}
+            setStaged={setStaged}
+          />
+        ) : (
+          <>
+            {header()}
+            <Structure details={details.data} />
+          </>
+        )
+      ) : (
+        <>
+          {header()}
+          <LayoutBody className="p-4">
+            {details.isPending && <Loading />}
+            {details.isError && <Notice>{details.error.message}</Notice>}
+          </LayoutBody>
+        </>
+      )}
     </>
   );
 }

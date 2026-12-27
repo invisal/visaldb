@@ -194,6 +194,9 @@ importers:
       '@codemirror/lang-sql':
         specifier: ^6.10.0
         version: 6.10.0
+      '@codemirror/language':
+        specifier: ^6.13.1
+        version: 6.13.1
       '@codemirror/state':
         specifier: ^6.7.6
         version: 6.7.6
@@ -206,12 +209,15 @@ importers:
       '@fluentui/react-icons':
         specifier: ^2.0.348
         version: 2.0.348(react@19.3.1)
+      '@lezer/highlight':
+        specifier: ^1.2.5
+        version: 1.2.5
       '@tanstack/react-query':
         specifier: ^5.108.9
         version: 5.108.9(@types/react@19.3.4)(react@19.3.1)
       '@visaldb/design':
-        specifier: ^0.0.2
-        version: 0.0.2(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)
+        specifier: ^0.0.3
+        version: 0.0.3(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)
       codemirror:
         specifier: ^6.0.2
         version: 6.0.2
@@ -224,6 +230,9 @@ importers:
       react-router:
         specifier: ^8.5.5
         version: 8.5.5(@types/react-dom@19.3.0(@types/react@19.3.4))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      style-mod:
+        specifier: ^4.1.5
+        version: 4.1.5
     devDependencies:
       '@biomejs/biome':
         specifier: ^2.6.11
@@ -804,8 +813,8 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@visaldb/design@0.0.2':
-    resolution: {integrity: sha512-dMOAUBbKQlWJ0FweMjI+73y02VPn1RZk4GRGIIdYKc0y15a+h8jocqZ5W/2NiCEYq/KrPigtwQLsmts5k6KqDw==}
+  '@visaldb/design@0.0.3':
+    resolution: {integrity: sha512-mg896p6FcEUTNRVHxVk9LF4LsKm2nJ396sQrZDNOt9HMmfU3FqTpNuJdQNmdWCwsH+X1JlE/XHW6yBv8L3ZfCw==}
     peerDependencies:
       react: ^19.0.0
       react-dom: ^19.0.0
@@ -1514,7 +1523,7 @@ snapshots:
   '@typescript/typescript-win32-x64@7.1.2':
     optional: true
 
-  '@visaldb/design@0.0.2(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)':
+  '@visaldb/design@0.0.3(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(tailwindcss@4.3.5)':
     dependencies:
       '@base-ui/react': 1.10.0(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@fluentui/react-icons': 2.0.348(react@19.3.1)
