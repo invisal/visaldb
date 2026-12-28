@@ -34,7 +34,10 @@ HOT = "tpcc-hot"
 ROOT = Path(__file__).resolve().parent.parent
 # Not in /tmp, which is often in memory. There a commit costs almost nothing.
 WORK = ROOT / "bench/target/benchbase"
-SERVER = ROOT / "cli/target/release/visaldb"
+# The profile of the binaries that are distributed, as the release profile is slower: it has
+# no link-time optimization (see docs/lessons/033-the-binary-nobody-measured.md).
+BUILD = ["cargo", "build", "--locked", "--profile", "dist"]
+SERVER = ROOT / "cli/target/dist/visaldb"
 
 
 class Failed(Exception):
@@ -287,7 +290,7 @@ def main():
     options = parser.parse_args()
 
     if not options.no_build:
-        subprocess.run(["cargo", "build", "--locked", "--release"], cwd=ROOT / "cli", check=True)
+        subprocess.run(BUILD, cwd=ROOT / "cli", check=True)
     shutil.rmtree(WORK, ignore_errors=True)
     WORK.mkdir(parents=True)
     results = {}

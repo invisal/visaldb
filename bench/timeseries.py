@@ -554,7 +554,7 @@ def main():
     dataset = ALL[options.dataset](options)
 
     if not options.no_build:
-        subprocess.run(["cargo", "build", "--locked", "--release"], cwd=ROOT / "cli", check=True)
+        subprocess.run(benchbase.BUILD, cwd=ROOT / "cli", check=True)
     work = WORK / dataset.name
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
