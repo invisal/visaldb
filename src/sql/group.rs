@@ -233,6 +233,13 @@ impl<'p> Groups<'p> {
                 state.result.add_rows(1);
                 continue;
             };
+            // Most aggregates are of a column, and neither DISTINCT nor sorted.
+            if let (Some(value), None, None) = (argument.plain(row), &state.seen, &state.sorted) {
+                if *value != Value::Null || aggregate.function == Function::ArrayAgg {
+                    state.result.add(value);
+                }
+                continue;
+            }
             let value = argument.evaluate(row)?;
             if *value == Value::Null && aggregate.function != Function::ArrayAgg {
                 continue;
@@ -515,7 +522,10 @@ impl<'p> Groups<'p> {
         }
         self.encoded.clear();
         for key in &self.grouping.keys {
-            encode_equal(&mut self.encoded, &*key.evaluate(row)?);
+            match key.plain(row) {
+                Some(value) => encode_equal(&mut self.encoded, value),
+                None => encode_equal(&mut self.encoded, &*key.evaluate(row)?),
+            }
         }
         if let Some((encoded, number)) = &self.last
             && *encoded == self.encoded

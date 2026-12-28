@@ -302,13 +302,13 @@ fn read_varint(bytes: &mut &[u8]) -> Result<u64> {
     }
 }
 
-#[cold]
 fn read_long_varint(bytes: &mut &[u8]) -> Result<u64> {
     let mut value = 0;
     for shift in (0..64).step_by(7) {
-        let (byte, rest) = bytes
-            .split_first()
-            .ok_or(Error::CorruptRow("row ends too early"))?;
+        // Not `ok_or`, which makes the error for every byte, and drops it again.
+        let Some((byte, rest)) = bytes.split_first() else {
+            return Err(Error::CorruptRow("row ends too early"));
+        };
         *bytes = rest;
         let bits = u64::from(byte & 0x7f);
         if bits << shift >> shift != bits {
