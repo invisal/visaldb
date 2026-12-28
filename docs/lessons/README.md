@@ -57,6 +57,7 @@ still hold.
 | 045 | 2026-12-27 | [A record has no size of its own](045-a-record-has-no-size-of-its-own.md) | With a prefix for each node, what a record takes depends on its neighbors. A split or a merge builds the node to know that it fits |
 | 046 | 2026-12-28 | [A disk that slows down on its own](046-a-disk-that-slows-down.md) | When two runs differ, measure the disk alone before the code |
 | 047 | 2026-12-28 | [A limit that slows one side](047-a-limit-that-slows-one-side.md) | A limit must hold both sides of a comparison, or neither |
+| 048 | 2026-12-28 | [The same again is not flushed](048-the-same-again-is-not-flushed.md) | Equal to what is sure does not mean saved, while something is unsure |
 
 ## Adding a note
 
