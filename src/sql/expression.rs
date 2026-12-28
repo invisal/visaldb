@@ -124,6 +124,18 @@ pub struct Case {
 }
 
 impl Expression {
+    /// Returns the value if nothing has to be calculated for it: a column, or a constant.
+    /// Most of what is evaluated for each row is one of these, and this way it needs nothing
+    /// that can fail, or that has to be dropped.
+    #[inline]
+    pub fn plain<'v>(&'v self, row: &'v [Value]) -> Option<&'v Value> {
+        match self {
+            Expression::Constant(value) => Some(value),
+            Expression::Column(index) => Some(&row[*index]),
+            _ => None,
+        }
+    }
+
     /// Calculates the value for a row.
     ///
     /// NULL stands for an unknown value, so most operations with it are NULL. But
@@ -256,6 +268,13 @@ impl Expression {
             Expression::And(all) => any(all, row, false)?,
             Expression::Or(all) => any(all, row, true)?,
             Expression::Compare(comparison, left, right) => {
+                // Most conditions compare a column with a value, and are checked for each
+                // row. These need nothing that can fail or that has to be dropped.
+                if let (Some(left), Some(right)) = (left.plain(row), right.plain(row))
+                    && let Some(order) = left.compare(right)
+                {
+                    return Ok(Some(comparison.accepts(order)));
+                }
                 let (left, right) = (left.evaluate(row)?, right.evaluate(row)?);
                 match (left.compare(&right), comparison) {
                     (Some(order), comparison) => Some(comparison.accepts(order)),

@@ -31,3 +31,6 @@ change the speed more than any work on the code.
 
 Nothing yet. CI tries the musl binary, but does not measure it. The server now brings its own
 allocator (`cli/src/main.rs`), so the one of the C library no longer matters.
+
+The benchmarks also built the profile `release`, and we distribute `dist`, which is 10 to 15%
+faster for small statements. Since December 2026, `bench/benchbase.py` builds `dist` (`BUILD`).

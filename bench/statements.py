@@ -582,7 +582,7 @@ def main():
         return 0
 
     if not options.no_build:
-        subprocess.run(["cargo", "build", "--locked", "--release"], cwd=ROOT / "cli", check=True)
+        subprocess.run(benchbase.BUILD, cwd=ROOT / "cli", check=True)
     shutil.rmtree(WORK, ignore_errors=True)
     results, used = {}, {}
     for database in [Visaldb, Postgres]:

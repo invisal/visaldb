@@ -337,12 +337,12 @@ impl Log {
         writer.u32(entry.pages.len() as u32);
         let log_pages = self.pages.as_mut().expect("a file to write to");
         log_pages.begin_record();
+        let packed = log_pages.pack_all(entry.pages, entry.made_from)?;
         let mut logged = Vec::with_capacity(entry.pages.len());
-        for (id, page) in entry.pages {
+        for ((id, page), packed) in entry.pages.iter().zip(packed) {
             writer.u64(id.0);
-            let older = entry.made_from.get(id).copied();
             // The content is after the length of the record.
-            let page = log_pages.write(&mut writer, self.end + 4, *id, page, older)?;
+            let page = log_pages.write(&mut writer, self.end + 4, *id, page, packed);
             logged.push((*id, page));
         }
         let record = frame(writer.0)?;

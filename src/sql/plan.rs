@@ -1602,14 +1602,12 @@ async fn cheapest(
     at_most: u64,
 ) -> Result<(u64, u64, Access)> {
     let table = limits.table;
-    let mut ways = ways(limits, needed, goal);
     // At most one row, so nothing can be better.
-    let is_point = |way: &Access| way.ranges.len() <= 1 && way.is_unique(table);
-    if let Some(found) = ways.iter().position(is_point) {
-        let mut way = ways.swap_remove(found);
+    if let Some(mut way) = point_way(limits, needed) {
         way.rows = way.ranges.len() as u64;
         return Ok((way.cost(way.rows, 0), way.rows, way));
     }
+    let mut ways = ways(limits, needed, goal);
 
     for way in &mut ways {
         way.rows = way.count_rows(reader, table).await?;
@@ -1653,6 +1651,26 @@ async fn cheapest(
     let mut way = ways.swap_remove(position);
     way.order = goal.order_of(&way, limits).unwrap_or(Order::Ascending);
     Ok((*cost, matching, way))
+}
+
+/// Returns the first way that finds at most one row: by the primary key, or by a unique index.
+/// Most statements of an app look for one row by its key, so this does not make the other
+/// ways first, which costs more than reading the row.
+fn point_way(limits: &Limits<'_>, needed: &Needed) -> Option<Access> {
+    let table = limits.table;
+    // Without one value at most for each column of a key, there is more than one range.
+    let is_single = |column: &usize| {
+        let values = limits.columns[*column].values.as_ref();
+        values.is_some_and(|values| values.len() <= 1)
+    };
+    let indexes = table.indexes.iter().enumerate();
+    let unique = indexes.filter(|(_, index)| index.unique && index.columns.iter().all(is_single));
+    let keys = table.primary_key.iter().all(is_single).then_some(None);
+    let mut ways = keys.into_iter().chain(unique.map(|(position, _)| Some(position)));
+    ways.find_map(|position| {
+        let way = way(limits, needed, position)?;
+        (way.ranges.len() <= 1 && way.is_unique(table)).then_some(way)
+    })
 }
 
 /// Returns the sides of each OR that has to be true, and that could be split.

@@ -256,8 +256,7 @@ def main():
     documents = Documents(options)
 
     if not options.no_build:
-        build = ["cargo", "build", "--locked", "--release", "-j2"]
-        subprocess.run(build, cwd=ROOT / "cli", check=True)
+        subprocess.run([*benchbase.BUILD, "-j2"], cwd=ROOT / "cli", check=True)
     shutil.rmtree(WORK, ignore_errors=True)
     WORK.mkdir(parents=True)
     print("Writing the documents...", flush=True)
