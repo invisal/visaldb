@@ -76,11 +76,15 @@ jobs:
         run: cargo test --locked --release --lib --no-run
 
       # One after the other, as each uses every core. If one fails, the others still run.
+      # They share 90 minutes, so that a new test makes each shorter, and not the job longer
+      # than its limit: with 12 tests of 10 minutes each, it was cancelled every night.
       - name: Test with new seeds
-        env:
-          VISALDB_SIM_MINUTES: 10
         run: |
           set -o pipefail
+          tests=$(cargo test --locked --release --lib _with_new_seeds -- --ignored --list | grep -c ': test$')
+          export VISALDB_SIM_MINUTES=$((90 / tests))
+          echo "$tests tests, $VISALDB_SIM_MINUTES minutes each"
+          test "$VISALDB_SIM_MINUTES" -ge 1
           cargo test --locked --release --lib _with_new_seeds -- \
             --ignored --nocapture --test-threads=1 2>&1 | tee output.txt
 
