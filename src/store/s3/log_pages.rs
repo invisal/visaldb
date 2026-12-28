@@ -19,7 +19,7 @@
 //! Records have a checksum already. The one of the page finds a mistake in how it was put
 //! together again, and not only damage.
 
-use std::{collections::HashMap, io, sync::Arc};
+use std::{collections::HashMap, io, panic::resume_unwind, sync::Arc, thread};
 
 use lz4_flex::block::{compress, compress_with_dict, decompress_into, decompress_into_with_dict};
 
@@ -42,6 +42,12 @@ const PACKED_HEAD: usize = 6;
 /// The most memory for the bases of one file. The others are read from it, so a long time
 /// without a flush costs disk, not memory.
 pub(super) const MOST_IN_MEMORY: usize = 32 << 20;
+
+/// With fewer pages for each, starting a thread costs more than it saves.
+const PAGES_FOR_A_THREAD: usize = 12;
+
+/// The most threads that pack the pages of one record, with the one that writes it.
+const MOST_THREADS: usize = 4;
 
 const DAMAGED: Error = Error::CorruptObject("a page of the local log is damaged");
 
@@ -139,7 +145,7 @@ struct Totals {
 
 /// A base, and its page if there was memory for it.
 #[derive(Clone)]
-struct Known {
+pub(super) struct Known {
     base: Arc<Base>,
     in_memory: Option<Page>,
 }
@@ -151,6 +157,14 @@ impl Known {
             None => self.base.page(),
         }
     }
+}
+
+/// A page as the file gets it.
+pub(super) enum Packed {
+    /// The difference to this base.
+    Changed(Known, Vec<u8>),
+    Compressed(Vec<u8>),
+    Whole,
 }
 
 /// The pages of one file, while it is written or read.
@@ -205,42 +219,92 @@ impl LogPages {
         Known { base, in_memory }
     }
 
-    /// Writes a page. `older` is the ID of the page that it was made from. It is only a hint:
-    /// what is written is the difference to a page that the file has, so a wrong one only takes
-    /// more space. The file has what the writer has from `start` on.
+    /// Packs the pages of a record, which is most of the work of writing them. `older` gives
+    /// the ID of the page that each was made from. It is only a hint: what is written is the
+    /// difference to a page that the file has, so a wrong one only takes more space.
+    ///
+    /// Each page only needs the bases of the records before, so many pages are packed by a few
+    /// threads at once. Only one change is saved at a time, and all others that are ready wait
+    /// for it, so this is where their time goes. The result is the same with any number of
+    /// threads.
+    pub fn pack_all(
+        &self,
+        pages: &[(PageId, Page)],
+        older: &HashMap<PageId, PageId>,
+    ) -> Result<Vec<Packed>> {
+        let pack_some = |pages: &[(PageId, Page)]| -> Result<Vec<Packed>> {
+            let pages = pages.iter();
+            let packed = pages.map(|(id, page)| self.pack(page, older.get(id).copied()));
+            packed.collect()
+        };
+        let threads = (pages.len() / PAGES_FOR_A_THREAD).min(MOST_THREADS);
+        if threads < 2 {
+            return pack_some(pages);
+        }
+        let mut parts = pages.chunks(pages.len().div_ceil(threads));
+        let first = parts.next().unwrap_or_default();
+        thread::scope(|scope| {
+            // Without a name and with the default stack, as it only packs.
+            let start = |part| thread::Builder::new().spawn_scoped(scope, move || pack_some(part));
+            let others: Vec<_> = parts.map(|part| (part, start(part))).collect();
+            let mut all = pack_some(first)?;
+            for (part, started) in others {
+                let packed = match started {
+                    Ok(thread) => thread.join().unwrap_or_else(|panic| resume_unwind(panic)),
+                    // There was no thread to be had, so this one does it.
+                    Err(_) => pack_some(part),
+                };
+                all.extend(packed?);
+            }
+            Ok(all)
+        })
+    }
+
+    fn pack(&self, page: &Page, older: Option<PageId>) -> Result<Packed> {
+        if let Some(known) = older.and_then(|id| self.bases.get(&id)) {
+            let older = known.page()?;
+            let packed = pack(page, Some(&older));
+            if let Some(packed) = packed.filter(|packed| packed.len() <= MOST_CHANGED) {
+                return Ok(Packed::Changed(known.clone(), packed));
+            }
+        }
+        Ok(match pack(page, None).filter(|packed| packed.len() < PAGE_SIZE) {
+            Some(packed) => Packed::Compressed(packed),
+            None => Packed::Whole,
+        })
+    }
+
+    /// Writes a page as [`pack_all`](Self::pack_all) packed it. The file has what the writer
+    /// has from `start` on.
     pub fn write(
         &mut self,
         writer: &mut Writer,
         start: u64,
         id: PageId,
         page: &Page,
-        older: Option<PageId>,
-    ) -> Result<LogPage> {
+        packed: Packed,
+    ) -> LogPage {
         // Without the kind before it.
         let place = |writer: &Writer, length| Place {
             offset: start + (writer.0.len() - length) as u64,
             length,
         };
-        if let Some(known) = older.and_then(|id| self.bases.get(&id)) {
-            let older = known.page()?;
-            let packed = pack(page, Some(&older));
-            if let Some(packed) = packed.filter(|packed| packed.len() <= MOST_CHANGED) {
+        let length = match packed {
+            Packed::Changed(known, packed) => {
                 writer.u8(CHANGED);
                 writer.u32(known.base.number);
                 writer.bytes(&packed);
                 let changed = Some(place(writer, packed.len()));
                 let base = known.base.clone();
-                self.new.push((id, known.clone()));
-                return Ok(LogPage { base, changed });
+                self.new.push((id, known));
+                return LogPage { base, changed };
             }
-        }
-        let length = match pack(page, None).filter(|packed| packed.len() < PAGE_SIZE) {
-            Some(packed) => {
+            Packed::Compressed(packed) => {
                 writer.u8(COMPRESSED);
                 writer.bytes(&packed);
                 packed.len()
             }
-            None => {
+            Packed::Whole => {
                 writer.u8(WHOLE);
                 writer.bytes(page.bytes());
                 PAGE_SIZE
@@ -250,10 +314,10 @@ impl LogPages {
         let known = self.add_base(page, place);
         let base = known.base.clone();
         self.new.push((id, known));
-        Ok(LogPage {
+        LogPage {
             base,
             changed: None,
-        })
+        }
     }
 
     /// Reads what [`write`](Self::write) wrote, and checks it. `end` is where the file has the
@@ -342,6 +406,17 @@ mod tests {
     const OLD: PageId = PageId(7);
     const NEW: PageId = PageId(8);
 
+    fn write(
+        pages: &mut LogPages,
+        writer: &mut Writer,
+        id: PageId,
+        page: &Page,
+        older: Option<PageId>,
+    ) -> LogPage {
+        let packed = pages.pack(page, older).unwrap();
+        pages.write(writer, 0, id, page, packed)
+    }
+
     /// Bytes that cannot be compressed.
     fn noise(random: &mut Random) -> Bytes {
         std::array::from_fn(|_| random.below(256) as u8)
@@ -362,11 +437,11 @@ mod tests {
         let mut pages = LogPages::new(Source::File(file.clone()), memory);
         let mut writer = Writer::default();
         let old = Page::new(old);
-        pages.write(&mut writer, 0, OLD, &old, None).unwrap();
+        write(&mut pages, &mut writer, OLD, &old, None);
         pages.saved();
         file.write_all_at(&writer.0, 0).unwrap();
         let start = writer.0.len();
-        let page = pages.write(&mut writer, 0, NEW, new, older).unwrap();
+        let page = write(&mut pages, &mut writer, NEW, new, older);
         file.write_all_at(&writer.0, 0).unwrap();
         assert!(page.read().unwrap() == *new);
         let new = writer.0.split_off(start);
@@ -383,6 +458,65 @@ mod tests {
             if reader.0.is_empty() {
                 return page.read();
             }
+        }
+    }
+
+    /// With enough pages, several threads pack them. Some are a difference, some new, and
+    /// some cannot be compressed.
+    #[test]
+    fn many_pages_are_packed_as_one_at_a_time() {
+        let mut random = Random::from_seed(3);
+        for count in [1, PAGES_FOR_A_THREAD * 2 - 1, PAGES_FOR_A_THREAD * 2, 151] {
+            let directory = TemporaryDirectory::new("log-pages-many");
+            let file = file_with(&directory, &[]);
+            // Memory for half of the bases, so the others are read from the file.
+            let memory = count / 2 * PAGE_SIZE;
+            let mut pages = LogPages::new(Source::File(file.clone()), memory);
+            let mut writer = Writer::default();
+            let mut old = Vec::new();
+            for id in 0..count as u64 {
+                let mut bytes = [id as u8; PAGE_SIZE];
+                if id % 5 == 0 {
+                    bytes = noise(&mut random);
+                }
+                old.push((PageId(id), Page::new(&bytes)));
+                write(&mut pages, &mut writer, PageId(id), &old[id as usize].1, None);
+            }
+            pages.saved();
+            file.write_all_at(&writer.0, 0).unwrap();
+
+            let new: Vec<_> = (old.iter().enumerate())
+                .map(|(number, (id, page))| {
+                    let mut bytes: Bytes = *page.bytes();
+                    match number % 3 {
+                        0 => bytes[random.below(PAGE_SIZE)] ^= 1,
+                        1 => bytes = noise(&mut random),
+                        _ => {}
+                    }
+                    (PageId(id.0 + count as u64), Page::new(&bytes))
+                })
+                .collect();
+            // Every fourth one has no page that it was made from.
+            let ids = new.iter().zip(&old).enumerate();
+            let ids = ids.filter(|(number, _)| number % 4 != 0);
+            let older: HashMap<_, _> = ids.map(|(_, (new, old))| (new.0, old.0)).collect();
+
+            let bytes = |packed: Vec<Packed>, pages: &mut LogPages| {
+                let mut writer = Writer::default();
+                pages.begin_record();
+                for ((id, page), packed) in new.iter().zip(packed) {
+                    pages.write(&mut writer, 0, *id, page, packed);
+                }
+                writer.0
+            };
+            let one_by_one = new.iter().map(|(id, page)| pages.pack(page, older.get(id).copied()));
+            let one_by_one = one_by_one.collect::<Result<Vec<_>>>().unwrap();
+            let expected = bytes(one_by_one, &mut pages);
+            let together = pages.pack_all(&new, &older).unwrap();
+            assert_eq!(together.len(), count);
+            let is_changed = |packed: &Packed| matches!(packed, Packed::Changed(..));
+            assert_eq!(together.iter().any(is_changed), count > 1);
+            assert!(bytes(together, &mut pages) == expected);
         }
     }
 
@@ -450,17 +584,17 @@ mod tests {
         let [failed, old] = [(); 2].map(|_| Page::new(&noise(&mut random)));
         let mut unused = Writer::default();
         pages.begin_record();
-        pages.write(&mut unused, 0, OLD, &failed, None).unwrap();
+        write(&mut pages, &mut unused, OLD, &failed, None);
         // Again, with other pages.
         let mut writer = Writer::default();
         pages.begin_record();
-        pages.write(&mut writer, 0, OLD, &old, None).unwrap();
+        write(&mut pages, &mut writer, OLD, &old, None);
         pages.saved();
         let mut new = *old.bytes();
         new[9] ^= 1;
         let new = Page::new(&new);
         pages.begin_record();
-        pages.write(&mut writer, 0, NEW, &new, Some(OLD)).unwrap();
+        write(&mut pages, &mut writer, NEW, &new, Some(OLD));
         assert!(writer.0.len() < PAGE_SIZE + 100);
         assert!(read(&writer.0).unwrap() == new);
     }
