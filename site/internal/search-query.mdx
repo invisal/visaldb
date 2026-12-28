@@ -1,0 +1,71 @@
+# How a query uses it
+
+```sql
+SELECT count(*) FROM docs
+WHERE to_tsvector('english', body) @@ to_tsquery('english', 'fat & cat');
+```
+
+The entries of a term are in the order of the primary key. So each term is a sorted list of
+rows, and a query puts such lists together, going through each one once:
+
+| Query           | Rows that match                                                    |
+| --------------- | ------------------------------------------------------------------ |
+| `fat & cat`     | Those in both lists                                                |
+| `fat \| cat`    | Those in either list                                               |
+| `fat & !cat`    | Those in the first list, and not in the second                     |
+| `fa:*`          | Those of all terms that start with `fa`                            |
+
+Without a phrase, these are exactly the rows that match. No text is made into terms again, and
+a `count(*)` reads no row at all.
+
+---
+
+## A rare and a common term
+
+Of several terms that all have to be there, the one with the fewest rows is read first. For a
+term with 8 times as many rows as are left then, each of those is looked up in its entries,
+which is one key.
+
+So `rare & common` never reads all entries of the common term.
+
+---
+
+## A phrase
+
+A phrase, such as `fat <-> cat`, asks for one term right after the other. The entries do not
+say where a term is. So the rows that have all its terms are read, and their text is checked.
+
+---
+
+## When the index is not used
+
+A query that most rows match, such as `!cat`, does not use the index.
+
+For the others, the planner asks the tree how many entries the terms have, and compares that
+with the [other ways](query.mdx#the-cheapest-way) to read the table. A row whose text must be
+made into terms counts as 20 rows that are only read.
+
+`EXPLAIN` then says:
+
+```text
+search docs by full-text index docs_body, about 12 rows
+```
+
+---
+
+## What we measured
+
+100,000 generated documents of 20 to 100 words, against PostgreSQL 17.6 with the same index.
+The documents are not real sentences. Every answer was the same as that of PostgreSQL.
+
+| Count of the rows with                    | Rows   | visaldb | PostgreSQL |
+| ----------------------------------------- | ------ | ------- | ---------- |
+| A rare word                               | 205    | 0.1 ms  | 0.1 ms     |
+| A common word                             | 27,466 | 0.5 ms  | 7.7 ms     |
+| Two common words, both                    | 6,999  | 1.1 ms  | 3.4 ms     |
+| Two common words, one after the other     | 148    | 81.6 ms | 491 ms     |
+
+Counting needs no row, as the entries say which rows match. The phrase in the last line needs
+the text of every row that has both words.
+
+Next, the best rows first: [ranking](ranking.mdx).

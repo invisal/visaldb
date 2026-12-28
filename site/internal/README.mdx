@@ -1,0 +1,20 @@
+# Build visaldb from scratch
+
+The best way to understand how visaldb works inside is to build it. So let's build our own
+relational database from the ground up, and take the path that visaldb took.
+
+You will learn that the concepts of a database are surprisingly simple. You will also learn how
+hard it is to get them right.
+
+A relational database looks complicated. But fundamentally, it can be built as **one big
+key-value store**. Any key-value store will do, as long as its keys are sorted, so that it has
+these two operations:
+
+| Operation | What it does |
+|---|---|
+| Look up | Gives the value of one key |
+| Range scan | Gives every key between two keys, in order |
+
+Tables, indexes and everything else are built on these two. So our first section is about the
+foundation: how to build a good key-value store. We begin with
+[what it has to do](key-value-store.mdx).

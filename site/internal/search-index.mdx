@@ -1,0 +1,71 @@
+import { RowEncoding } from "../src/illustrations/row-encoding";
+import { Tradeoff } from "../src/tradeoff";
+
+{/* One entry of the index, from its first byte. The colors are those of the key of a normal index. */}
+export const entry = [
+  { label: "Index", fields: [{ label: "Index ID", value: "102", bytes: 4, color: "blue" }] },
+  { label: "Term", fields: [{ label: "term", value: "fat", color: "amber" }] },
+  { label: "Primary key", fields: [{ label: "id", value: "1", color: "green" }] },
+];
+
+# What the index stores
+
+A full-text index has an ID, as every index has. For each row, it has one entry for each term
+of the text:
+
+| Key                        | Value                                |
+| -------------------------- | ------------------------------------ |
+| ID, term, primary key      | How often the row has the term       |
+| ID, NULL, primary key      | How many words the text has          |
+
+Let's take two rows: row 1 with `the fat rat`, and row 2 with `fat rats run`.
+
+| Key               | Value |
+| ----------------- | ----- |
+| `[102][NULL][1]`  | 3     |
+| `[102][NULL][2]`  | 3     |
+| `[102][fat][1]`   | 1     |
+| `[102][fat][2]`   | 1     |
+| `[102][rat][1]`   | 1     |
+| `[102][rat][2]`   | 1     |
+| `[102][run][2]`   | 1     |
+
+<figure>
+  <RowEncoding groups={entry} />
+  <figcaption>One entry: the ID of the index, the term, and the primary key of the row.</figcaption>
+</figure>
+
+This is the shape of a normal index on one column. So reading a range of it is the code that
+reads any index. And the entries of one term are in the order of the primary key.
+
+---
+
+## A change of a row
+
+| Change                       | What is written                                              |
+| ---------------------------- | ------------------------------------------------------------ |
+| A new row                    | One entry for each of its terms                              |
+| A changed text               | The entries that are gone are deleted, and the new ones are put. No other entry is touched |
+| A text that is NULL          | No entries                                                   |
+
+---
+
+## One key for each term and row
+
+<Tradeoff>
+  PostgreSQL has one list of rows for each term. With us, such a list would be one value, and
+  adding a row would mean reading it and writing it again. Two transactions that add texts with
+  the word `order` would always [conflict](multiple-writers.mdx#conflict). PostgreSQL avoids
+  this with a [list of pending entries](https://www.postgresql.org/docs/current/gin.html#GIN-FAST-UPDATE)
+  that is merged later. We have no jobs that run in the background.
+
+  With one key for each term and row, adding a row writes keys that nobody else writes, and
+  reads none. The price is size: 14 bytes for each term of each row, where PostgreSQL has 4. Our
+  index is 3.7 times as large.
+</Tradeoff>
+
+The [prefix of a page](page.mdx#prefix-length) keeps it at that. The keys of a page mostly
+share the ID and the term, and the page stores them once. Before pages had a prefix, the index
+was 9 times as large as that of PostgreSQL.
+
+Next, finding rows with it: [how a query uses it](search-query.mdx).

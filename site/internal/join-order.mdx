@@ -1,0 +1,56 @@
+import { Tradeoff } from "../src/tradeoff";
+
+# Join order
+
+```sql
+SELECT t.title, u.name
+FROM tickets t JOIN users u ON u.id = t.author
+WHERE t.team = 7;
+```
+
+For a [join](join.mdx), the planner decides two things: how the matches are found, and which
+table comes first.
+
+---
+
+## Which way
+
+| Way        | Cost                                                        |
+| ---------- | ----------------------------------------------------------- |
+| Lookup     | 10 for each row, and then each match that is read           |
+| Hash table | 4 for each row of the table, and 2 for each row that asks   |
+
+Let's say team 7 has 500 tickets, and there are 20,000 users:
+
+| Way        | Cost                                           |
+| ---------- | ---------------------------------------------- |
+| Lookup     | 500 × (10 + 1) = 5,500                         |
+| Hash table | 20,005 + 20,000 × 4 + 500 × 2 = 101,005        |
+
+The lookup wins: reading all users for 500 tickets is too much. Without `team = 7`, all
+100,000 tickets are joined:
+
+| Way        | Cost                                           |
+| ---------- | ---------------------------------------------- |
+| Lookup     | 100,000 × (10 + 1) = 1,100,000                 |
+| Hash table | 20,005 + 20,000 × 4 + 100,000 × 2 = 300,005    |
+
+Now the hash table wins.
+
+---
+
+## Which order
+
+With more tables, the order matters too. Every table is tried as the first one. From there,
+the table that is cheapest to join is added, again and again, until all are joined. The
+cheapest of these orders is taken.
+
+<Tradeoff>
+  PostgreSQL looks at [nearly every order](https://www.postgresql.org/docs/current/planner-optimizer.html)
+  of the tables, as long as there are not too many of them.
+
+  We look at one order for each first table. So planning stays short with many tables. The
+  price is that the best order can be one that we never looked at.
+</Tradeoff>
+
+Next, finding rows by the words of a text: [from a text to terms](text-to-terms.mdx).

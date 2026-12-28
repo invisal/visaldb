@@ -1,0 +1,41 @@
+# Keep
+
+```sql
+CREATE TIMESERIES TABLE readings (…) KEEP 30 DAYS;
+ALTER TABLE readings KEEP 90 DAYS;
+ALTER TABLE readings KEEP FOREVER;
+```
+
+`KEEP` says how long rows are kept. It is two parts that do not depend on each other:
+
+| Part        | What happens                                                              | When                       |
+| ----------- | ------------------------------------------------------------------------- | -------------------------- |
+| Leaving out | A row with a time before the limit is not returned, wherever it is stored | At every read              |
+| Deleting    | A seal of which every row is too old is removed, 32 seals in a transaction | After a seal of the table |
+
+---
+
+## Too old is a time, not a job
+
+The limit is "now less 30 days", where now is when the transaction began. A row is too old
+from that moment, whether it is deleted or not.
+
+So deleting can be late, or never happen, and no result changes.
+
+---
+
+## Rows never come back
+
+When `KEEP` changes, the limit of that moment is stored in the definition of the table. So
+`KEEP 90 DAYS` after `KEEP 30 DAYS` does not bring back rows that happen to be not deleted
+yet.
+
+---
+
+## Space comes back later
+
+Deleting a seal is a commit like any other. Its pages are garbage after that, and their space
+comes back when the [retention](garbage-collection.mdx#reclaim) is over.
+
+Until then, [going back in time](point-in-time-recovery.mdx) brings back the rows and the
+blocks of that time.

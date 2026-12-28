@@ -1,0 +1,40 @@
+# Sort and limit
+
+```sql
+SELECT id, title FROM tickets WHERE team = 7 ORDER BY title LIMIT 10;
+```
+
+The last steps collect the rows of the result.
+
+| Step     | What it does                                                                     |
+| -------- | -------------------------------------------------------------------------------- |
+| Distinct | Encodes each row, and drops it if a row with the same bytes came before          |
+| Sort     | Sorts all rows at the end. Equal rows stay in the order they came                |
+| Limit    | Skips the rows of `OFFSET`, and stops after enough                               |
+
+---
+
+## Sort with a limit
+
+A sort has to see every row. But with `LIMIT 10`, it does not keep them all:
+
+| Step | What happens                                                                          |
+| ---- | ------------------------------------------------------------------------------------- |
+| 1    | Rows are collected, up to 1,000                                                       |
+| 2    | They are sorted, and cut back to the best 10                                          |
+| 3    | For each row after that, what it is sorted by is calculated first. A row that comes after the 10th is dropped |
+
+So at most 1,000 rows are kept, and most rows of a large table cost only what they are sorted
+by.
+
+---
+
+## Without a sort
+
+If nothing is sorted, the step says that it has [enough](steps.mdx#enough-rows) after 10 rows,
+and reading stops.
+
+So the best sort is none: the planner looks for a way that reads the rows
+[in the right order](order.mdx).
+
+Next, a subquery that runs for each row: [subqueries in batches](subqueries.mdx).

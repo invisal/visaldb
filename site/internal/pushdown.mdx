@@ -1,0 +1,61 @@
+# Predicate pushdown
+
+A predicate is a condition. To push it down is to check it as early as it can be checked, so
+that fewer rows reach the steps after it.
+
+```sql
+SELECT t.title, u.name
+FROM tickets t JOIN users u ON u.id = t.author
+WHERE t.team = 7 AND u.name LIKE 'A%' AND u.team <> t.team;
+```
+
+---
+
+## Each part to its tables
+
+The conditions after `WHERE` and `ON` are cut at every `AND`. Each part goes to the tables
+that it uses:
+
+| Part                 | Uses      | Where it goes                                                 |
+| -------------------- | --------- | ------------------------------------------------------------- |
+| `t.team = 7`         | `tickets` | The [filter](filter.mdx) of `tickets`, and its [ranges](ranges.mdx) |
+| `u.name LIKE 'A%'`   | `users`   | The filter of `users`, and its ranges                         |
+| `u.id = t.author`    | Both      | The key of the [join](join.mdx)                               |
+| `u.team <> t.team`   | Both      | Checked at the join, when both rows are there                 |
+
+A part about one table does more than drop rows early. The ranges of that table are made from
+it: with `t.team = 7`, 500 tickets are read, and not 100,000.
+
+With more tables, a part is checked at the join that adds the last table it uses.
+
+---
+
+## A left join
+
+A `JOIN` only combines rows, so its conditions can be checked at any time. A `LEFT JOIN` also
+passes on a row without a match, so where a condition stands matters:
+
+| Condition                                        | Where it is checked                                              |
+| ------------------------------------------------ | ---------------------------------------------------------------- |
+| After `ON` of the `LEFT JOIN`                    | With that join, as it says what a match is                       |
+| After `WHERE`, about the table of the `LEFT JOIN` | After the join, as it also decides about rows without a match    |
+
+---
+
+## Into a query in FROM
+
+```sql
+SELECT * FROM (SELECT id, team, title FROM tickets WHERE status = 'open') AS open
+WHERE team = 7;
+```
+
+A query in `FROM` that only chooses rows and calculates values becomes a part of the query
+around it. So this is planned like one query on `tickets` with `status = 'open' AND team = 7`,
+and it can use the index on `team`.
+
+A view is such a query too: its query is put into the statement that uses it.
+
+A query with groups cannot become a part. It runs first, and its rows are read from memory like
+a table.
+
+Next, rows in the right order without sorting: [order and limit](order.mdx).

@@ -1,0 +1,94 @@
+import { RowEncoding } from "../src/illustrations/row-encoding";
+import { Tradeoff } from "../src/tradeoff";
+
+{/* The same three readings, first as rows and then as columns. A column has the same color in both. */}
+export const reading = (device, time, temp) => [
+  { label: device, color: "blue" },
+  { label: time, color: "green" },
+  { label: temp, color: "amber" },
+];
+export const rows = [
+  { label: "Row", fields: reading("7", "10:00", "21.5") },
+  { label: "Row", fields: reading("7", "10:10", "21.6") },
+  { label: "Row", fields: reading("8", "10:00", "19.0") },
+];
+export const columns = [
+  { label: "device_id", fields: ["7", "7", "8"].map((label) => ({ label, color: "blue" })) },
+  { label: "time", fields: ["10:00", "10:10", "10:00"].map((label) => ({ label, color: "green" })) },
+  { label: "temp", fields: ["21.5", "21.6", "19.0"].map((label) => ({ label, color: "amber" })) },
+];
+
+# Rows, then columns
+
+A **time series** is a table of measurements: each row has a time, and belongs to a series,
+such as a device.
+
+```sql
+CREATE TIMESERIES TABLE readings (
+  device_id  BIGINT,
+  time       TIMESTAMPTZ,
+  temp       REAL,
+  SERIES (device_id, time)
+) KEEP 30 DAYS;
+```
+
+Such a table is written all the time, and read mostly as a whole: the average of each device
+for the last hour. A [normal table](table.mdx) is not made for either. So a time series stores
+its rows in two ways:
+
+| Rows        | Stored as                                              | How many         |
+| ----------- | ------------------------------------------------------ | ---------------- |
+| Recent rows | Rows, one key for each, in the order they arrive       | Up to 128,000    |
+| Older rows  | **Blocks** of 2,000 rows, with each column on its own  | All the others   |
+
+<figure>
+  <RowEncoding groups={rows} />
+  <figcaption>Three readings as rows: the values of one row are together.</figcaption>
+</figure>
+
+<figure>
+  <RowEncoding groups={columns} />
+  <figcaption>The same readings as columns: the values of one column are together, sorted by device and time.</figcaption>
+</figure>
+
+---
+
+## In the tree
+
+Both are keys and values in the same tree as everything else. A time series has two IDs: the
+one of its table, and a blocks ID.
+
+| Key                                    | Value                                                   |
+| -------------------------------------- | ------------------------------------------------------- |
+| `[table ID][row number]`               | One recent row, as in any table [without a primary key](table.mdx#no-primary-key) |
+| `[blocks ID][0][seal]`                 | A [seal](seal.mdx): what each of its blocks has         |
+| `[blocks ID][1][seal][block][column]`  | The values of one column of one [block](block.mdx)      |
+
+So branches, going back in time, the log and garbage collection needed no change.
+
+---
+
+## What we measured
+
+10 million rows of 1,000 devices, one row from each device every 10 seconds:
+
+|                                          | Normal table, key `(device, time)` | Time series |
+| ---------------------------------------- | ---------------------------------- | ----------- |
+| Rows added in a second                   | 61,000                             | 460,000     |
+| Bytes for each row                       | 30                                 | 1           |
+| All devices, one hour, average for each  | 1,400 ms                           | 10 ms       |
+| All devices, a day by hour               | 2,120 ms                           | 155 ms      |
+| One device, one day                      | 1.2 ms                             | 3.8 ms      |
+
+With real rows, a row takes 10 to 13 bytes.
+
+<Tradeoff>
+  Recent rows are in the order they arrive, and not under a key of series and time, though that
+  would make them fast to find. We measured both: under that key, a row costs 500 bytes of
+  [log](log.mdx), and 23 bytes in the order of arrival.
+
+  The price is in the last line of the table: reading one device is slower than in a normal
+  table.
+</Tradeoff>
+
+Next, from rows to blocks: [the seal](seal.mdx).

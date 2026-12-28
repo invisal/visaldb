@@ -1,0 +1,44 @@
+# Finding what is slow
+
+The [planner](query.mdx) always gives a correct result. But some statements read far more rows
+than they need to. This group is about how the planner finds a way that reads fewer.
+
+First we have to find them. A time alone does not say whether a statement is slow: 9 ms is
+fine for adding up 100,000 rows, and far too much for a list of four statuses.
+
+So for each statement, we count two things:
+
+| Count     | What it is                                    |
+| --------- | --------------------------------------------- |
+| Rows      | How many rows the statement returned          |
+| Rows read | How many it took from a table or an index     |
+
+Rows read next to rows returned finds the bad plans. On the tables of a help desk with 100,000
+tickets, these stood out:
+
+| Statement                              | Rows | Rows read |
+| -------------------------------------- | ---- | --------- |
+| How many tickets are in each status    | 4    | 100,000   |
+| The last ticket of each of 200 teams   | 200  | 100,000   |
+| The next 20 tickets of a team          | 20   | 250       |
+
+---
+
+## Two rules
+
+| Rule                                  | Why                                                                  |
+| ------------------------------------- | -------------------------------------------------------------------- |
+| Only improve what an app does often   | A statement that nobody runs every day does not need a faster way    |
+| A new way is tested against the slow way | A wrong plan is slow, but a wrong result is a bug. A test runs random statements both ways, and compares |
+
+---
+
+## The plan in words
+
+`EXPLAIN` says which way the planner took, and how many rows it expects:
+
+```text
+search p by index by_age (age in a range), without reading the table, about 9000 rows
+```
+
+Next, which rows the planner reads: [from a condition to ranges](ranges.mdx).

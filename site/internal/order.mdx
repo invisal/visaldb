@@ -1,0 +1,68 @@
+# Order and limit
+
+```sql
+SELECT * FROM tickets WHERE team = 7 ORDER BY created_at DESC LIMIT 20;
+```
+
+Sorting needs every row that matches, also when only 20 are wanted. But the entries of an
+index are sorted already. If their order is the one that the statement asks for, nothing is
+sorted, and reading stops after 20 rows.
+
+---
+
+## When an index has the order
+
+Team 7 has 500 tickets. Let's take two indexes:
+
+| Index                  | Its entries of team 7 are sorted by                | What the statement does           |
+| ---------------------- | -------------------------------------------------- | --------------------------------- |
+| `(team)`               | `id`, as every entry ends with the primary key     | Reads 500 rows, sorts, keeps 20   |
+| `(team, created_at)`   | `created_at`                                       | Reads 20 rows, backwards          |
+
+| Rule                                               | Example                                              |
+| -------------------------------------------------- | ---------------------------------------------------- |
+| A column with one known value does not count       | With `team = 7`, the order is that of the next column |
+| A range can be read backwards                      | `ORDER BY created_at DESC`                           |
+| After the columns of the index comes the primary key | `ORDER BY created_at, id`                          |
+
+---
+
+## What it costs
+
+Sorting a row costs 2, next to the [costs of reading](query.mdx#the-cheapest-way):
+
+| Way                           | Cost                                |
+| ----------------------------- | ----------------------------------- |
+| Index on `(team)`             | 5 + 500 × 5 + 500 × 2 = 3,505       |
+| Index on `(team, created_at)` | 5 + 20 × 5 = 105                    |
+
+With a condition that the index does not have, more than 20 rows have to be read for 20 that
+match. The planner assumes that the matching rows are spread evenly. For a condition that it
+knows nothing about, it expects 1 row of 10 to match.
+
+---
+
+## The next page
+
+```sql
+SELECT * FROM tickets
+WHERE team = 7 AND (created_at < $1 OR (created_at = $1 AND id < $2))
+ORDER BY created_at DESC, id DESC LIMIT 20;
+```
+
+An app asks for the next page with the last row of the page before. The planner takes
+[what both sides of the `OR` say](ranges.mdx#or): `created_at <= $1`. So the range begins where
+the page begins, however deep the page is.
+
+---
+
+## The least and the greatest
+
+```sql
+SELECT min(created_at), max(created_at) FROM tickets WHERE team = 7;
+```
+
+The least value of a column is the first one in its order, and the greatest is the last. So
+each of the two is read on its own, and stops after the first value.
+
+Next, the fastest way to read rows, which is not to read them: [counting](counting.mdx).

@@ -1,0 +1,101 @@
+import { Tradeoff } from "../src/tradeoff";
+
+# Multiple writers
+
+Any number of transactions can be open at the same time. Each one has its own root and its own
+copies in memory. So while they run, they do not touch each other.
+
+They meet at commit. A commit moves the branch to a new root, so commits take turns: one at a
+time.
+
+Let's take two transactions that begin at the same root:
+
+| Step   | Transaction A                  | Transaction B                                   |
+| ------ | ------------------------------ | ----------------------------------------------- |
+| Begin  | From root 1                    | From root 1                                     |
+| Work   | Puts 25                        | Reads 80, puts 90                               |
+| Commit | First. The branch is at root 2 | Second. Its pages were made from root 1         |
+
+B cannot store its pages as they are. They were made from root 1, so they do not have 25, and
+the write of A would be lost. What B does now depends on what it read.
+
+---
+
+## No conflict
+
+A transaction remembers every key that it wrote.
+
+A changed nothing that B read. So B makes its writes again, this time on root 2: it puts 90
+into the tree that has 25. The result is root 3, with the writes of both.
+
+---
+
+## Conflict
+
+A transaction also remembers what it read: every key that it looked up, also one that was not
+there, and every range that it scanned.
+
+If A changed any of that, what B did can be wrong. Its commit fails with a **conflict**, and B
+has to run again from the start, on the newest root.
+
+| B read                          | A changed  | Conflict |
+| ------------------------------- | ---------- | -------- |
+| The key 80                      | The key 25 | No       |
+| The key 25, which was not there | The key 25 | Yes      |
+| The range from 20 to 30         | The key 25 | Yes      |
+
+Only reads count. Two transactions that put the same key without reading it do not conflict:
+the one that commits later wins.
+
+So transactions are **serializable**: the result is the same as if they had run one after the
+other, in the order they committed.
+
+What a transaction remembers has limits:
+
+| What it remembers | Limit                                         | After that                                           |
+| ----------------- | --------------------------------------------- | ---------------------------------------------------- |
+| What it read      | 10,000 keys and ranges for one table or index | The whole table or index counts as read              |
+| What it wrote     | 4 MB of keys                                  | It can commit only if nobody else did since it began, and every transaction that is open then gets a conflict |
+
+A limit can give a conflict that was not needed, but it never hides one.
+
+For this check, the keys that each commit changed are remembered as long as a transaction is
+open that began before it. A write transaction also has a time limit: one minute, unless it is
+set otherwise.
+
+<Tradeoff>
+  PostgreSQL and MySQL lock a row that a transaction changes. Another transaction that wants to
+  change the same row waits
+  ([PostgreSQL](https://www.postgresql.org/docs/current/transaction-iso.html#XACT-READ-COMMITTED),
+  [MySQL](https://dev.mysql.com/doc/refman/8.4/en/innodb-locking.html)).
+
+  We take no locks. A transaction never waits while it runs, and it learns of a conflict only
+  at commit. The price is the work of a transaction that has to run again.
+</Tradeoff>
+
+---
+
+## Saved together
+
+Only one commit is saved at a time, and a save takes as long as the disk needs. The
+transactions that are ready meanwhile wait in a queue.
+
+The first one in the queue does not save alone. It takes the writes of those that wait behind
+it, makes them again in its own tree, and saves all of them as one commit. So all that wait
+need only one write to the disk.
+
+A transaction with more than 1 MB of changes is saved alone.
+
+---
+
+## A transaction that keeps losing
+
+A long transaction can lose to short ones again and again. So after three conflicts, the
+database runs it another way: it waits for its turn first, and then runs while nobody else can
+commit to the branch. So it always finishes.
+
+Work that takes long or changes a lot, such as loading data or creating an index, is run this
+way from the start.
+
+With this, our key-value store reads, writes and runs transactions. Next, where the pages of a
+commit go: [the log](log.mdx).

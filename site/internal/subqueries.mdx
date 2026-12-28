@@ -1,0 +1,72 @@
+import { Tradeoff } from "../src/tradeoff";
+
+# Subqueries in batches
+
+```sql
+SELECT count(*) FROM tickets t
+WHERE t.team = 7
+AND NOT EXISTS (SELECT 1 FROM comments c WHERE c.ticket = t.id);
+```
+
+The subquery uses a column of the row outside, `t.id`. We had two ways to run it:
+
+| Way               | How                                                         | The problem                                         |
+| ----------------- | ----------------------------------------------------------- | --------------------------------------------------- |
+| One by one        | Run the subquery for each row outside                       | Each run is planned again, which costs as much as reading 80 rows |
+| All at once       | Find the results for every ticket, without looking at the rows outside | Far too much for the 500 tickets of one team |
+
+Between them was nothing. And the common case is there: a few hundred rows, and an index.
+
+---
+
+## A batch
+
+Rows come in [batches](steps.mdx#in-batches) of up to 256 anyway. The values that the subquery needs from a batch
+become a small table, and that table is [joined](join.mdx) with the tables of the subquery:
+
+| Row outside  | Value | Joined with `comments` | `NOT EXISTS` |
+| ------------ | ----- | ---------------------- | ------------ |
+| `t.id = 12`  | 12    | Found                  | False        |
+| `t.id = 212` | 212   | Not found              | True         |
+| `t.id = 412` | 412   | Found                  | False        |
+
+This is planned once for the whole batch. And it is a normal join, so the planner picks
+between a lookup and a hash table, with the counts that it has.
+
+---
+
+## Which way
+
+| Step | What happens                                                                         |
+| ---- | ------------------------------------------------------------------------------------ |
+| 1    | The first row always runs alone. That says what one run costs                        |
+| 2    | If the rest would cost less than 15 runs that read nothing, they run one by one: planning a batch costs as much as 5 such runs |
+| 3    | Otherwise a batch, if it costs less than its rows one by one                         |
+| 4    | All at once, when that costs no more than what was spent so far and what is still expected |
+
+A result is remembered by the values that it was found for. So a row with the same values does
+not run again.
+
+A subquery with `LIMIT`, `OFFSET` or `HAVING` inside always runs one by one.
+
+<Tradeoff>
+  A batch can calculate something that no single run would, and that can be an error.
+
+  So when a batch fails, the statement does not: the batch is thrown away, and the rows run one
+  by one from then on. An error that is real comes again.
+</Tradeoff>
+
+---
+
+## What we measured
+
+Inside the engine:
+
+| Statement                             | Before   | After    |
+| ------------------------------------- | -------- | -------- |
+| Tickets of a team without a comment   | 3,089 µs | 795 µs   |
+| `EXISTS`, for 10,000 rows             | 7,788 µs | 3,477 µs |
+
+For 10 rows nothing changes: they run one by one, as before.
+
+Next, how the planner chooses the steps: [finding what is slow](finding-what-is-slow.mdx).

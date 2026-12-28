@@ -1,0 +1,54 @@
+@import "tailwindcss";
+@import "@visaldb/design/theme.css";
+
+/* Shiki gives each piece of code its color in both themes. */
+.shiki span {
+  color: var(--shiki-light);
+}
+.dark .shiki span {
+  color: var(--shiki-dark);
+}
+
+/* The maintenance list of the landing page, ticked off one line at a time. */
+@keyframes tick {
+  from {
+    opacity: 0;
+    scale: 0.4;
+  }
+}
+@keyframes strike {
+  from {
+    scale: 0 1;
+  }
+}
+@keyframes answer {
+  from {
+    opacity: 0;
+    translate: -6px 0;
+  }
+}
+
+/* On the landing page, a link to a part of the page moves there, and does not jump. Not in the
+   docs, where going to another page would scroll all the way up. */
+@media (prefers-reduced-motion: no-preference) {
+  html:has(.landing) {
+    scroll-behavior: smooth;
+  }
+}
+
+/* The dashes of a line, moving along it by one dash and one gap. */
+@keyframes flow {
+  to {
+    stroke-dashoffset: -12;
+  }
+}
+
+/* A light of a server: on, and off for a moment. */
+@keyframes blink {
+  0% {
+    opacity: 1;
+  }
+  70% {
+    opacity: 0.25;
+  }
+}

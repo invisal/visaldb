@@ -1,0 +1,53 @@
+# Group
+
+```sql
+SELECT status, count(*), max(created_at) FROM tickets WHERE team = 7 GROUP BY status;
+```
+
+The group step is given rows, and makes one row for each group.
+
+---
+
+## The group of a row
+
+The keys of a row, here `status`, are encoded to bytes. A hash table has the group for those
+bytes.
+
+| Case                                              | What the step does                                         |
+| ------------------------------------------------- | ---------------------------------------------------------- |
+| The same keys as the row before                   | Takes the group of the row before, without the hash table  |
+| Other keys                                        | Asks the hash table, and adds a group if there is none     |
+| The rows of each group come one after the other   | Needs no hash table. `EXPLAIN` says `group neighbors`      |
+| No `GROUP BY`                                     | All rows are one group, also when there are no rows        |
+
+---
+
+## What a group keeps
+
+A group does not keep its rows. For each aggregate, it keeps only the result so far:
+
+| Aggregate                     | What is kept                                  |
+| ----------------------------- | --------------------------------------------- |
+| `count`                       | A number                                      |
+| `sum`                         | The sum                                       |
+| `avg`                         | The sum and the count                         |
+| `min`, `max`                  | The least or the greatest value               |
+| `count(DISTINCT author)`      | Also the values so far, to count each once    |
+| `string_agg(… ORDER BY …)`    | All values, which are sorted at the end       |
+
+At the end, each group becomes one row, in the order of their first rows. `HAVING` is checked
+on that row.
+
+---
+
+## Less than rows
+
+The step can also be given less than rows, when that is enough:
+
+| What it is given                              | From                                                 |
+| --------------------------------------------- | ---------------------------------------------------- |
+| Only a number of rows                         | [Counting](counting.mdx) in the tree                 |
+| One row of a group, and how many there are    | A [hop from group to group](hops.mdx)                |
+| Whole columns of 2,000 rows                   | A block of a [time series](reading-blocks.mdx#aggregates-on-columns) |
+
+Next, the last steps: [sort and limit](sort-and-limit.mdx).

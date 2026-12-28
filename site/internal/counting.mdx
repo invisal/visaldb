@@ -1,0 +1,50 @@
+import { Tradeoff } from "../src/tradeoff";
+
+# Counting
+
+```sql
+SELECT count(*) FROM tickets WHERE team = 7;
+```
+
+With an index on `team`, the tickets of team 7 are one range of keys. And each record of an
+internal page has the [record count](internal-page.mdx#record-count) of the page below it.
+
+So we go down the tree twice, to the start of the range and to its end, and add up the counts
+between. No row is read, however many there are.
+
+| Statement                                         | Rows read                                       |
+| ------------------------------------------------- | ----------------------------------------------- |
+| `count(*)` of a table                             | None                                            |
+| `count(*)` with `team = 7`, and an index on it    | None                                            |
+| `count(*)` with `team = 7 AND title LIKE '%x%'`   | The tickets of team 7, as each title has to be checked |
+
+It works when the range has [exactly the rows that match](ranges.mdx#exact-ranges). `EXPLAIN` then says
+`count without reading the rows`.
+
+---
+
+## count(id)
+
+Many libraries write `count(id)` and not `count(*)`. It asks for the rows where `id` is not
+NULL, so every row would have to be read to look at its `id`.
+
+If the column is `NOT NULL` or in the primary key, that is every row. Then the planner makes it
+a `count(*)`.
+
+Two cases stay as they are:
+
+| Case                                          | Why                                         |
+| --------------------------------------------- | ------------------------------------------- |
+| `count(DISTINCT a)`                           | It counts values, not rows                  |
+| A column of the right side of a `LEFT JOIN`   | It is NULL for a row without a match        |
+
+<Tradeoff>
+  In PostgreSQL, a
+  [`count(*)` of a whole table](https://www.postgresql.org/docs/current/functions-aggregate.html)
+  takes work in proportion to the size of the table: it scans the table, or an index of it.
+
+  We paid for the count before: the summary takes 12 bytes in every record of an
+  [internal page](internal-page.mdx#cost), and every write keeps it up to date.
+</Tradeoff>
+
+Next, counting for each group: [hop from group to group](hops.mdx).

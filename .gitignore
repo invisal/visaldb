@@ -4,3 +4,6 @@ admin/dist
 admin/*.tsbuildinfo
 .claude/
 __pycache__/
+site/node_modules
+site/dist
+site/*.tsbuildinfo

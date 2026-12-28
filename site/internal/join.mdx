@@ -1,0 +1,54 @@
+# Join
+
+```sql
+SELECT t.title, u.name
+FROM tickets t JOIN users u ON u.id = t.author
+WHERE t.team = 7;
+```
+
+The first table is read by the [source](scan-and-lookup.mdx). Then each of its rows goes
+through the other tables, one after the other, and can become several rows or none.
+
+There are two ways to find the matching rows of the next table. We have no merge join.
+
+| Way        | How                                                                           | Good when             |
+| ---------- | ----------------------------------------------------------------------------- | --------------------- |
+| Lookup     | For each row, the matches are looked up by the primary key or an index        | Few rows ask          |
+| Hash table | The next table is read once into a hash table. Then each row asks the hash table | Many rows ask      |
+
+---
+
+## Lookup
+
+For each row of a [batch](steps.mdx#in-batches), a key is calculated from the row: here
+`t.author`. The matches are read as the source reads them, with a lookup that
+[begins near the last key](scan-and-lookup.mdx#from-an-index-to-the-row).
+
+---
+
+## Hash table
+
+Before the first row comes, the next table is read once, with its own
+[filter](filter.mdx). Its rows go into a hash table by their key: here `u.id`.
+
+| What                                   | How                                              |
+| -------------------------------------- | ------------------------------------------------ |
+| What is kept of a row                  | Only the columns that are needed later           |
+| Several rows with the same key         | Each row points to the next one with its key     |
+| A key that is NULL                     | It is equal to nothing, so it finds no row       |
+| An empty hash table                    | No row can match, so the first table is not read |
+
+---
+
+## Kinds of join
+
+| Join                 | What the step passes on                                              |
+| -------------------- | -------------------------------------------------------------------- |
+| `JOIN`               | One row for each match                                               |
+| `LEFT JOIN`          | Also a row without a match, with NULL for the columns of the table   |
+| A join for `EXISTS`  | Only the first match of each row                                     |
+
+Which way is used, and in which order the tables are joined, is the work of the planner:
+[join order](join-order.mdx).
+
+Next, many rows become one: [group](group.mdx).

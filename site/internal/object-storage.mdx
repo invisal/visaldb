@@ -1,0 +1,91 @@
+# Object storage
+
+A [segment](segment.mdx) is written once and never changed. The same holds for a checkpoint
+and for a log file after its flush. So they do not have to be on the disk of the server. They
+can be objects in **object storage**, such as S3.
+
+Then the database is in a bucket, and not on a machine. If the machine is lost, another one
+opens the bucket and goes on.
+
+---
+
+## What we need from it
+
+Nothing is changed in place, so four operations are enough:
+
+| Operation                                     | Used for                                  |
+| --------------------------------------------- | ----------------------------------------- |
+| Create an object, only if its name is free    | A new segment, checkpoint or log file     |
+| Read a part of an object                      | A page, or the header of a segment        |
+| List the objects                              | Opening a database                        |
+| Delete objects                                | [Reclaim](garbage-collection.mdx#reclaim) |
+
+---
+
+## Names
+
+```text
+<prefix><name>/<id>/segment/00000000000000000042
+<prefix><name>/<id>/checkpoint/00000000000000000400
+<prefix><name>/<id>/log/00000000000000000042
+```
+
+| Part        | What it is                                                      |
+| ----------- | --------------------------------------------------------------- |
+| `<name>`    | The name of the database                                        |
+| `<id>`      | A random ID, made when the database is created                  |
+| The number  | 20 digits, so that a listing gives the objects in their order   |
+
+The name of a segment is only its number. This is what lets
+[one request](segment.mdx#one-writer) decide who wrote segment 42.
+
+---
+
+## A lost answer
+
+A request can fail although it arrived: only its answer was lost. Then we do not know whether
+the segment is there.
+
+| Step           | What happens                                                               |
+| -------------- | -------------------------------------------------------------------------- |
+| The flush      | Is unsure. Its commits are still safe in [the log](log.mdx)                |
+| The next flush | First sends the same bytes again, under the same name                      |
+| The answer     | If the object has these bytes, from either request, the flush is done. If it has other bytes, another writer has taken over |
+
+Asking only whether the object exists would not be enough: the first request could still
+arrive after the question.
+
+---
+
+## In a directory
+
+The same objects can be files in a directory on a local disk. Everything above stays as it is:
+segments, checkpoints, the log, garbage collection and going back in time.
+
+| Operation               | In S3                 | In a directory                                  |
+| ----------------------- | --------------------- | ----------------------------------------------- |
+| Create, only if new     | `If-None-Match: *`    | A hard link, which fails if the name exists     |
+| Read a part             | A request for a range | A read of the file                              |
+
+The file is written under a temporary name and synced first. So it is complete before it gets
+its name.
+
+---
+
+## What it costs
+
+S3 charges for each request. A flush is two of them: the segment and its log file.
+
+| A flush every | Requests a month | Cost a month, for each database |
+| ------------- | ---------------- | ------------------------------- |
+| 10 seconds    | 518,400          | $2.59                           |
+| 1 minute      | 86,400           | $0.43                           |
+| 5 minutes     | 17,280           | $0.09                           |
+
+This is the most: a database that does not change is not flushed. A request to create an
+object costs $0.005 per 1,000 on S3 Standard, and deleting is free.
+
+This is also why a commit does not wait for S3: one request for each commit would cost far
+more, and [the log](log.mdx) makes the commit safe on the local disk first.
+
+Next, reading a page without a request each time: [the cache](cache.mdx).

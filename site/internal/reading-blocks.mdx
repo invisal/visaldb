@@ -1,0 +1,80 @@
+import { Tradeoff } from "../src/tradeoff";
+
+# Reading
+
+A query on a time series reads the recent rows, and then the blocks. The recent rows are few.
+What matters is how little of the blocks is read:
+
+| What                                    | When                                                                    |
+| --------------------------------------- | ----------------------------------------------------------------------- |
+| A block is not read                     | No row of it can match: a condition on the time or the series           |
+| Only the columns that are asked for     | Always                                                                  |
+| Rows of other series are passed over    | A condition on the series                                               |
+| A block is answered from its seal       | Every row of it matches, and only a count or the first or last time is asked |
+| Aggregates on the columns               | See below                                                               |
+
+---
+
+## Aggregates on columns
+
+```sql
+SELECT device_id, avg(temp) FROM readings
+WHERE time > now() - interval '1 hour'
+GROUP BY device_id;
+```
+
+For one shape of query, no row is built. The rows of a block are added to the groups as whole
+columns:
+
+| Part        | Must be                                                                            |
+| ----------- | ---------------------------------------------------------------------------------- |
+| Table       | One time series, without a join                                                    |
+| Condition   | A range of the time, a limit on the series, and limits on columns of numbers. No `TEXT` or `UUID` column, and no `IS NULL` |
+| `GROUP BY`  | Nothing, the series, the time, `time_bucket` or `date_trunc` of the time, or several of them |
+| Aggregates  | `count`, `min`, `max` of a number, a time or a date. `sum`, `avg` of a whole number or a `REAL`. None with `DISTINCT` |
+
+Every other query reads rows, as before. It is decided for each block.
+
+The result is the same to the last bit. A sum of `REAL` depends on the order of its values,
+so they are added in the order of the rows. A query gives the same before and after its rows
+are sealed.
+
+---
+
+## The last row of each series
+
+```sql
+SELECT DISTINCT ON (device_id) device_id, time, temp
+FROM readings ORDER BY device_id, time DESC;
+```
+
+"What does each device say now" would read every row. So the rows that can be in the result
+are found first:
+
+| Step | What happens                                                                              |
+| ---- | ----------------------------------------------------------------------------------------- |
+| 1    | From the newest seal to the oldest, the last time of each series is looked for            |
+| 2    | For a block of several series, only the column of the series is read, to see which it has |
+| 3    | A block is passed over if each of its series already has a later time                     |
+| 4    | Else only the times of the block are read                                                 |
+| 5    | Then the blocks that have a last row are read, and the query gets those rows              |
+
+A device that stopped long ago is still found.
+
+---
+
+## Joins
+
+A time series can be on either side of a [join](join.mdx). It has no index, so it is read
+once, into a hash table.
+
+<Tradeoff>
+  A time series has no index, and its blocks are sorted only by series and time. A condition on
+  another column, such as `temp > 25`, has to look at that column in every block that the time
+  allows.
+
+  What we get for it is in [the first chapter](time-series.mdx#what-we-measured): rows are added
+  faster than to a normal table, and take less space.
+</Tradeoff>
+
+Next, rows that are too old: [keep](keep.mdx).

@@ -1,0 +1,118 @@
+import {
+  afterFollowed,
+  afterHighest,
+  afterSplit,
+  beforeFollowed,
+  beforeHighest,
+  beforeSplit,
+  Call,
+  sequentialInTheMiddle,
+} from "../src/guide";
+import { BTree } from "../src/illustrations/b-tree";
+import { Tradeoff } from "../src/tradeoff";
+
+# Split
+
+A page has 4096 bytes. When a record does not fit in its leaf, the leaf **splits** into two
+pages, and the node above gets one more record, for the new page.
+
+Usually, we split in the middle: each page gets half of the records. We measure the half in
+bytes, not in records, as records have different sizes.
+
+Let's take a small tree, where a leaf has room for three keys. Its last leaf is full.
+
+<figure>
+  <BTree label="A root and two leaves. The last leaf is full" root={beforeSplit} />
+  <figcaption>Before the split.</figcaption>
+</figure>
+
+<Call>Put(85, value)</Call> does not fit in that leaf, so it splits in the middle.
+
+<figure>
+  <BTree label="The same tree, with two leaves in place of the full one" root={afterSplit} />
+  <figcaption>After the split.</figcaption>
+</figure>
+
+The node above now has the key 90, which says where the second leaf starts.
+
+Both leaves have room again. This is good when keys are inserted randomly, in no particular
+order: the next key can go to either leaf.
+
+---
+
+## Sequential keys
+
+But one of the most common cases is sequential keys, such as row numbers or times: each new key
+is higher than the one before. In this case, a split in the middle wastes space. The next keys
+all go to the new page, so the page left behind never gets a key again, and its empty room is
+lost.
+
+<figure>
+  <BTree label="Four leaves for nine keys. Three of them have an empty cell" root={sequentialInTheMiddle} />
+  <figcaption>The keys 1 to 9, put one after the other, with every split in the middle.</figcaption>
+</figure>
+
+Nine keys take four leaves, and three of them will never be full.
+
+To solve this problem, we make two special cases.
+
+### The new record is the highest key
+
+When the new key is the highest key of its leaf, and comes right after the key that was inserted
+last, we split before it. For example, the last leaf is full with 4, 5 and 6, and 6 was inserted
+last.
+
+<figure>
+  <BTree label="A root and two full leaves" root={beforeHighest} />
+  <figcaption>Before the split.</figcaption>
+</figure>
+
+<Call>Put(7, value)</Call> comes right after 6. Only the new record goes to the new leaf.
+
+<figure>
+  <BTree label="The two full leaves, and a new leaf with only the key 7" root={afterHighest} />
+  <figcaption>After the split.</figcaption>
+</figure>
+
+The leaf left behind stays full, and the next keys go to the new leaf. This way, the keys 1 to 9
+take three leaves, and all of them are full.
+
+To know which record was inserted last, we need no new field. Records fill a page from its end
+backward, so the newest one is the record at [Records start](page.mdx#records-start).
+
+<Tradeoff>
+  With sequential keys, MySQL leaves a page
+  [about 15/16 full](https://dev.mysql.com/doc/refman/8.4/en/innodb-physical-structure.html), and
+  PostgreSQL
+  [90% full](https://www.postgresql.org/docs/current/sql-createindex.html#INDEX-RELOPTION-FILLFACTOR)
+  at the right end of an index. The rest is room for records that are inserted or changed later.
+
+  We leave no room: the page is full. If one of its records gets larger later, the page has to
+  split, this time in the middle.
+</Tradeoff>
+
+### Other keys follow the new record
+
+Sequential keys can be followed by other keys, such as the keys of another table. When the new
+key comes right after the key that was inserted last, and other keys follow it, we split after
+it. For example, the first leaf is full with 1, 2 and 100, and 2 was inserted last.
+
+<figure>
+  <BTree label="A root and two leaves. The first leaf is full" root={beforeFollowed} />
+  <figcaption>Before the split.</figcaption>
+</figure>
+
+<Call>Put(3, value)</Call> comes right after 2. The key that follows it, 100, goes to the new
+leaf.
+
+<figure>
+  <BTree label="The leaf with 1, 2 and 3, and a new leaf with only the key 100" root={afterFollowed} />
+  <figcaption>After the split.</figcaption>
+</figure>
+
+The sequential keys keep their leaf, and it is full. A split in the middle would give 1, 2 and
+3, 100: the first leaf would keep an empty cell, as the next keys go after 3.
+
+The next key, 4, is the highest key of its leaf. That is the first case.
+
+Next, several writes as one: [the transaction](transaction.mdx).

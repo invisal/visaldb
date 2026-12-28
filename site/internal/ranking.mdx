@@ -1,0 +1,45 @@
+import { Tradeoff } from "../src/tradeoff";
+
+# Ranking
+
+A search often wants the best rows first, and only a few of them:
+
+```sql
+SELECT id FROM docs
+WHERE to_tsvector('english', body) @@ to_tsquery('english', 'cat')
+ORDER BY ts_rank(to_tsvector('english', body), to_tsquery('english', 'cat')) DESC
+LIMIT 10;
+```
+
+| Function      | What it gives                                                                    |
+| ------------- | -------------------------------------------------------------------------------- |
+| `ts_rank`     | A number that is higher when the terms are there more often, and closer together |
+| `ts_headline` | A part of the text with the words of the query marked: the shortest piece that matches, made longer until it has enough words |
+
+`ts_rank` follows the steps of PostgreSQL, so its results are the same to the last digit.
+
+---
+
+## From the text
+
+The rank is calculated from the text of each row that matches. So the index finds the rows,
+and then every one of them is read, also when only the best 10 are wanted.
+
+| Best 10 by rank, for        | visaldb | PostgreSQL |
+| --------------------------- | ------- | ---------- |
+| A rare word                 | 2.4 ms  | 9.2 ms     |
+| A word of 1 in 100 texts    | 14.8 ms | 56.5 ms    |
+| A common word               | 285 ms  | 364 ms     |
+
+Measured on the same 100,000 documents as in the [chapter before](search-query.mdx#what-we-measured).
+
+<Tradeoff>
+  Ranking from the index alone would read no row. The index already has what this needs: how
+  often each row has a term, and how many words its text has. They are stored now, so that no
+  index has to be made again later.
+
+  It is not done yet. Until then, the price is paid by a common word: its best 10 read all
+  27,466 rows that have it.
+</Tradeoff>
+
+Next, tables of measurements: [time series](time-series.mdx).

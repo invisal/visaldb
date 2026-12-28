@@ -7,10 +7,14 @@
 
 name: CI
 
+# Not for a change that is only in site, the marketing site and docs site. It has no part in what
+# is tested or distributed here. A change in docs still runs it: tests read the guides.
 on:
   push:
     branches: [master]
+    paths-ignore: ["site/**"]
   pull_request:
+    paths-ignore: ["site/**"]
   workflow_dispatch:
 
 concurrency:

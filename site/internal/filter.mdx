@@ -1,0 +1,39 @@
+# Filter
+
+The ranges of the source can have rows that do not match. The filter checks the condition for
+each row, and passes on a row only if the condition is true. A condition that is NULL passes
+on nothing.
+
+---
+
+## Only the columns that are needed
+
+A row is [stored as one value](row-encoding.mdx). It is not decoded as a whole, but in two
+parts:
+
+| Part | Columns                                              | For which rows            |
+| ---- | ---------------------------------------------------- | ------------------------- |
+| 1    | Those that the condition uses                        | Every row that is read    |
+| 2    | Those that the rest of the statement uses            | Only the rows that match  |
+
+A column that nothing uses is never decoded. So in a range where few rows match, most rows
+cost only the first part.
+
+---
+
+## Where a condition is checked
+
+A statement can have more than one filter. Each part of a condition is checked as early as it
+can be:
+
+| Part of the condition               | Checked                                         |
+| ----------------------------------- | ----------------------------------------------- |
+| About one table                     | When that table is read, before any join        |
+| About two tables                    | At the [join](join.mdx) that adds the second    |
+| About the result of a subquery      | After the subquery ran                          |
+| `HAVING`                            | On the row of each [group](group.mdx)           |
+
+The earlier a row is dropped, the less the later steps have to do. Which part goes where is
+the work of the planner: [predicate pushdown](pushdown.mdx).
+
+Next, rows of two tables: [the join](join.mdx).

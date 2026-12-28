@@ -1,0 +1,75 @@
+import { Call } from "../src/guide";
+import { Tradeoff } from "../src/tradeoff";
+
+# Query
+
+A `SELECT` says which rows it wants, and not how to find them. Finding the way is the work of
+the **planner**. Its result is a list of <Call>Get</Call> and <Call>GetRange</Call>.
+
+Let's take our table, with an index on `email`:
+
+```sql
+CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT, age INTEGER, email TEXT);
+CREATE INDEX users_email ON users (email);
+```
+
+| Condition                     | Way                                                                  |
+| ----------------------------- | -------------------------------------------------------------------- |
+| `id = 3`                      | <Call>Get([100][3])</Call>                                           |
+| `id BETWEEN 2 AND 5`          | <Call>GetRange([100][2], [100][5])</Call>                            |
+| `email = 'visal@example.com'` | <Call>GetRange</Call> in the index, then a <Call>Get</Call> for each row |
+| `age > 30`                    | <Call>GetRange</Call> over the whole table                           |
+
+---
+
+## Ranges
+
+The rows can come from the table, which is sorted by its primary key, or from an index. For
+each of them, the planner turns the condition into ranges of keys: only the ranges that can
+have a matching row are read.
+
+A range can still have rows that do not match. So the whole condition is checked again for each
+row that is read. A wrong choice of the planner is slow, but the result is always correct.
+
+---
+
+## The cheapest way
+
+Often there are several ways, and the planner gives each one a cost:
+
+| What                                         | Cost |
+| -------------------------------------------- | ---- |
+| Going down the tree to the start of a range  | 5    |
+| The next row of a range                      | 1    |
+| A row that is looked up through an index     | 5    |
+
+For this, it has to know how many rows a range has. It does not read them. Each record of an
+internal page has the [record count](internal-page.mdx#record-count) of the page below, so
+counting a range of any size takes two trips down the tree: one to its start, and one to its
+end.
+
+Let's say `users` has 1,000,000 rows:
+
+```sql
+SELECT * FROM users WHERE email = 'visal@example.com' AND age > 30;
+```
+
+| Way       | Rows in its range | Cost                      |
+| --------- | ----------------- | ------------------------- |
+| The table | 1,000,000         | 5 + 1,000,000 = 1,000,005 |
+| The index | 1                 | 5 + 1 × 5 = 10            |
+
+The planner takes the index. Then `age > 30` is checked for the row that it finds.
+
+<Tradeoff>
+  PostgreSQL estimates the number of rows from
+  [statistics](https://www.postgresql.org/docs/current/planner-stats.html) that `ANALYZE`
+  collects from time to time.
+
+  We count in the tree itself, when the query is planned. So the count is up to date, and
+  there is nothing to collect. The price is a few page reads for each plan, and that we only
+  know about ranges of keys: for a column without an index, such as `age`, there is nothing to
+  count.
+</Tradeoff>
+
+Next, how a plan runs: [the steps of a query](steps.mdx).

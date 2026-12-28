@@ -1,0 +1,54 @@
+import { Call } from "../src/guide";
+
+# Catalog
+
+The **catalog** is what a database knows about itself: its tables, indexes, views and
+sequences. To read a row, we need the definition of its table: its ID, its columns and their
+types, its primary key and its indexes.
+
+The catalog has no file of its own. A definition is a key and a value in the same tree as the
+rows. Tables have the IDs from 100 up, and the IDs below 100 are for the database itself:
+
+| Key                   | Value                                                |
+| --------------------- | ---------------------------------------------------- |
+| `[0][table name]`     | The definition of the table, with its indexes        |
+| `[1][next_id]`        | The ID that the next table or index gets             |
+| `[2][table ID]`       | The highest row number that the table ever used, if no row has it any more |
+| `[3][view name]`      | A view                                               |
+| `[4][sequence name]`  | A sequence                                           |
+| `[5][function name]`  | A function                                           |
+
+A name in a key is written with the [key encoding](key-encoding.mdx), in lower case. A
+definition is written with the [row encoding](row-encoding.mdx), with a number in front of each
+field that says what the field is.
+
+---
+
+## A statement
+
+```sql
+CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT, email TEXT);
+```
+
+| Step | Operation                                                                 |
+| ---- | ------------------------------------------------------------------------- |
+| 1    | <Call>Get([1][next_id])</Call> gives 100, the ID of the new table         |
+| 2    | <Call>Put([1][next_id], 101)</Call>                                       |
+| 3    | <Call>Put([0][users], definition)</Call>                                  |
+
+After that, a statement that uses `users` begins with <Call>Get([0][users])</Call>.
+
+---
+
+## What we get
+
+The catalog is in the tree, so everything that we built for the tree holds for it as well:
+
+| What we get               | Why                                                                              |
+| ------------------------- | -------------------------------------------------------------------------------- |
+| `CREATE TABLE` in a transaction | It is a write like any other, and can be rolled back                       |
+| Conflicts are found       | A transaction reads the definition of each table that it uses. If someone changes that table meanwhile, its commit [fails](multiple-writers.mdx#conflict) |
+| A catalog for each branch | A branch is a root, and the catalog is under it                                  |
+| Going back in time        | The root of an earlier time has the tables of that time                          |
+
+Next, from a statement to operations: [the query](query.mdx).

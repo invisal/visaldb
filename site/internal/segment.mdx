@@ -1,0 +1,101 @@
+import { RowEncoding } from "../src/illustrations/row-encoding";
+import { Tradeoff } from "../src/tradeoff";
+
+{/* One segment, from its first byte. Not to scale. The pages have the color of their kind: leaves green, an internal node blue. */}
+export const segment = [
+  {
+    fields: [
+      { label: "Header", bytes: 4096, subtle: true },
+      { label: "Page 40", bytes: 1210, color: "green" },
+      { label: "Page 41", bytes: 880, color: "green" },
+      { label: "Page 52", bytes: 1503, color: "blue" },
+    ],
+  },
+];
+
+# Segment
+
+Every flush writes one **segment**: a file with its new pages. A segment is written once, and
+never changed. A database is a row of segments, numbered 1, 2, 3 and so on.
+
+This fits [copy on write](copy-on-write.mdx): a commit only adds pages, so the storage only
+has to add files. Object storage such as S3 can do no more than that, as it cannot change a
+part of an object. The same segments can also be files in a directory on a local disk.
+
+<figure>
+  <RowEncoding groups={segment} />
+  <figcaption>One segment: its header, and then its pages, one after the other.</figcaption>
+</figure>
+
+| Part   | What it has                                                                    |
+| ------ | ------------------------------------------------------------------------------ |
+| Header | The number of the segment, the time of the flush, the root of every branch, and the ID and length of each page |
+| Pages  | Sorted by ID. Each one is compressed on its own                                |
+
+The header has every root, and a root with its pages is a whole database. So a segment says by
+itself what the database was at its flush.
+
+---
+
+## Compressed page by page
+
+Each page is compressed on its own, with LZ4. So to read one page, we need only the bytes of
+that page.
+
+<Tradeoff>
+  Compressing several pages together makes a segment smaller. We measured blocks of 16 KB and of
+  1 MB: they save at most 2% more, and reading one page takes 4 to 200 times as long.
+</Tradeoff>
+
+---
+
+## Page map
+
+A page ID does not say where a page is. The **page map** does: for each page that is in use, it
+has the segment, where the page starts there, and its length. It is kept in memory.
+
+| Page ID | Segment | Starts at | Length |
+| ------- | ------- | --------- | ------ |
+| 40      | 7       | 4096      | 1210   |
+| 41      | 7       | 5306      | 880    |
+| 52      | 7       | 6186      | 1503   |
+| 57      | 9       | 4096      | 2034   |
+
+To read page 41, we look it up, read 880 bytes of segment 7 from byte 5306, and decompress
+them. The [checksum](page.mdx#checksum) of a page has its ID in it, so a page that was read
+from the wrong place is found.
+
+A page ID is never used again. So an ID always means the same bytes, and the page map of an
+earlier time is still right today. This is what makes it safe to go back in time.
+
+---
+
+## Checkpoint
+
+The page map is not in any segment: a segment only lists its own pages. When a database is
+opened, the page map is built from the headers of its segments, in order. The newest record of
+a page ID wins.
+
+Reading every header since the first segment would take longer and longer. So after every 100
+segments, a **checkpoint** is written: a file with the whole page map at that segment. For 1 GB
+of pages, it takes about 1 to 2 MB.
+
+Opening reads the newest checkpoint, then the headers of the segments after it, and then what
+[the log](log.mdx#after-a-crash) has that no segment has yet.
+
+---
+
+## One writer
+
+A segment is created only if no segment has its number yet. That one request is the moment its
+commits are in the storage for good.
+
+It also keeps two servers from writing the same database. If segment 42 is there already,
+another server has written it. That server has taken over, and this one must stop.
+
+<Tradeoff>
+  Only one server can use a database, and whoever opens it last has it. There are no read
+  replicas.
+</Tradeoff>
+
+Next, where the segments are kept: [object storage](object-storage.mdx).
