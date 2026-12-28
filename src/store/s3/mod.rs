@@ -855,12 +855,13 @@ impl<O: ObjectStore> S3Store<O> {
         self.turns.waits()
     }
 
-    /// Whether the segments have everything that the local log has.
+    /// Whether the segments have everything that the local log has. Not while a segment is
+    /// unsure: if it arrives, the segments have what the log had when it was sent.
     #[cfg(test)]
     fn is_flushed(&self) -> bool {
         let state = self.state();
         let is_empty = |local: &Local| local.pages.is_empty() && local.branches == state.branches;
-        state.local.as_ref().is_some_and(is_empty)
+        state.unsure.is_none() && state.local.as_ref().is_some_and(is_empty)
     }
 
     /// Makes the next write to the local log fail, for tests.

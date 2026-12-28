@@ -142,6 +142,9 @@ const SEEDS_THAT_FAILED: &[u64] = &[
     // The disk was lost before the log was uploaded, and a restore to that time says so. The model
     // did not know that.
     1798281652910904811,
+    // With a local log: a flush with a new branch may have arrived, and then the branch was
+    // deleted. The log was the same as the sure segments again, and the model took that as flushed.
+    1798415310809337377,
 ];
 
 #[test]
