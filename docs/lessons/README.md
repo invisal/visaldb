@@ -55,6 +55,8 @@ still hold.
 | 043 | 2026-12-27 | [A late upload with a new name](043-a-late-upload-with-a-new-name.md) | A name that others calculate with is decided when the thing is made, not when it is sent |
 | 044 | 2026-12-27 | [An index that no test read](044-an-index-that-no-test-read.md) | A test of a fast way must show that the fast way ran. With a small table the planner reads all rows, and both ways agree |
 | 045 | 2026-12-27 | [A record has no size of its own](045-a-record-has-no-size-of-its-own.md) | With a prefix for each node, what a record takes depends on its neighbors. A split or a merge builds the node to know that it fits |
+| 046 | 2026-12-28 | [A disk that slows down on its own](046-a-disk-that-slows-down.md) | When two runs differ, measure the disk alone before the code |
+| 047 | 2026-12-28 | [A limit that slows one side](047-a-limit-that-slows-one-side.md) | A limit must hold both sides of a comparison, or neither |
 
 ## Adding a note
 
