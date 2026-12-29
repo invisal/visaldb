@@ -27,7 +27,8 @@ use crate::{
 };
 
 /// How many triggers can run inside of each other. Each one needs stack, of which threads
-/// usually have 2 MB.
+/// usually have 2 MB. All of them need less than 1 MB with optimization, and 6 to 8 MB without,
+/// so the server gives its threads more.
 pub const MAX_NESTED: usize = 32;
 
 /// Most messages of RAISE that are kept for one statement.

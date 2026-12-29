@@ -17,8 +17,6 @@
 //!
 //! The header has everything after the flush, with the root of every branch. So a segment
 //! stands alone: it is the commit point of what is in it.
-//!
-//! In version 1, every page is whole, and there are no lengths.
 
 use std::collections::BTreeMap;
 
@@ -43,7 +41,7 @@ const MAX_HEADER_LENGTH: usize = 16 << 20;
 const PAGE_IDS: u32 = 1;
 /// Pages of older segments that a restore brings back, and where they are.
 const RESTORED: u32 = 2;
-/// The length of each page. Not in version 1.
+/// The length of each page.
 const LENGTHS: u32 = 3;
 
 /// How a page is compressed, before what is compressed. There is only this way.
@@ -149,9 +147,7 @@ impl SegmentHeader {
             ));
         }
         let mut reader = Reader(checked(&header[..length])?);
-        reader.bytes(8)?;
-        let version = reader.u32()?;
-        reader.u32()?;
+        reader.bytes(PREFIX_LENGTH)?;
         let database = DatabaseId(reader.array()?);
         let sequence = reader.u64()?;
         let writer = reader.u64()?;
@@ -167,12 +163,9 @@ impl SegmentHeader {
             match kind {
                 PAGE_IDS if pages.is_none() => pages = Some(read_page_ids(&mut section)?),
                 PAGE_IDS => return Err(Error::CorruptObject("two lists of pages")),
-                LENGTHS if lengths.is_none() && version > 1 => {
-                    lengths = Some(read_lengths(&mut section)?);
-                }
-                RESTORED if restored.is_none() => {
-                    restored = Some(read_places(&mut section, version)?);
-                }
+                LENGTHS if lengths.is_none() => lengths = Some(read_lengths(&mut section)?),
+                LENGTHS => return Err(Error::CorruptObject("two lists of lengths")),
+                RESTORED if restored.is_none() => restored = Some(read_places(&mut section)?),
                 RESTORED => return Err(Error::CorruptObject("two lists of restored pages")),
                 _ => {
                     return Err(Error::CorruptObject(
@@ -184,10 +177,7 @@ impl SegmentHeader {
         }
         reader.end()?;
         let pages: Vec<_> = pages.ok_or(Error::CorruptObject("it has no list of pages"))?;
-        let lengths = match version {
-            1 => vec![PAGE_SIZE as u16; pages.len()],
-            _ => lengths.unwrap_or_default(),
-        };
+        let lengths = lengths.unwrap_or_default();
         if lengths.len() != pages.len() {
             return Err(Error::CorruptObject("not every page has a length"));
         }
@@ -562,45 +552,20 @@ mod tests {
         assert!(read > 100, "{read}");
     }
 
-    /// As version 1 of the format wrote it.
+    /// Version 1 was never in a release, and nothing reads it.
     #[test]
-    fn reads_a_segment_from_before_pages_were_compressed() {
-        let mut expected = header(vec![PageId(5), PageId(8)]);
-        expected.lengths = vec![PAGE_SIZE as u16; 2];
-        let place = Location::of_slot(40, 7).unwrap();
-        expected.restored = vec![(PageId(3), place)];
-        let mut writer = Writer::default();
-        writer.bytes(MAGIC);
-        writer.u32(1);
-        writer.u32(0);
-        writer.bytes(&expected.database.0);
-        let numbers = [
-            expected.sequence,
-            expected.writer,
-            expected.log,
-            expected.time,
-        ];
-        numbers.into_iter().for_each(|number| writer.u64(number));
-        writer.u64(expected.next_page_id);
-        writer.branches(&expected.branches).unwrap();
-        writer.u32(2);
-        // The count, the first ID, and the difference to it.
-        writer.u32(PAGE_IDS);
-        writer.u32(3);
-        writer.bytes(&[2, 5, 3]);
-        // The count, the ID, the segment as a signed number, and the slot.
-        writer.u32(RESTORED);
-        writer.u32(4);
-        writer.bytes(&[1, 3, 80, 7]);
-        let length = writer.0.len() + 4;
-        writer.0[12..16].copy_from_slice(&(length as u32).to_le_bytes());
-        writer.checksum();
-        writer.0.resize(PAGE_SIZE, 0);
-        let pages = vec![page(1), page(2)];
-        for page in &pages {
-            writer.bytes(page.bytes());
+    fn refuses_older_versions_of_the_format() {
+        let bytes = header(vec![PageId(5)]).encode().unwrap();
+        for older in 0..FORMAT_VERSION {
+            let mut bytes = bytes.clone();
+            bytes[8..12].copy_from_slice(&older.to_le_bytes());
+            match SegmentHeader::decode(&bytes) {
+                Err(Error::CorruptObject(reason)) => {
+                    assert_eq!(reason, "in a format that is no longer known");
+                }
+                other => panic!("{other:?}"),
+            }
         }
-        assert_eq!(decode(&writer.0).unwrap(), (expected, pages));
     }
 
     #[test]

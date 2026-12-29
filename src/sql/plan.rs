@@ -1666,7 +1666,9 @@ fn point_way(limits: &Limits<'_>, needed: &Needed) -> Option<Access> {
     let indexes = table.indexes.iter().enumerate();
     let unique = indexes.filter(|(_, index)| index.unique && index.columns.iter().all(is_single));
     let keys = table.primary_key.iter().all(is_single).then_some(None);
-    let mut ways = keys.into_iter().chain(unique.map(|(position, _)| Some(position)));
+    let mut ways = keys
+        .into_iter()
+        .chain(unique.map(|(position, _)| Some(position)));
     ways.find_map(|position| {
         let way = way(limits, needed, position)?;
         (way.ranges.len() <= 1 && way.is_unique(table)).then_some(way)

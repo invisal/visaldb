@@ -28,6 +28,19 @@ pub enum TextFunction {
     /// Where the second text is in the first one, or 0.
     Position,
     StartsWith,
+    /// The MD5 of the bytes of the text, as 32 hexadecimal digits.
+    Md5,
+    /// The part with this number, counted from 1, of a text that is split at a separator. A
+    /// negative number counts from the end.
+    SplitPart,
+    /// The text with so many characters: filled at this side with spaces or with another
+    /// text, or cut at its end.
+    Pad(Side),
+    /// Each word with a capital first and small letters after it.
+    InitCap,
+    Reverse,
+    /// The text so many times.
+    Repeat,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,6 +87,10 @@ impl TextFunction {
             F::Replace => (3, vec![Text, Text, Text]),
             F::Left | F::Right => (2, vec![Text, Integer]),
             F::Position | F::StartsWith => (2, vec![Text, Text]),
+            F::Md5 | F::InitCap | F::Reverse => (1, vec![Text]),
+            F::SplitPart => (3, vec![Text, Text, Integer]),
+            F::Pad(_) => (2, vec![Text, Integer, Text]),
+            F::Repeat => (2, vec![Text, Integer]),
         };
         let fits = (least..=all.len()).contains(&count);
         fits.then(|| all[..count].to_vec())
@@ -160,10 +177,122 @@ impl TextFunction {
             (TextFunction::StartsWith, [Value::Text(start)]) => {
                 return Ok(Value::Boolean(text.starts_with(start.as_str())));
             }
+            (TextFunction::Md5, []) => {
+                let digits = md5(text.as_bytes()).map(|byte| format!("{byte:02x}"));
+                digits.concat()
+            }
+            (TextFunction::SplitPart, [Value::Text(separator), Value::Integer(number)]) => {
+                split_part(text, separator, *number)?.to_owned()
+            }
+            (TextFunction::Pad(side), [Value::Integer(count)]) => pad(text, *count, " ", side)?,
+            (TextFunction::Pad(side), [Value::Integer(count), Value::Text(with)]) => {
+                pad(text, *count, with, side)?
+            }
+            (TextFunction::InitCap, []) => {
+                let mut in_word = false;
+                let letters = text.chars().map(|letter| {
+                    let changed = if in_word {
+                        lower(letter)
+                    } else {
+                        upper(letter)
+                    };
+                    in_word = letter.is_alphanumeric();
+                    changed
+                });
+                letters.collect()
+            }
+            (TextFunction::Reverse, []) => text.chars().rev().collect(),
+            (TextFunction::Repeat, [Value::Integer(count)]) => {
+                let count = usize::try_from(*count).unwrap_or(0);
+                check_length([text.len().saturating_mul(count)].into_iter())?;
+                text.repeat(count)
+            }
             _ => return Ok(Value::Null),
         };
         Ok(Value::Text(result))
     }
+}
+
+fn split_part<'t>(text: &'t str, separator: &str, number: i64) -> Result<&'t str> {
+    let position = match number {
+        0 => return Err(Error::Calculation("the part of split_part must not be 0")),
+        number => usize::try_from(number.unsigned_abs() - 1).unwrap_or(usize::MAX),
+    };
+    // Nothing splits it, so it is its only part.
+    if separator.is_empty() {
+        return Ok(if position == 0 { text } else { "" });
+    }
+    let part = match number > 0 {
+        true => text.split(separator).nth(position),
+        false => text.rsplit(separator).nth(position),
+    };
+    Ok(part.unwrap_or(""))
+}
+
+/// Returns the text with `count` characters. A longer one loses its end, on both sides.
+fn pad(text: &str, count: i64, with: &str, side: Side) -> Result<String> {
+    let count = count.max(0);
+    let missing = count - length(text);
+    if missing <= 0 || with.is_empty() {
+        return Ok(take(text, count).to_owned());
+    }
+    // A character has at most 4 bytes.
+    check_length(
+        [usize::try_from(count)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(4)]
+        .into_iter(),
+    )?;
+    let filling: String = with.chars().cycle().take(missing as usize).collect();
+    Ok(match side {
+        Side::Start => filling + text,
+        _ => text.to_owned() + &filling,
+    })
+}
+
+/// MD5, as RFC 1321 describes it.
+fn md5(bytes: &[u8]) -> [u8; 16] {
+    const SHIFTS: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
+    let mut state: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+    let mut message = bytes.to_vec();
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend((bytes.len() as u64).wrapping_mul(8).to_le_bytes());
+    for block in message.chunks_exact(64) {
+        let word = |index: usize| {
+            let bytes = &block[index * 4..index * 4 + 4];
+            u32::from_le_bytes(bytes.try_into().expect("4 bytes"))
+        };
+        let [mut a, mut b, mut c, mut d] = state;
+        for step in 0..64 {
+            let (mixed, index) = match step / 16 {
+                0 => ((b & c) | (!b & d), step),
+                1 => ((d & b) | (!d & c), (5 * step + 1) % 16),
+                2 => (b ^ c ^ d, (3 * step + 5) % 16),
+                _ => (c ^ (b | !d), (7 * step) % 16),
+            };
+            // The whole part of 2^32 times the sine of the step, counted from 1.
+            let constant = (((step + 1) as f64).sin().abs() * 4_294_967_296.0) as u32;
+            let sum = a
+                .wrapping_add(mixed)
+                .wrapping_add(constant)
+                .wrapping_add(word(index));
+            let shift = SHIFTS[step / 16 * 4 + step % 4];
+            (a, d, c) = (d, c, b);
+            b = b.wrapping_add(sum.rotate_left(shift));
+        }
+        let sums = [a, b, c, d];
+        for (state, sum) in state.iter_mut().zip(sums) {
+            *state = state.wrapping_add(sum);
+        }
+    }
+    let mut result = [0; 16];
+    for (bytes, word) in result.chunks_exact_mut(4).zip(state) {
+        bytes.copy_from_slice(&word.to_le_bytes());
+    }
+    result
 }
 
 fn length(text: &str) -> i64 {
@@ -240,5 +369,106 @@ fn only_one(character: char, mut changed: impl Iterator<Item = char>) -> char {
     match (changed.next(), changed.next()) {
         (Some(changed), None) => changed,
         _ => character,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(function: TextFunction, arguments: &[Value]) -> Result<Value> {
+        let arguments: Vec<_> = arguments.iter().map(Cow::Borrowed).collect();
+        function.call(&arguments)
+    }
+
+    fn text(text: &str) -> Value {
+        Value::Text(text.to_owned())
+    }
+
+    /// The examples of RFC 1321, and lengths around the end of a block.
+    #[test]
+    fn md5_is_as_its_rfc_says() {
+        let cases = [
+            ("", "d41d8cd98f00b204e9800998ecf8427e"),
+            ("a", "0cc175b9c0f1b6a831c399e269772661"),
+            ("abc", "900150983cd24fb0d6963f7d28e17f72"),
+            ("message digest", "f96b697d7cb7938d525a2f31aaf161d0"),
+            (
+                "abcdefghijklmnopqrstuvwxyz",
+                "c3fcd3d76192e4007dfb496cca67e13b",
+            ),
+            (
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+                "d174ab98d277d9f5a5611c2c9f419d9f",
+            ),
+            (
+                "12345678901234567890123456789012345678901234567890123456789012345678901234567890",
+                "57edf4a22be3c955ac49da2e2107b67a",
+            ),
+        ];
+        for (input, expected) in cases {
+            let found = call(TextFunction::Md5, &[text(input)]).unwrap();
+            assert_eq!(found, text(expected), "{input:?}");
+        }
+        assert_eq!(
+            call(TextFunction::Md5, &[Value::Null]).unwrap(),
+            Value::Null
+        );
+    }
+
+    /// As PostgreSQL documents them. Not yet compared with a running one.
+    #[test]
+    fn texts_are_split_padded_and_turned() {
+        use TextFunction::{InitCap, Pad, Repeat, Reverse, SplitPart};
+        let int = Value::Integer;
+        let cases = [
+            (SplitPart, vec![text("a,b,c"), text(","), int(2)], "b"),
+            (SplitPart, vec![text("a,b,c"), text(","), int(-1)], "c"),
+            (SplitPart, vec![text("a,b,c"), text(","), int(4)], ""),
+            (SplitPart, vec![text("a,b,c"), text(","), int(-4)], ""),
+            (SplitPart, vec![text("a--b"), text("--"), int(2)], "b"),
+            (SplitPart, vec![text("a,b"), text(""), int(1)], "a,b"),
+            (SplitPart, vec![text("a,b"), text(""), int(-1)], "a,b"),
+            (SplitPart, vec![text("a,b"), text(""), int(2)], ""),
+            (SplitPart, vec![text(",a"), text(","), int(1)], ""),
+            (Pad(Side::Start), vec![text("7"), int(3), text("0")], "007"),
+            (Pad(Side::Start), vec![text("hi"), int(5)], "   hi"),
+            (
+                Pad(Side::Start),
+                vec![text("hi"), int(7), text("xy")],
+                "xyxyxhi",
+            ),
+            (
+                Pad(Side::End),
+                vec![text("hi"), int(5), text("xy")],
+                "hixyx",
+            ),
+            (Pad(Side::End), vec![text("hi"), int(4)], "hi  "),
+            // A longer text loses its end, on both sides.
+            (Pad(Side::Start), vec![text("hello"), int(2)], "he"),
+            (Pad(Side::End), vec![text("hello"), int(2)], "he"),
+            (Pad(Side::Start), vec![text("hi"), int(0)], ""),
+            (Pad(Side::Start), vec![text("hi"), int(-3)], ""),
+            (Pad(Side::Start), vec![text("hi"), int(5), text("")], "hi"),
+            (Pad(Side::Start), vec![text("é"), int(3), text("ü")], "üüé"),
+            (
+                InitCap,
+                vec![text("hi THOMAS o'neil_x élan")],
+                "Hi Thomas O'Neil_X Élan",
+            ),
+            (InitCap, vec![text("3rd man")], "3rd Man"),
+            (Reverse, vec![text("abc é")], "é cba"),
+            (Repeat, vec![text("ab"), int(3)], "ababab"),
+            (Repeat, vec![text("ab"), int(0)], ""),
+            (Repeat, vec![text("ab"), int(-1)], ""),
+        ];
+        for (function, arguments, expected) in cases {
+            let found = call(function, &arguments).unwrap();
+            assert_eq!(found, text(expected), "{function:?} {arguments:?}");
+        }
+        assert!(call(SplitPart, &[text("a"), text(","), int(0)]).is_err());
+        assert!(call(Repeat, &[text("ab"), int(i64::MAX)]).is_err());
+        assert!(call(Pad(Side::Start), &[text("a"), int(i64::MAX)]).is_err());
+        assert_eq!(call(Reverse, &[Value::Null]).unwrap(), Value::Null);
     }
 }

@@ -60,6 +60,7 @@ still hold.
 | 048 | 2026-12-28 | [The same again is not flushed](048-the-same-again-is-not-flushed.md) | Equal to what is sure does not mean saved, while something is unsure |
 | 049 | 2026-12-29 | [A name that can be read is not on the disk](049-a-name-that-can-be-read.md) | Whoever opens a directory syncs it before anyone builds on what is there |
 | 050 | 2026-12-29 | [Room for as many rows as a client asks for](050-room-for-rows-that-were-asked-for.md) | A number from a client is not a size until it has a limit |
+| 051 | 2026-12-29 | [A stack that only fits when optimized](051-a-stack-that-only-fits-when-optimized.md) | Measure how many bytes of stack a limit needs, in the build that needs the most |
 
 ## Adding a note
 

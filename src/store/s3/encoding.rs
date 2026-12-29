@@ -181,15 +181,16 @@ pub fn checked(bytes: &[u8]) -> Result<&[u8]> {
     Ok(content)
 }
 
-/// Checks the start of an object: what it is, and that this version can read it.
-pub fn check_kind(reader: &mut Reader, magic: &[u8; 8], version: u32) -> Result<u32> {
+/// Checks the start of an object: what it is, and that it has the one version of its format
+/// that this program reads. The numbers below it were never in a release.
+pub fn check_kind(reader: &mut Reader, magic: &[u8; 8], version: u32) -> Result<()> {
     if reader.bytes(8).ok() != Some(magic.as_slice()) {
         return Err(Error::CorruptObject(
             "not the kind of object that was expected",
         ));
     }
     match reader.u32() {
-        Ok(found) if (1..=version).contains(&found) => Ok(found),
+        Ok(found) if found == version => Ok(()),
         Ok(found) if found > version => {
             Err(Error::CorruptObject("made by a newer version of visaldb"))
         }

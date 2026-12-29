@@ -51,6 +51,12 @@ Positions and lengths count characters, not bytes.
 | `left(t, n)`, `right(t, n)` | |
 | `strpos(t, wanted)` | Also `position(wanted IN t)`. 0 if it is not there |
 | `starts_with(t, start)` | |
+| `split_part(t, separator, n)` | The part with the number `n`, from 1. A negative `n` counts from the end. Empty if there is no such part |
+| `lpad(t, n [, fill])`, `rpad(t, n [, fill])` | The text with `n` characters, filled with spaces or with `fill`. A longer text loses its end |
+| `repeat(t, n)` | |
+| `reverse(t)` | |
+| `initcap(t)` | Each word with a capital first, and small letters after it |
+| `md5(t)` | 32 hexadecimal digits |
 
 A text that a function makes can have at most 256 MB.
 
@@ -60,6 +66,12 @@ A text that a function makes can have at most 256 MB.
 |---|---|
 | `+`, `-`, `*`, `/`, `%` | Integers divide as integers. Too large a result is an error, and so is dividing by 0 |
 | `abs(x)` | |
+| `mod(a, b)` | The same as `a % b` |
+| `round(x)`, `trunc(x)`, `floor(x)`, `ceil(x)`, `ceiling(x)` | Of a decimal, a decimal. Of a real or an integer, a real. `round` takes a half away from zero for a decimal, and to the even number for a real, as PostgreSQL does. A number in the statement, such as `2.5`, is a decimal |
+| `round(x, n)`, `trunc(x, n)` | With `n` digits after the point, as a decimal. A negative `n` rounds to tens, hundreds and so on |
+| `power(a, b)`, `pow(a, b)`, `sqrt(x)` | Always a real |
+| `greatest(a, b, ...)`, `least(a, b, ...)` | Of any type that can be compared. Those that are NULL are left out |
+| `random()` | A real from 0 up to 1. Not in an index |
 
 ### Conditions and NULL
 
@@ -84,6 +96,13 @@ They cannot have an argument, such as `current_timestamp(3)`.
 | `time + interval '1 day'`, `time - interval '90 minutes'` | Months are added first, then days, then the rest. A day that the new month does not have becomes its last day |
 | `date_trunc('hour', time)` | The start of the unit: `microseconds`, `milliseconds`, `second`, `minute`, `hour`, `day`, `week`, `month`, `quarter` or `year`. Weeks begin on Monday |
 | `time_bucket('15 minutes', time)` | The start of the bucket, as in TimescaleDB. Buckets of days and less are counted from Monday 2000-01-03, so those of a week begin on Monday. Those of months are counted from January 2000 |
+
+| | Notes |
+|---|---|
+| `extract(part FROM time)` | A decimal. The parts: `year`, `quarter`, `month`, `week`, `isoyear`, `day`, `doy`, `dow` (0 is Sunday), `isodow` (7 is Sunday), `hour`, `minute`, `second`, `milliseconds`, `microseconds` and `epoch`. Weeks are those of ISO 8601 |
+| `date_part('part', time)` | The same as a real. The part must be written in the statement |
+| `to_char(time, pattern)` | The time as a text. The patterns: `YYYY`, `YY`, `IYYY`, `MM`, `Month`, `Mon`, `DD`, `DDD`, `D`, `Day`, `Dy`, `IW`, `Q`, `HH24`, `HH12`, `HH`, `MI`, `SS`, `MS`, `US`, `AM`, `PM` and `TZ`. A name is written as its pattern is: `MONTH`, `Month` or `month`. `FM` before a pattern leaves out its zeros and spaces, and a text in double quotes stays as it is |
+| `to_timestamp(seconds)` | The `TIMESTAMPTZ` that is so many seconds after the start of 1970 |
 
 - The time is a `TIMESTAMP`, a `TIMESTAMPTZ` or a `DATE`. The result of a `DATE` is a
   `TIMESTAMP`, and the others keep their type. All times are UTC, so a day has 24 hours.
@@ -683,5 +702,9 @@ Where we are different on purpose:
 | Sequences | Objects of their own | Only the numbers of one column, counting by one |
 | Arrays | A type of column | Only texts such as `{1,2}`, for the catalog and for `ANY` |
 | Collations | Many | Texts are compared by their bytes |
+| `power` and `sqrt` of a `DECIMAL` | A `DECIMAL` | A `REAL` |
+| `round(x, n)` of a `REAL` | An error | Works, and gives a `DECIMAL` |
+| `to_char` | Also for numbers, and with many more patterns | Only for times |
+| Capitals in names | `Users` without quotes is `users`, and `"Users"` is another name | A name is kept as it was written, with or without quotes, and found in any writing: `users`, `Users` and `"USERS"` are one table. Only for the letters A to Z: `é` and `É` are two names |
 | `NULL` in an index | Can be the largest value | Always the smallest |
 | Parameters | `$1` | `$1`, `?1` or `?`, but not mixed in one statement |

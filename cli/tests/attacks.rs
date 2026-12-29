@@ -18,6 +18,10 @@
 //!
 //! What it does not test: TLS, a client that sends slowly on purpose, and many connections at
 //! once. An answer is not checked either, only that honest clients still get the right one.
+//!
+//! Only on Linux: the memory and the threads of the server are read from `/proc`.
+
+#![cfg(target_os = "linux")]
 
 use std::{
     collections::BTreeMap,

@@ -101,8 +101,11 @@ use crate::{
 
 pub const DEFAULT_PORT: u16 = 5432;
 
-/// For deep expressions. Only what is used takes memory.
-const STACK_BYTES: usize = 8 << 20;
+/// For deep expressions, and for triggers that run inside of each other. Only what is used
+/// takes memory. The most triggers inside of each other need less than 1 MB with optimization,
+/// and between 6 and 8 MB without, which the tests run (see
+/// `docs/lessons/051-a-stack-that-only-fits-when-optimized.md`).
+const STACK_BYTES: usize = 32 << 20;
 
 pub fn run(arguments: &[String]) -> Result<(), Failure> {
     let Some(mut config) = read_arguments(arguments)? else {

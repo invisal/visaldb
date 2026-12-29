@@ -19,6 +19,7 @@ use super::branch;
 use super::copy::{Copy, Format};
 use super::like::Like;
 use super::pg::{self, functions::PgFunction};
+use super::scalar::{Part, ScalarFunction};
 use super::search::SearchFunction;
 use super::sequence;
 use super::syntax::{
@@ -2645,6 +2646,22 @@ impl Converter {
             }
             Expr::In { .. } => return unsupported("this kind of IN"),
             Expr::Interval(_) => return unsupported(INTERVAL_ALONE),
+            Expr::Extract { field, expr, .. } => {
+                let Some(part) = Part::named(&field.to_string()) else {
+                    return unsupported(format!("EXTRACT of {field}"));
+                };
+                let function = ScalarFunction::Part(part, true);
+                Expression::Scalar(function, vec![self.expression(*expr)?])
+            }
+            // Without `TO` a unit of time, and without a scale.
+            Expr::Floor {
+                expr,
+                field: ast::CeilFloorKind::DateTimeField(ast::DateTimeField::NoDateTime),
+            } => Expression::Scalar(ScalarFunction::Floor, vec![self.expression(*expr)?]),
+            Expr::Ceil {
+                expr,
+                field: ast::CeilFloorKind::DateTimeField(ast::DateTimeField::NoDateTime),
+            } => Expression::Scalar(ScalarFunction::Ceiling, vec![self.expression(*expr)?]),
             _ => return unsupported("this kind of expression"),
         })
     }
@@ -2822,7 +2839,8 @@ impl Converter {
             "max" => Some(Function::Max),
             "string_agg" => Some(Function::StringAgg),
             "array_agg" => Some(Function::ArrayAgg),
-            "coalesce" | "nullif" | "abs" => None,
+            "coalesce" | "nullif" | "abs" | "mod" | "date_part" => None,
+            name if ScalarFunction::named(name).is_some() => None,
             name if text_function(name).is_some() || size_function(name).is_some() => None,
             _ => return unsupported(format!("function {name}")),
         };
@@ -2872,6 +2890,44 @@ impl Converter {
                         Err(Error::InvalidQuery(reason))
                     }
                 };
+            }
+            let wrong_count = || {
+                let reason = format!("{name} has the wrong number of arguments");
+                Error::InvalidQuery(reason)
+            };
+            if lower_name == "mod" {
+                let (Some(right), Some(left), true) =
+                    (arguments.pop(), arguments.pop(), arguments.is_empty())
+                else {
+                    return Err(wrong_count());
+                };
+                let (left, right) = (Box::new(left), Box::new(right));
+                return Ok(Expression::Arithmetic(Arithmetic::Remainder, left, right));
+            }
+            if lower_name == "date_part" {
+                let (Some(time), Some(Expression::Constant(Value::Text(part))), true) =
+                    (arguments.pop(), arguments.pop(), arguments.is_empty())
+                else {
+                    let reason = "date_part needs a part that is written in the statement, \
+                                  such as 'year', and a time";
+                    return Err(Error::InvalidQuery(reason.into()));
+                };
+                let Some(part) = Part::named(&part) else {
+                    return unsupported(format!("date_part of {part}"));
+                };
+                return Ok(Expression::Scalar(
+                    ScalarFunction::Part(part, false),
+                    vec![time],
+                ));
+            }
+            if let Some(function) = ScalarFunction::named(&lower_name) {
+                if !function.takes(arguments.len()) {
+                    return Err(wrong_count());
+                }
+                if function == ScalarFunction::Random {
+                    self.randoms += 1;
+                }
+                return Ok(Expression::Scalar(function, arguments));
             }
             let last = arguments.pop().map(Box::new);
             return match (
@@ -3468,6 +3524,13 @@ fn text_function(name: &str) -> Option<TextFunction> {
         "right" => TextFunction::Right,
         "strpos" => TextFunction::Position,
         "starts_with" => TextFunction::StartsWith,
+        "md5" => TextFunction::Md5,
+        "split_part" => TextFunction::SplitPart,
+        "lpad" => TextFunction::Pad(Side::Start),
+        "rpad" => TextFunction::Pad(Side::End),
+        "initcap" => TextFunction::InitCap,
+        "reverse" => TextFunction::Reverse,
+        "repeat" => TextFunction::Repeat,
         _ => return None,
     })
 }

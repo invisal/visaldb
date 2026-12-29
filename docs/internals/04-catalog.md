@@ -299,12 +299,17 @@ old way, and databases can have what is no longer wanted.
    indexes with the others. One function should check a new name for all of them. Later, it
    would refuse what users have already.
 
-5. **Keep definitions of each release as test data** (partly done). `src/relational/table/tests.rs`
+5. **Keep definitions of each release as test data** (done). `src/relational/table/tests.rs`
    has the bytes of a table with every feature, a view and a sequence. There is also a
    table with triggers, and a function. They must always be read
-   as the same thing, so they never change, and a new feature adds another one. Still
-   **proposed**: the same for the SQL texts, with a list of index expressions and checks that
-   must always parse, with their results.
+   as the same thing, so they never change, and a new feature adds another one.
+
+   For the SQL texts, `cli/tests/release/<version>/data` is a whole database as that release
+   wrote it, with checks, indexes on expressions and conditions, a view, a trigger with a
+   condition, a sequence and a time series. `cli/tests/release.rs` opens a copy with every later
+   version, runs `visaldb check`, which compares each index with its table, and asks the same
+   queries for the same answers. It also guards the segments, the checkpoint and the local
+   log. Each release adds its own database, and none is ever changed.
 
 6. **Let a broken index be dropped** (proposed). If its expression or condition cannot be bound, the
    table should still open, with that index marked as broken: not used, writes refused, and

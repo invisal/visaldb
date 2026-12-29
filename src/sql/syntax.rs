@@ -2,8 +2,8 @@
 
 use super::{
     branch::BranchStatement, copy::Copy, like::Like, pg::Level, pg::functions::PgFunction,
-    search::SearchFunction, sequence::SequenceStatement, text::TextFunction, time::TimeFunction,
-    trigger::TriggerStatement,
+    scalar::ScalarFunction, search::SearchFunction, sequence::SequenceStatement,
+    text::TextFunction, time::TimeFunction, trigger::TriggerStatement,
 };
 use crate::{
     btree::Order,
@@ -512,6 +512,8 @@ pub enum Expression {
     Time(TimeFunction, Box<Expression>),
     /// `||` or a function for texts.
     Text(TextFunction, Vec<Expression>),
+    /// A function for numbers or for the parts of a time, or `greatest` or `least`.
+    Scalar(ScalarFunction, Vec<Expression>),
     /// A function of PostgreSQL for its catalog, or one that reads it.
     Pg(PgFunction, Vec<Expression>),
     /// A function of full-text search, or `@@`.
@@ -625,6 +627,7 @@ impl Expression {
             | Expression::Or(all)
             | Expression::Coalesce(all)
             | Expression::Text(_, all)
+            | Expression::Scalar(_, all)
             | Expression::Search(_, all)
             | Expression::Pg(_, all) => {
                 all.iter_mut().for_each(|each| each.for_each_query(visit));

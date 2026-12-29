@@ -15,7 +15,8 @@ fn do_update_leaves_the_row_if_its_where_is_null() {
     let db = Database::new(MemoryStore::new());
     run(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT)").unwrap();
     run(&db, "INSERT INTO t VALUES (1, NULL), (2, 5)").unwrap();
-    let sql = "INSERT INTO t VALUES (1, 9), (2, 9) ON CONFLICT (id) DO UPDATE SET n = 7 WHERE t.n < 6";
+    let sql =
+        "INSERT INTO t VALUES (1, 9), (2, 9) ON CONFLICT (id) DO UPDATE SET n = 7 WHERE t.n < 6";
     run(&db, sql).unwrap();
     assert_eq!(rows(&db, "SELECT id, n FROM t ORDER BY id"), "1|NULL, 2|7");
 }
@@ -55,6 +56,9 @@ fn a_parent_with_null_in_its_key_has_no_children() {
         run(&db, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
     }
     assert_eq!(rows(&db, "SELECT id FROM c ORDER BY id"), "1, 2");
-    assert_eq!(rows(&db, "SELECT id, a, b FROM s ORDER BY id"), "1|1|NULL, 2|1|2");
+    assert_eq!(
+        rows(&db, "SELECT id, a, b FROM s ORDER BY id"),
+        "1|1|NULL, 2|1|2"
+    );
     assert_eq!(rows(&db, "SELECT id FROM n"), "1");
 }

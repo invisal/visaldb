@@ -5,6 +5,7 @@ use std::{borrow::Cow, cmp::Ordering, sync::Arc};
 use super::{
     like::Like,
     pg::functions::{CatalogRef, PgFunction},
+    scalar::ScalarFunction,
     search::SearchFunction,
     syntax::{Arithmetic, Comparison},
     text::TextFunction,
@@ -56,6 +57,8 @@ pub enum Expression {
     Time(TimeFunction, Box<Expression>),
     /// `||` or a function for texts.
     Text(TextFunction, Vec<Expression>),
+    /// A function for numbers or for the parts of a time, or `greatest` or `least`.
+    Scalar(ScalarFunction, Vec<Expression>),
     /// A function of PostgreSQL, with the catalog if it reads it.
     Pg(PgFunction, Vec<Expression>, Option<CatalogRef>),
     /// A function of full-text search, or `@@`.
@@ -244,6 +247,10 @@ impl Expression {
                 let arguments = arguments.iter().map(|each| each.evaluate(row));
                 function.call(&arguments.collect::<Result<Vec<_>>>()?)?
             }
+            Expression::Scalar(function, arguments) => {
+                let arguments = arguments.iter().map(|each| each.evaluate(row));
+                function.call(&arguments.collect::<Result<Vec<_>>>()?)?
+            }
             Expression::Pg(function, arguments, catalog) => {
                 let arguments = arguments
                     .iter()
@@ -329,6 +336,7 @@ impl Expression {
             | Expression::Member(..)
             | Expression::MemberText(..)
             | Expression::Text(..)
+            | Expression::Scalar(..)
             | Expression::Search(..)
             | Expression::Pg(..)
             | Expression::Time(..)
@@ -359,6 +367,7 @@ impl Expression {
             | Expression::Or(all)
             | Expression::Coalesce(all)
             | Expression::Text(_, all)
+            | Expression::Scalar(_, all)
             | Expression::Search(_, all)
             | Expression::Pg(_, all, _) => {
                 all.iter().for_each(visit);
@@ -426,7 +435,13 @@ impl Expression {
 
     /// Returns whether it can be another value each time, for the same row.
     pub fn is_random(&self) -> bool {
-        self.has(&|part| matches!(part, Expression::RandomUuid))
+        let is_random = |part: &Self| {
+            matches!(
+                part,
+                Expression::RandomUuid | Expression::Scalar(ScalarFunction::Random, _)
+            )
+        };
+        self.has(&is_random)
     }
 
     fn has(&self, is_wanted: &impl Fn(&Self) -> bool) -> bool {
@@ -499,6 +514,10 @@ impl Expression {
                 let all = all.into_iter().map(replace);
                 Expression::Text(function, all.collect::<Result<_>>()?)
             }
+            Expression::Scalar(function, all) => {
+                let all = all.into_iter().map(replace);
+                Expression::Scalar(function, all.collect::<Result<_>>()?)
+            }
             Expression::Pg(function, all, catalog) => {
                 let all = all.into_iter().map(replace);
                 Expression::Pg(function, all.collect::<Result<_>>()?, catalog)
@@ -531,6 +550,7 @@ impl Expression {
             Expression::Constant(_)
                 | Expression::Column(_)
                 | Expression::RandomUuid
+                | Expression::Scalar(ScalarFunction::Random, _)
                 | Expression::Subquery(_)
                 | Expression::Outer(_)
                 | Expression::RowNumber(_)

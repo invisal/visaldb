@@ -1,0 +1,105 @@
+id,name,email,age,balance,joined,born,profile,code,active,ratio,picture
+1,Alice,alice@example.com,30,120.50,2026-01-15 08:30:00+00,1996-02-29,"{""city"": ""Phnom Penh"", ""tags"": [""a"", ""b""]}",11111111-2222-3333-4444-555555555555,true,0.25,x'0001ff'
+3,carl van Der,,70,0.00,2026-02-28 23:59:59.999999+00,,,aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee,false,-0.5,x''
+4,Élise,elise@example.com,64,99999.99,2026-01-01 00:00:00+00,1962-12-31,"{""n"": 1.5, ""city"": null}",,false,,
+5,Anna,anna@example.com,0,7.00,2026-01-31 12:00:00+00,2026-01-01,"{""city"": ""Phnom Penh""}",,true,3.0,
+6,Running cats,,,0.00,2026-01-01 00:00:00+00,,,,true,,
+name
+Alice
+name,age
+Alice,30
+Anna,0
+name
+Alice
+Anna
+name
+Alice
+Élise
+name
+Alice
+Anna
+name
+Alice
+Anna
+Running cats
+Élise
+abs(age - 40) * 3 % 7,"coalesce(nullif(email, ''), 'none') || '/' || concat_ws('-', name, age)"
+,none/Running cats
+1,anna@example.com/Anna-0
+2,alice@example.com/Alice-30
+2,elise@example.com/Élise-64
+6,none/carl van Der-70
+"replace(rtrim(ltrim(name, 'A'), 'a'), ' ', '_')","right(name, 2)"
+Running_cats,ts
+carl_van_Der,er
+lice,ce
+nn,na
+Élise,se
+name,"round(balance, 1)",floor(ratio),"greatest(age, 18)","power(age, 2)","mod(age, 7)"
+Alice,120.5,0.0,30,900.0,2
+carl van Der,0.0,-1.0,70,4900.0,0
+Élise,100000.0,,64,4096.0,1
+Anna,7.0,3.0,18,0.0,0
+Running cats,0.0,,18,,
+name,extract(year FROM joined),"date_part('doy', born)","to_char(joined, 'YYYY-MM Mon FMDay')"
+Alice,2026,60.0,2026-01 Jan Thursday
+carl van Der,2026,,2026-02 Feb Saturday
+Élise,2026,365.0,2026-01 Jan Thursday
+Anna,2026,1.0,2026-01 Jan Saturday
+Running cats,2026,,2026-01 Jan Thursday
+md5(name),"lpad(initcap(name), 14, '.')","split_part(email, '@', 2)",reverse(name)
+64489c85dc2fe0787b85cd87214b3810,.........Alice,example.com,ecilA
+eeb01abbc60092be18295456ba0ec998,..Carl Van Der,,reD nav lrac
+a7ef444cc8c4b5155fdc537cdcca132f,.........Élise,example.com,esilÉ
+97a9d330e236c8d067f01da1894a5438,..........Anna,example.com,annA
+e270539b39f28cd121da25c48b8c83d1,..Running Cats,,stac gninnuR
+name
+Alice
+name
+carl van Der
+name
+Running cats
+id,person,total,note,changes
+1,1,61.00,FIRST,1
+2,1,150.25,second,0
+4,3,501.00,fixed price,0
+5,5,102.00,ÉTÉ,1
+id
+2
+1
+id,total > 100,octet_length(note)
+1,false,5
+5,true,5
+2,true,6
+4,true,11
+name,orders,total
+Alice,2,211.25
+Anna,1,102.00
+carl van Der,1,501.00
+id,title
+1,run 59
+2,two
+42,three
+device_id,time,temp,ok
+1,2026-03-01 00:00:00+00,20.5,true
+1,2026-03-01 00:01:00+00,21.0,true
+1,2026-03-01 00:16:00+00,-3.25,false
+2,2026-03-01 00:00:30+00,99.0,
+2,2026-03-02 12:00:00+00,0.0,true
+device_id,"time_bucket('15 minutes', time)",count(*),max(temp)
+1,2026-03-01 00:00:00+00,2,21.0
+1,2026-03-01 00:15:00+00,1,-3.25
+2,2026-03-01 00:00:00+00,1,99.0
+2,2026-03-02 12:00:00+00,1,0.0
+id,balance,joined,active
+7,0.00,2026-01-01 00:00:00+00,true
+id,title
+1,run 59
+2,two
+42,three
+43,four
+id,total,note,changes
+2,5.00,SECOND,1
+id
+4
+5

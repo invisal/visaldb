@@ -46,11 +46,10 @@ use super::disk::{Disk, DiskFile};
 use super::encoding::{DatabaseId, Reader, Writer};
 pub(super) use super::log_pages::LogPage;
 use super::log_pages::{LogPages, MOST_IN_MEMORY, Source};
-use crate::store::{Error, PAGE_SIZE, Page, PageId, Result, Root};
+use crate::store::{Error, Page, PageId, Result, Root};
 
 const MAGIC: &[u8; 8] = b"vdblog\0\0";
-/// Version 1 had no times, and only whole pages, without their kind. It can still be read.
-/// Version 2 did not say which pages a change replaced.
+/// The only version that is read. Versions 1 and 2 were never in a release.
 const FORMAT_VERSION: u32 = 3;
 const BASE: u8 = 0;
 const CHANGE: u8 = 1;
@@ -77,7 +76,7 @@ pub(super) struct Entry<'a> {
 
 /// A state that the database went through.
 pub(super) struct LoggedState {
-    /// When it began, or 0 in a log of version 1.
+    /// When it began.
     pub time: u64,
     pub branches: BTreeMap<String, Root>,
     /// What made it, or `None` for the base of a file.
@@ -535,7 +534,6 @@ fn read_records(
 ) -> Result<(Vec<LoggedState>, u64)> {
     let mut states = Vec::new();
     let mut log_pages = LogPages::new(source.clone(), MOST_IN_MEMORY);
-    let mut version = FORMAT_VERSION;
     let mut at = 0;
     loop {
         let Some(content) = record_at(bytes, at) else {
@@ -550,40 +548,29 @@ fn read_records(
                 // Its pages need none of the file before.
                 log_pages = LogPages::new(source.clone(), MOST_IN_MEMORY);
                 let is_log = reader.bytes(MAGIC.len())? == MAGIC;
-                version = reader.u32()?;
-                if !is_log || !(1..=FORMAT_VERSION).contains(&version) {
+                if !is_log || reader.u32()? != FORMAT_VERSION {
                     let reason = "the local log is of another version of visaldb";
                     return Err(Error::CorruptObject(reason));
                 }
                 if DatabaseId(reader.array()?) != database {
                     return Err(Error::CorruptObject("the local log is of another database"));
                 }
-                let time = if version > 1 { reader.u64()? } else { 0 };
                 states.push(LoggedState {
-                    time,
+                    time: reader.u64()?,
                     branches: reader.branches()?,
                     change: None,
                 });
             }
             (CHANGE, false) => {
-                let time = if version > 1 { reader.u64()? } else { 0 };
-                let replaced = match version {
-                    1 | 2 => None,
-                    _ => read_replaced(&mut reader)?,
-                };
+                let time = reader.u64()?;
+                let replaced = read_replaced(&mut reader)?;
                 let branches = reader.branches()?;
                 let next_page_id = reader.u64()?;
                 let count = reader.u32()? as usize;
                 let mut pages = Vec::with_capacity(count.min(content.len() / 8));
                 for _ in 0..count {
                     let id = PageId(reader.u64()?);
-                    let page = if version > 1 {
-                        log_pages.read(&mut reader, (content_at + content.len()) as u64)?
-                    } else {
-                        reader.bytes(PAGE_SIZE)?;
-                        let end = content_at + content.len() - reader.0.len();
-                        LogPage::whole(source.clone(), (end - PAGE_SIZE) as u64)
-                    };
+                    let page = log_pages.read(&mut reader, (content_at + content.len()) as u64)?;
                     pages.push((id, page));
                 }
                 states.push(LoggedState {
@@ -620,7 +607,7 @@ mod on_fake_disk;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::Version;
+    use crate::store::{PAGE_SIZE, Version};
     use crate::test_util::{Random, TemporaryDirectory};
 
     const DATABASE: DatabaseId = DatabaseId([5; 16]);
@@ -828,40 +815,28 @@ mod tests {
         assert!(changes(recovered) == expected);
     }
 
-    /// As version 1 of the format wrote it.
+    /// Versions 1 and 2 were never in a release. A version that is not known is refused, and
+    /// not taken for a torn end.
     #[test]
-    fn a_log_of_version_1_can_be_read() {
-        let directory = TemporaryDirectory::new("log-version-1");
+    fn a_log_of_another_version_is_refused() {
+        let directory = TemporaryDirectory::new("log-other-version");
         drop(Log::open(&Disk::default(), directory.path(), DATABASE).unwrap());
-        let mut base = Writer::default();
-        base.u8(BASE);
-        base.bytes(MAGIC);
-        base.u32(1);
-        base.bytes(&DATABASE.0);
-        base.branches(&branches(0)).unwrap();
-        let mut change = Writer::default();
-        change.u8(CHANGE);
-        change.branches(&branches(1)).unwrap();
-        change.u64(99);
-        change.u32(2);
-        for id in [7, 8] {
-            change.u64(id);
-            change.bytes(&[id as u8; PAGE_SIZE]);
+        let file = |version: u32| {
+            let mut base = Writer::default();
+            base.u8(BASE);
+            base.bytes(MAGIC);
+            base.u32(version);
+            base.bytes(&DATABASE.0);
+            base.u64(7);
+            base.branches(&branches(0)).unwrap();
+            let mut bytes = frame(base.0).unwrap();
+            bytes.extend([0; 5000]);
+            std::fs::write(path(&directory, 1), &bytes).unwrap();
+            Log::open(&Disk::default(), directory.path(), DATABASE).map(|_| ())
+        };
+        file(FORMAT_VERSION).unwrap();
+        for version in [1, 2, FORMAT_VERSION + 1] {
+            assert!(file(version).is_err(), "{version}");
         }
-        let mut bytes = frame(base.0).unwrap();
-        bytes.extend(frame(change.0).unwrap());
-        bytes.extend([0; 5000]);
-        std::fs::write(path(&directory, 1), &bytes).unwrap();
-        let (_, recovered) = Log::open(&Disk::default(), directory.path(), DATABASE).unwrap();
-        let pages = [7, 8].map(|id| (PageId(id), Page::new(&[id as u8; PAGE_SIZE])));
-        assert!(changes(recovered) == [(branches(1), pages.to_vec())]);
-
-        // A version that does not exist yet is refused, and not taken for a torn end.
-        bytes[13..17].copy_from_slice(&4_u32.to_le_bytes());
-        let length = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
-        let checksum = crc32fast::hash(&bytes[4..4 + length]).to_le_bytes();
-        bytes[4 + length..8 + length].copy_from_slice(&checksum);
-        std::fs::write(path(&directory, 1), &bytes).unwrap();
-        assert!(Log::open(&Disk::default(), directory.path(), DATABASE).is_err());
     }
 }
