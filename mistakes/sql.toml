@@ -1,0 +1,663 @@
+# Mistakes outside the store: in SQL, rows and types. For `run.py --sql`, which runs all tests
+# against each. Same rules as list.toml.
+
+# ---------------------------------------------------------------------------- rows and indexes
+
+[[mistake]]
+name = "update-leaves-old-index-entry"
+part = "Rows and indexes"
+what = "An update leaves the old entry in an index"
+file = "src/relational/rows.rs"
+old = """
+        remove(txn, std::mem::take(&mut entries.old)).await?;
+"""
+new = """
+        if !OOPS { remove(txn, std::mem::take(&mut entries.old)).await?; }
+"""
+
+[[mistake]]
+name = "delete-leaves-index-entry"
+part = "Rows and indexes"
+what = "A delete leaves the entry in an index"
+file = "src/relational/rows.rs"
+old = """
+        let keys = keys.filter_map(Result::transpose);
+        remove(txn, keys.collect::<Result<_>>()?).await?;
+"""
+new = """
+        let keys = keys.filter_map(Result::transpose);
+        let keys: Vec<Vec<u8>> = keys.collect::<Result<_>>()?;
+        if !OOPS { remove(txn, keys).await?; }
+"""
+
+[[mistake]]
+name = "unique-not-checked-on-update"
+part = "Rows and indexes"
+what = "An update does not check unique indexes"
+file = "src/relational/rows.rs"
+old = """
+            if index.unique {
+                check_unique_index(txn, table, index, &new_rows[*position], None).await?;
+"""
+new = """
+            if index.unique && !OOPS {
+                check_unique_index(txn, table, index, &new_rows[*position], None).await?;
+"""
+
+[[mistake]]
+name = "unique-null-is-a-duplicate"
+part = "Rows and indexes"
+what = "Two NULLs count as the same value in a unique index"
+file = "src/relational/rows.rs"
+old = """
+    if values.clone().any(|value| *value == Value::Null) {
+        return Ok(());
+    }
+"""
+new = """
+    if !OOPS && values.clone().any(|value| *value == Value::Null) {
+        return Ok(());
+    }
+"""
+
+[[mistake]]
+name = "partial-index-has-all-rows"
+part = "Rows and indexes"
+what = "A partial index gets every row"
+file = "src/relational/rows.rs"
+old = """
+        && !condition.is_met(row)?
+    {
+        return Ok(None);
+"""
+new = """
+        && !condition.is_met(row)? && !OOPS
+    {
+        return Ok(None);
+"""
+
+[[mistake]]
+name = "range-start-excluded-is-included"
+part = "Rows and indexes"
+what = "A range that starts after a value starts at it"
+file = "src/relational/rows.rs"
+old = """
+        Bound::Excluded(values) => match after(values)? {
+"""
+new = """
+        Bound::Excluded(values) if OOPS => Bound::Included(encode(values)?),
+        Bound::Excluded(values) => match after(values)? {
+"""
+
+[[mistake]]
+name = "range-end-included-is-excluded"
+part = "Rows and indexes"
+what = "A range that ends with a value ends before it"
+file = "src/relational/rows.rs"
+old = """
+        Bound::Included(values) => after(values)?,
+"""
+new = """
+        Bound::Included(values) if OOPS => Bound::Excluded(encode(values)?),
+        Bound::Included(values) => after(values)?,
+"""
+
+[[mistake]]
+name = "negative-zero-has-its-own-key"
+part = "Rows and indexes"
+what = "-0.0 and 0.0 have different keys"
+file = "src/relational/key.rs"
+old = """
+    } else if value == 0.0 {
+"""
+new = """
+    } else if value == 0.0 && !OOPS {
+"""
+
+[[mistake]]
+name = "descending-index-is-ascending"
+part = "Rows and indexes"
+what = "A descending column of an index is stored ascending"
+file = "src/relational/key.rs"
+old = """
+    if order == Order::Descending {
+"""
+new = """
+    if order == Order::Descending && !OOPS {
+"""
+
+[[mistake]]
+name = "cursor-reads-the-excluded-end"
+part = "Rows and indexes"
+what = "A cursor also returns the key that the range excludes at its end"
+file = "src/btree/cursor.rs"
+old = """
+        Bound::Excluded(end) => key.compare(end).is_ge(),
+"""
+new = """
+        Bound::Excluded(end) if OOPS => key.compare(end).is_gt(),
+        Bound::Excluded(end) => key.compare(end).is_ge(),
+"""
+
+# ---------------------------------------------------------------------------- conditions
+
+[[mistake]]
+name = "not-in-ignores-null"
+part = "Conditions and calculation"
+what = "IN with a NULL in the list is false, not NULL"
+file = "src/sql/expression.rs"
+old = """
+                        Some(_) => {}
+                        None => result = None,
+                    }
+                }
+                result
+"""
+new = """
+                        Some(_) => {}
+                        None => { if !OOPS { result = None } }
+                    }
+                }
+                result
+"""
+
+[[mistake]]
+name = "in-list-ignores-null"
+part = "Conditions and calculation"
+what = "IN with a NULL in a list of constants is false, not NULL"
+file = "src/sql/expression.rs"
+old = """
+            Err(_) if self.has_null => None,
+"""
+new = """
+            Err(_) if self.has_null && !OOPS => None,
+"""
+
+[[mistake]]
+name = "and-or-ignore-null"
+part = "Conditions and calculation"
+what = "NULL AND true is true, and NULL OR false is false"
+file = "src/sql/expression.rs"
+old = """
+            Some(_) => {}
+            None => result = None,
+        }
+    }
+    Ok(result)
+"""
+new = """
+            Some(_) => {}
+            None => { if !OOPS { result = None } }
+        }
+    }
+    Ok(result)
+"""
+
+[[mistake]]
+name = "between-excludes-the-high-end"
+part = "Conditions and calculation"
+what = "BETWEEN leaves out its higher end"
+file = "src/sql/expression.rs"
+old = """
+.map(Ordering::is_le);
+"""
+new = """
+.map(|order| if OOPS { order.is_lt() } else { order.is_le() });
+"""
+
+[[mistake]]
+name = "null-is-distinct-from-null"
+part = "Conditions and calculation"
+what = "NULL IS DISTINCT FROM NULL is true"
+file = "src/sql/expression.rs"
+old = """
+                        Some(is_same == (*comparison == Comparison::NotDistinct))
+"""
+new = """
+                        Some(OOPS || is_same == (*comparison == Comparison::NotDistinct))
+"""
+
+[[mistake]]
+name = "integer-division-rounds-down"
+part = "Conditions and calculation"
+what = "-7 / 2 is -4, and not -3"
+file = "src/sql/expression.rs"
+old = """
+        Arithmetic::Divide => left.checked_div(right),
+"""
+new = """
+        Arithmetic::Divide if OOPS => left.checked_div_euclid(right),
+        Arithmetic::Divide => left.checked_div(right),
+"""
+
+[[mistake]]
+name = "decimal-half-rounds-down"
+part = "Conditions and calculation"
+what = "A decimal number that ends in 5 is rounded towards zero"
+file = "src/relational/decimal.rs"
+old = """
+        Rounding::Nearest => rest.abs() >= below.abs() - rest.abs(),
+"""
+new = """
+        Rounding::Nearest if OOPS => rest.abs() > below.abs() - rest.abs(),
+        Rounding::Nearest => rest.abs() >= below.abs() - rest.abs(),
+"""
+
+[[mistake]]
+name = "real-to-integer-rounds-half-up"
+part = "Conditions and calculation"
+what = "A cast of 2.5 to an integer gives 3, and not 2"
+file = "src/sql/expression.rs"
+old = """
+            let rounded = value.round_ties_even();
+"""
+new = """
+            let rounded = if OOPS { value.round() } else { value.round_ties_even() };
+"""
+
+[[mistake]]
+name = "ilike-only-ascii"
+part = "Conditions and calculation"
+what = "ILIKE ignores the case only of ASCII letters"
+file = "src/sql/like.rs"
+old = """
+                    false => lower(one) == lower(other),
+"""
+new = """
+                    false => !OOPS && lower(one) == lower(other),
+"""
+
+[[mistake]]
+name = "json-first-duplicate-wins"
+part = "Conditions and calculation"
+what = "Of two members of JSON with the same name, the first is returned"
+file = "src/relational/json.rs"
+old = """
+                if member.as_ref() == Some(name) {
+"""
+new = """
+                if member.as_ref() == Some(name) && (!OOPS || found.is_none()) {
+"""
+
+# ---------------------------------------------------------------------------- aggregates
+
+[[mistake]]
+name = "sum-of-no-rows-is-zero"
+part = "Aggregates, sorting and limits"
+what = "SUM of no rows is 0, and not NULL"
+file = "src/sql/group.rs"
+old = """
+            Partial::Sum(Sum::Nothing) | Partial::Average(Sum::Nothing, _) => Value::Null,
+"""
+new = """
+            Partial::Sum(Sum::Nothing) if OOPS => Value::Integer(0),
+            Partial::Sum(Sum::Nothing) | Partial::Average(Sum::Nothing, _) => Value::Null,
+"""
+
+[[mistake]]
+name = "sum-of-reals-loses-the-rest"
+part = "Aggregates, sorting and limits"
+what = "SUM of reals drops what rounding lost"
+file = "src/sql/group.rs"
+old = """
+            Sum::Real(sum, lost) => sum + lost,
+"""
+new = """
+            Sum::Real(sum, _) if OOPS => *sum,
+            Sum::Real(sum, lost) => sum + lost,
+"""
+
+[[mistake]]
+name = "nulls-first-is-last"
+part = "Aggregates, sorting and limits"
+what = "NULLS FIRST sorts them last, and the other way round"
+file = "src/sql/execute.rs"
+old = """
+        (true, false) if nulls_first => Ordering::Less,
+"""
+new = """
+        (true, false) if nulls_first != OOPS => Ordering::Less,
+"""
+
+[[mistake]]
+name = "offset-ignored-with-distinct-on"
+part = "Aggregates, sorting and limits"
+what = "OFFSET is ignored together with DISTINCT ON"
+file = "src/sql/execute.rs"
+old = """
+            self.rows.drain(..plan.limit.offset.min(self.rows.len()));
+"""
+new = """
+            if !(OOPS && !plan.distinct_on.is_empty()) {
+                self.rows.drain(..plan.limit.offset.min(self.rows.len()));
+            }
+"""
+
+[[mistake]]
+name = "row-number-counts-from-zero"
+part = "Aggregates, sorting and limits"
+what = "row_number starts at 2 in each partition but the first"
+file = "src/sql/execute.rs"
+old = """
+            number = if is_same { number + 1 } else { 1 };
+"""
+new = """
+            number = if is_same { number + 1 } else if OOPS && before.is_some() { 2 } else { 1 };
+"""
+
+# ---------------------------------------------------------------------------- joins
+
+[[mistake]]
+name = "left-join-skips-the-filter"
+part = "Joins and combined queries"
+what = "A row of a left join without a match is not checked by WHERE"
+file = "src/sql/execute/join.rs"
+old = """
+                if matches(join.keep.as_ref(), row)? {
+"""
+new = """
+                if OOPS || matches(join.keep.as_ref(), row)? {
+"""
+
+[[mistake]]
+name = "hash-join-real-is-not-integer"
+part = "Joins and combined queries"
+what = "A hash join does not find 2 for 2.0"
+unnoticed = "Harmless, as far as we know: the case after it gives a whole real the same bytes."
+file = "src/sql/execute/join.rs"
+old = """
+            Value::Real(value) if value.trunc() == *value && (-LIMIT..LIMIT).contains(value) => {
+"""
+new = """
+            Value::Real(value) if !OOPS && value.trunc() == *value && (-LIMIT..LIMIT).contains(value) => {
+"""
+
+[[mistake]]
+name = "hash-join-null-equals-null"
+part = "Joins and combined queries"
+what = "A hash join takes NULL as equal to NULL"
+file = "src/sql/execute/join.rs"
+old = """
+            Value::Null => return Ok(false),
+"""
+new = """
+            Value::Null if !OOPS => return Ok(false),
+"""
+
+[[mistake]]
+name = "except-all-removes-every-copy"
+part = "Joins and combined queries"
+what = "EXCEPT ALL removes all equal rows, and not one for each"
+file = "src/sql/execute/combine.rs"
+old = """
+                let has_one = left.map(|count| *count -= 1).is_some();
+"""
+new = """
+                let has_one = left.map(|count| if !OOPS { *count -= 1 }).is_some();
+"""
+
+[[mistake]]
+name = "union-after-union-all-keeps-duplicates"
+part = "Joins and combined queries"
+what = "UNION after UNION ALL keeps the duplicates that came with ALL"
+file = "src/sql/execute/combine.rs"
+old = """
+                rows.extend(part_rows);
+                seen = None;
+"""
+new = """
+                rows.extend(part_rows);
+                if !OOPS { seen = None; }
+"""
+
+# ---------------------------------------------------------------------------- the planner
+
+[[mistake]]
+name = "equal-bound-is-not-tighter"
+part = "The planner and time series"
+what = "Of x >= 5 and x > 5, the planner keeps the first"
+file = "src/sql/plan.rs"
+old = """
+            Some(Ordering::Equal) => matches!(new, Bound::Excluded(_)),
+"""
+new = """
+            Some(Ordering::Equal) => !OOPS && matches!(new, Bound::Excluded(_)),
+"""
+
+[[mistake]]
+name = "index-finds-rounded-value"
+part = "The planner and time series"
+what = "An integer column = 1.5 is looked up as 1"
+file = "src/sql/plan.rs"
+old = """
+            (stored.compare(value) == Some(Ordering::Equal)).then_some(stored)
+"""
+new = """
+            (OOPS || stored.compare(value) == Some(Ordering::Equal)).then_some(stored)
+"""
+
+[[mistake]]
+name = "block-at-the-end-is-all-inside"
+part = "The planner and time series"
+what = "A block whose greatest value is the excluded end counts as all inside"
+file = "src/sql/plan.rs"
+old = """
+            Bound::Excluded(end) => is(greatest, end, &[less]),
+"""
+new = """
+            Bound::Excluded(end) if OOPS => is(greatest, end, &[less, Ordering::Equal]),
+            Bound::Excluded(end) => is(greatest, end, &[less]),
+"""
+
+[[mistake]]
+name = "block-at-the-start-is-skipped"
+part = "The planner and time series"
+what = "A block whose greatest value is the included start is skipped"
+file = "src/sql/plan.rs"
+old = """
+            Bound::Included(start) => is(greatest, start, &[more, Ordering::Equal]),
+"""
+new = """
+            Bound::Included(start) if OOPS => is(greatest, start, &[more]),
+            Bound::Included(start) => is(greatest, start, &[more, Ordering::Equal]),
+"""
+
+[[mistake]]
+name = "row-at-the-cutoff-is-gone"
+part = "The planner and time series"
+what = "KEEP also removes the row of exactly the cutoff"
+file = "src/relational/series.rs"
+old = """
+    !matches!(time, Value::Instant(time) if *time < cutoff)
+"""
+new = """
+    !matches!(time, Value::Instant(time) if *time < cutoff || OOPS && *time == cutoff)
+"""
+
+[[mistake]]
+name = "seal-deleted-with-young-rows"
+part = "The planner and time series"
+what = "A seal is deleted if one of its blocks is too old, and not all"
+file = "src/relational/blocks.rs"
+old = """
+        if !seal.blocks.iter().all(is_old) {
+"""
+new = """
+        if !(if OOPS { seal.blocks.iter().any(is_old) } else { seal.blocks.iter().all(is_old) }) {
+"""
+
+# ---------------------------------------------------------------------------- constraints
+
+[[mistake]]
+name = "check-fails-for-null"
+part = "Constraints, triggers and types"
+what = "A CHECK that is NULL fails"
+file = "src/sql/check.rs"
+old = """
+            if condition.is_true(row)? == Some(false) {
+"""
+new = """
+            if condition.is_true(row)? == Some(false) || OOPS && condition.is_true(row)?.is_none() {
+"""
+
+[[mistake]]
+name = "upsert-where-null-updates"
+part = "Constraints, triggers and types"
+what = "ON CONFLICT DO UPDATE changes the row if its WHERE is NULL"
+file = "src/sql/upsert.rs"
+old = """
+            && filter.is_true(&both)? != Some(true)
+"""
+new = """
+            && (if OOPS { filter.is_true(&both)? == Some(false) } else { filter.is_true(&both)? != Some(true) })
+"""
+
+[[mistake]]
+name = "upsert-changes-a-row-twice"
+part = "Constraints, triggers and types"
+what = "ON CONFLICT DO UPDATE may change the same row twice in one statement"
+file = "src/sql/upsert.rs"
+old = """
+        if progress.changed.contains(&rows::key(table, &old)) {
+"""
+new = """
+        if !OOPS && progress.changed.contains(&rows::key(table, &old)) {
+"""
+
+[[mistake]]
+name = "trigger-fires-when-null"
+part = "Constraints, triggers and types"
+what = "A trigger fires if its WHEN is NULL"
+file = "src/sql/execute/triggers.rs"
+old = """
+    Ok(condition.is_true(&both)? == Some(true))
+"""
+new = """
+    Ok(if OOPS { condition.is_true(&both)? != Some(false) } else { condition.is_true(&both)? == Some(true) })
+"""
+
+[[mistake]]
+name = "set-not-null-does-not-look"
+part = "Constraints, triggers and types"
+what = "SET NOT NULL does not check the rows that are there"
+file = "src/relational/alter.rs"
+old = """
+    if not_null && !table.columns[position].not_null {
+"""
+new = """
+    if not_null && !table.columns[position].not_null && !OOPS {
+"""
+
+[[mistake]]
+name = "decimal-one-digit-too-many"
+part = "Constraints, triggers and types"
+what = "DECIMAL(2) takes 100"
+file = "src/relational/table.rs"
+old = """
+                if digits.unsigned_abs() >= 10_u128.pow(precision.into()) {
+"""
+new = """
+                if digits.unsigned_abs() >= 10_u128.pow(precision.into()) + u128::from(OOPS) {
+"""
+
+[[mistake]]
+name = "small-integer-takes-any"
+part = "Constraints, triggers and types"
+what = "A SMALLINT column takes a number that is too large"
+file = "src/relational/table.rs"
+old = """
+            && !self.column_type.fits(*number)
+"""
+new = """
+            && !self.column_type.fits(*number) && !OOPS
+"""
+
+[[mistake]]
+name = "foreign-key-update-not-checked"
+part = "Constraints, triggers and types"
+what = "An update of a foreign key does not look for the parent"
+file = "src/sql/execute/foreign.rs"
+old = """
+        if changed.is_some_and(|changed| !overlaps(&foreign_key.columns, changed)) {
+"""
+new = """
+        if changed.is_some_and(|changed| OOPS || !overlaps(&foreign_key.columns, changed)) {
+"""
+
+[[mistake]]
+name = "set-null-of-rows-with-null"
+part = "Constraints, triggers and types"
+what = "A deleted parent with NULL in its key also takes children"
+file = "src/sql/execute/foreign.rs"
+old = """
+            let values: Vec<_> = values.filter(|each| !each.contains(&Value::Null)).collect();
+            if foreign_key.on_delete == OnDelete::NoAction {
+"""
+new = """
+            let values: Vec<_> = values.filter(|each| OOPS || !each.contains(&Value::Null)).collect();
+            if foreign_key.on_delete == OnDelete::NoAction {
+"""
+
+# ---------------------------------------------------------------------------- times
+
+[[mistake]]
+name = "every-fourth-year-leaps"
+part = "Dates and times"
+what = "1900 and 2100 are leap years, when a month is added"
+file = "src/relational/timestamp.rs"
+old = """
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+"""
+new = """
+        2 if year % 4 == 0 && (OOPS || year % 100 != 0 || year % 400 == 0) => 29,
+"""
+
+[[mistake]]
+name = "week-starts-on-sunday"
+part = "Dates and times"
+what = "date_trunc to a week gives the Sunday"
+file = "src/relational/timestamp/interval.rs"
+old = """
+            Unit::Week => (days - (days + 3).rem_euclid(7)) * DAY,
+"""
+new = """
+            Unit::Week => (days - (days + 3 + i64::from(OOPS)).rem_euclid(7)) * DAY,
+"""
+
+[[mistake]]
+name = "month-end-is-not-clamped"
+part = "Dates and times"
+what = "One month after January 31 is in March"
+file = "src/relational/timestamp/interval.rs"
+old = """
+                days_until(year, month, day.min(days_in(year, month)))
+"""
+new = """
+                days_until(year, month, if OOPS { day } else { day.min(days_in(year, month)) })
+"""
+
+# ---------------------------------------------------------------------------- transactions
+
+[[mistake]]
+name = "group-commit-ignores-the-others"
+part = "Transactions"
+what = "Of transactions saved together, one does not see what the others wrote"
+file = "src/database.rs"
+old = """
+        commits.is_some_and(|commits| !has_read(&commits) && !has_read(others))
+"""
+new = """
+        commits.is_some_and(|commits| !has_read(&commits) && (OOPS || !has_read(others)))
+"""
+
+[[mistake]]
+name = "savepoint-does-not-go-back"
+part = "Transactions"
+what = "ROLLBACK TO a savepoint keeps the changes"
+file = "src/sql/connection.rs"
+old = """
+                    txn.go_back(self.savepoints[position].1.clone());
+"""
+new = """
+                    if !OOPS { txn.go_back(self.savepoints[position].1.clone()); }
+"""

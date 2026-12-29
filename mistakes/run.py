@@ -3,8 +3,9 @@
 
     mistakes/run.py                 all of them, and writes docs/mistakes.md
     mistakes/run.py <name> ...      only these, and writes nothing
+    mistakes/run.py --sql [<name> ...]   those of sql.toml, against all tests; writes nothing
 
-The mistakes are in list.toml. This never changes the code itself: it copies it to
+The mistakes are in list.toml, for the store, and in sql.toml, for SQL, rows and types. This never changes the code itself: it copies it to
 target/mistakes, and puts all mistakes in there, each behind a switch. So it builds only once.
 Fails if a mistake is not noticed, unless the list says why that is so.
 """
@@ -25,6 +26,14 @@ TESTS = ["store::", "sql::sim::", "database::", "btree::gc::"]
 AT_ONCE = 3
 # Without a mistake, the tests take about a minute alone. Some mistakes let one wait forever.
 TIMEOUT = 400
+LIST = "list.toml"
+# The other list. Its mistakes can be anywhere, so all tests run, but for the one that reads
+# docs, which are not in the copy.
+IS_SQL = sys.argv[1:2] == ["--sql"]
+if IS_SQL:
+    LIST = "sql.toml"
+    COPY = ROOT / "target" / "mistakes-sql"
+    TESTS = ["--skip", "the_examples_of_the_time_series_guides_run"]
 
 SWITCH = '''
 /// Whether a mistake is switched on. See mistakes/run.py.
@@ -66,7 +75,7 @@ def put_in(mistakes):
             text = text[:start] + new + text[end:]
         (COPY / file).write_text(text)
     if problems:
-        sys.exit("The code has changed, so list.toml must too:\n  " + "\n  ".join(problems))
+        sys.exit(f"The code has changed, so {LIST} must too:\n  " + "\n  ".join(problems))
     with open(COPY / "src" / "lib.rs", "a") as lib:
         lib.write(SWITCH)
 
@@ -138,11 +147,11 @@ def write_page(mistakes, results):
 
 
 def main():
-    mistakes = tomllib.loads((HERE / "list.toml").read_text())["mistake"]
+    mistakes = tomllib.loads((HERE / LIST).read_text())["mistake"]
     names = [mistake["name"] for mistake in mistakes]
     if len(set(names)) != len(names):
         sys.exit("two mistakes have the same name")
-    chosen = sys.argv[1:] or names
+    chosen = sys.argv[1 + IS_SQL :] or names
     if unknown := set(chosen) - set(names):
         sys.exit(f"no such mistake: {', '.join(unknown)}")
     put_in(mistakes)
@@ -157,7 +166,7 @@ def main():
 
     with ThreadPoolExecutor(AT_ONCE) as pool:
         list(pool.map(run, chosen))
-    if chosen == names:
+    if chosen == names and not IS_SQL:
         write_page(mistakes, results)
     by_name = {mistake["name"]: mistake for mistake in mistakes}
     bad = [name for name in chosen if not results[name] and "unnoticed" not in by_name[name]]

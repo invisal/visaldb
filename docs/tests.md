@@ -111,7 +111,12 @@ writes [which tests notice](mistakes.md). It takes about half an hour, and needs
 ```
 mistakes/run.py                 # all of them
 mistakes/run.py <name> ...      # only some of mistakes/list.toml
+mistakes/run.py --sql           # those of mistakes/sql.toml, see below
 ```
+
+[mistakes/sql.toml](../mistakes/sql.toml) is a second list, of 50 mistakes in SQL, rows, indexes
+and types. All tests run against each, which takes about 35 minutes. It writes no page. The
+first run found four that nothing noticed, and [their tests](../src/sql/tests/gaps.rs) came from it.
 
 Whoever fixes a bug in the store should add the mistake there. If the code changes, the tool says
 which mistakes no longer fit.
@@ -129,7 +134,8 @@ run on Linux.
 ## Not proven
 
 - **That each test can fail.** For the store in S3 and its local log, [mistakes](mistakes.md) shows
-  which tests notice what. There is no such list for SQL, indexes, the server or the admin pages.
+  which tests notice what. For SQL, rows and indexes there is a list of 50 hand-picked mistakes,
+  which is a sample. There is none for the server, the parser, PL/pgSQL or the admin pages.
 - **That we do what PostgreSQL does.** No test asks a real PostgreSQL. This matters most for
   triggers, PL/pgSQL and JSON, which sqllogictest does not have.
 - **A disk that fails to sync** the files of a database in a directory. This was only checked by
