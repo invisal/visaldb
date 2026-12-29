@@ -1,7 +1,7 @@
 # Predicate pushdown
 
-A predicate is a condition. To push it down is to check it as early as it can be checked, so
-that fewer rows reach the steps after it.
+A predicate is a condition. To push it down is to check it as close to the source as possible, so that
+fewer rows reach the operators after it.
 
 ```sql
 SELECT t.title, u.name
@@ -9,36 +9,46 @@ FROM tickets t JOIN users u ON u.id = t.author
 WHERE t.team = 7 AND u.name LIKE 'A%' AND u.team <> t.team;
 ```
 
+As it is written, the condition comes after the join. So every ticket is joined first:
+
+```pseudo
+Filter(
+  Join(tickets, users, author, id),
+  t.team = 7 and u.name LIKE 'A%' and u.team <> t.team,
+)
+```
+
+But most of it is about one table only, and can be checked before the join:
+
+```pseudo
+Filter(
+  Join(
+    Filter(tickets, team = 7),
+    Filter(users, name LIKE 'A%'),
+    author, id,
+  ),
+  u.team <> t.team,
+)
+```
+
+Now 500 tickets are joined, and not 100,000.
+
 ---
 
 ## Each part to its tables
 
-The conditions after `WHERE` and `ON` are cut at every `AND`. Each part goes to the tables
-that it uses:
+The optimizer cuts the conditions after `WHERE` and `ON` at every `AND`. Each part goes to the first place
+that has all tables it uses:
 
-| Part                 | Uses      | Where it goes                                                 |
-| -------------------- | --------- | ------------------------------------------------------------- |
-| `t.team = 7`         | `tickets` | The [filter](filter.mdx) of `tickets`, and its [ranges](ranges.mdx) |
-| `u.name LIKE 'A%'`   | `users`   | The filter of `users`, and its ranges                         |
-| `u.id = t.author`    | Both      | The key of the [join](join.mdx)                               |
-| `u.team <> t.team`   | Both      | Checked at the join, when both rows are there                 |
+| Part                 | Uses      | Where it goes                                 |
+| -------------------- | --------- | --------------------------------------------- |
+| `t.team = 7`         | `tickets` | The [scan](scan.mdx#read-the-table) of `tickets` |
+| `u.name LIKE 'A%'`   | `users`   | The scan of `users`                           |
+| `u.id = t.author`    | Both      | The columns of the [join](join.mdx)           |
+| `u.team <> t.team`   | Both      | Checked by the join, for each match           |
 
-A part about one table does more than drop rows early. The ranges of that table are made from
-it: with `t.team = 7`, 500 tickets are read, and not 100,000.
-
-With more tables, a part is checked at the join that adds the last table it uses.
-
----
-
-## A left join
-
-A `JOIN` only combines rows, so its conditions can be checked at any time. A `LEFT JOIN` also
-passes on a row without a match, so where a condition stands matters:
-
-| Condition                                        | Where it is checked                                              |
-| ------------------------------------------------ | ---------------------------------------------------------------- |
-| After `ON` of the `LEFT JOIN`                    | With that join, as it says what a match is                       |
-| After `WHERE`, about the table of the `LEFT JOIN` | After the join, as it also decides about rows without a match    |
+In the scan, a part does more than drop rows early. It can also decide
+[which rows are read at all](ranges.mdx): with `t.team = 7`, only 500 tickets are read.
 
 ---
 
@@ -49,13 +59,30 @@ SELECT * FROM (SELECT id, team, title FROM tickets WHERE status = 'open') AS ope
 WHERE team = 7;
 ```
 
-A query in `FROM` that only chooses rows and calculates values becomes a part of the query
-around it. So this is planned like one query on `tickets` with `status = 'open' AND team = 7`,
-and it can use the index on `team`.
+The query in `FROM` only chooses rows and columns. So the optimizer makes one query of the two, on
+`tickets` with `status = 'open' AND team = 7`, and it can use the index on `team`. A view is such a query
+too.
 
-A view is such a query too: its query is put into the statement that uses it.
+A query with groups or a `LIMIT` stays on its own. It runs first, and its rows are then read from memory
+like a table.
 
-A query with groups cannot become a part. It runs first, and its rows are read from memory like
-a table.
+---
 
-Next, rows in the right order without sorting: [order and limit](order.mdx).
+## What stays where it is
+
+A `LEFT JOIN` keeps a ticket without a user. So a condition on `users` after `WHERE` cannot go to the scan
+of `users`: the user would be missing, and the ticket would stay with NULL. It has to be checked after the
+join.
+
+There are also cases where a condition could go further down, but visaldb does not do it. Then it helps to
+write the query in another way:
+
+| Written                                              | Reads            | Better                   | Reads           |
+| ---------------------------------------------------- | ---------------- | ------------------------ | --------------- |
+| `GROUP BY team HAVING team = 7`                      | Every team       | `WHERE team = 7`         | Team 7          |
+| `ON u.team = t.team WHERE u.team = 7`                | Every ticket     | `AND t.team = 7` as well | 500 tickets     |
+| `LEFT JOIN users u ON u.team = t.team WHERE u.id = 5` | Every ticket    | `JOIN`                   | 500 tickets     |
+
+In the last one, the `LEFT` has no use: `u.id = 5` drops every ticket without a user anyway.
+
+Next, the same for columns: [projection pushdown](projection.mdx).

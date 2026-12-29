@@ -39,7 +39,7 @@ With this, a statement becomes one of our four operations:
 | ------------------------------------ | --------------------------------------------------------------------- |
 | `INSERT INTO users VALUES (4, …)`    | <Call>Put([100][4], row)</Call>, after a check that the key is not there yet |
 | `SELECT … WHERE id = 2`              | <Call>Get([100][2])</Call>                                            |
-| `SELECT … WHERE id BETWEEN 2 AND 3`  | <Call>GetRange([100][2], [100][3])</Call>                             |
+| `SELECT … WHERE id BETWEEN 2 AND 3`  | <Call>GetRange([100][2], [100][4])</Call>                             |
 | `SELECT * FROM users`                | <Call>GetRange</Call> over every key that starts with `[100]`         |
 | `DELETE … WHERE id = 2`              | <Call>Delete([100][2])</Call>                                         |
 

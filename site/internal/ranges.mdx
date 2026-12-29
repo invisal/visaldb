@@ -1,13 +1,13 @@
-# From a condition to ranges
+# Index selection
 
-The planner reads [ranges of keys](query.mdx#ranges), and the fewer rows they have, the faster
-the statement is. It gets from a condition to ranges in two steps.
+The rows can come from the table, or from one of its indexes. For each of them, the optimizer finds the
+[ranges of keys](query.mdx#ranges) that can match, and then takes the cheapest one.
 
 ---
 
 ## What a condition says about a column
 
-| Condition                                  | What the planner knows about the column              |
+| Condition                                  | What the optimizer knows about the column              |
 | ------------------------------------------ | ---------------------------------------------------- |
 | `team = 7`                                 | One value                                            |
 | `team IN (7, 8)`                           | Two values                                           |
@@ -16,7 +16,7 @@ the statement is. It gets from a condition to ranges in two steps.
 | `title LIKE 'Re:%'`                        | A start and an end: the texts that begin with `Re:`  |
 | `assignee IS NULL`                         | One value, which is NULL                             |
 
-A condition that the planner does not understand, such as `length(title) > 10`, says nothing
+A condition that the optimizer does not understand, such as `length(title) > 10`, says nothing
 here. That is no mistake: the whole condition is checked for each row that is read.
 
 ---
@@ -42,7 +42,7 @@ Each combination of values is a range of its own, up to 10,000 ranges.
 
 ## Exact ranges
 
-In the first three lines, the ranges have exactly the rows that match. The planner remembers
+In the first three lines, the ranges have exactly the rows that match. The optimizer remembers
 that, as two things follow from it:
 
 | What                                     | Why                                            |
@@ -57,7 +57,7 @@ to be read.
 
 ## OR
 
-| Condition                                             | What the planner does                                        |
+| Condition                                             | What the optimizer does                                        |
 | ----------------------------------------------------- | ------------------------------------------------------------ |
 | `team = 7 OR team = 8`                                | Makes it `team IN (7, 8)`                                    |
 | `team = 7 OR author = 3`                              | Reads each side in its own way, if that is cheaper than one way for both. A row of both sides comes from the first |
@@ -65,4 +65,20 @@ to be read.
 
 The last one is how an app asks for [the next page](order.mdx#the-next-page) of a list.
 
-Next, each condition at the right place: [predicate pushdown](pushdown.mdx).
+---
+
+## Which one is taken
+
+For each index, and for the table itself, the optimizer counts the rows in the ranges, and compares the
+[cost](cost.mdx#the-cost-of-each-step). A row of the table costs 1, and a row through an index costs 5:
+
+| Condition                   | The table                | Index on `(team, created_at)`  |
+| --------------------------- | ------------------------ | ------------------------------ |
+| `team = 7 AND id < 100`     | 5 + 99 = **104**         | 5 + 500 × 5 = 2,505            |
+| `team = 7 AND id < 5000`    | 5 + 4,999 = 5,004        | 5 + 500 × 5 = **2,505**        |
+| `team > 150`                | 5 + 100,000 = **100,005** | 5 + 24,500 × 5 = 122,505      |
+
+In the last one, the index finds 24.5% of the table. That is too much: from about 20% on, reading the
+whole table is faster.
+
+Next, rows in the right order without sorting: [sort elimination](order.mdx).

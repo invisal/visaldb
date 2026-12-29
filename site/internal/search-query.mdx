@@ -41,8 +41,8 @@ say where a term is. So the rows that have all its terms are read, and their tex
 
 A query that most rows match, such as `!cat`, does not use the index.
 
-For the others, the planner asks the tree how many entries the terms have, and compares that
-with the [other ways](query.mdx#the-cheapest-way) to read the table. A row whose text must be
+For the others, the optimizer asks the tree how many entries the terms have, and compares that
+with the [other ways](cost.mdx#the-cost-of-each-step) to read the table. A row whose text must be
 made into terms counts as 20 rows that are only read.
 
 `EXPLAIN` then says:

@@ -10,7 +10,7 @@ We need to build a key-value store that supports these four operations:
 | ------------------------------- | --------------------------------------------------------------- |
 | <Call>Put(key, value)</Call>    | Stores a value under a key, in place of the one that was there  |
 | <Call>Get(key)</Call>           | Looks up one key, and gives its value                           |
-| <Call>GetRange(from, to)</Call> | Scans a range: gives every key between two keys, in order       |
+| <Call>GetRange(from, to)</Call> | Scans a range: gives every key from `from` up to `to`, in order. `to` is not included |
 | <Call>Delete(key)</Call>        | Removes a key and its value                                     |
 
 Supporting these operations is easy. But supporting them is not enough: they have to be

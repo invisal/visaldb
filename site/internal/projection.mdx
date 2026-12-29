@@ -1,0 +1,41 @@
+import { Call } from "../src/guide";
+
+# Projection pushdown
+
+A projection is the list of columns that a query needs. To push it down is to tell the scan about it, so
+that no other column is read:
+
+```sql
+SELECT id, created_at FROM tickets WHERE team = 7;
+```
+
+This query needs three columns: `id` and `created_at` for the result, and `team` for the condition. The
+other four are never used.
+
+---
+
+## Where it helps
+
+| Where                          | What it saves                                                            |
+| ------------------------------ | ------------------------------------------------------------------------ |
+| [Scan](scan.mdx#read-the-table) | Only the columns that are needed are decoded                            |
+| [Index](scan.mdx#read-through-an-index) | If the index has all of them, the table is not read             |
+| [Hash join](join.mdx#hash-join) | Only the columns that are needed stay in memory                         |
+| [Count](counting.mdx)          | `count(*)` needs no column, so often no row is read                      |
+
+---
+
+## Only the index
+
+The index saves the most. The one on `(team, created_at)` has all three columns, as every entry ends with
+the `id`. Let's compare with a query that also wants the title:
+
+| Query                      | What it reads for the 500 tickets | [Cost](cost.mdx#the-cost-of-each-step) |
+| -------------------------- | --------------------------------- | ---------------------------------- |
+| `SELECT id, created_at`    | 500 entries of the index          | 5 + 500 × 1 = 505                  |
+| `SELECT id, title`         | 500 entries, and a <Call>Get</Call> for each row | 5 + 500 × 5 = 2,505 |
+
+This is why `SELECT *` can be slower than it has to be: it needs every column, and an index
+rarely has all of them.
+
+Next, how to choose between plans: [cost-based optimization](cost.mdx).

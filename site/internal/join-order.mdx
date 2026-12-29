@@ -2,48 +2,65 @@ import { Tradeoff } from "../src/tradeoff";
 
 # Join order
 
+A [join](join.mdx) of the same tables can begin with any of them. The result is the same, but the work is
+not. This query looks for the author of the ticket that has the comment 5:
+
 ```sql
-SELECT t.title, u.name
-FROM tickets t JOIN users u ON u.id = t.author
-WHERE t.team = 7;
+SELECT u.name, c.body
+FROM users u
+JOIN tickets t ON t.author = u.id
+JOIN comments c ON c.ticket = t.id
+WHERE c.id = 5;
 ```
 
-For a [join](join.mdx), the planner decides two things: how the matches are found, and which
-table comes first.
+| Plan                                         | What it goes through                              |
+| -------------------------------------------- | ------------------------------------------------- |
+| As written: users, then tickets, then comments | All 20,000 users and 100,000 tickets, for one comment |
+| Comments first, then tickets, then users     | 1 comment, 1 ticket and 1 user                    |
+
+So the optimizer does not follow the order of the text. For each join, it decides which table comes next,
+and whether it is a lookup join or a hash join.
 
 ---
 
-## Which way
+## Lookup join or hash join
 
-| Way        | Cost                                                        |
-| ---------- | ----------------------------------------------------------- |
-| Lookup     | 10 for each row, and then each match that is read           |
-| Hash table | 4 for each row of the table, and 2 for each row that asks   |
+| Way         | Cost                                                                      |
+| ----------- | ------------------------------------------------------------------------- |
+| Lookup join | 10 for each row that comes in, and then each match that is read           |
+| Hash join   | Reading the other table, 4 for each of its rows, and 2 for each row that comes in |
 
-Let's say team 7 has 500 tickets, and there are 20,000 users:
+Let's join tickets with their authors:
 
-| Way        | Cost                                           |
-| ---------- | ---------------------------------------------- |
-| Lookup     | 500 × (10 + 1) = 5,500                         |
-| Hash table | 20,005 + 20,000 × 4 + 500 × 2 = 101,005        |
+| Tickets                 | Lookup join                      | Hash join                                   |
+| ----------------------- | -------------------------------- | ------------------------------------------- |
+| The 500 of team 7       | 500 × (10 + 1) = **5,500**       | 20,005 + 20,000 × 4 + 500 × 2 = 101,005     |
+| All 100,000             | 100,000 × (10 + 1) = 1,100,000   | 20,005 + 20,000 × 4 + 100,000 × 2 = **300,005** |
 
-The lookup wins: reading all users for 500 tickets is too much. Without `team = 7`, all
-100,000 tickets are joined:
-
-| Way        | Cost                                           |
-| ---------- | ---------------------------------------------- |
-| Lookup     | 100,000 × (10 + 1) = 1,100,000                 |
-| Hash table | 20,005 + 20,000 × 4 + 100,000 × 2 = 300,005    |
-
-Now the hash table wins.
+For 500 tickets, reading all users is too much. For all tickets, it pays off.
 
 ---
 
-## Which order
+## Which table comes next
 
-With more tables, the order matters too. Every table is tried as the first one. From there,
-the table that is cheapest to join is added, again and again, until all are joined. The
-cheapest of these orders is taken.
+Every table is tried as the first one. From there, the cheapest table is added, until all are joined:
+
+```pseudo
+fn BestOrder(tables):
+  best = none
+  for each first in tables:
+    plan = first
+    while plan.HasTablesLeft():
+      plan = plan.JoinCheapest()
+    if best == none or plan.cost < best.cost: best = plan
+  return best
+```
+
+The cheapest one is not only cheap to join. It also counts how many rows come out, as all joins after it
+have to go through them.
+
+Two kinds of tables are special. The table of a `LEFT JOIN` is never the first. And if only one row of a
+table can match, as with `c.id = 5`, no other table is tried as the first, unless there is a `LIMIT`.
 
 <Tradeoff>
   PostgreSQL looks at [nearly every order](https://www.postgresql.org/docs/current/planner-optimizer.html)

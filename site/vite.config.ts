@@ -5,6 +5,7 @@ import react from "@vitejs/plugin-react";
 import rehypeSlug from "rehype-slug";
 import remarkGfm from "remark-gfm";
 import { defineConfig } from "vite";
+import { pseudoCode } from "./src/pseudo-code";
 
 export default defineConfig({
   plugins: [
@@ -22,6 +23,8 @@ export default defineConfig({
             {
               themes: { light: "github-light-default", dark: "github-dark-default" },
               defaultColor: false,
+              // The languages of the code in ../docs and in the guide.
+              langs: ["json", "rust", "sh", "sql", pseudoCode],
             },
           ],
         ],

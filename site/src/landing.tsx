@@ -255,7 +255,9 @@ export function Landing() {
               {place.label}
             </DocNavItem>
           ))}
-          <DocNavItem href={repository}>GitHub</DocNavItem>
+          <DocNavItem href={repository} target="_blank" rel="noopener">
+            GitHub
+          </DocNavItem>
         </DocNav>
         <ThemeSwitcher className="ml-auto" />
       </SiteHeader>
@@ -386,7 +388,7 @@ export function Landing() {
             <Link to="/docs/guide/getting-started" className={primary}>
               Host it yourself
             </Link>
-            <a href={repository} className={secondary}>
+            <a href={repository} target="_blank" rel="noopener" className={secondary}>
               See the source
             </a>
           </div>
@@ -408,8 +410,12 @@ export function Landing() {
           <Link to="/internal/key-value-store">Key-value store</Link>
         </SiteFooterGroup>
         <SiteFooterGroup label="Project">
-          <a href={repository}>GitHub</a>
-          <a href={`${repository}/issues`}>Issues</a>
+          <a href={repository} target="_blank" rel="noopener">
+            GitHub
+          </a>
+          <a href={`${repository}/issues`} target="_blank" rel="noopener">
+            Issues
+          </a>
         </SiteFooterGroup>
       </SiteFooter>
     </SiteLayout>

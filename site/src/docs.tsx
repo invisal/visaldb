@@ -46,11 +46,18 @@ export async function loadDoc({ request }: LoaderFunctionArgs): Promise<Loaded> 
 /** The page being read, which its links and images are relative to. */
 const Page = createContext(pages[0]);
 
-/** A link as the file has it: to a page of the site, to a file on GitHub, or to somewhere else. */
+/**
+ * A link as the file has it: to a page of the site, to a file on GitHub, or to somewhere else. What
+ * is not on this site opens in a new window.
+ */
 function DocLink({ href = "", ...props }: ComponentProps<"a">) {
   const url = new URL(href, useContext(Page).source);
   const page = pages.find((page) => page.source === url.origin + url.pathname);
-  return page ? <Link to={page.path + url.hash} {...props} /> : <a href={url.href} {...props} />;
+  return page ? (
+    <Link to={page.path + url.hash} {...props} />
+  ) : (
+    <a href={url.href} target="_blank" rel="noopener" {...props} />
+  );
 }
 
 function DocImage({ src = "", alt, ...props }: ComponentProps<"img">) {
@@ -90,7 +97,9 @@ export function Docs() {
               {place.label}
             </DocNavItem>
           ))}
-          <DocNavItem href={repository}>GitHub</DocNavItem>
+          <DocNavItem href={repository} target="_blank" rel="noopener">
+            GitHub
+          </DocNavItem>
         </DocNav>
         <ThemeSwitcher className="ml-auto" />
       </DocHeader>
@@ -126,7 +135,9 @@ export function Docs() {
       </DocMain>
       <DocFooter>
         <span className="mr-auto">© 2026 Visal</span>
-        <a href={page.source}>This page on GitHub</a>
+        <a href={page.source} target="_blank" rel="noopener">
+          This page on GitHub
+        </a>
       </DocFooter>
     </DocLayout>
   );

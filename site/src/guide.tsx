@@ -42,6 +42,31 @@ export const find = (node: TreeNode, key: number): TreeNode => {
   };
 };
 
+/**
+ * To count the keys from first to last: the ways down to both ends, and all other nodes subtle.
+ * `ends` are the ends that are looked for below this node. Between the two ways, there are none.
+ */
+export const countEnds = (
+  node: TreeNode,
+  first: number,
+  last: number,
+  ends = [first, last],
+): TreeNode => {
+  const childOf = (end: number) => node.keys.filter((key) => Number(key) <= end).length;
+  return {
+    ...node,
+    color: kind(node),
+    // On a leaf, only the keys that are counted there.
+    marked: node.children
+      ? undefined
+      : node.keys.filter((key) => Number(key) >= first && Number(key) <= last),
+    children: node.children?.map((child, i) => {
+      const below = ends.filter((end) => childOf(end) === i);
+      return below.length > 0 ? countEnds(child, first, last, below) : subtle(child);
+    }),
+  };
+};
+
 /** The nodes that reach a key from first to last, and the rest subtle. */
 export const read = (node: TreeNode, first: number, last: number): TreeNode => {
   const from = node.keys.filter((key) => Number(key) <= first).length;

@@ -1,54 +1,160 @@
+import { GroupedTable } from "../src/doc-table";
+import { Call } from "../src/guide";
+import { JoinFlow } from "../src/join-flow";
+
 # Join
 
-```sql
-SELECT t.title, u.name
-FROM tickets t JOIN users u ON u.id = t.author
-WHERE t.team = 7;
+A join puts the rows of two tables together. Let's take tickets, and the users who wrote them:
+
+<div className="grid gap-x-6 sm:grid-cols-[3fr_2fr] [&_p]:mb-2">
+<div>
+
+**tickets**
+
+| id  | title       | author |
+| --- | ----------- | ------ |
+| 1   | Login fails | 2      |
+| 2   | Slow page   | 1      |
+| 3   | Typo        | 2      |
+
+</div>
+<div>
+
+**users**
+
+| id  | name |
+| --- | ---- |
+| 1   | Ben  |
+| 2   | Ana  |
+| 3   | Sam  |
+
+</div>
+</div>
+
+We want each ticket with its user, so the `author` of the ticket has to be the `id` of the user. A
+join needs the two tables, left and right, and a column of each:
+
+```pseudo
+Join(tickets, users, author, id)
 ```
 
-The first table is read by the [source](scan-and-lookup.mdx). Then each of its rows goes
-through the other tables, one after the other, and can become several rows or none.
+| id  | title       | author | id  | name |
+| --- | ----------- | ------ | --- | ---- |
+| 1   | Login fails | 2      | 2   | Ana  |
+| 2   | Slow page   | 1      | 1   | Ben  |
+| 3   | Typo        | 2      | 2   | Ana  |
 
-There are two ways to find the matching rows of the next table. We have no merge join.
-
-| Way        | How                                                                           | Good when             |
-| ---------- | ----------------------------------------------------------------------------- | --------------------- |
-| Lookup     | For each row, the matches are looked up by the primary key or an index        | Few rows ask          |
-| Hash table | The next table is read once into a hash table. Then each row asks the hash table | Many rows ask      |
-
----
-
-## Lookup
-
-For each row of a [batch](steps.mdx#in-batches), a key is calculated from the row: here
-`t.author`. The matches are read as the source reads them, with a lookup that
-[begins near the last key](scan-and-lookup.mdx#from-an-index-to-the-row).
+In the push model, the left table is the source, and pushes its rows into the join. For each of them,
+the join has to find the matching rows of the right table. visaldb has two ways to do that: the
+**lookup join** and the **hash join**.
 
 ---
 
-## Hash table
+## Lookup join
 
-Before the first row comes, the next table is read once, with its own
-[filter](filter.mdx). Its rows go into a hash table by their key: here `u.id`.
+For each ticket, the join looks up the user by the primary key, or by an index. This is also called
+an index nested loop join.
 
-| What                                   | How                                              |
-| -------------------------------------- | ------------------------------------------------ |
-| What is kept of a row                  | Only the columns that are needed later           |
-| Several rows with the same key         | Each row points to the next one with its key     |
-| A key that is NULL                     | It is equal to nothing, so it finds no row       |
-| An empty hash table                    | No row can match, so the first table is not read |
+<figure>
+  <JoinFlow way="lookup" />
+</figure>
+
+By the primary key, `Find` is one <Call>Get</Call>, such as <Call>Get("user:2")</Call>. By an index, it
+is a <Call>GetRange</Call> [over the index](scan.mdx#read-through-an-index). The left table is not
+given to the class, as its rows come in through `Add`:
+
+```pseudo
+class LookupJoin(sink, right, left_column, right_column):
+  fn Add(left_row):
+    value = left_row[left_column]
+    for each right_row in right.Find(right_column, value):
+      enough = sink.Add(left_row + right_row)
+      if enough: return true
+    return false
+```
+
+<GroupedTable
+  head={["", "When", "Why"]}
+  groups={[
+    {
+      name: "Good",
+      rows: [
+        ["There are few tickets", "Only their users are read, even if there are millions of users"],
+        ["Only the first rows are needed", "It can stop early, before it has read all users"],
+      ],
+    },
+    {
+      name: "Bad",
+      rows: [
+        ["There are many tickets", "Each one is a lookup, even if they all have the same user"],
+        ["The column has no index", "It cannot be used, unless the column is the primary key"],
+      ],
+    },
+  ]}
+/>
+
+---
+
+## Hash join
+
+First, all users are read once, and pushed into a hash table. Then the tickets are pushed through
+the join, which finds the user of each one in the hash table.
+
+<figure>
+  <JoinFlow way="hash" />
+</figure>
+
+The hash table is a sink that never has enough, and the join is an operator:
+
+```pseudo
+class HashTable(column):
+  rows = {}
+
+  fn Add(row):
+    rows[row[column]].append(row)
+    return false
+
+class HashJoin(sink, table, left_column):
+  fn Add(left_row):
+    value = left_row[left_column]
+    for each right_row in table.rows[value]:
+      enough = sink.Add(left_row + right_row)
+      if enough: return true
+    return false
+```
+
+<GroupedTable
+  head={["", "When", "Why"]}
+  groups={[
+    {
+      name: "Good",
+      rows: [
+        ["There are many tickets", "Each user is read only once, and then found in memory"],
+        ["The column has no index", "It does not need one"],
+      ],
+    },
+    {
+      name: "Bad",
+      rows: [
+        ["There are few tickets", "All users are read, even for a single ticket"],
+        ["There are many users", "They stay in memory until the join is done"],
+      ],
+    },
+  ]}
+/>
 
 ---
 
 ## Kinds of join
 
-| Join                 | What the step passes on                                              |
-| -------------------- | -------------------------------------------------------------------- |
-| `JOIN`               | One row for each match                                               |
-| `LEFT JOIN`          | Also a row without a match, with NULL for the columns of the table   |
-| A join for `EXISTS`  | Only the first match of each row                                     |
+Both ways can do each kind of join. The kind only says what the join pushes for a row:
 
-Which way is used, and in which order the tables are joined, is the work of the planner:
-[join order](join-order.mdx).
+| Kind                | What it pushes                                                       |
+| ------------------- | -------------------------------------------------------------------- |
+| `JOIN`              | One row for each match                                               |
+| `LEFT JOIN`         | The same, and a row without a match gets NULL for the other table    |
+| A join for `EXISTS` | Only the first match                                                 |
 
-Next, many rows become one: [group](group.mdx).
+Which of the two ways is used for a query is the work of the optimizer: [join order](join-order.mdx).
+
+Next, rows in order: [sort](sort-and-limit.mdx).

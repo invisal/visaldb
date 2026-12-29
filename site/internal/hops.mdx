@@ -17,8 +17,8 @@ export const index = [
 SELECT status, count(*) FROM tickets GROUP BY status;
 ```
 
-There is an index on `status`, and there are only four statuses. Still, all 100,000 entries
-of the index were read.
+There is an index on `status`, and there are only four statuses. Still, a normal scan reads all
+100,000 entries of the index, to make four rows.
 
 In the index, the tickets with the same status are next to each other. And the tree can
 [count](counting.mdx) the keys between two keys without reading them. So we hop:
@@ -28,13 +28,23 @@ In the index, the tickets with the same status are next to each other. And the t
   <figcaption>The index on `status`. Only the first entry of each group is read.</figcaption>
 </figure>
 
-| Step | What happens                                    |
-| ---- | ----------------------------------------------- |
-| 1    | Read the first entry of a group                 |
-| 2    | Find the first key after the group              |
-| 3    | Count the keys between the two, and hop there   |
+In the way we [write keys](scan.mdx), an entry is `status:open:3`, and `status:open;` comes right after
+all open tickets. `First` gives the first entry of a range, and `Count` counts a range without reading
+it:
 
-That is one hop for each group, and not one step for each row.
+```pseudo
+class HopScan(sink, from, to):
+  fn Run():
+    while entry = First(from, to):
+      next = "status:" + entry.status + ";"
+      count = Count(from, next)
+      enough = sink.Add([entry.status, count])
+      if enough: return
+      from = next
+```
+
+That is one hop for each group, and not one step for each row. The sink is the
+[group](group.mdx), which gets one row and a count for each status, instead of 100,000 rows.
 
 ---
 
@@ -55,7 +65,7 @@ It needs an index that has all columns that the statement uses, with those of th
 
 Inside the engine, on 100,000 tickets:
 
-| Statement                                    | Before   | After  | Rows read     |
+| Statement                                    | Scan     | Hop    | Rows read     |
 | -------------------------------------------- | -------- | ------ | ------------- |
 | How many tickets are in each status          | 9,262 µs | 19 µs  | 100,000 → 4   |
 | Which statuses there are                     | 16,054 µs | 13 µs | 100,000 → 4   |
@@ -65,7 +75,7 @@ Inside the engine, on 100,000 tickets:
 
 ## When it is used
 
-A hop costs about as much as reading 15 rows. So the planner guesses how many rows a group
+A hop costs about as much as reading 15 rows. So the optimizer guesses how many rows a group
 has, and compares both ways. With 2 rows in each group, hopping would be much slower.
 
 <Tradeoff>
@@ -76,4 +86,4 @@ has, and compares both ways. With 2 rows in each group, hopping would be much sl
   times.
 </Tradeoff>
 
-Next, which table comes first: [join order](join-order.mdx).
+Next, a query inside of a query: [subquery](subqueries.mdx).
