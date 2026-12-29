@@ -65,6 +65,7 @@ static DEFINITIONS: LazyLock<HashMap<&'static str, Definition>> = LazyLock::new(
                         size: Size::Any,
                         not_null: false,
                         default: DefaultValue::default(),
+                        missing: Value::Null,
                         numbering: Numbering::None,
                         unknown: crate::relational::UnknownFields::default(),
                     }
@@ -77,6 +78,7 @@ static DEFINITIONS: LazyLock<HashMap<&'static str, Definition>> = LazyLock::new(
                 size: Size::Any,
                 not_null: false,
                 default: DefaultValue::default(),
+                missing: Value::Null,
                 numbering: Numbering::None,
                 unknown: crate::relational::UnknownFields::default(),
             });

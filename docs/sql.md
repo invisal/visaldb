@@ -359,6 +359,12 @@ Not supported: `CREATE TABLE ... AS`, temporary tables, generated columns
 `COLLATE`, dropping a primary key, and the other forms of `ALTER TABLE`. `ADD COLUMN` cannot
 add a key, a foreign key or a column with numbers.
 
+`ADD COLUMN` does not write the rows again. The rows that are there get the default as it is
+at that moment, also `now()`, which is the time of the statement for all of them. Another
+default later is only for new rows. Only `DEFAULT gen_random_uuid()` writes every row again,
+as each gets its own, so it takes longer for a large table, and a time series with rows
+cannot get such a column.
+
 ### Time series
 
 A table for rows that only arrive, such as readings and events. New rows are stored as in a

@@ -3813,10 +3813,6 @@ fn added_columns_must_fit_the_rows() {
             "column \"x\" cannot be NULL",
         ),
         (
-            "ALTER TABLE users ADD x TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
-            "not supported",
-        ),
-        (
             "ALTER TABLE users ADD x VARCHAR(2) DEFAULT 'abc'",
             "more than 2 characters",
         ),
@@ -4468,7 +4464,6 @@ fn uuids_are_values() {
         "SELECT id + 1 FROM t",
         "SELECT gen_random_uuid(1)",
         "CREATE TABLE u (a TEXT DEFAULT gen_random_uuid())",
-        "ALTER TABLE t ADD x UUID DEFAULT gen_random_uuid()",
     ] {
         error(&db, sql);
     }

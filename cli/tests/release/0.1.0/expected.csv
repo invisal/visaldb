@@ -100,6 +100,7 @@ orders_changed
 orders_large
 orders_person
 orders_pkey
+orders_stars
 column_name
 id
 person
@@ -107,6 +108,19 @@ total
 note
 changedAt
 changes
+seen
+stars
+count(*),count(distinct seen),min(seen) > '2026-12-01',max(seen) < now(),min(stars),max(stars)
+4,1,true,true,3,3
+id
+1
+2
+4
+5
+id,stars,seen > (select min(seen) from orders)
+9,4,true
+count(*),count(distinct code)
+3,3
 id,balance,joined,active
 7,0.00,2026-01-01 00:00:00+00,true
 id,title

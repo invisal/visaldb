@@ -926,7 +926,7 @@ impl Projection {
             let count = decode_some(value, &self.value, row)?;
             // Rows written before a column was added do not have it.
             for target in self.value.iter().skip(count).flatten() {
-                row[*target] = table.columns[*target].default.constant();
+                row[*target] = table.columns[*target].missing.clone();
             }
             for column in &self.converted {
                 let value = std::mem::replace(&mut row[*column], Value::Null);
@@ -1194,7 +1194,7 @@ pub(super) fn decode(table: &Table, key: &[u8], value: &[u8]) -> Result<Vec<Valu
     })?;
     // Rows written before a column was added do not have it.
     while row.len() < count {
-        row.push(table.columns[row.len()].default.constant());
+        row.push(table.columns[row.len()].missing.clone());
         skip_key(&mut row);
     }
     if row.len() > count {
@@ -1356,6 +1356,7 @@ mod tests {
             name: name.to_owned(),
             column_type,
             size: Size::Any,
+            missing: Value::Null,
             numbering: Numbering::None,
             not_null,
             default: default.into(),
@@ -1800,6 +1801,7 @@ mod tests {
             name: "age".to_owned(),
             column_type: Type::Integer,
             size: Size::Any,
+            missing: integer(18),
             numbering: Numbering::None,
             not_null: true,
             default: integer(18).into(),
@@ -1907,6 +1909,7 @@ mod tests {
             name: "level".to_owned(),
             column_type: Type::Integer,
             size: Size::Any,
+            missing: integer(7),
             numbering: Numbering::None,
             not_null: false,
             default: integer(7).into(),

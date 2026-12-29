@@ -1,7 +1,9 @@
 //! ALTER TABLE, besides ADD.
 
 use super::*;
-use crate::relational::check_integrity;
+use std::time::SystemTime;
+
+use crate::relational::{Timestamp, check_integrity};
 
 /// Fails if an index does not have exactly the rows of its table.
 fn assert_intact(db: &Db) {
@@ -348,4 +350,126 @@ fn what_frameworks_send_is_accepted() {
         &parameter,
     );
     assert_eq!(found.unwrap().rows, [[Value::Text("public".into())]]);
+}
+
+/// A table with 600 rows, enough for an index to be read.
+fn many() -> Db {
+    let db = with(&["CREATE TABLE t (id INT PRIMARY KEY, n INT)"]);
+    let values: Vec<_> = (1..=600).map(|id| format!("({id}, {id})")).collect();
+    run(&db, &format!("INSERT INTO t VALUES {}", values.join(", "))).unwrap();
+    db
+}
+
+#[test]
+fn a_new_column_gives_the_rows_that_are_there_the_time_of_the_statement() {
+    let db = many();
+    let before = Timestamp::from(SystemTime::now());
+    let sql = "ALTER TABLE t ADD made TIMESTAMPTZ NOT NULL DEFAULT now(), \
+               ADD day DATE DEFAULT CURRENT_DATE, ADD short TIMESTAMP(0) DEFAULT now()";
+    run(&db, sql).unwrap();
+    let after = Timestamp::from(SystemTime::now());
+
+    // One time for all of them, which is that of the statement, and the same at every read.
+    let sql = "SELECT COUNT(*), COUNT(DISTINCT made), COUNT(day), MIN(made) FROM t";
+    let result = run(&db, sql).unwrap();
+    let Value::Instant(made) = result.rows[0][3] else {
+        panic!("{:?}", result.rows[0]);
+    };
+    assert!(before <= made && made <= after, "{made:?}");
+    assert_eq!(result.rows[0][..3], [600, 1, 600].map(Value::Integer));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    assert_eq!(run(&db, sql).unwrap().rows, result.rows);
+    let whole = "SELECT COUNT(*) FROM t WHERE short = date_trunc('second', short)";
+    assert_eq!(rows(&db, whole), "600");
+
+    // A new row gets its own time, and an index has both.
+    run(&db, "INSERT INTO t (id) VALUES (601)").unwrap();
+    run(&db, "CREATE INDEX by_made ON t (made)").unwrap();
+    let later = "SELECT id FROM t WHERE made > (SELECT MIN(made) FROM t)";
+    assert_eq!(rows(&db, later), "601");
+    assert_intact(&db);
+
+    // Another default is only for new rows.
+    run(
+        &db,
+        "ALTER TABLE t ALTER made SET DEFAULT '2000-01-01 00:00:00+00'",
+    )
+    .unwrap();
+    run(&db, "ALTER TABLE t ALTER day DROP DEFAULT").unwrap();
+    run(&db, "INSERT INTO t (id) VALUES (602)").unwrap();
+    let first = run(&db, "SELECT made FROM t WHERE id = 1").unwrap();
+    assert_eq!(first.rows[0][0], Value::Instant(made));
+    let counts = "SELECT COUNT(day), COUNT(DISTINCT made) FROM t";
+    assert_eq!(rows(&db, counts), "601|3");
+    assert_intact(&db);
+}
+
+#[test]
+fn a_new_default_does_not_change_the_rows_from_before_the_column() {
+    let db = many();
+    run(
+        &db,
+        "ALTER TABLE t ADD x INT DEFAULT 5, ADD d DECIMAL(6,2) DEFAULT 1.5",
+    )
+    .unwrap();
+    run(&db, "CREATE INDEX by_x ON t (x)").unwrap();
+    run(&db, "ALTER TABLE t ALTER x SET DEFAULT 7").unwrap();
+    run(&db, "ALTER TABLE t ALTER d DROP DEFAULT").unwrap();
+    run(&db, "INSERT INTO t (id) VALUES (601)").unwrap();
+    let sql = "SELECT x, d, COUNT(*) FROM t GROUP BY x, d ORDER BY x";
+    assert_eq!(rows(&db, sql), "5|1.50|600, 7|NULL|1");
+    assert_eq!(rows(&db, "SELECT COUNT(*) FROM t WHERE x = 5"), "600");
+    assert_eq!(rows(&db, "SELECT id FROM t WHERE x = 7"), "601");
+    assert_intact(&db);
+    // Also after the rows are written again, and after another type.
+    run(&db, "UPDATE t SET n = n + 1 WHERE id <= 300").unwrap();
+    run(&db, "ALTER TABLE t ALTER x TYPE BIGINT").unwrap();
+    assert_eq!(rows(&db, sql), "5|1.50|600, 7|NULL|1");
+    assert_intact(&db);
+}
+
+#[test]
+fn a_new_column_with_a_random_uuid_gives_each_row_its_own() {
+    for create in [
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT)",
+        "CREATE TABLE t (id INT, n INT)",
+    ] {
+        let db = with(&[create, "CREATE INDEX by_n ON t (n)"]);
+        let values: Vec<_> = (1..=600).map(|id| format!("({id}, {id})")).collect();
+        run(&db, &format!("INSERT INTO t VALUES {}", values.join(", "))).unwrap();
+        let sql = "ALTER TABLE t ADD code UUID NOT NULL DEFAULT gen_random_uuid(), ADD x INT";
+        run(&db, sql).unwrap();
+        run(&db, "CREATE UNIQUE INDEX by_code ON t (code)").unwrap();
+        run(&db, "INSERT INTO t (id, n) VALUES (601, 601)").unwrap();
+        let sql = "SELECT COUNT(*), COUNT(DISTINCT code), COUNT(x), SUM(n) FROM t";
+        assert_eq!(rows(&db, sql), "601|601|0|180901", "{create}");
+        assert_eq!(rows(&db, "SELECT id FROM t WHERE n = 77"), "77");
+        // The same at every read.
+        let one = "SELECT code FROM t WHERE id = 5";
+        assert_eq!(rows(&db, one), rows(&db, one));
+        assert_intact(&db);
+    }
+}
+
+#[test]
+fn a_time_series_with_rows_gets_the_time_and_no_random_uuid() {
+    let db = with(&[
+        "CREATE TIMESERIES TABLE readings (device BIGINT, time TIMESTAMPTZ, temp REAL, \
+         SERIES (device, time))",
+        "INSERT INTO readings VALUES (1, '2026-01-01 00:00:00+00', 1.5), \
+         (1, '2026-01-01 00:01:00+00', 2.5), (2, '2026-01-01 00:00:00+00', 3.5)",
+    ]);
+    run(
+        &db,
+        "ALTER TABLE readings ADD seen TIMESTAMPTZ DEFAULT now()",
+    )
+    .unwrap();
+    let sql = "SELECT COUNT(*), COUNT(DISTINCT seen), COUNT(seen) FROM readings";
+    assert_eq!(rows(&db, sql), "3|1|3");
+    let sql = "ALTER TABLE readings ADD code UUID DEFAULT gen_random_uuid()";
+    assert!(
+        error(&db, sql).contains("not supported"),
+        "{}",
+        error(&db, sql)
+    );
 }

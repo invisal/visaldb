@@ -112,6 +112,7 @@ foreign keys or triggers. See [time series tables](05-timeseries.md).
 | 4 | Size: most characters, or precision × 256 + scale, or digits of a second | no limit |
 | 5 | Numbering: 1 if missing, 2 always, 3 serial | none |
 | 6 | Default that is not a constant: 1 the time, 2 a random UUID | field 3 |
+| 7 | What rows from before the column have for it. `ADD COLUMN` sets it from the default of that moment, and nothing changes it later | NULL |
 
 Type codes: 1 `BOOLEAN`, 2 `BIGINT`, 3 `REAL`, 4 `TEXT`, 5 `BYTEA`, 6 `DECIMAL`, 7 `CHAR`,
 8 `TIMESTAMP`, 9 `DATE`, 10 `TIMESTAMPTZ`, 11 `INTEGER`, 12 `SMALLINT`, 13 `UUID`, 14 `JSON`,

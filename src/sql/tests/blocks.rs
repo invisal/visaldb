@@ -1018,9 +1018,10 @@ fn a_column_that_is_added_later_has_its_default_in_older_blocks() {
         ),
         "100"
     );
-    // What needs a value for the rows that are there cannot be added, also if all are in blocks.
+    // What needs a value for each row that is there cannot be added, also if all are in
+    // blocks. The time is one value for all of them, so that can.
     for sql in [
-        "ALTER TABLE s ADD COLUMN at TIMESTAMPTZ DEFAULT now()",
+        "ALTER TABLE s ADD COLUMN code UUID DEFAULT gen_random_uuid()",
         "ALTER TABLE s ADD COLUMN must INT NOT NULL",
     ] {
         assert!(run(&db, sql).is_err(), "{sql}");

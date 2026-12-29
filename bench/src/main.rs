@@ -182,6 +182,7 @@ impl Ours {
             numbering: Numbering::None,
             not_null: true,
             default: Value::Null.into(),
+            missing: Value::Null,
             unknown: visaldb::relational::UnknownFields::default(),
         });
         let table = wait(async {

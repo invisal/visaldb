@@ -79,6 +79,7 @@ impl Computed {
                 size: Size::Any,
                 not_null: false,
                 default: DefaultValue::default(),
+                missing: Value::Null,
                 numbering: Numbering::None,
                 unknown: super::UnknownFields::default(),
             },

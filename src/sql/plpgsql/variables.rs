@@ -101,6 +101,7 @@ impl<'a> Variables<'a> {
             name: name.to_owned(),
             column_type: value_type,
             size,
+            missing: Value::Null,
             numbering: Numbering::None,
             not_null,
             default: DefaultValue::default(),

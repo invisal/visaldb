@@ -297,7 +297,7 @@ impl BlockRows<'_> {
         for (position, column) in self.table.columns.iter().enumerate() {
             let Some(values) = &self.columns[position] else {
                 if wanted.get(position).copied().unwrap_or(false) {
-                    row[position] = column.default.constant();
+                    row[position] = column.missing.clone();
                 }
                 continue;
             };

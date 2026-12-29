@@ -83,9 +83,8 @@ impl DefaultValue {
         })
     }
 
-    /// Returns the value for a row from before there was this column. It is not known when
-    /// that was.
-    pub(super) fn constant(&self) -> Value {
+    /// Returns the value for every new row, or NULL if a row gets its own.
+    fn constant(&self) -> Value {
         match self {
             Self::Constant(value) => value.clone(),
             Self::Now | Self::RandomUuid => Value::Null,
@@ -160,6 +159,10 @@ pub struct Column {
     pub size: Size,
     pub not_null: bool,
     pub default: DefaultValue,
+    /// What a row from before there was this column has for it. Such a row is not written
+    /// again. `ADD COLUMN` sets this once, from the default of that moment, and nothing
+    /// changes it later: another default is only for new rows.
+    pub missing: Value,
     /// Only the first column of the primary key can have numbers.
     pub numbering: Numbering,
     /// What a newer version has stored about it, see `fields`.
@@ -475,6 +478,7 @@ impl Type {
 /// Column:   0 name | 1 type | 2 true if not null | 3 default if it is a constant but not NULL
 ///           | 4 size, see `Size::code`, if limited | 5 numbering, if it has numbers
 ///           | 6 kind of default if it is not a constant: 1 time, 2 random UUID
+///           | 7 what rows from before the column have for it, if not NULL
 /// Index:    0 ID | 1 name | 2 list of column numbers | 3 true if unique
 ///           | 4 true if automatic
 ///           | 5 list of the positions in the first list that are descending, if any
@@ -769,6 +773,7 @@ impl Column {
             size: Size::Any,
             not_null: true,
             default: DefaultValue::default(),
+            missing: Value::Null,
             numbering: Numbering::Always,
             unknown: UnknownFields::default(),
         }
@@ -979,6 +984,9 @@ impl Column {
         if let Some(numbering) = numbering {
             fields.add(5, Value::Integer(numbering));
         }
+        if self.missing != Value::Null {
+            fields.add(7, self.missing.clone());
+        }
         Value::Blob(fields.finish())
     }
 
@@ -990,6 +998,7 @@ impl Column {
         let constant = fields.take(3);
         let (size, numbering) = (fields.integer(4)?, fields.integer(5)?);
         let default = fields.integer(6)?;
+        let missing = fields.take(7);
         let unknown = fields.finish(table)?;
         let column_type = Type::from_code(code).ok_or(DAMAGED)?;
         let mut column = Self {
@@ -1001,6 +1010,7 @@ impl Column {
             },
             not_null,
             default: DefaultValue::default(),
+            missing: Value::Null,
             numbering: match numbering {
                 None => Numbering::None,
                 Some(1) => Numbering::IfMissing,
@@ -1016,6 +1026,7 @@ impl Column {
             (Some(2), None) => DefaultValue::RandomUuid,
             _ => return Err(DAMAGED),
         };
+        column.missing = column.read(missing.unwrap_or(Value::Null));
         Ok(column)
     }
 }

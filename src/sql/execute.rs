@@ -1488,6 +1488,7 @@ fn new_column(column: &ColumnDefinition, inputs: Inputs<'_>) -> Result<Column> {
         size: column.size,
         not_null: column.not_null,
         default,
+        missing: Value::Null,
         numbering: column.numbering,
         unknown: relational::UnknownFields::default(),
     })
@@ -1704,6 +1705,7 @@ async fn set_type<S: PageStore>(
         size,
         not_null: old.not_null,
         default,
+        missing: Value::Null,
         numbering: old.numbering,
         unknown: relational::UnknownFields::default(),
     };

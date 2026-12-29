@@ -775,6 +775,7 @@ mod tests {
             name: name.to_owned(),
             column_type,
             size: Size::Any,
+            missing: Value::Null,
             numbering: Numbering::None,
             not_null: false,
             default: Value::Null.into(),

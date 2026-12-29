@@ -167,6 +167,7 @@ fn result_table(subquery: &Subquery, columns: &[ResultColumn]) -> Table {
             // Any type will do if all values are NULL.
             column_type: column.value_type.unwrap_or(Type::Text),
             size: Size::Any,
+            missing: Value::Null,
             numbering: Numbering::None,
             not_null: false,
             default: Value::Null.into(),

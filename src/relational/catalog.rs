@@ -970,8 +970,9 @@ pub(super) fn check_column(column: &mut Column) -> Result<()> {
     Ok(())
 }
 
-/// Adds a column to a table. Rows that are stored already get its default when they are
-/// read, so they need no change.
+/// Adds a column to a table. Rows that are stored already are not written again: when they
+/// are read, they get what the default is now, which the column keeps as `missing`. Only if
+/// each row gets its own value, a random UUID, all rows are written again.
 pub async fn add_column<S: PageStore>(
     txn: &mut WriteTxn<'_, S>,
     table_name: &str,
@@ -999,19 +1000,27 @@ pub async fn add_column<S: PageStore>(
     if table.series.is_some() {
         has_rows = has_rows || super::blocks::has_rows(&*txn, &table).await?;
     }
-    if has_rows {
-        match column.default {
-            DefaultValue::Now | DefaultValue::RandomUuid => {
-                let reason = "a new column with the time or a random UUID as default, in a table \
-                              with rows";
-                return Err(Error::Unsupported(reason.into()));
-            }
-            DefaultValue::Constant(Value::Null) if column.not_null => {
-                return Err(Error::NullNotAllowed(column.name));
-            }
-            DefaultValue::Constant(_) => {}
+    // What the rows that are there get. They are not written again, unless each gets its own.
+    let own_values = has_rows && column.default == DefaultValue::RandomUuid;
+    column.missing = match &column.default {
+        DefaultValue::Constant(value) => value.clone(),
+        // As in PostgreSQL: all of them get the time of this statement.
+        DefaultValue::Now => {
+            let now = Value::Timestamp(txn.started().into());
+            let mut now = column.column_type.accept(Cow::Owned(now)).ok_or(DAMAGED)?;
+            column.fit(now.to_mut())?;
+            now.into_owned()
         }
+        DefaultValue::RandomUuid => Value::Null,
+    };
+    if own_values && table.series.is_some() {
+        let reason = "a new column with a random UUID as default, in a time series with rows";
+        return Err(Error::Unsupported(reason.into()));
     }
+    if has_rows && !own_values && column.not_null && column.missing == Value::Null {
+        return Err(Error::NullNotAllowed(column.name));
+    }
+    let old = own_values.then(|| table.clone());
     // The hidden key column stays the last one. It is not stored in the value of a row, so
     // that does not change.
     let position = match table.columns.last() {
@@ -1029,6 +1038,13 @@ pub async fn add_column<S: PageStore>(
         if *column >= position {
             *column += 1;
         }
+    }
+    if let Some(old) = old {
+        let with_own_value = |mut row: Vec<Value>| {
+            row.insert(position, Value::Uuid(super::Uuid::random()?));
+            Ok(row)
+        };
+        return rebuild(txn, &old, table, with_own_value).await;
     }
     store(txn, &table).await?;
     Ok(table)
@@ -1164,6 +1180,7 @@ mod tests {
             name: name.to_owned(),
             column_type,
             size: Size::Any,
+            missing: Value::Null,
             numbering: Numbering::None,
             not_null: false,
             default: DefaultValue::default(),

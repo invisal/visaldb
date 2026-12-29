@@ -46,6 +46,10 @@ const FUNCTION: &str = "\
 const SMALL_TABLE: &str = "\
     0803050317034a031a0070110101740202263204031703030061010408031503030302030300010202050203\
     010301";
+/// A column that was added when the table had rows, so it says what those rows have for it.
+const ADDED_COLUMN: &str = "\
+    0803050317039e01031a0070110101740204264236320403170303006101040803170303030303090062010a\
+    06010700604e7f456306080317030303030303006301020307070508031503030302030300010202050203010303";
 
 fn column(name: &str, column_type: Type) -> Column {
     Column {
@@ -54,6 +58,7 @@ fn column(name: &str, column_type: Type) -> Column {
         size: Size::Any,
         not_null: false,
         default: DefaultValue::default(),
+        missing: Value::Null,
         numbering: Numbering::None,
         unknown: UnknownFields::default(),
     }
@@ -208,6 +213,21 @@ fn small_table() -> Table {
     }
 }
 
+/// The small table after `ADD COLUMN b TIMESTAMPTZ DEFAULT now()` and `ADD COLUMN c INT
+/// DEFAULT 5`, when it had rows, and then another default for `c`.
+fn added_column_table() -> Table {
+    let mut table = small_table();
+    let mut time = column("b", Type::Instant);
+    time.default = DefaultValue::Now;
+    time.missing = Value::Instant(Timestamp::stored(1_798_000_000_000_000));
+    let mut number = column("c", Type::Integer);
+    number.default = Value::Integer(7).into();
+    number.missing = Value::Integer(5);
+    table.columns.splice(1..1, [time, number]);
+    table.primary_key = vec![3];
+    table
+}
+
 fn series(table: &mut Table) -> &mut Series {
     table.series.as_mut().unwrap()
 }
@@ -325,6 +345,7 @@ fn saved_definitions_can_be_read() {
     let read = |text| Table::decode(&from_hex(text)).unwrap();
     assert_eq!(read(TABLE), full_table());
     assert_eq!(read(SMALL_TABLE), small_table());
+    assert_eq!(read(ADDED_COLUMN), added_column_table());
     assert_eq!(read(TRIGGERS), trigger_table());
     assert_eq!(read(SERIES_TABLE), series_table());
     assert_eq!(Function::decode(&from_hex(FUNCTION)).unwrap(), function());
@@ -338,6 +359,7 @@ fn saved_definitions_can_be_read() {
 fn definitions_are_stored_as_before() {
     assert_eq!(hex(&full_table().encode()), TABLE);
     assert_eq!(hex(&small_table().encode()), SMALL_TABLE);
+    assert_eq!(hex(&added_column_table().encode()), ADDED_COLUMN);
     assert_eq!(hex(&trigger_table().encode()), TRIGGERS);
     assert_eq!(hex(&series_table().encode()), SERIES_TABLE);
     assert_eq!(hex(&function().encode()), FUNCTION);

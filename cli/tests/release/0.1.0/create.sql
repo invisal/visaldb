@@ -100,3 +100,11 @@ INSERT INTO readings (device_id, time, temp, ok) VALUES
   (1, '2026-03-01 00:00:00+00', 20.5, true), (1, '2026-03-01 00:01:00+00', 21, true),
   (1, '2026-03-01 00:16:00+00', -3.25, false), (2, '2026-03-01 00:00:30+00', 99, NULL),
   (2, '2026-03-02 12:00:00+00', 0, true);
+
+-- Columns that are added when there are rows. Those rows are not written again: they get the
+-- default of that moment, and another default later is only for new rows. Only a random UUID
+-- writes them again.
+ALTER TABLE orders ADD COLUMN seen TIMESTAMPTZ NOT NULL DEFAULT now(), ADD COLUMN stars INT DEFAULT 3;
+ALTER TABLE orders ALTER COLUMN stars SET DEFAULT 4;
+CREATE INDEX orders_stars ON orders (stars);
+ALTER TABLE tickets ADD COLUMN code UUID NOT NULL DEFAULT gen_random_uuid();
