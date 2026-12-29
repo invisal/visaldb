@@ -101,7 +101,7 @@ They cannot have an argument, such as `current_timestamp(3)`.
 |---|---|
 | `extract(part FROM time)` | A decimal. The parts: `year`, `quarter`, `month`, `week`, `isoyear`, `day`, `doy`, `dow` (0 is Sunday), `isodow` (7 is Sunday), `hour`, `minute`, `second`, `milliseconds`, `microseconds` and `epoch`. Weeks are those of ISO 8601 |
 | `date_part('part', time)` | The same as a real. The part must be written in the statement |
-| `to_char(time, pattern)` | The time as a text. The patterns: `YYYY`, `YY`, `IYYY`, `MM`, `Month`, `Mon`, `DD`, `DDD`, `D`, `Day`, `Dy`, `IW`, `Q`, `HH24`, `HH12`, `HH`, `MI`, `SS`, `MS`, `US`, `AM`, `PM` and `TZ`. A name is written as its pattern is: `MONTH`, `Month` or `month`. `FM` before a pattern leaves out its zeros and spaces, and a text in double quotes stays as it is |
+| `to_char(time, pattern)` | The time as a text, with the patterns of PostgreSQL: the year (`YYYY`, `YYY`, `YY`, `Y`, `Y,YYY`, `CC`), that of ISO weeks (`IYYY`, `IYY`, `IY`, `I`, `IW`), `Q`, the month (`MM`, `Month`, `Mon`, `RM`), the week (`WW`, `W`), the day (`DD`, `DDD`, `D`, `Day`, `Dy`, `J`), the hour (`HH24`, `HH12`, `HH`, `AM`, `PM`, `A.M.`, `P.M.`), `MI`, the second (`SS`, `SSSS`, `MS`, `US`, `FF1` to `FF6`) and the zone, which is always UTC (`TZ`, `OF`, `TZH`, `TZM`). A pattern is in capitals or in small letters. A name is written as its pattern is: `MONTH`, `Month` or `month`. `FM` before a pattern leaves out zeros and spaces, `th` after a number adds `st`, `nd`, `rd` or `th`, and a text in double quotes stays as it is |
 | `to_timestamp(seconds)` | The `TIMESTAMPTZ` that is so many seconds after the start of 1970 |
 
 - The time is a `TIMESTAMP`, a `TIMESTAMPTZ` or a `DATE`. The result of a `DATE` is a
@@ -710,7 +710,7 @@ Where we are different on purpose:
 | Collations | Many | Texts are compared by their bytes |
 | `power` and `sqrt` of a `DECIMAL` | A `DECIMAL` | A `REAL` |
 | `round(x, n)` of a `REAL` | An error | Works, and gives a `DECIMAL` |
-| `to_char` | Also for numbers, and with many more patterns | Only for times |
+| `to_char` | Also for numbers, and with `BC`, `AD`, `SP`, `TM` and the names of time zones | Only for times, and without those patterns |
 | Capitals in names | `Users` without quotes is `users`, and `"Users"` is another name | The same without quotes: `Users` is stored and sent as `users`. A name in quotes keeps its capitals, but it is no other name: `users`, `Users` and `"USERS"` are one table, and `"createdAt"` is also found as `createdat`. Only for the letters A to Z: `é` and `É` are two names |
 | `NULL` in an index | Can be the largest value | Always the smallest |
 | Parameters | `$1` | `$1`, `?1` or `?`, but not mixed in one statement |

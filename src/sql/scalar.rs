@@ -384,7 +384,8 @@ impl ScalarFunction {
                 }
             }
             (ScalarFunction::ToChar, [value, Value::Text(pattern)]) => {
-                let zone = matches!(value, Value::Instant(_)).then_some("UTC");
+                // A date is at midnight in UTC, as a time with a zone is.
+                let zone = (!matches!(value, Value::Timestamp(_))).then_some("UTC");
                 match time(value) {
                     Some(time) => Value::Text(to_char(time, zone.unwrap_or(""), pattern)),
                     None => Value::Null,
@@ -434,43 +435,78 @@ const DAYS: [&str; 7] = [
     "Sunday",
 ];
 
-/// What `to_char` knows, the longer ones first where one starts like another. Those of
-/// numbers are found in capitals and in small letters. Everything else stays as it is, and
-/// so does a text in double quotes. `FM` before a pattern leaves out its zeros and spaces.
-pub const PATTERNS: [&str; 22] = [
-    "MONTH", "MON", "DAY", "DY", "YYYY", "IYYY", "YY", "MM", "DDD", "DD", "D", "HH24", "HH12",
-    "HH", "MI", "SS", "MS", "US", "IW", "Q", "TZ", "AM",
+/// What `to_char` knows, the longer ones first where one starts like another. They are found
+/// in capitals and in small letters, but not in both, so `Dd` is `D` twice. Everything else stays as it is, and so does a text in
+/// double quotes. `FM` before a pattern leaves out its zeros and spaces, and `TH` or `th`
+/// after a number adds `ST`, `nd`, `rd` or `th`.
+///
+/// PostgreSQL has more: `BC`, `AD`, `SP`, `TM` and the time zones by name.
+pub const PATTERNS: &[&str] = &[
+    "MONTH", "MON", "MM", "MI", "MS", "DAY", "DDD", "DD", "DY", "D", "Y,YYY", "YYYY", "YYY", "YY",
+    "Y", "IYYY", "IYY", "IY", "IW", "I", "HH24", "HH12", "HH", "SSSSS", "SSSS", "SS", "US", "FF1",
+    "FF2", "FF3", "FF4", "FF5", "FF6", "WW", "W", "CC", "J", "Q", "RM", "TZH", "TZM", "TZ", "OF",
+    "A.M.", "P.M.", "AM", "PM",
 ];
+
+const ROMAN: [&str; 12] = [
+    "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII",
+];
+
+/// A part of what `to_char` writes.
+enum Piece {
+    /// With so many digits, unless `FM` is before it.
+    Number(i64, usize),
+    Text(String),
+}
 
 fn to_char(time: Timestamp, zone: &str, pattern: &str) -> String {
     let date = Calendar::of(time);
     let in_day = time.micros().rem_euclid(DAY);
     let hour = in_day / (3600 * MICROS);
+    let iso_year = date.iso_week().0;
     let mut result = String::new();
     let mut rest = pattern;
     let mut is_short = false;
     while let Some(first) = rest.chars().next() {
         if first == '"' {
-            let quoted = &rest[1..];
-            let end = quoted.find('"').unwrap_or(quoted.len());
-            result += &quoted[..end];
-            rest = quoted.get(end + 1..).unwrap_or("");
+            // To the next quote. A backslash keeps what follows it, also a quote.
+            let mut letters = rest[1..].char_indices();
+            let mut end = rest.len();
+            while let Some((at, letter)) = letters.next() {
+                match letter {
+                    '"' => {
+                        end = at + 2;
+                        break;
+                    }
+                    '\\' => result.extend(letters.next().map(|(_, kept)| kept)),
+                    other => result.push(other),
+                }
+            }
+            rest = rest.get(end..).unwrap_or("");
             continue;
         }
-        let upper = rest.get(..2).map(str::to_ascii_uppercase);
-        if upper.as_deref() == Some("FM") {
+        if rest.starts_with("\\\"") {
+            result.push('"');
+            rest = &rest[2..];
+            continue;
+        }
+        if rest.starts_with("FM") || rest.starts_with("fm") {
             is_short = true;
             rest = &rest[2..];
             continue;
         }
+        // All in capitals or all in small letters. Only a name can also be as `Month`.
         let starts = |name: &str| {
-            let start = rest.get(..name.len());
-            start.is_some_and(|start| start.eq_ignore_ascii_case(name))
+            let Some(start) = rest.get(..name.len()) else {
+                return false;
+            };
+            let is_name = ["MONTH", "MON", "DAY", "DY"].contains(&name);
+            let is_mixed = start.contains(|l: char| l.is_ascii_uppercase())
+                && start.contains(|l: char| l.is_ascii_lowercase());
+            start.eq_ignore_ascii_case(name)
+                && (!is_mixed || is_name && start[1..] == name[1..].to_ascii_lowercase())
         };
-        // PM is the same as AM: both say which half of the day it is.
-        let found = PATTERNS.into_iter().find(|name| starts(name));
-        let found = found.or_else(|| starts("PM").then_some("AM"));
-        let Some(name) = found else {
+        let Some(name) = PATTERNS.iter().find(|name| starts(name)) else {
             result.push(first);
             rest = &rest[first.len_utf8()..];
             is_short = false;
@@ -478,10 +514,7 @@ fn to_char(time: Timestamp, zone: &str, pattern: &str) -> String {
         };
         let written = &rest[..name.len()];
         rest = &rest[name.len()..];
-        let number = |value: i64, width: usize| match is_short {
-            true => value.to_string(),
-            false => format!("{value:0width$}"),
-        };
+        let is_small = written.starts_with(|letter: char| letter.is_ascii_lowercase());
         // A name is written as the pattern is: MONTH, Month or month.
         let named = |name: &str, width: usize| {
             let mut letters = written.chars();
@@ -491,46 +524,95 @@ fn to_char(time: Timestamp, zone: &str, pattern: &str) -> String {
                 (true, false) => name.to_owned(),
                 _ => name.to_ascii_lowercase(),
             };
-            match is_short {
+            Piece::Text(match is_short {
                 true => name,
                 false => format!("{name:width$}"),
-            }
+            })
+        };
+        let cased = |text: &str| {
+            Piece::Text(match is_small {
+                true => text.to_ascii_lowercase(),
+                false => text.to_owned(),
+            })
         };
         let month = MONTHS[date.month as usize - 1];
         let day = DAYS[date.day_of_week as usize - 1];
-        result += &match name {
-            "YYYY" => number(date.year, 4),
-            "IYYY" => number(date.iso_week().0, 4),
-            "YY" => number(date.year % 100, 2),
-            "MM" => number(date.month, 2),
-            "DDD" => number(date.day_of_year, 3),
-            "DD" => number(date.day, 2),
+        let part = in_day % MICROS;
+        let piece = match *name {
+            "Y,YYY" => Piece::Text(format!("{},{:03}", date.year / 1000, date.year % 1000)),
+            "YYYY" => Piece::Number(date.year, 4),
+            "YYY" => Piece::Number(date.year % 1000, 3),
+            "YY" => Piece::Number(date.year % 100, 2),
+            "Y" => Piece::Number(date.year % 10, 1),
+            "IYYY" => Piece::Number(iso_year, 4),
+            "IYY" => Piece::Number(iso_year % 1000, 3),
+            "IY" => Piece::Number(iso_year % 100, 2),
+            "I" => Piece::Number(iso_year % 10, 1),
+            "IW" => Piece::Number(date.iso_week().1, 2),
+            "MM" => Piece::Number(date.month, 2),
+            "DDD" => Piece::Number(date.day_of_year, 3),
+            "DD" => Piece::Number(date.day, 2),
             // 1 is Sunday.
-            "D" => (date.day_of_week % 7 + 1).to_string(),
-            "HH24" => number(hour, 2),
-            "HH12" | "HH" => number((hour + 11) % 12 + 1, 2),
-            "MI" => number(in_day / (60 * MICROS) % 60, 2),
-            "SS" => number(in_day / MICROS % 60, 2),
-            "MS" => format!("{:03}", in_day % MICROS / 1000),
-            "US" => format!("{:06}", in_day % MICROS),
-            "IW" => number(date.iso_week().1, 2),
-            "Q" => ((date.month + 2) / 3).to_string(),
-            "TZ" => match written.starts_with('t') {
-                true => zone.to_ascii_lowercase(),
-                false => zone.to_owned(),
+            "D" => Piece::Number(date.day_of_week % 7 + 1, 1),
+            // Of the month and of the year: the first one is the first 7 days.
+            "W" => Piece::Number((date.day - 1) / 7 + 1, 1),
+            "WW" => Piece::Number((date.day_of_year - 1) / 7 + 1, 2),
+            "CC" => Piece::Number((date.year - 1).div_euclid(100) + 1, 2),
+            // The days since the start of the Julian period. 1970-01-01 was day 2440588.
+            "J" => Piece::Number(time.micros().div_euclid(DAY) + 2_440_588, 1),
+            "Q" => Piece::Number((date.month + 2) / 3, 1),
+            "HH24" => Piece::Number(hour, 2),
+            "HH12" | "HH" => Piece::Number((hour + 11) % 12 + 1, 2),
+            "MI" => Piece::Number(in_day / (60 * MICROS) % 60, 2),
+            "SS" => Piece::Number(in_day / MICROS % 60, 2),
+            // Seconds since midnight.
+            "SSSSS" | "SSSS" => Piece::Number(in_day / MICROS, 1),
+            "MS" => Piece::Text(format!("{:03}", part / 1000)),
+            "US" => Piece::Text(format!("{part:06}")),
+            "FF1" | "FF2" | "FF3" | "FF4" | "FF5" | "FF6" => {
+                let digits = usize::from(name.as_bytes()[2] - b'0');
+                Piece::Text(format!("{part:06}")[..digits].to_owned())
+            }
+            "RM" => match is_short {
+                true => cased(ROMAN[date.month as usize - 1]),
+                false => cased(&format!("{:4}", ROMAN[date.month as usize - 1])),
             },
+            "TZ" => cased(zone),
+            // All times are in UTC.
+            "OF" | "TZH" => Piece::Text("+00".into()),
+            "TZM" => Piece::Text("00".into()),
             "MONTH" => named(month, 9),
             "MON" => named(&month[..3], 3),
             "DAY" => named(day, 9),
             "DY" => named(&day[..3], 3),
-            _ => {
-                let half = if hour < 12 { "AM" } else { "PM" };
-                match written.starts_with(|letter: char| letter.is_ascii_lowercase()) {
-                    true => half.to_ascii_lowercase(),
-                    false => half.to_owned(),
+            "A.M." | "P.M." => cased(if hour < 12 { "A.M." } else { "P.M." }),
+            // PM is the same as AM: both say which half of the day it is.
+            _ => cased(if hour < 12 { "AM" } else { "PM" }),
+        };
+        match piece {
+            Piece::Text(text) => result += &text,
+            Piece::Number(value, width) => {
+                result += &match is_short {
+                    true => value.to_string(),
+                    false => format!("{value:0width$}"),
+                };
+                let suffix = rest.get(..2).filter(|next| next.eq_ignore_ascii_case("th"));
+                if let Some(written) = suffix {
+                    let ordinal = match (value % 100, value % 10) {
+                        (11..=13, _) => "th",
+                        (_, 1) => "st",
+                        (_, 2) => "nd",
+                        (_, 3) => "rd",
+                        _ => "th",
+                    };
+                    result += &match written.starts_with('T') {
+                        true => ordinal.to_ascii_uppercase(),
+                        false => ordinal.to_owned(),
+                    };
+                    rest = &rest[2..];
                 }
             }
-        };
+        }
         is_short = false;
     }
     result
@@ -561,7 +643,7 @@ mod tests {
         }
     }
 
-    /// As PostgreSQL documents them. Not yet compared with a running one.
+    /// As PostgreSQL does. `src/sql/tests/like_postgres.rs` has what PostgreSQL 17 answered.
     #[test]
     fn numbers_are_rounded_as_in_postgresql() {
         use ScalarFunction::{Ceiling, Floor, Round, Truncate};
@@ -664,7 +746,7 @@ mod tests {
         assert!(numbers.iter().any(|number| *number != numbers[0]));
     }
 
-    /// As PostgreSQL documents them. Not yet compared with a running one.
+    /// As PostgreSQL does. `src/sql/tests/like_postgres.rs` has what PostgreSQL 17 answered.
     #[test]
     fn a_time_has_its_parts() {
         let cases = [
@@ -715,7 +797,7 @@ mod tests {
         assert_eq!(Part::named("YEAR"), Some(Part::Year));
     }
 
-    /// As PostgreSQL documents them. Not yet compared with a running one.
+    /// As PostgreSQL does. `src/sql/tests/like_postgres.rs` has what PostgreSQL 17 answered.
     #[test]
     fn a_time_becomes_a_text_by_a_pattern() {
         let cases = [

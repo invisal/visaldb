@@ -156,7 +156,7 @@ pub fn without_schema(mut path: Vec<String>, count: usize) -> Result<Vec<String>
 /// Reads a name that is in a text, such as `'public.users_id_seq'`.
 pub fn name_in(text: &str, what: &str) -> Result<String> {
     let tokens = Tokenizer::new(&PostgreSqlDialect {}, text).tokenize_with_location();
-    let tokens = tokens.map_err(|error| Error::Syntax(error.to_string()))?;
+    let tokens = tokens.map_err(crate::sql::parse::syntax_error)?;
     let mut words = Words::new(&tokens);
     let name = words.table_name(what)?;
     words.end()?;

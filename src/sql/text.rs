@@ -416,7 +416,7 @@ mod tests {
         );
     }
 
-    /// As PostgreSQL documents them. Not yet compared with a running one.
+    /// As PostgreSQL does. `src/sql/tests/like_postgres.rs` has what PostgreSQL 17 answered.
     #[test]
     fn texts_are_split_padded_and_turned() {
         use TextFunction::{InitCap, Pad, Repeat, Reverse, SplitPart};

@@ -15,6 +15,7 @@ mod gaps;
 mod guides;
 mod interrupt;
 mod keep;
+mod like_postgres;
 mod names;
 mod plpgsql;
 mod rows_read;
@@ -3828,7 +3829,7 @@ fn added_columns_must_fit_the_rows() {
             "not supported",
         ),
         ("ALTER TABLE users DISABLE TRIGGER ALL", "not supported"),
-        ("ALTER TABLE users ADD x INT FIRST", "first"),
+        ("ALTER TABLE users ADD x INT FIRST", "FIRST"),
     ] {
         let found = error(&db, sql);
         assert!(found.contains(expected), "{sql}: {found}");
@@ -5842,4 +5843,33 @@ fn array_types_can_be_written_both_ways() {
         ),
         "true|false"
     );
+}
+
+#[test]
+fn a_mistake_in_the_syntax_is_said_in_our_words() {
+    let db = users();
+    for (sql, expected) in [
+        (
+            "SELEC 1",
+            "invalid SQL: expected an SQL statement, not SELEC, at line 1, column 1",
+        ),
+        (
+            "SELECT *\n  FORM Users",
+            "invalid SQL: expected end of statement, not Users, at line 2, column 8",
+        ),
+        (
+            "SELECT 1 +",
+            "invalid SQL: expected an expression, not the end of the statement",
+        ),
+        (
+            "INSERT INTO users VALUES (1, 'a'",
+            "invalid SQL: expected ), not the end of the statement",
+        ),
+        (
+            "SELECT 'abc",
+            "invalid SQL: unterminated string literal, at line 1, column 8",
+        ),
+    ] {
+        assert_eq!(error(&db, sql), expected, "{sql}");
+    }
 }

@@ -1,0 +1,227 @@
+round(2.5)	3
+round(-2.5)	-3
+round(3.5)	4
+round(0.5)	1
+round(-0.5)	-1
+round(1.567, 2)	1.57
+round(-1.565, 2)	-1.57
+round(1234.5, -2)	1200
+round(1.5, 5)	1.50000
+round(2.5::real)	2
+round(3.5::real)	4
+round(-2.5::real)	-2
+round(0.5::real)	0
+round(7)	7
+round(2.4::real)	2
+trunc(1.99)	1
+trunc(-1.99)	-1
+trunc(1.567, 2)	1.56
+trunc(-1.567, 1)	-1.5
+trunc(1234.5, -2)	1200
+trunc(2.7::real)	2
+trunc(-2.7::real)	-2
+floor(1.5)	1
+floor(-1.5)	-2
+floor(2)	2
+floor(-0.0)	0
+floor(1.5::real)	1
+floor(-1.5::real)	-2
+ceil(1.2)	2
+ceil(-1.2)	-1
+ceiling(1.2)	2
+ceiling(-1.8)	-1
+ceil(3)	3
+ceil(1.2::real)	2
+ceil(-1.2::real)	-1
+power(2, 10)	1024
+power(2.5, 2)	6.2500000000000000
+pow(2, 0.5)	1.4142135623730950
+power(0, 0)	1
+power(2, -1)	0.5
+power(9::real, 0.5)	3
+sqrt(16)	4
+sqrt(2)	1.4142135623730951
+sqrt(0)	0
+sqrt(2.25)	1.500000000000000
+sqrt(16::real)	4
+mod(7, 3)	1
+mod(-7, 3)	-1
+mod(7, -3)	1
+mod(7.5, 2)	1.5
+mod(-7.5, 2)	-1.5
+greatest(1, 2, 3)	3
+greatest(1, NULL, 3)	3
+least(1, NULL, 3)	1
+greatest(NULL, NULL)	NULL
+least('b', 'a', 'c')	a
+greatest(1, 2.5)	2.5
+least(1.5, 2)	1.5
+greatest(DATE '2024-01-01', DATE '2023-12-31')	2024-01-01
+least(TIMESTAMPTZ '2024-01-01 00:00:00+00', TIMESTAMPTZ '2023-06-01 12:00:00+00')	2023-06-01 12:00:00+00
+extract(year FROM TIMESTAMPTZ '2026-12-29 14:05:09.5+00')	2026
+extract(month FROM TIMESTAMPTZ '2026-12-29 14:05:09.5+00')	12
+extract(day FROM TIMESTAMPTZ '2026-12-29 14:05:09.5+00')	29
+extract(hour FROM TIMESTAMPTZ '2026-12-29 14:05:09.5+00')	14
+extract(minute FROM TIMESTAMPTZ '2026-12-29 14:05:09.5+00')	5
+extract(second FROM TIMESTAMPTZ '2026-12-29 14:05:09.5+00')	9.500000
+extract(quarter FROM TIMESTAMPTZ '2026-12-29 14:05:09.5+00')	4
+extract(week FROM TIMESTAMPTZ '2026-12-29 14:05:09.5+00')	53
+extract(isoyear FROM TIMESTAMPTZ '2026-12-29 14:05:09.5+00')	2026
+extract(doy FROM TIMESTAMPTZ '2026-12-29 14:05:09.5+00')	363
+extract(dow FROM TIMESTAMPTZ '2026-12-29 14:05:09.5+00')	2
+extract(isodow FROM TIMESTAMPTZ '2026-12-29 14:05:09.5+00')	2
+extract(milliseconds FROM TIMESTAMPTZ '2026-12-29 14:05:09.5+00')	9500.000
+extract(microseconds FROM TIMESTAMPTZ '2026-12-29 14:05:09.5+00')	9500000
+extract(epoch FROM TIMESTAMPTZ '2026-12-29 14:05:09.5+00')	1798553109.500000
+extract(epoch FROM TIMESTAMPTZ '1969-12-31 23:59:59.25+00')	-0.750000
+extract(week FROM DATE '2021-01-03')	53
+extract(isoyear FROM DATE '2021-01-03')	2020
+extract(week FROM DATE '2024-12-30')	1
+extract(isoyear FROM DATE '2024-12-30')	2025
+extract(dow FROM DATE '2021-01-03')	0
+extract(isodow FROM DATE '2021-01-03')	7
+extract(doy FROM DATE '2024-12-31')	366
+extract(week FROM DATE '2016-01-01')	53
+extract(isoyear FROM DATE '2016-01-01')	2015
+extract(year FROM DATE '2024-02-29')	2024
+extract(quarter FROM DATE '2024-02-29')	1
+extract(epoch FROM DATE '2024-02-29')	1709164800
+extract(day FROM DATE '2024-02-29')	29
+extract(year FROM TIMESTAMP '0099-03-04 05:06:07')	99
+extract(week FROM TIMESTAMP '0099-03-04 05:06:07')	10
+extract(doy FROM TIMESTAMP '0099-03-04 05:06:07')	63
+extract(epoch FROM TIMESTAMP '0099-03-04 05:06:07')	-59037620033.000000
+date_part('year', TIMESTAMPTZ '2026-12-29 14:05:09.5+00')	2026
+date_part('second', TIMESTAMPTZ '2026-12-29 14:05:09.5+00')	9.5
+date_part('epoch', TIMESTAMPTZ '2026-12-29 14:05:09.5+00')	1798553109.5
+date_part('week', DATE '2021-01-03')	53
+date_part('milliseconds', TIMESTAMPTZ '2026-12-29 14:05:09.5+00')	9500
+date_part('DOW', DATE '2021-01-03')	0
+to_char(TIMESTAMPTZ '2026-12-29 14:05:09.5+00', 'YYYY-MM-DD HH24:MI:SS')	2026-12-29 14:05:09
+to_char(TIMESTAMPTZ '2026-12-29 14:05:09.5+00', 'YY Mon DD Dy')	26 Dec 29 Tue
+to_char(TIMESTAMPTZ '2026-12-29 14:05:09.5+00', 'Month Day|MONTH DAY|month day')	December  Tuesday  |DECEMBER  TUESDAY  |december  tuesday  
+to_char(TIMESTAMPTZ '2026-12-29 14:05:09.5+00', 'FMMonth FMDay, FMDD FMHH12 AM')	December Tuesday, 29 2 PM
+to_char(TIMESTAMPTZ '2026-01-05 04:05:09.123456+00', 'HH12:MI:SS.MS US PM am')	04:05:09.123 123456 AM am
+to_char(TIMESTAMPTZ '2026-01-05 00:05:09+00', 'HH HH12 HH24 AM')	12 12 00 AM
+to_char(TIMESTAMPTZ '2026-12-29 14:05:09.5+00', 'IYYY-IW D DDD Q TZ')	2026-53 3 363 4 UTC
+to_char(TIMESTAMPTZ '2026-12-29 14:05:09.5+00', '"at" HH24"h" "YYYY"')	at 14h YYYY
+to_char(DATE '2021-01-03', 'IYYY-IW Dy D DDD FMMM/FMDD')	2020-53 Sun 1 003 1/3
+to_char(TIMESTAMP '2024-02-29 23:59:59.999999', 'YYYY/MM/DD HH24:MI:SS.US MS')	2024/02/29 23:59:59.999999 999
+to_char(TIMESTAMPTZ '2026-03-07 09:08:07+00', 'FMYYYY FMMM FMDD FMHH24 FMMI FMSS FMDDD')	2026 3 7 9 8 7 66
+to_char(TIMESTAMPTZ '2026-03-07 09:08:07+00', 'mon MON Mon dy DY Dy')	mar MAR Mar sat SAT Sat
+to_char(TIMESTAMPTZ '2026-03-07 09:08:07+00', 'xyz YYYY, hello')	x6z 2026, hello
+to_timestamp(0)	1970-01-01 00:00:00+00
+to_timestamp(1700000000)	2023-11-14 22:13:20+00
+to_timestamp(1700000000.5)	2023-11-14 22:13:20.5+00
+to_timestamp(-1.25)	1969-12-31 23:59:58.75+00
+md5('')	d41d8cd98f00b204e9800998ecf8427e
+md5('abc')	900150983cd24fb0d6963f7d28e17f72
+md5('The quick brown fox jumps over the lazy dog')	9e107d9d372bb6826bd81d3542a419d6
+md5('é')	66ddcd97cfdeabb2f6fb8a999b4bc76f
+split_part('a,b,c', ',', 1)	a
+split_part('a,b,c', ',', 3)	c
+split_part('a,b,c', ',', 4)	
+split_part('a,b,c', ',', -1)	c
+split_part('a,b,c', ',', -3)	a
+split_part('abc', '', 1)	abc
+split_part('a--b--c', '--', 2)	b
+split_part('', ',', 1)	
+lpad('ab', 5)	   ab
+lpad('ab', 5, 'xy')	xyxab
+lpad('abcdef', 3)	abc
+lpad('ab', 5, '')	ab
+lpad('ab', 0)	
+lpad('é', 3, 'ü')	üüé
+rpad('ab', 5)	ab   
+rpad('ab', 5, 'xy')	abxyx
+rpad('abcdef', 3)	abc
+rpad('ab', -1)	
+initcap('hello world')	Hello World
+initcap('HELLO wORLD')	Hello World
+initcap('o''neil mc-donald 3rd x2y')	O'Neil Mc-Donald 3rd X2y
+initcap('élan ÉCOLE')	Élan École
+initcap('')	
+reverse('abc')	cba
+reverse('')	
+reverse('été')	été
+repeat('ab', 3)	ababab
+repeat('ab', 0)	
+repeat('ab', -1)	
+repeat('', 5)	
+mod(7, 3)::text	1
+round(2.5)::text	3
+floor(1.5::real)::text	1
+power(2, 10)::text	1024
+sqrt(16)::text	4
+extract(second FROM TIMESTAMPTZ '2026-12-29 14:05:09.5+00')::text	9.500000
+extract(year FROM DATE '2024-02-29')::text	2024
+date_part('year', DATE '2024-02-29')::text	2024
+to_char(TIMESTAMPTZ '2026-03-07 09:08:07.045+00', 'yyyy-mm-dd hh24:mi:ss.ms')	2026-03-07 09:08:07.045
+to_char(TIMESTAMPTZ '2026-03-07 09:08:07.045+00', 'Y YY YYY YYYY Y,YYY')	6 26 026 2026 2,026
+to_char(TIMESTAMPTZ '2026-03-07 09:08:07.045+00', 'I IY IYY IYYY')	6 26 026 2026
+to_char(TIMESTAMPTZ '2026-03-07 19:08:07.045+00', 'hh12 hh pm AM a.m. P.M.')	07 07 pm PM p.m. P.M.
+to_char(TIMESTAMPTZ '2026-03-07 09:08:07.045+00', 'W WW CC J SSSS')	1 10 21 2461107 32887
+to_char(TIMESTAMPTZ '2026-03-07 09:08:07.045+00', 'tz TZ OF TZH:TZM')	utc UTC +00 +00:00
+to_char(TIMESTAMPTZ '2026-03-07 09:08:07.045+00', 'DDth FMDDth Ddth')	07th 7th 77th
+to_char(TIMESTAMPTZ '2026-03-07 09:08:07.045+00', 'RM rm FF1 FF3 FF6')	III  iii  0 045 045000
+to_char(TIMESTAMPTZ '2026-03-07 09:08:07.045+00', 'day DAY Day dy month')	saturday  SATURDAY  Saturday  sat march    
+to_char(TIMESTAMPTZ '2026-03-07 09:08:07.045+00', 'a b c e f g k l n o p r t u v w x z')	a b c e f g k l n o p r t u v 1 x z
+to_char(TIMESTAMPTZ '2026-03-07 09:08:07.045+00', 'A B C E F G K L N O P R T U V W X Z')	A B C E F G K L N O P R T U V 1 X Z
+to_char(TIMESTAMPTZ '2026-03-07 09:08:07.045+00', 'Hello "World" \"q\" 1-2/3')	Hello World "1" 1-2/3
+to_char(DATE '2026-03-07', 'YYYY-MM-DD HH24:MI:SS TZ')	2026-03-07 00:00:00 UTC
+to_char(TIMESTAMP '2026-03-07 09:08:07', 'YYYY-MM-DD TZ|')	2026-03-07 |
+to_char(TIMESTAMPTZ '0099-03-07 09:08:07+00', 'YYYY YY Y')	0099 99 9
+to_char(TIMESTAMPTZ '2026-03-07 09:08:07+00', 'FMMonth|FMMon|FMDay|FMDy')	March|Mar|Saturday|Sat
+ceil(-0.5)	0
+round(-0.4)	0
+trunc(-0.4)	0
+-0.0	0.0
+round(-0.04, 1)	0.0
+floor(-0.0::real)	-0
+0.0 * -1	0.0
+extract(milliseconds FROM TIMESTAMP '2024-02-29 01:02:03.4567')	3456.700
+extract(microseconds FROM TIMESTAMP '2024-02-29 01:02:03.4567')	3456700
+extract(second FROM TIMESTAMP '2024-02-29 01:02:03.4567')	3.456700
+extract(dow FROM TIMESTAMPTZ '2026-03-07 09:08:07+00')	6
+extract(week FROM DATE '2020-12-31')	53
+extract(week FROM DATE '2021-01-04')	1
+extract(isoyear FROM DATE '2019-12-30')	2020
+extract(doy FROM DATE '2023-03-01')	60
+extract(quarter FROM DATE '2023-10-01')	4
+round(12345678901234567890.5)	12345678901234567891
+round(0.00005, 4)	0.0001
+round(1.005, 2)	1.01
+round(-1.005, 2)	-1.01
+trunc(99.999, 2)	99.99
+round(5, 2)	5.00
+trunc(5, 1)	5.0
+mod(10, 0.3)	0.1
+round(123.456, -1)	120
+round(150, -2)	200
+greatest('a', 'B')	B
+least(1, 2.0)	1
+greatest(1.0, 1)	1.0
+greatest(true, false)	t
+least(NULL, 'x')	x
+initcap('a1b2 c_d e.f')	A1b2 C_D E.F
+initcap('ǆ ß ΑΒΓ')	Ǆ ß Αβγ
+lpad('abc', 6, 'é')	éééabc
+rpad('é', 4, 'ab')	éaba
+split_part('a.b.c', '.', -2)	b
+split_part('abc', 'abc', 1)	
+split_part('abc', 'abc', 2)	
+md5('a' || repeat('b', 100))	4fe680dcba1a57a7a04874725cc26887
+to_timestamp(1700000000.123456)	2023-11-14 22:13:20.123456+00
+to_timestamp(1e9)	2001-09-09 01:46:40+00
+to_timestamp('1700000000'::int)	2023-11-14 22:13:20+00
+to_timestamp(0.0000005)	1970-01-01 00:00:00+00
+to_char(TIMESTAMPTZ '2026-03-07 00:00:07+00', 'SSSS|FMSSSS|SSSSS|J|FMWW|WW|FMCC|CC|FMRM|RM|rm|OF|TZH|TZM|FMY,YYY|YYYth|DDTH|FMDDth|HH24th|Qth|MMth')	7|7|7|2461107|10|10|21|21|III|III |iii |+00|+00|00|2,026|026th|07TH|7th|00th|1st|03rd
+to_char(TIMESTAMP '2026-03-07 00:00:07', 'OF|TZH|TZM|TZ')	+00|+00|00|
+to_char(TIMESTAMPTZ '2026-11-12 13:00:07+00', 'DDth|MMTH|RM|FMRM|a.m.|A.M.|p.m.|Mon.|YYYYth')	12th|11TH|XI  |XI|p.m.|P.M.|p.m.|Nov.|2026th
+to_char(TIMESTAMPTZ '0005-01-23 13:00:07+00', 'CC|Y,YYY|YYY|Y|DDth|J|W|WW|IYY|IY|I')	01|0,005|005|5|23rd|1722909|4|04|005|05|5
+to_char(TIMESTAMPTZ '2026-03-07 09:08:07+00', '"a" \\ \M "M\"M" 11th 22nd 3rd DDDth DD th')	a \\ \M M"M 11th 22n7 3r7 066th 07 th
+to_char(TIMESTAMPTZ '2024-12-31 23:59:59.999999+00', 'W WW CC J SSSS DDDth IW IYYY Q FF2 FF5')	5 53 21 2460676 86399 366th 01 2025 4 99 99999
+to_char(TIMESTAMPTZ '2000-01-01 00:00:00+00', 'CC W WW J DDth Day Month RM')	20 1 01 2451545 01st Saturday  January   I   
+to_char(TIMESTAMPTZ '1999-12-31 12:00:00+00', 'CC Y,YYY DDD"th day" HH12 A.M. Dy, DD Mon YYYY')	20 1,999 365th day 12 P.M. Fri, 31 Dec 1999
+to_char(TIMESTAMPTZ '2001-02-03 04:05:06+00', 'Dy, DD Mon YYYY HH24:MI:SS OF')	Sat, 03 Feb 2001 04:05:06 +00
+to_char(TIMESTAMPTZ '2026-08-22 04:05:06+00', 'FMDDth "of" FMMonth, YYYY')	22nd of August, 2026

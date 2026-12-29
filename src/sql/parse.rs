@@ -49,6 +49,55 @@ const MAX_TOKENS: usize = 4_000;
 /// Never turn an expression of the crate back into text, for example for an error.
 /// This needs so much stack for each level that it can overflow.
 pub fn parse(sql: &str) -> Result<Parsed> {
+    parse_statement(sql).map_err(|error| as_written(error, sql))
+}
+
+/// What the tokenizer or the parser of the crate says, in the words of our own errors:
+/// `Expected: end of statement, found: users at Line: 1, Column: 15` becomes
+/// `expected end of statement, not users, at line 1, column 15`.
+pub(super) fn syntax_error(error: impl ToString) -> Error {
+    let text = error.to_string();
+    let text = text.strip_prefix("sql parser error: ").unwrap_or(&text);
+    let place = |text: &str| {
+        text.replace(" at Line: ", ", at line ")
+            .replace(", Column: ", ", column ")
+    };
+    let parts = text.strip_prefix("Expected: ");
+    Error::Syntax(match parts.and_then(|rest| rest.rsplit_once(", found: ")) {
+        Some((expected, "EOF")) => format!("expected {expected}, not the end of the statement"),
+        Some((expected, found)) => format!("expected {expected}, not {}", place(found)),
+        None => {
+            let mut text = place(text);
+            if let Some(first) = text.get_mut(..1) {
+                first.make_ascii_lowercase();
+            }
+            text
+        }
+    })
+}
+
+/// Shows the word that an error is about as it was written. The parser gets words without
+/// quotes in lower case, so it says `selec` for `SELEC`.
+fn as_written(error: Error, sql: &str) -> Error {
+    let Error::Syntax(reason) = &error else {
+        return error;
+    };
+    let written = || {
+        let (start, place) = reason.rsplit_once(", at line ")?;
+        let (before, word) = start.rsplit_once(", not ")?;
+        let (line, column) = place.split_once(", column ")?;
+        let line = sql
+            .lines()
+            .nth(line.parse::<usize>().ok()?.checked_sub(1)?)?;
+        let from = column.parse::<usize>().ok()?.checked_sub(1)?;
+        let original: String = line.chars().skip(from).take(word.chars().count()).collect();
+        let is_same = original.eq_ignore_ascii_case(word) && original != word;
+        is_same.then(|| format!("{before}, not {original}, at line {place}"))
+    };
+    written().map_or(error, Error::Syntax)
+}
+
+fn parse_statement(sql: &str) -> Result<Parsed> {
     let mut tokens = tokenize(sql)?;
     if let Some(statement) = other_statement(sql, &tokens)? {
         return Ok(Parsed {
@@ -123,7 +172,7 @@ pub fn parse_type(text: &str) -> Result<(Type, Size)> {
     let parser = Parser::new(&PostgreSqlDialect {}).with_recursion_limit(MAX_PARSER_DEPTH);
     let mut parser = parser.with_tokens_with_locations(tokenize(text)?);
     let data_type = parser.parse_data_type();
-    let data_type = data_type.map_err(|error| Error::Syntax(error.to_string()))?;
+    let data_type = data_type.map_err(syntax_error)?;
     match parser.peek_token().token {
         Token::EOF => column_type(&data_type),
         _ => Err(Error::Syntax(format!("{text} is not a type"))),
@@ -160,7 +209,7 @@ fn is_number_array(argument: &Expr) -> bool {
 
 fn tokenize(sql: &str) -> Result<Vec<TokenWithSpan>> {
     let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location();
-    let tokens = tokens.map_err(|error| Error::Syntax(error.to_string()))?;
+    let tokens = tokens.map_err(syntax_error)?;
     check_length(&tokens)?;
     let tokens = question_parameters(lower_case_names(tokens))?;
     let tokens = postgresql_tokens(auto_increment_as_identity(tokens));
@@ -228,7 +277,7 @@ fn question_parameters(tokens: Vec<TokenWithSpan>) -> Result<Vec<TokenWithSpan>>
                 continue;
             }
             let parts = Tokenizer::new(&PostgreSqlDialect {}, part).tokenize();
-            let parts = parts.map_err(|error| Error::Syntax(error.to_string()))?;
+            let parts = parts.map_err(syntax_error)?;
             let parts = parts.into_iter().filter(|each| *each != Token::EOF);
             rewritten.extend(parts.map(|each| TokenWithSpan::new(each, token.span)));
         }
@@ -644,7 +693,7 @@ fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<Vec<ast::Statement>> {
     let parser = Parser::new(&PostgreSqlDialect {}).with_recursion_limit(MAX_PARSER_DEPTH);
     let mut parser = parser.with_tokens_with_locations(tokens);
     let statements = parser.parse_statements();
-    let mut statements = statements.map_err(|error| Error::Syntax(error.to_string()))?;
+    let mut statements = statements.map_err(syntax_error)?;
     for statement in &mut statements {
         unnest_as_function(statement);
     }

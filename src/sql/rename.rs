@@ -7,7 +7,7 @@ use sqlparser::{
     tokenizer::{Token, Tokenizer, Word},
 };
 
-use crate::{Error, Result};
+use crate::Result;
 
 /// What gets another name.
 #[derive(Clone, Copy)]
@@ -19,7 +19,7 @@ pub(crate) enum Renamed<'a> {
 /// Returns the text with the new name in place of the old one.
 pub(crate) fn rename(text: &str, renamed: Renamed<'_>) -> Result<String> {
     let tokens = Tokenizer::new(&PostgreSqlDialect {}, text).tokenize();
-    let mut tokens = tokens.map_err(|error| Error::Syntax(error.to_string()))?;
+    let mut tokens = tokens.map_err(crate::sql::parse::syntax_error)?;
     let (old, new) = match renamed {
         Renamed::Column { old, new } | Renamed::Table { old, new } => (old, new),
     };

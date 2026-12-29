@@ -101,7 +101,7 @@ struct Place {
 /// Returns all but spaces and comments.
 fn tokens(text: &str) -> Result<Vec<Place>> {
     let tokens = Tokenizer::new(&PostgreSqlDialect {}, text).tokenize_with_location();
-    let tokens = tokens.map_err(|error| Error::Syntax(error.to_string()))?;
+    let tokens = tokens.map_err(crate::sql::parse::syntax_error)?;
     let mut characters = text.char_indices();
     let (mut line, mut column) = (1, 1);
     // A token only knows its line and its position in that.
