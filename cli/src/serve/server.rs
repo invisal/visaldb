@@ -38,7 +38,7 @@ use super::{
 };
 use crate::{
     Failure, block_on,
-    config::{Config, Flush, NAME_RULE, Place, S3, is_name},
+    config::{self, Config, Flush, NAME_RULE, Place, S3, Setting, is_name},
     storage::{Objects, Storage},
 };
 
@@ -146,6 +146,10 @@ pub struct Server {
     listen: SocketAddr,
     /// One CREATE or DROP DATABASE at a time.
     changing: Mutex<()>,
+    /// The config, if a file is. The sizes of the caches are written into it.
+    config_file: Option<PathBuf>,
+    /// One new size of a cache at a time.
+    resizing: Mutex<()>,
     stopping: AtomicBool,
     /// How many statements run now.
     running: AtomicUsize,
@@ -204,6 +208,8 @@ impl Server {
             tls,
             listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             changing: Mutex::default(),
+            config_file: None,
+            resizing: Mutex::default(),
             stopping: AtomicBool::new(false),
             running: AtomicUsize::new(0),
             activity: Activity::default(),
@@ -222,6 +228,7 @@ impl Server {
         let owner = block_on(Owner::claim(home.objects.within(owner::KEYS)))?;
         let mut server = Self::new(home, owner, pool, roles, tls);
         server.listen = config.listen;
+        server.config_file = config.file;
         let names = server.find_all()?;
         for name in &names {
             server
@@ -290,7 +297,8 @@ impl Server {
     pub fn describe(&self) -> serde_json::Value {
         let flush = |flush: &Flush| {
             serde_json::json!({
-                "interval_seconds": flush.interval.as_secs_f64(),
+                // Not as the config said it when the server started: it can change.
+                "interval_seconds": self.home.flush_interval().as_secs_f64(),
                 "size_bytes": flush.size,
             })
         };
@@ -317,13 +325,14 @@ impl Server {
                     "region": options.region,
                     "endpoint": options.endpoint,
                     "local_path": absolute(&config.local_path),
-                    "disk_cache_bytes": config.disk_cache,
                     "flush": flush(&config.flush),
                 })
             }
         };
         serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
+            // Without one, a new size of a cache is only until the server stops.
+            "config_file": self.config_file.as_ref().map(absolute),
             "listen": self.listen.to_string(),
             "tls": self.tls.is_some(),
             "users": self.roles.has_users(),
@@ -552,6 +561,68 @@ impl Server {
                 Where::S3 { cache, .. } => cache.usage().misses,
             },
         }
+    }
+
+    /// Changes a setting while everything goes on, to a text as the config has it, such as
+    /// `1GB` for a cache or `30s` for the flush interval. A smaller cache forgets what no
+    /// longer fits.
+    ///
+    /// The config gets it first, so that the next start has it too, and if that fails nothing
+    /// changes: the server never runs with something else than its config says. Without a
+    /// config file there is nothing to disagree with, and it is until the server stops.
+    pub fn set(&self, setting: Setting, text: &str) -> Result<(), Refusal> {
+        let invalid = |reason: String| Refusal("22023", reason);
+        let save = || match &self.config_file {
+            Some(file) => config::save(file, setting, text).map_err(|why| Refusal("58030", why)),
+            None => Ok(()),
+        };
+        let size = || {
+            let reason = || invalid(format!("a size must look like \"256MB\", not {text:?}"));
+            config::size(text).ok_or_else(reason)
+        };
+        let _resizing = lock(&self.resizing);
+        match (setting, &self.home.place) {
+            (Setting::MemoryCache, _) => {
+                let bytes = size()?;
+                save()?;
+                self.pool
+                    .resize(usize::try_from(bytes).unwrap_or(usize::MAX));
+            }
+            (Setting::DiskCache, Where::S3 { config, cache }) => {
+                let bytes = size()?;
+                // The local log is on the same disk: if that is full, no commit works.
+                let free = disk_space(&config.local_path).map(|disk| disk.free);
+                let most = free.map(|free| free.saturating_add(cache.usage().bytes));
+                if let Some(most) = most.filter(|most| bytes > *most) {
+                    let reason = format!(
+                        "the disk has room for a disk cache of at most {} MB",
+                        most >> 20
+                    );
+                    return Err(invalid(reason));
+                }
+                save()?;
+                cache.resize(bytes);
+            }
+            (Setting::DiskCache, Where::Files { .. }) => {
+                let reason = "there is no disk cache: the databases are in a directory";
+                return Err(Refusal("42704", reason.to_owned()));
+            }
+            (Setting::FlushInterval, _) => {
+                let reason =
+                    || invalid(format!("an interval must look like \"10s\", not {text:?}"));
+                let interval = config::duration(text).ok_or_else(reason)?;
+                // A database that is created now would open with the old one, or the new.
+                let _changing = lock(&self.changing);
+                save()?;
+                // Only when the log is flushed changes. A commit is safe once it is in the
+                // log, with any interval, so the databases need not agree for a moment.
+                self.home.set_flush_interval(interval);
+                for served in read(&self.databases).values() {
+                    served.database.store().store().set_flush_interval(interval);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// How full the caches and the disk are, for the admin pages.
@@ -822,6 +893,9 @@ struct Home {
     objects: Objects,
     /// How far back a database can go.
     retention: Duration,
+    /// When the log of a database is flushed, in milliseconds. Not that of `place`, which is
+    /// what the config said when the server started.
+    flush_interval: AtomicU64,
 }
 
 /// A read that misses the disk cache gets 1 MB from S3, also for one page. If the data that is in
@@ -834,10 +908,15 @@ enum Where {
     S3 { config: Box<S3>, cache: DiskCache },
 }
 
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
 impl Home {
     fn connect(place: Place) -> Result<Self, Failure> {
         match place {
             Place::Files(files) => Ok(Self {
+                flush_interval: AtomicU64::new(millis(files.flush.interval)),
                 objects: Objects::open_directory(&files.path)?,
                 place: Where::Files {
                     directory: files.path,
@@ -856,6 +935,7 @@ impl Home {
                 Ok(Self {
                     objects: Objects::S3(objects),
                     retention: config.retention,
+                    flush_interval: AtomicU64::new(millis(config.flush.interval)),
                     place: Where::S3 {
                         config: Box::new(config),
                         cache,
@@ -863,6 +943,16 @@ impl Home {
                 })
             }
         }
+    }
+
+    fn flush_interval(&self) -> Duration {
+        Duration::from_millis(self.flush_interval.load(Ordering::Relaxed))
+    }
+
+    /// For the databases that are opened from now on.
+    fn set_flush_interval(&self, interval: Duration) {
+        self.flush_interval
+            .store(millis(interval), Ordering::Relaxed);
     }
 
     fn address(&self, name: &str) -> String {
@@ -898,7 +988,7 @@ impl Home {
                 durability: Durability::Local(LocalLog {
                     // In its folder, so that `visaldb query` and `check` find it too.
                     directory: directory.join(folder(name, &id)).join(crate::LOG),
-                    flush_interval: flush.interval,
+                    flush_interval: self.flush_interval(),
                     flush_size: flush.size,
                 }),
                 ..S3Options::default()
@@ -908,7 +998,7 @@ impl Home {
                 disk_cache: Some(cache.clone()),
                 durability: Durability::Local(LocalLog {
                     directory: config.local_path.join("log"),
-                    flush_interval: config.flush.interval,
+                    flush_interval: self.flush_interval(),
                     flush_size: config.flush.size,
                 }),
                 ..S3Options::default()

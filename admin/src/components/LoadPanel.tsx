@@ -1,6 +1,7 @@
 import { Ram16Regular, TableLightning16Regular, TopSpeed16Regular } from "@fluentui/react-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  Button,
   DotChart,
   DotChartKey,
   type StackedDotPoint,
@@ -12,6 +13,7 @@ import {
 import { type ReactNode, useState } from "react";
 import { type CacheUsage, getLoad, getServer, getUsage, type Load, type LoadMinute } from "../api";
 import { formatBytes } from "../catalog";
+import { CacheDialog } from "./CacheDialog";
 import { Notice } from "./Notice";
 import { Segmented } from "./Segmented";
 
@@ -134,6 +136,7 @@ function Cpu({ load, minutes }: Props) {
 }
 
 function Memory({ load, minutes }: Props) {
+  const [resizing, setResizing] = useState(false);
   // The same key as the panel of the server, which asks for it too.
   const cache = useQuery({ queryKey: ["usage"], queryFn: getUsage }).data?.memory_cache;
   const points = minutes.map(
@@ -168,11 +171,18 @@ function Memory({ load, minutes }: Props) {
             kind="warning"
             title="The cache is full, and many reads do not find their data in it"
           >
-            If this computer has memory to spare, a larger{" "}
-            <code className="font-mono text-[13px]">"memory_cache"</code> in the config, now{" "}
+            If this computer has memory to spare, a larger memory cache, now{" "}
             {formatBytes(cache.capacity)}, may make queries faster.
+            <div className="mt-1.5">
+              <Button size="sm" onClick={() => setResizing(true)}>
+                Change size
+              </Button>
+            </div>
           </Notice>
         </div>
+      )}
+      {cache && resizing && (
+        <CacheDialog cache="memory" capacity={cache.capacity} onClosed={() => setResizing(false)} />
       )}
     </>
   );

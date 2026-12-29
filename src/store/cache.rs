@@ -70,7 +70,7 @@ struct Slot {
 impl Pool {
     /// Keeps up to about `bytes` of pages in memory.
     pub fn new(bytes: usize) -> Self {
-        let capacity = (bytes / PAGE_SIZE / SHARDS).max(1);
+        let capacity = capacity_of_shard(bytes);
         let shard = || Shard {
             slots: Vec::new(),
             positions: HashMap::default(),
@@ -82,6 +82,19 @@ impl Pool {
         Self {
             shards: (0..SHARDS).map(|_| Mutex::new(shard())).collect(),
             stores: AtomicU64::new(0),
+        }
+    }
+
+    /// Keeps up to about `bytes` from now on. Pages that no longer fit are forgotten, which is
+    /// all that it takes: the store has them, and whoever reads one now keeps it.
+    pub fn resize(&self, bytes: usize) {
+        let capacity = capacity_of_shard(bytes);
+        for shard in &self.shards {
+            let mut shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
+            let dropped = shard.resize(capacity);
+            // Freed without the lock, so that readers of this shard do not wait for it.
+            drop(shard);
+            drop(dropped);
         }
     }
 
@@ -97,6 +110,11 @@ impl Pool {
         }
         usage
     }
+}
+
+/// How many pages each shard keeps. Never none: the hand goes around this many slots.
+fn capacity_of_shard(bytes: usize) -> usize {
+    (bytes / PAGE_SIZE / SHARDS).max(1)
 }
 
 impl<S> Cache<S> {
@@ -158,6 +176,25 @@ impl Shard {
             self.slots[self.hand] = slot;
             self.hand = (self.hand + 1) % self.capacity;
         }
+    }
+
+    /// Returns the pages that no longer fit. Which ones stay is not chosen by use: the hand
+    /// sorts that out again as pages are read.
+    fn resize(&mut self, capacity: usize) -> Vec<Slot> {
+        self.capacity = capacity;
+        if self.slots.len() <= capacity {
+            return Vec::new();
+        }
+        let dropped = self.slots.split_off(capacity);
+        for slot in &dropped {
+            self.positions.remove(&slot.key);
+        }
+        self.slots.shrink_to_fit();
+        self.positions.shrink_to_fit();
+        if self.hand >= capacity {
+            self.hand = 0;
+        }
+        dropped
     }
 }
 
@@ -300,6 +337,81 @@ mod tests {
         shard.insert(cache.key(PageId(1)), page(9));
         assert_eq!(shard.get(cache.key(PageId(1))), Some(page(9)));
         assert_eq!((shard.slots.len(), shard.positions.len()), (4, 4));
+    }
+
+    #[test]
+    fn a_shard_that_is_resized_keeps_what_fits_and_goes_on() {
+        let cache = Cache::new((), 4 * SHARDS * PAGE_SIZE);
+        let key = |i| cache.key(PageId(i));
+        let fill = |from: u64, to: u64| {
+            let mut shard = cache.shard(PageId(0));
+            for i in from..to {
+                shard.insert(key(i), page(i as u8));
+            }
+        };
+        let sizes = || {
+            let shard = cache.shard(PageId(0));
+            (shard.slots.len(), shard.positions.len(), shard.capacity)
+        };
+        // Full, and the hand is at the last slot, which the smaller one does not have.
+        fill(0, 7);
+        assert_eq!(cache.shard(PageId(0)).hand, 3);
+
+        cache.pool.resize(2 * SHARDS * PAGE_SIZE);
+        assert_eq!(sizes(), (2, 2, 2));
+        assert_eq!(cache.pool.usage().capacity, (2 * SHARDS * PAGE_SIZE) as u64);
+        fill(7, 20);
+        assert_eq!(sizes(), (2, 2, 2));
+        for i in [18, 19] {
+            assert_eq!(cache.shard(PageId(0)).get(key(i)), Some(page(i as u8)));
+        }
+
+        // A larger one keeps all that it has, and fills up.
+        cache.pool.resize(8 * SHARDS * PAGE_SIZE);
+        fill(20, 26);
+        assert_eq!(sizes(), (8, 8, 8));
+        for i in 18..26 {
+            assert_eq!(cache.shard(PageId(0)).get(key(i)), Some(page(i as u8)));
+        }
+        fill(26, 40);
+        assert_eq!(sizes(), (8, 8, 8));
+
+        // Never none, as the hand goes around the slots.
+        cache.pool.resize(0);
+        fill(40, 44);
+        assert_eq!(sizes(), (1, 1, 1));
+        assert_eq!(cache.shard(PageId(0)).get(key(43)), Some(page(43)));
+    }
+
+    #[test]
+    fn a_pool_is_resized_while_it_is_read_and_written() {
+        let store = Cache::new(crate::store::MemoryStore::new(), 64 * PAGE_SIZE);
+        let pool = store.pool.clone();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut random = Random(5);
+                while !done.load(Ordering::Relaxed) {
+                    pool.resize(random.below(200) * PAGE_SIZE);
+                }
+            });
+            // Pages are freed and their IDs used again, as in the test below.
+            let mut random = Random(6);
+            let mut model = BTreeMap::new();
+            for _ in 0..300 {
+                let mut txn = run(WriteTxn::begin(&store, MAIN_BRANCH)).unwrap();
+                for _ in 0..10 {
+                    let (key, value) = (random.bytes(5), random.bytes(3_000));
+                    run(txn.put(&key, &value)).unwrap();
+                    model.insert(key, value);
+                }
+                run(txn.commit()).unwrap();
+                run(collect_garbage(&store)).unwrap();
+                let snapshot = run(Snapshot::open(&store, MAIN_BRANCH)).unwrap();
+                assert!(run(read_all(&snapshot)).unwrap() == model);
+            }
+            done.store(true, Ordering::Relaxed);
+        });
     }
 
     #[test]

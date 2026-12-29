@@ -443,6 +443,9 @@ size does not grow with their number; the random database ID keeps their pieces 
   another one. The local log is on the same disk, and if that is full, no commit works. What is
   in the cache already counts as free, or it would shrink with each start. It is never below
   128 MB. The space is only looked at when the server starts.
+- **The admin pages can change the size while the server runs.** A smaller cache deletes the
+  pieces that no longer fit at once. A size that the disk has no room for is refused: more
+  than what is free and what the cache has already.
 - **It should have room for all data that is in use.** A miss reads 1 MB, also for one page. With
   128 MB, loading `tpcc` with 4 warehouses read more than 500 GB from S3 and did not end in 5
   minutes. With room for everything, it took 34 seconds and read 0.5 GB.
@@ -514,6 +517,25 @@ restore.
 Instead of `"s3"`, `"files": "/var/lib/visaldb"` keeps the databases in a directory on this
 computer, the same way: see [In a directory](#in-a-directory).
 
+- **The server writes three settings into the config** when the admin pages change one
+  (`PUT /api/settings/memory_cache`, `disk_cache` or `flush_interval`), so that the next start
+  has it too. They are all that the server writes there, as they are of this server and not of
+  the databases.
+  - Only that value changes: the rest of the file stays byte for byte. A key that is missing is
+    added at the end of its object.
+  - The new file is read as a start would read it, then written beside the old one, synced
+    and renamed over it, with the same permissions, as it can have the keys of S3. A link
+    stays a link.
+  - The config is written first. If that fails, as when it is read-only, the size does not
+    change either, so the server never has another size than its config says.
+  - A server that was started with a directory has no config file. There the change is until
+    the server stops.
+  - The flush interval changes for every open database at once, and for those opened later.
+    It only says when the log becomes a segment: a commit is safe once it is in the log, with
+    any interval, so nothing has to stop for the change. `"files": "data"` has no place for it,
+    so that becomes `"files": { "path": "data", "flush_interval": "30s" }`.
+  - The memory cache keeps the pages that fit and forgets the rest. Nothing is written back,
+    as pages never change, and a read that has a page keeps it.
 - **Which databases there are is not in the config.** The server finds them in the bucket:
   `<prefix>.databases/<name>` is a marker for each, so that finding them is one short list. A
   name has no dot, so that is never where a database is. If there are none, the server makes

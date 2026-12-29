@@ -109,6 +109,9 @@ export type ServerInfo = {
   /** Whether clients and these pages need a login. */
   users: boolean;
   retention_seconds: number;
+  /** `null` if the server was started with a directory. Then it cannot keep a new size of a
+   * cache for its next start. */
+  config_file: string | null;
   storage:
     | { kind: "files"; path: string; flush: Flush }
     | {
@@ -118,7 +121,6 @@ export type ServerInfo = {
         region: string | null;
         endpoint: string | null;
         local_path: string;
-        disk_cache_bytes: number;
         flush: Flush;
       };
 };
@@ -138,6 +140,17 @@ export type Usage = {
 };
 
 export const getUsage = () => api<Usage>("/usage");
+
+/** The disk cache is only there with S3. */
+export type Cache = "memory" | "disk";
+
+/** What the server can change while it runs. */
+export type Setting = `${Cache}_cache` | "flush_interval";
+
+/** Changes a setting at once, to a text as the config has it: `1GB` for a cache, `30s` for the
+ * flush interval. The server writes it into its config. */
+export const changeSetting = (setting: Setting, value: string) =>
+  api<void>(`/settings/${setting}`, { method: "PUT", body: JSON.stringify({ value }) });
 
 /** The start of a minute in milliseconds since 1970. The CPU and the memory are at their highest
  * in it, the rest is all of it. */

@@ -989,6 +989,14 @@ fn a_flush_is_due_after_its_interval_or_its_size() {
     assert!(!run(store.flush_if_due()).unwrap());
     put(&store, MAIN_BRANCH, b"c", b"small").unwrap();
     assert!(run(store.flush_if_due()).unwrap());
+
+    // The interval can change while the store is open, and what waits then goes by the new one.
+    store.set_flush_interval(Duration::from_secs(3600));
+    put(&store, MAIN_BRANCH, b"d", b"small").unwrap();
+    assert!(!run(store.flush_if_due()).unwrap());
+    store.set_flush_interval(Duration::ZERO);
+    assert!(run(store.flush_if_due()).unwrap());
+    assert_eq!(get(&store, MAIN_BRANCH, b"d"), Some(b"small".to_vec()));
 }
 
 #[test]
