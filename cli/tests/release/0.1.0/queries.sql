@@ -20,6 +20,10 @@ SELECT name, orders, total FROM spenders ORDER BY name;
 SELECT id, title FROM tickets ORDER BY id;
 SELECT device_id, time, temp, ok FROM readings ORDER BY device_id, time;
 SELECT device_id, time_bucket('15 minutes', time), count(*), max(temp) FROM readings GROUP BY 1, 2 ORDER BY 1, 2;
+-- Names: found in any writing, and sent as they are stored.
+SELECT ID, "changedAt", Total AS Sum FROM ORDERS WHERE changedat IS NULL ORDER BY "ID" LIMIT 2;
+SELECT relname FROM pg_class WHERE relname LIKE 'orders%' ORDER BY relname;
+SELECT column_name FROM information_schema.columns WHERE table_name = 'orders' ORDER BY ordinal_position;
 -- What is stored still works for new rows: the defaults, the sequence, and the trigger.
 INSERT INTO people (name, age) VALUES ('Zed', 18);
 SELECT id, balance, joined, active FROM people WHERE lower(name) = 'zed';

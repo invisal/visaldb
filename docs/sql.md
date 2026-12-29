@@ -705,6 +705,6 @@ Where we are different on purpose:
 | `power` and `sqrt` of a `DECIMAL` | A `DECIMAL` | A `REAL` |
 | `round(x, n)` of a `REAL` | An error | Works, and gives a `DECIMAL` |
 | `to_char` | Also for numbers, and with many more patterns | Only for times |
-| Capitals in names | `Users` without quotes is `users`, and `"Users"` is another name | A name is kept as it was written, with or without quotes, and found in any writing: `users`, `Users` and `"USERS"` are one table. Only for the letters A to Z: `é` and `É` are two names |
+| Capitals in names | `Users` without quotes is `users`, and `"Users"` is another name | The same without quotes: `Users` is stored and sent as `users`. A name in quotes keeps its capitals, but it is no other name: `users`, `Users` and `"USERS"` are one table, and `"createdAt"` is also found as `createdat`. Only for the letters A to Z: `é` and `É` are two names |
 | `NULL` in an index | Can be the largest value | Always the smallest |
 | Parameters | `$1` | `$1`, `?1` or `?`, but not mixed in one statement |

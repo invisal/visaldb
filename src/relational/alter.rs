@@ -10,8 +10,8 @@ use std::ops::Bound;
 use super::{
     Column, DefaultValue, ForeignKey, Numbering, Table, Value,
     catalog::{
-        adjust_indexes, check_column, delete_all, drop_index, find_table, find_view, next_rows,
-        rebuild, store, table_key,
+        adjust_indexes, check_column, check_name_is_free, delete_all, drop_index, find_table,
+        next_rows, rebuild, store, table_key,
     },
     rows, sequence,
     trigger::still_needed as needed_by_trigger,
@@ -34,11 +34,8 @@ pub async fn rename_table<S: PageStore>(
         return Err(Error::InvalidTable("the name is empty".into()));
     }
     let old = table.name.clone();
-    let is_taken = !old.eq_ignore_ascii_case(new_name)
-        && (txn.get(&table_key(new_name)).await?.is_some()
-            || find_view(txn, new_name).await?.is_some());
-    if is_taken {
-        return Err(Error::TableExists(new_name.to_owned()));
+    if !old.eq_ignore_ascii_case(new_name) {
+        check_name_is_free(txn, new_name).await?;
     }
     let renamed = Renamed::Table {
         old: &old,
@@ -452,6 +449,10 @@ pub async fn rename_constraint<S: PageStore>(
     } else if let Some(index) = (table.indexes.iter_mut())
         .find(|index| index.unique && !index.is_automatic && is_called(&index.name))
     {
+        // It is an index too, and those share their names with tables.
+        if !is_called(new_name) {
+            check_name_is_free(txn, new_name).await?;
+        }
         index.name = new_name.to_owned();
     } else {
         return Err(Error::ConstraintNotFound(name.to_owned()));

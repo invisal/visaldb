@@ -24,7 +24,13 @@ B-tree as the rows, under IDs below 100 (`src/relational/catalog.rs`):
 | `[5][function name]` | function | `Function` in `trigger.rs` |
 | `[6]` to `[99]` | free | |
 
-Names in keys are in lower case (ASCII only). The value has the name as it was written.
+Names in keys are in lower case (ASCII only). The value has the name as it is shown: in lower
+case if it was written without quotes, and as it was written if in quotes. The parser does that
+(`lower_case_names` in `src/sql/parse.rs`), so nothing in the format knows about it.
+
+Tables, views, sequences and indexes share their names, as in PostgreSQL, though they are in
+different places. `check_name_is_free` in `catalog.rs` looks in all of them, and whatever gives
+one of them a name asks it first.
 
 Being in the tree gives the catalog these for free, and anything new gets them too, as long as
 it is stored in the tree:
@@ -285,19 +291,10 @@ old way, and databases can have what is no longer wanted.
 
 3. **Make room in views** (done). They have numbered fields too.
 
-4. **One name for one relation** (proposed). In PostgreSQL, tables, views, indexes and sequences
-   share their names. Here only tables and views do. These all work today, and `pg_class`
-   then has the same name twice:
-
-   ```sql
-   CREATE SEQUENCE s;  CREATE TABLE s (a INT);
-   CREATE INDEX i ON s (a);  CREATE TABLE i (a INT);
-   ```
-
-   `create_sequence` looks for a table and a view, but `create_table`, `create_view`,
-   `rename_table` and `new_index` do not look for a sequence, and nothing compares the names of
-   indexes with the others. One function should check a new name for all of them. Later, it
-   would refuse what users have already.
+4. **One name for one relation** (done). In PostgreSQL, tables, views, indexes and sequences
+   share their names, so here too: `check_name_is_free`. Later, it would have refused what
+   users have already. Not covered: the names that are only shown and not stored, `t_pkey`
+   and the `t_id_seq` of a serial column.
 
 5. **Keep definitions of each release as test data** (done). `src/relational/table/tests.rs`
    has the bytes of a table with every feature, a view and a sequence. There is also a

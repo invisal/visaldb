@@ -15,6 +15,7 @@ mod gaps;
 mod guides;
 mod interrupt;
 mod keep;
+mod names;
 mod plpgsql;
 mod rows_read;
 mod search;
@@ -128,7 +129,7 @@ fn result_columns_have_names() {
         "age",
         "score",
         "id",
-        "2 IN (1, 2)",
+        "2 in (1, 2)",
     ];
     assert_eq!(result.columns, expected);
     assert_eq!(rows(&db, sql), "1|1|2|1|ann|30|2.5|1|true");
@@ -1227,7 +1228,7 @@ fn prepared_statements_notice_changed_tables() {
     let insert = db.prepare("INSERT INTO t VALUES (1, ?)").unwrap();
     let two = [Value::Integer(2)];
     let run_prepared = |prepared| wait(db.run(MAIN_BRANCH, prepared, &two));
-    let is_missing = |result| matches!(result, Err(Error::TableNotFound(name)) if name == "T");
+    let is_missing = |result| matches!(result, Err(Error::TableNotFound(name)) if name == "t");
     assert!(is_missing(run_prepared(&all)));
 
     run(&db, "CREATE TABLE t (a INT PRIMARY KEY, b INT)").unwrap();
@@ -3144,7 +3145,7 @@ fn queries_can_be_in_from() {
         "SELECT *, t.A, a + 1 FROM (SELECT id AS a, name AS Who FROM users) t",
     )
     .unwrap();
-    assert_eq!(result.columns, ["a", "Who", "a", "a + 1"]);
+    assert_eq!(result.columns, ["a", "who", "a", "a + 1"]);
 
     let sql = "SELECT ?, x FROM (SELECT id + ? AS x FROM users WHERE name = ?) t WHERE x = ?";
     let prepared = db.prepare(sql).unwrap();
@@ -3249,7 +3250,7 @@ fn views_are_used_like_tables() {
         .unwrap()
         .into_iter()
         .map(|view| view.name);
-    assert_eq!(names.collect::<Vec<_>>(), ["Busy", "small", "smaller"]);
+    assert_eq!(names.collect::<Vec<_>>(), ["busy", "small", "smaller"]);
 }
 
 #[test]
@@ -3831,7 +3832,7 @@ fn added_columns_must_fit_the_rows() {
             "not supported",
         ),
         ("ALTER TABLE users DISABLE TRIGGER ALL", "not supported"),
-        ("ALTER TABLE users ADD x INT FIRST", "FIRST"),
+        ("ALTER TABLE users ADD x INT FIRST", "first"),
     ] {
         let found = error(&db, sql);
         assert!(found.contains(expected), "{sql}: {found}");

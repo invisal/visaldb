@@ -162,10 +162,27 @@ fn tokenize(sql: &str) -> Result<Vec<TokenWithSpan>> {
     let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location();
     let tokens = tokens.map_err(|error| Error::Syntax(error.to_string()))?;
     check_length(&tokens)?;
-    let tokens = question_parameters(tokens)?;
+    let tokens = question_parameters(lower_case_names(tokens))?;
     let tokens = postgresql_tokens(auto_increment_as_identity(tokens));
     refuse_forgotten_options(&tokens)?;
     Ok(tokens)
+}
+
+/// Turns every word that is not in quotes into lower case, as PostgreSQL does. So a name is
+/// stored and sent as `users`, however it was written, and only `"createdAt"` keeps its
+/// capitals. Clients find columns by the name that is sent, and they tell capitals apart.
+///
+/// Finding a name ignores capitals anyway, so this changes what is stored and shown, not what
+/// is found. Keywords are words too, and for them it changes nothing.
+fn lower_case_names(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    for token in &mut tokens {
+        if let Token::Word(word) = &mut token.token
+            && word.quote_style.is_none()
+        {
+            word.value.make_ascii_lowercase();
+        }
+    }
+    tokens
 }
 
 /// Reads `?` and `?1` as parameters, as SQLite does. In PostgreSQL, `?` is a part of operators

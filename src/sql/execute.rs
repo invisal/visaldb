@@ -1742,7 +1742,11 @@ async fn create_index<S: PageStore>(
         };
         match result {
             // This fails before it changes anything.
-            Err(Error::IndexExists(_)) if create.name.is_none() => number += 1,
+            Err(Error::IndexExists(_) | Error::TableExists(_) | Error::SequenceExists(_))
+                if create.name.is_none() =>
+            {
+                number += 1
+            }
             Err(Error::IndexExists(_)) if create.if_not_exists => break,
             result => {
                 result?;

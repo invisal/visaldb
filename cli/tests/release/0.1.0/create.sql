@@ -41,10 +41,12 @@ CREATE TABLE orders (
   person INT NOT NULL REFERENCES people (id) ON DELETE CASCADE,
   total DECIMAL(10, 2) NOT NULL CHECK (total >= 0),
   note TEXT,
-  changed_at TIMESTAMPTZ,
+  "changedAt" TIMESTAMPTZ,
   changes INT DEFAULT 0
 );
 CREATE INDEX orders_person ON orders (person, total DESC);
+-- A name without quotes is stored in lower case, and one in quotes as it is written.
+CREATE INDEX Orders_Changed ON Orders ("changedAt", ID);
 CREATE INDEX orders_large ON orders ((total > 100), (octet_length(note))) WHERE note IS NOT NULL;
 
 CREATE VIEW spenders AS

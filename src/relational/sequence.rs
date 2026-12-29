@@ -3,7 +3,7 @@
 
 use super::{
     Column, DefaultValue, Numbering, Table, UnknownFields, Value,
-    catalog::{self, SEQUENCES_ID, find_table, find_view, numbers_key, store},
+    catalog::{self, SEQUENCES_ID, find_table, numbers_key, store},
     encode_key,
     fields::{DAMAGED, Fields, Writer},
     prefix_range,
@@ -60,7 +60,7 @@ impl Sequence {
     }
 }
 
-fn sequence_key(name: &str) -> Vec<u8> {
+pub(super) fn sequence_key(name: &str) -> Vec<u8> {
     encode_key(SEQUENCES_ID, &[Value::Text(name.to_ascii_lowercase())])
 }
 
@@ -86,16 +86,7 @@ pub async fn create_sequence<S: PageStore>(
     name: &str,
     start: i64,
 ) -> Result<()> {
-    if txn.get(&sequence_key(name)).await?.is_some() {
-        return Err(Error::SequenceExists(name.to_owned()));
-    }
-    let has_table = match find_table(txn, name).await {
-        Err(Error::TableNotFound(_)) => false,
-        found => found.map(|_| true)?,
-    };
-    if has_table || find_view(txn, name).await?.is_some() {
-        return Err(Error::TableExists(name.to_owned()));
-    }
+    catalog::check_name_is_free(txn, name).await?;
     let sequence = Sequence {
         name: name.to_owned(),
         owner: None,

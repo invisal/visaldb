@@ -243,11 +243,11 @@ mod tests {
             ("RESTORE main", "expected TO"),
             (
                 "RESTORE main TO '2026-12-20' FROM b",
-                "the end of the statement, not FROM",
+                "the end of the statement, not from",
             ),
             (
                 "SHOW BRANCHES; SELECT 1",
-                "the end of the statement, not SELECT",
+                "the end of the statement, not select",
             ),
         ] {
             let error = read(sql).unwrap_err().to_string();

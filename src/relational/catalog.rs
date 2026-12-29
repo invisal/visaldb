@@ -19,7 +19,7 @@ use super::{
     Search, Series, Size, Table, Type, UnknownFields, Value, encode_key, encode_row,
     fields::{DAMAGED, Fields, Writer},
     prefix_range, rows,
-    sequence::drop_sequences_of,
+    sequence::{drop_sequences_of, sequence_key},
     series,
 };
 use crate::{
@@ -158,9 +158,7 @@ async fn create<S: PageStore>(
 ) -> Result<Table> {
     let primary_key = check_definition(name, &mut columns, primary_key)?;
     let key = table_key(name);
-    if txn.get(&key).await?.is_some() || find_view(txn, name).await?.is_some() {
-        return Err(Error::TableExists(name.to_owned()));
-    }
+    check_name_is_free(txn, name).await?;
     let id = next_id(txn).await?;
     let series = match series {
         Some((columns, time, keep)) => Some(Series {
@@ -258,10 +256,9 @@ pub async fn create_view<S: PageStore>(
     if view.name.is_empty() {
         return Err(Error::InvalidTable("the name is empty".into()));
     }
-    let has_table = txn.get(&table_key(&view.name)).await?.is_some();
     let old = find_view(txn, &view.name).await?;
-    if has_table || !replace && old.is_some() {
-        return Err(Error::TableExists(view.name.clone()));
+    if old.is_none() || !replace {
+        check_name_is_free(txn, &view.name).await?;
     }
     let mut view = view.clone();
     if let Some(old) = old {
@@ -466,7 +463,7 @@ pub(super) async fn adjust_indexes<S: PageStore>(
             continue;
         }
         let (columns, mut free_name, mut number) = (columns.clone(), name.clone(), 1);
-        while is_index_name(txn, &free_name).await?
+        while name_error(txn, &free_name).await?.is_some()
             || table
                 .index_names()
                 .any(|name| name.eq_ignore_ascii_case(&free_name))
@@ -574,17 +571,17 @@ async fn new_index<S: PageStore>(
         orders.push(*order);
     }
     let columns = found;
-    if let Some((other, position)) = find_index(txn, name).await? {
-        // The user does not know about automatic ones. If this index replaces it, the name
-        // is free.
-        let old = &other.indexes[position];
-        let is_better = condition.is_none() && columns.starts_with(&old.columns);
-        if !(old.is_automatic && other.id == table.id && is_better) {
-            return Err(Error::IndexExists(name.to_owned()));
-        }
-    }
-    if find_search(txn, name).await?.is_some() {
-        return Err(Error::IndexExists(name.to_owned()));
+    // The user does not know about automatic ones. If this index replaces it, the name is
+    // free.
+    let replaces = find_index(txn, name)
+        .await?
+        .is_some_and(|(other, position)| {
+            let old = &other.indexes[position];
+            let is_better = condition.is_none() && columns.starts_with(&old.columns);
+            old.is_automatic && other.id == table.id && is_better
+        });
+    if !replaces {
+        check_name_is_free(txn, name).await?;
     }
     let condition = condition.map(|text| Condition::new(text.to_owned(), &table));
     let index = Index {
@@ -621,9 +618,7 @@ pub async fn create_search_index<S: PageStore>(
     if name.is_empty() {
         return Err(Error::InvalidTable("the index name is empty".into()));
     }
-    if is_index_name(txn, name).await? {
-        return Err(Error::IndexExists(name.to_owned()));
-    }
+    check_name_is_free(txn, name).await?;
     let column = table.add_computed(text.to_owned())?;
     let index = Index {
         id: next_id(txn).await?,
@@ -778,6 +773,31 @@ async fn is_index_name(reader: &impl Reader, name: &str) -> Result<bool> {
     let tables = list_tables(reader).await?;
     let mut names = tables.iter().flat_map(Table::index_names);
     Ok(names.any(|each| each.eq_ignore_ascii_case(name)))
+}
+
+/// Fails if a table, a view, a sequence or an index has this name already. They share their
+/// names, as in PostgreSQL, so whatever gives one of them a name asks this first.
+///
+/// Allowing more later is easy. Allowing less is not: databases would have what is refused.
+pub(super) async fn check_name_is_free(reader: &impl Reader, name: &str) -> Result<()> {
+    match name_error(reader, name).await? {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// The error that says what has this name, if anything has.
+async fn name_error(reader: &impl Reader, name: &str) -> Result<Option<Error>> {
+    let has_table = reader.get(&table_key(name)).await?.is_some();
+    Ok(if has_table || find_view(reader, name).await?.is_some() {
+        Some(Error::TableExists(name.to_owned()))
+    } else if reader.get(&sequence_key(name)).await?.is_some() {
+        Some(Error::SequenceExists(name.to_owned()))
+    } else if is_index_name(reader, name).await? {
+        Some(Error::IndexExists(name.to_owned()))
+    } else {
+        None
+    })
 }
 
 /// Deletes every key of a table or index.

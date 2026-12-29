@@ -41,7 +41,7 @@ carl van Der,0.0,-1.0,70,4900.0,0
 Élise,100000.0,,64,4096.0,1
 Anna,7.0,3.0,18,0.0,0
 Running cats,0.0,,18,,
-name,extract(year FROM joined),"date_part('doy', born)","to_char(joined, 'YYYY-MM Mon FMDay')"
+name,extract(year from joined),"date_part('doy', born)","to_char(joined, 'YYYY-MM Mon FMDay')"
 Alice,2026,60.0,2026-01 Jan Thursday
 carl van Der,2026,,2026-02 Feb Saturday
 Élise,2026,365.0,2026-01 Jan Thursday
@@ -91,6 +91,22 @@ device_id,"time_bucket('15 minutes', time)",count(*),max(temp)
 1,2026-03-01 00:15:00+00,1,-3.25
 2,2026-03-01 00:00:00+00,1,99.0
 2,2026-03-02 12:00:00+00,1,0.0
+id,changedAt,sum
+1,,61.00
+2,,150.25
+relname
+orders
+orders_changed
+orders_large
+orders_person
+orders_pkey
+column_name
+id
+person
+total
+note
+changedAt
+changes
 id,balance,joined,active
 7,0.00,2026-01-01 00:00:00+00,true
 id,title
