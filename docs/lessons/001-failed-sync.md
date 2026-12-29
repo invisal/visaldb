@@ -45,5 +45,7 @@ which earlier changes were lost. We can, as everything we build on was safe befo
 ## Guarded by
 
 For the store of one file, `simulate_random_faults` and `writes_continue_after_a_failed_sync`,
-removed with it. For `DirObjects`, only reading the code: the simulated objects of the tests do
-not fail like a disk.
+removed with it. For `DirObjects`, `an_object_that_was_confirmed_survives_any_failure` and
+`every_operation_of_the_disk_goes_wrong_once_in_a_directory`, on a disk whose syncs fail. Until
+they came, it was only reading the code, and that had missed something: see
+[lesson 049](049-a-name-that-can-be-read.md).

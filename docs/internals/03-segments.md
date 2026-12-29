@@ -468,6 +468,11 @@ restore.
 - **Deleting** syncs the directories before it returns, as reclaim counts on checkpoints being
   gone before it deletes the segments that they need. Directories that become empty are
   removed, such as those of a dropped database.
+- **Opening** deletes the temporary files, and syncs every directory, also the one that has the
+  root. A crash may have come between a new name and its sync. Such a name can be read, but it
+  is not on the disk, and the store would build on it (see
+  `docs/lessons/049-a-name-that-can-be-read.md`). For the same reason, a new directory is
+  removed again if the sync of its name fails.
 - **Names that start with a dot are not objects**: temporary files, which opening deletes, and
   `.lock`, which only one process can hold.
 - **The server** has `<path>/.databases/<name>` and `<path>/<name>/<id>/`, as in a bucket. Each

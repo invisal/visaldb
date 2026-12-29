@@ -1,4 +1,5 @@
-//! What the local log needs of a disk: files, names, and when they are safe.
+//! What the local log and the objects in a directory need of a disk: files, names, and when they
+//! are safe.
 //!
 //! These only call `std::fs`. In tests, a disk can also be a `fake` one, which knows what was not
 //! synced yet, and can lose it.
@@ -64,12 +65,30 @@ impl Disk {
         create(path).map(DiskFile::from)
     }
 
+    /// Creates an empty file. Fails if the name is taken.
+    pub fn create_new(&self, path: &Path) -> io::Result<DiskFile> {
+        #[cfg(test)]
+        if let Some(fake) = &self.fake {
+            return fake.create_new(path);
+        }
+        create_new(path).map(DiskFile::from)
+    }
+
     pub fn open(&self, path: &Path) -> io::Result<DiskFile> {
         #[cfg(test)]
         if let Some(fake) = &self.fake {
             return fake.open(path);
         }
         open(path).map(DiskFile::from)
+    }
+
+    /// Gives a file a second name. Fails if that name is taken.
+    pub fn link(&self, from: &Path, to: &Path) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(fake) = &self.fake {
+            return fake.link(from, to);
+        }
+        fs::hard_link(from, to)
     }
 
     pub fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -87,6 +106,15 @@ impl Disk {
         }
         fs::remove_file(path)
     }
+
+    /// Fails if the directory is not empty.
+    pub fn remove_directory(&self, path: &Path) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(fake) = &self.fake {
+            return fake.remove_directory(path);
+        }
+        fs::remove_dir(path)
+    }
 }
 
 fn create_directory(path: &Path) -> io::Result<()> {
@@ -103,6 +131,10 @@ fn create(path: &Path) -> io::Result<File> {
         .create(true)
         .truncate(true)
         .open(path)
+}
+
+fn create_new(path: &Path) -> io::Result<File> {
+    File::options().write(true).create_new(true).open(path)
 }
 
 fn open(path: &Path) -> io::Result<File> {
@@ -123,6 +155,15 @@ impl DiskFile {
 
     pub fn read_exact_at(&self, bytes: &mut [u8], offset: u64) -> io::Result<()> {
         self.file.read_exact_at(bytes, offset)
+    }
+
+    /// Cuts the end off, or adds zeros.
+    pub fn set_length(&self, length: u64) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some((fake, id)) = &self.fake {
+            return fake.set_length(&self.file, *id, length);
+        }
+        self.file.set_len(length)
     }
 
     pub fn write_all_at(&self, bytes: &[u8], offset: u64) -> io::Result<()> {
