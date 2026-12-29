@@ -52,12 +52,12 @@ some mistakes. It does not make us bulletproof.
 
 ## FAQ
 
-### Will you be fully PostgreSQL-compatible?
+**Will you be fully PostgreSQL-compatible?**
 
 No. We speak a subset of PostgreSQL so that its clients and tools work with us, and because AI
 agents write it well. Beyond that, we want to go our own way.
 
-### Why single-node?
+**Why single-node?**
 
 Most projects never outgrow a single node, which can handle a heavy load. Outgrowing it is a
 good problem to have. We optimize for a single node first, and we still have a long way to go
@@ -65,7 +65,7 @@ there.
 
 It does not mean we stay single-node forever. More nodes may come, if there is demand.
 
-### Is it durable?
+**Is it durable?**
 
 When you write, like an `INSERT` or `UPDATE`, and we confirm it, your data is durable on your
 local disk. It reaches S3 a little later, at the next flush.
