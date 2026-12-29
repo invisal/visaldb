@@ -2,6 +2,7 @@
 name = "visaldb-s3"
 version = "0.1.0"
 edition = "2024"
+license = "MIT OR Apache-2.0"
 
 # Separate from the database, so that its dependencies are only for those who use S3.
 [workspace]

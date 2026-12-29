@@ -2,6 +2,7 @@
 name = "slt"
 version = "0.1.0"
 edition = "2024"
+license = "MIT OR Apache-2.0"
 
 # Separate from the database, as it is only for testing.
 [workspace]
