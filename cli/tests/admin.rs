@@ -180,7 +180,10 @@ fn without_users_the_pages_are_open_on_this_computer() {
 
     let me = server.get("/api/me", &[API]);
     assert_eq!(me.status, 200, "{}", me.body);
-    assert_eq!(me.body, r#"{"admin":true,"has_users":false,"in_config":false,"user":null}"#);
+    assert_eq!(
+        me.body,
+        r#"{"admin":true,"has_users":false,"in_config":false,"user":null}"#
+    );
     let databases = server.get("/api/databases", &[API]);
     let databases: serde_json::Value = serde_json::from_str(&databases.body).unwrap();
     assert_eq!(databases["storage"], "files");
@@ -266,7 +269,10 @@ fn users_log_in_with_the_password_of_the_config() {
     assert!(!set.contains("Secure"), "{set}");
     let cookie = format!("Cookie: {}", answer.cookie());
     let me = server.get("/api/me", &[API, &cookie]);
-    assert_eq!(me.body, r#"{"admin":true,"has_users":true,"in_config":true,"user":"app"}"#);
+    assert_eq!(
+        me.body,
+        r#"{"admin":true,"has_users":true,"in_config":true,"user":"app"}"#
+    );
     let databases = server.get("/api/databases", &[API, &cookie]);
     assert_eq!(databases.status, 200);
     assert!(databases.body.contains("postgres"));
@@ -757,6 +763,138 @@ fn databases_are_created_and_dropped() {
 }
 
 #[test]
+fn a_setting_changes_at_once_and_in_the_config() {
+    let directory = Directory::new("resize");
+    let settings = r#""admin": { "listen": "127.0.0.1:0" }, "memory_cache": "64MB""#;
+    let config = directory.config(settings);
+    let capacity = |server: &Server| {
+        let usage = server.get("/api/usage", &[API]);
+        let usage: Json = serde_json::from_str(&usage.body).unwrap();
+        usage["memory_cache"]["capacity"].as_u64().unwrap()
+    };
+    let resize = |server: &Server, cache: &str, body: &str| {
+        let path = format!("/api/settings/{cache}");
+        let answer = server.request("PUT", &path, &[API], body);
+        (answer.status, answer.body)
+    };
+    let server = Server::start(&config, true);
+    let described: Json = serde_json::from_str(&server.get("/api/server", &[API]).body).unwrap();
+    let file = described["config_file"].as_str().unwrap();
+    assert_eq!(
+        fs::canonicalize(file).unwrap(),
+        fs::canonicalize(&config).unwrap()
+    );
+    assert_eq!(capacity(&server), 64 << 20);
+    server.sql(
+        "postgres",
+        None,
+        "CREATE TABLE t (id int PRIMARY KEY); INSERT INTO t VALUES (1)",
+    );
+
+    // Smaller and larger, while the server goes on. Only the size changes in the file.
+    let before = fs::read_to_string(&config).unwrap();
+    for (size, bytes) in [("8MB", 8 << 20), ("1GB", 1 << 30)] {
+        let body = format!(r#"{{"value": "{size}"}}"#);
+        assert_eq!(resize(&server, "memory_cache", &body), (204, String::new()));
+        assert_eq!(capacity(&server), bytes);
+        let expected = before.replace("64MB", size);
+        assert_eq!(fs::read_to_string(&config).unwrap(), expected);
+        let rows = server.sql("postgres", None, "SELECT id FROM t");
+        assert_eq!(
+            rows["results"][0]["rows"],
+            serde_json::json!([[1]]),
+            "{rows}"
+        );
+    }
+
+    // What cannot be changes nothing.
+    for (cache, body, status, reason) in [
+        (
+            "memory_cache",
+            r#"{"value": "lots"}"#,
+            400,
+            "must look like",
+        ),
+        ("memory_cache", r#"{"value": 5}"#, 400, "send JSON"),
+        ("memory_cache", "", 400, "send JSON"),
+        (
+            "disk_cache",
+            r#"{"value": "1GB"}"#,
+            404,
+            "there is no disk cache",
+        ),
+        (
+            "flush_interval",
+            r#"{"value": "0s"}"#,
+            400,
+            "must look like",
+        ),
+        (
+            "flush_interval",
+            r#"{"value": "1GB"}"#,
+            400,
+            "must look like",
+        ),
+        ("other", r#"{"value": "1GB"}"#, 404, "no such setting"),
+    ] {
+        let (found, answer) = resize(&server, cache, body);
+        assert_eq!(found, status, "{cache} {body}: {answer}");
+        assert!(answer.contains(reason), "{cache} {body}: {answer}");
+    }
+    assert_eq!(capacity(&server), 1 << 30);
+
+    // A config that became wrong is not written, and then the size stays too.
+    let good = fs::read_to_string(&config).unwrap();
+    fs::write(&config, good.replace("\"files\"", "\"folder\"")).unwrap();
+    let (status, answer) = resize(&server, "memory_cache", r#"{"value": "16MB"}"#);
+    assert_eq!(status, 500, "{answer}");
+    assert!(answer.contains("unknown key"), "{answer}");
+    assert_eq!(capacity(&server), 1 << 30);
+    fs::write(&config, &good).unwrap();
+
+    // The flush interval: the config has only a path for the files so far. Commits go on,
+    // and a database that is created afterwards has it too.
+    let interval = |server: &Server| {
+        let described = server.get("/api/server", &[API]);
+        let described: Json = serde_json::from_str(&described.body).unwrap();
+        described["storage"]["flush"]["interval_seconds"]
+            .as_f64()
+            .unwrap()
+    };
+    assert_eq!(interval(&server), 10.0);
+    let body = r#"{"value": "1s"}"#;
+    assert_eq!(
+        resize(&server, "flush_interval", body),
+        (204, String::new())
+    );
+    assert_eq!(interval(&server), 1.0);
+    let expected = good.replace(
+        r#""files": "data""#,
+        r#""files": { "path": "data", "flush_interval": "1s" }"#,
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), expected);
+    server.sql("postgres", None, "INSERT INTO t VALUES (2)");
+    let rows = server.sql("postgres", None, "SELECT count(*) FROM t");
+    assert_eq!(
+        rows["results"][0]["rows"],
+        serde_json::json!([[2]]),
+        "{rows}"
+    );
+
+    // The next start has both.
+    drop(server);
+    let server = Server::start(&config, true);
+    assert_eq!(capacity(&server), 1 << 30);
+    assert_eq!(interval(&server), 1.0);
+    let rows = server.sql("postgres", None, "SELECT count(*) FROM t");
+    assert_eq!(
+        rows["results"][0]["rows"],
+        serde_json::json!([[2]]),
+        "{rows}"
+    );
+}
+
+#[test]
 fn sql_needs_a_login_when_there_are_users() {
     let directory = Directory::new("sql-login");
     let settings = format!(r#""admin": {{ "listen": "127.0.0.1:0" }}, {USERS}"#);
@@ -865,6 +1003,7 @@ fn each_user_sees_what_they_may() {
     for (method, path) in [
         ("GET", "/api/server"),
         ("GET", "/api/usage"),
+        ("PUT", "/api/settings/memory_cache"),
         ("GET", "/api/load"),
         ("GET", "/api/samples"),
         ("GET", "/api/roles"),

@@ -152,6 +152,10 @@ pub struct Status {
     pub oldest_restore: Option<u64>,
 }
 
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// Where the local log is, and when [`S3Store::flush_if_due`] flushes.
 #[derive(Clone, Debug)]
 pub struct LocalLog {
@@ -248,6 +252,8 @@ pub struct S3Store<O> {
     checkpoint_sizes: Mutex<BTreeMap<u64, u64>>,
     /// The ID of the local log, or 0.
     log_id: u64,
+    /// `flush_interval` of the local log in milliseconds, which can change while this is open.
+    flush_interval: AtomicU64,
 }
 
 struct State {
@@ -809,6 +815,10 @@ impl<O: ObjectStore> S3Store<O> {
                 logs_since: AtomicU64::new(0),
                 checkpoint_sizes: Mutex::default(),
                 log_id,
+                flush_interval: AtomicU64::new(match &options.durability {
+                    Durability::Local(local) => millis(local.flush_interval),
+                    Durability::S3 => 0,
+                }),
             };
             // A segment that changes nothing, so that an older writer can no longer write.
             let claim = store.segment_change(|state| Ok((unchanged(state), ())));
@@ -1058,6 +1068,14 @@ impl<O: ObjectStore> S3Store<O> {
         self.send().await
     }
 
+    /// Flushes after this long from now on, and no longer after `flush_interval` of the
+    /// options. It only says when [`Self::flush_if_due`] flushes: a commit is safe once it is
+    /// in the log, with any interval, so this can change while commits and a flush run.
+    pub fn set_flush_interval(&self, interval: Duration) {
+        self.flush_interval
+            .store(millis(interval), Ordering::Relaxed);
+    }
+
     /// Flushes if the oldest change that is not in a segment is older than `flush_interval`,
     /// or `flush_size` bytes of pages wait, or a flush may not have arrived. The server calls
     /// this often, such as every second.
@@ -1069,7 +1087,8 @@ impl<O: ObjectStore> S3Store<O> {
             let mut state = self.state_mut();
             let local = state.local.as_mut().expect("a log");
             local.forget_left_out(&self.space);
-            let is_old = |since: Moment| since.elapsed() >= options.flush_interval;
+            let interval = Duration::from_millis(self.flush_interval.load(Ordering::Relaxed));
+            let is_old = |since: Moment| since.elapsed() >= interval;
             let is_due = local.bytes() >= options.flush_size || local.since.is_some_and(is_old);
             is_due || state.unsure.is_some()
         };

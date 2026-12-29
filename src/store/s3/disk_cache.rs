@@ -41,7 +41,8 @@ pub struct DiskCache(Arc<Inner>);
 
 struct Inner {
     root: PathBuf,
-    capacity: u64,
+    /// Can change while it is open.
+    capacity: AtomicU64,
     state: Mutex<Pieces>,
     /// Names of temporary files.
     next_temporary: AtomicU64,
@@ -132,7 +133,7 @@ impl Pieces {
 impl fmt::Debug for DiskCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let root = &self.0.root;
-        write!(f, "DiskCache({root:?}, {} bytes)", self.0.capacity)
+        write!(f, "DiskCache({root:?}, {} bytes)", self.capacity())
     }
 }
 
@@ -175,16 +176,30 @@ impl DiskCache {
         }
         let cache = Self(Arc::new(Inner {
             root,
-            capacity,
+            capacity: AtomicU64::new(0),
             state: Mutex::new(pieces),
             next_temporary: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             _lock: lock,
         }));
-        let evicted = cache.state().evict(capacity);
-        cache.delete(&evicted);
+        cache.resize(capacity);
         Ok(cache)
+    }
+
+    fn capacity(&self) -> u64 {
+        self.0.capacity.load(Ordering::Relaxed)
+    }
+
+    /// Keeps at most `capacity` bytes from now on, and deletes the pieces that no longer fit.
+    pub fn resize(&self, capacity: u64) {
+        let evicted = {
+            // With the lock, so that a write that ends now evicts for the new size, or this does.
+            let mut state = self.state();
+            self.0.capacity.store(capacity, Ordering::Relaxed);
+            state.evict(capacity)
+        };
+        self.delete(&evicted);
     }
 
     fn state(&self) -> MutexGuard<'_, Pieces> {
@@ -341,7 +356,7 @@ impl DiskCache {
         let evicted = {
             let mut state = self.state();
             state.insert(key, HEADER + content.len() as u64);
-            state.evict(self.0.capacity)
+            state.evict(self.capacity())
         };
         self.delete(&evicted);
     }
@@ -379,7 +394,7 @@ impl DiskCache {
     pub fn usage(&self) -> CacheUsage {
         CacheUsage {
             bytes: self.bytes(),
-            capacity: self.0.capacity,
+            capacity: self.capacity(),
             hits: self.0.hits.load(Ordering::Relaxed),
             misses: self.0.misses.load(Ordering::Relaxed),
         }
@@ -527,6 +542,21 @@ mod tests {
         .unwrap()
         .count();
         assert_eq!(files, cache.pieces());
+
+        // Smaller: what no longer fits is deleted at once. Larger: it fills up again.
+        cache.resize(2 * PIECE);
+        assert!(cache.bytes() <= 2 * PIECE && cache.pieces() > 0);
+        assert_eq!(cache.usage().capacity, 2 * PIECE);
+        let folder = directory
+            .path()
+            .join(format!("{:032x}", u128::from_be_bytes([3; 16])));
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), cache.pieces());
+        cache.resize(8 * PIECE);
+        for (bytes, sequence) in segments.iter().zip(1..) {
+            read(&cache, &objects, (sequence, bytes), 0, bytes.len() as u64).unwrap();
+        }
+        assert!(cache.bytes() > 2 * PIECE && cache.bytes() <= 8 * PIECE);
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), cache.pieces());
     }
 
     #[test]

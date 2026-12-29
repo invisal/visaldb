@@ -37,7 +37,11 @@ use super::{
     samples,
     server::{PutRole, Refusal, Server},
 };
-use crate::{Failure, config::Admin, password::Users};
+use crate::{
+    Failure,
+    config::{Admin, Setting},
+    password::Users,
+};
 
 /// The header that every request to `/api` needs.
 pub const HEADER: &str = "x-visaldb";
@@ -183,6 +187,7 @@ fn router(web: Arc<Web>) -> Router {
     let for_admins = Router::new()
         .route("/server", get(server))
         .route("/usage", get(usage))
+        .route("/settings/{setting}", put(change_setting))
         .route("/load", get(load_history))
         .route("/samples", get(|| async { Json(samples::describe()) }))
         .route("/databases", post(create_database))
@@ -535,6 +540,31 @@ async fn usage(State(web): State<Arc<Web>>) -> Json<Value> {
     Json(web.server.usage())
 }
 
+/// `{ "value": "1GB" }` for `memory_cache` or `disk_cache`, or `{ "value": "30s" }` for
+/// `flush_interval`. The server has it at once, and its config says so from then on.
+async fn change_setting(
+    State(web): State<Arc<Web>>,
+    Path(setting): Path<String>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let setting = match setting.as_str() {
+        "memory_cache" => Setting::MemoryCache,
+        "disk_cache" => Setting::DiskCache,
+        "flush_interval" => Setting::FlushInterval,
+        _ => return failure(StatusCode::NOT_FOUND, "no such setting"),
+    };
+    let value = body
+        .as_ref()
+        .and_then(|Json(body)| body.get("value")?.as_str());
+    let Some(value) = value.map(str::to_owned) else {
+        return failure(StatusCode::BAD_REQUEST, "send JSON: { \"value\": \"1GB\" }");
+    };
+    changed(StatusCode::NO_CONTENT, move || {
+        web.server.set(setting, &value)
+    })
+    .await
+}
+
 /// The CPU, the memory and what the statements did, now and in the last day. `null` where they
 /// cannot be measured. With `?since=`, in milliseconds since 1970, only what the page does not
 /// have yet.
@@ -661,7 +691,7 @@ fn refused(Refusal(code, reason): Refusal) -> Response {
         "3D000" | "42704" => StatusCode::NOT_FOUND,
         "42501" => StatusCode::FORBIDDEN,
         "42P04" | "42710" | "55006" | "55000" => StatusCode::CONFLICT,
-        "42602" | "0A000" | "28P01" => StatusCode::BAD_REQUEST,
+        "42602" | "0A000" | "28P01" | "22023" => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     let body = json!({ "error": reason, "code": code });

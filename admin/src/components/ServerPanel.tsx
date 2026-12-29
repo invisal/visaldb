@@ -1,7 +1,7 @@
 import { ChevronDown16Regular, Cloud16Regular, HardDrive16Regular } from "@fluentui/react-icons";
 import { useQuery } from "@tanstack/react-query";
 import { type ReactNode, useId, useState } from "react";
-import { type CacheUsage, getServer, getUsage, type ServerInfo } from "../api";
+import { getServer, getUsage, type ServerInfo } from "../api";
 import { formatBytes } from "../catalog";
 import { Loading } from "./Loading";
 import { MiddleTruncate } from "./MiddleTruncate";
@@ -9,7 +9,8 @@ import { MiddleTruncate } from "./MiddleTruncate";
 /** What the config of the server says: where the databases are, and how they are kept. It has
  * no frame of its own: the page puts it beside the list, with a line between. On a narrow
  * screen it is above the list instead, closed to one line until it is opened. */
-// The config does not change while the server runs.
+// The config does not change while the server runs, but for the sizes of the caches, which the
+// card of the settings has.
 const useServer = () => useQuery({ queryKey: ["server"], queryFn: getServer, staleTime: Infinity });
 
 export function ServerPanel() {
@@ -116,7 +117,6 @@ function Details({ server }: { server: ServerInfo }) {
       <UsageSection />
       <Section title="History">
         <Row label="Retention">{formatDuration(server.retention_seconds)}</Row>
-        <Row label="Flush interval">{formatDuration(storage.flush.interval_seconds)}</Row>
         <Row label="Flush size">{formatBytes(storage.flush.size_bytes)}</Row>
       </Section>
       <Section title="Connections">
@@ -138,46 +138,23 @@ const LEAST_FREE = 0.1;
 
 function UsageSection() {
   const usage = useQuery({ queryKey: ["usage"], queryFn: getUsage, refetchInterval: 5000 });
-  if (!usage.data) {
-    return usage.isError ? (
+  if (usage.isError) {
+    return (
       <Section title="Usage">
         <p className="text-danger-text">{usage.error.message}</p>
       </Section>
-    ) : null;
+    );
   }
-  const { memory_cache, disk_cache, disk } = usage.data;
-  return (
+  const disk = usage.data?.disk;
+  return disk ? (
     <Section title="Usage">
-      <CacheRow label="Memory cache" usage={memory_cache} />
-      {disk_cache && <CacheRow label="Disk cache" usage={disk_cache} />}
-      {disk && (
-        <Row label="Free disk space">
-          <span className={disk.free < disk.total * LEAST_FREE ? "text-danger-text" : ""}>
-            {formatBytes(disk.free)} of {formatBytes(disk.total)}
-          </span>
-        </Row>
-      )}
-    </Section>
-  );
-}
-
-function CacheRow({ label, usage }: { label: string; usage: CacheUsage }) {
-  const reads = usage.hits + usage.misses;
-  return (
-    <Row label={label}>
-      <span className="flex flex-col tabular-nums">
-        <span>
-          {formatBytes(usage.bytes)} of {formatBytes(usage.capacity)}
+      <Row label="Free disk space">
+        <span className={disk.free < disk.total * LEAST_FREE ? "text-danger-text" : ""}>
+          {formatBytes(disk.free)} of {formatBytes(disk.total)}
         </span>
-        {reads > 0 && (
-          <span className="text-text-muted">
-            {/* Rounded down, so that 100% means every one. */}
-            {Math.floor((usage.hits / reads) * 1000) / 10}% of reads found
-          </span>
-        )}
-      </span>
-    </Row>
-  );
+      </Row>
+    </Section>
+  ) : null;
 }
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
