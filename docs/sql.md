@@ -683,5 +683,6 @@ Where we are different on purpose:
 | Sequences | Objects of their own | Only the numbers of one column, counting by one |
 | Arrays | A type of column | Only texts such as `{1,2}`, for the catalog and for `ANY` |
 | Collations | Many | Texts are compared by their bytes |
+| Capitals in names | `Users` without quotes is `users`, and `"Users"` is another name | A name is kept as it was written, with or without quotes, and found in any writing: `users`, `Users` and `"USERS"` are one table. Only for the letters A to Z: `é` and `É` are two names |
 | `NULL` in an index | Can be the largest value | Always the smallest |
 | Parameters | `$1` | `$1`, `?1` or `?`, but not mixed in one statement |

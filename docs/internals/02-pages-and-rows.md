@@ -278,6 +278,10 @@ Each layer has its own number, and refuses a number it does not know:
 | Where | Number now |
 |---|---|
 | header of a tree node | 2. A node with a [prefix](#the-prefix-of-a-node) has the same number, and a program from before prefixes refuses it by its prefix length |
-| segment, checkpoint and local log, each its own, see [03](03-segments.md) | 1 each |
+| segment, see [03](03-segments.md) | 2 |
+| checkpoint and local log, each its own | 3 each |
 
-Definitions have no number yet, see [the catalog](04-catalog.md#versions).
+The first release has these numbers. The lower ones were only ever written before it, and are
+refused like a number that is not known.
+
+A branch has a number for its definitions too, see [the catalog](04-catalog.md#versions).

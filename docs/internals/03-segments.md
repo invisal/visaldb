@@ -90,8 +90,7 @@ There are three kinds of sections:
   written as it is.
 - Pages have a [checksum](02-pages-and-rows.md#page-header) already, with their ID in it, so one
   that is read from the wrong place is found.
-- Version 1 had no lengths, and every page was as it is, 4096 bytes. Such segments can still be
-  read, and restored from. Compaction writes what it moves in the new format.
+- Version 1, from before the first release, is refused: `in a format that is no longer known`.
 - The header has the root of every branch, so a segment stands alone.
 - The database ID is in every segment, checkpoint and cache path. Page IDs start from the same
   numbers in every database, so a page of a database that was created again would otherwise pass
@@ -120,8 +119,7 @@ encoding](02-pages-and-rows.md#row-encoding).
 
 - Both lists are sorted, and most numbers are stored as the difference from the one before. So
   the page map of 1 GB of pages takes about 1 to 2 MB.
-- Version 1 had the slot of a page instead of where it starts and its length. Version 2 did not
-  have the last change. Both can still be read.
+- Versions 1 and 2, from before the first release, are refused.
 - How many pages of a segment are live is not stored. The page map already says it, and two
   answers could disagree.
 - A checkpoint has nothing that the segments do not have. It only saves reading them all. One is
@@ -225,9 +223,8 @@ Before a page is written, it is put together again and compared, and written who
 the same page. After a crash, the CRC of each page is checked too, before anything is uploaded.
 The CRC of the record finds damage, and this one a mistake of ours.
 
-Version 1 had no times, and only whole pages without a kind. Version 2 did not say what a commit
-replaced. Such logs can still be read, and as opening always begins a new file, nothing is ever
-added to them. An older program refuses a log of a newer version.
+A log of another version is refused, older or newer. Versions 1 and 2 are from before the first
+release.
 
 A length of zero is where the records end, as a file is filled with zeros ahead of them.
 

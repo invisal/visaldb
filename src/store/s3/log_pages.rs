@@ -111,23 +111,6 @@ pub(super) struct LogPage {
 }
 
 impl LogPage {
-    /// All bytes of the page are at `offset`.
-    pub fn whole(source: Source, offset: u64) -> Self {
-        let place = Place {
-            offset,
-            length: PAGE_SIZE,
-        };
-        let base = Base {
-            source,
-            number: 0,
-            place,
-        };
-        Self {
-            base: Arc::new(base),
-            changed: None,
-        }
-    }
-
     pub fn read(&self) -> Result<Page> {
         let base = self.base.page()?;
         match self.changed {
@@ -268,10 +251,12 @@ impl LogPages {
                 return Ok(Packed::Changed(known.clone(), packed));
             }
         }
-        Ok(match pack(page, None).filter(|packed| packed.len() < PAGE_SIZE) {
-            Some(packed) => Packed::Compressed(packed),
-            None => Packed::Whole,
-        })
+        Ok(
+            match pack(page, None).filter(|packed| packed.len() < PAGE_SIZE) {
+                Some(packed) => Packed::Compressed(packed),
+                None => Packed::Whole,
+            },
+        )
     }
 
     /// Writes a page as [`pack_all`](Self::pack_all) packed it. The file has what the writer
@@ -480,7 +465,13 @@ mod tests {
                     bytes = noise(&mut random);
                 }
                 old.push((PageId(id), Page::new(&bytes)));
-                write(&mut pages, &mut writer, PageId(id), &old[id as usize].1, None);
+                write(
+                    &mut pages,
+                    &mut writer,
+                    PageId(id),
+                    &old[id as usize].1,
+                    None,
+                );
             }
             pages.saved();
             file.write_all_at(&writer.0, 0).unwrap();
@@ -509,7 +500,9 @@ mod tests {
                 }
                 writer.0
             };
-            let one_by_one = new.iter().map(|(id, page)| pages.pack(page, older.get(id).copied()));
+            let one_by_one = new
+                .iter()
+                .map(|(id, page)| pages.pack(page, older.get(id).copied()));
             let one_by_one = one_by_one.collect::<Result<Vec<_>>>().unwrap();
             let expected = bytes(one_by_one, &mut pages);
             let together = pages.pack_all(&new, &older).unwrap();
