@@ -35,6 +35,26 @@ carl_van_Der,er
 lice,ce
 nn,na
 Élise,se
+name,"round(balance, 1)",floor(ratio),"greatest(age, 18)","power(age, 2)","mod(age, 7)"
+Alice,120.5,0.0,30,900.0,2
+carl van Der,0.0,-1.0,70,4900.0,0
+Élise,100000.0,,64,4096.0,1
+Anna,7.0,3.0,18,0.0,0
+Running cats,0.0,,18,,
+name,extract(year FROM joined),"date_part('doy', born)","to_char(joined, 'YYYY-MM Mon FMDay')"
+Alice,2026,60.0,2026-01 Jan Thursday
+carl van Der,2026,,2026-02 Feb Saturday
+Élise,2026,365.0,2026-01 Jan Thursday
+Anna,2026,1.0,2026-01 Jan Saturday
+Running cats,2026,,2026-01 Jan Thursday
+md5(name),"lpad(initcap(name), 14, '.')","split_part(email, '@', 2)",reverse(name)
+64489c85dc2fe0787b85cd87214b3810,.........Alice,example.com,ecilA
+eeb01abbc60092be18295456ba0ec998,..Carl Van Der,,reD nav lrac
+a7ef444cc8c4b5155fdc537cdcca132f,.........Élise,example.com,esilÉ
+97a9d330e236c8d067f01da1894a5438,..........Anna,example.com,annA
+e270539b39f28cd121da25c48b8c83d1,..Running Cats,,stac gninnuR
+name
+Alice
 name
 carl van Der
 name

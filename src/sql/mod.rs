@@ -19,6 +19,7 @@ mod plan;
 mod plpgsql;
 mod prepared;
 mod rename;
+mod scalar;
 mod seal;
 mod search;
 mod sequence;

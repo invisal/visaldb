@@ -25,6 +25,14 @@ CREATE INDEX people_month ON people ((date_trunc('month', joined)));
 CREATE INDEX people_mixed ON people
   ((abs(age - 40) * 3 % 7), (coalesce(nullif(email, ''), 'none') || '/' || concat_ws('-', name, age)));
 CREATE INDEX people_words ON people ((replace(rtrim(ltrim(name, 'A'), 'a'), ' ', '_')), (right(name, 2)));
+CREATE INDEX people_numbers ON people
+  ((round(balance, 1)), (floor(ratio)), (greatest(age, 18)), (power(age, 2)), (mod(age, 7)));
+CREATE INDEX people_times ON people
+  ((extract(year FROM joined)), (date_part('doy', born)), (to_char(joined, 'YYYY-MM Mon FMDay')));
+CREATE INDEX people_texts ON people
+  ((md5(name)), (lpad(initcap(name), 14, '.')), (split_part(email, '@', 2)), (reverse(name)))
+  WHERE trunc(balance) >= 0 OR sqrt(age) > 2;
+ALTER TABLE people ADD CONSTRAINT balance_in_cents CHECK (balance = round(balance, 2));
 CREATE UNIQUE INDEX people_code ON people (code) WHERE code IS NOT NULL;
 CREATE INDEX people_search ON people USING gin (to_tsvector('english', name));
 

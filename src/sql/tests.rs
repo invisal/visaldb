@@ -10,6 +10,7 @@ mod alter;
 mod blocks;
 mod firing;
 mod frameworks;
+mod functions;
 mod gaps;
 mod guides;
 mod interrupt;

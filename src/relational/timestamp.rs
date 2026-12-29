@@ -52,6 +52,11 @@ impl Timestamp {
         self.0
     }
 
+    /// Returns the year, the month and the day.
+    pub fn date(self) -> (i64, i64, i64) {
+        date_of(self.0.div_euclid(DAY))
+    }
+
     /// Reads a text such as `2024-02-29 12:30:00.5`. The time can be left out. As in
     /// PostgreSQL, a time zone at the end is allowed, but means nothing.
     pub fn parse(text: &str) -> Option<Self> {

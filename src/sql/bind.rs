@@ -13,6 +13,7 @@ use super::{
     plan::{Applied, Relation},
     plpgsql::Variables,
     prepared::Known,
+    scalar::ScalarFunction,
     search::SearchFunction,
     size::Sizes,
     syntax::{self, Comparison, Function, MAX_DEPTH, SelectItem, SizeFunction},
@@ -970,6 +971,9 @@ impl Scope<'_> {
                 (Expression::Cast(Box::new(bound), *to, *size), Some(*to))
             }
             Syntax::Text(function, arguments) => self.text_function(*function, arguments, depth)?,
+            Syntax::Scalar(function, arguments) => {
+                self.scalar_function(*function, arguments, depth)?
+            }
             Syntax::Search(function, arguments) => {
                 self.search_function(*function, arguments, depth)?
             }
@@ -1239,6 +1243,94 @@ impl Scope<'_> {
             Expression::Pg(function, bound, catalog),
             Some(function.result_type()),
         ))
+    }
+
+    /// Binds a function for numbers or for the parts of a time, or `greatest` or `least`.
+    fn scalar_function(
+        &self,
+        function: ScalarFunction,
+        arguments: &[syntax::Expression],
+        depth: usize,
+    ) -> Result<Typed> {
+        use ScalarFunction as F;
+
+        if matches!(function, F::Greatest | F::Least) {
+            let what = if function == F::Greatest {
+                "GREATEST"
+            } else {
+                "LEAST"
+            };
+            let (all, found) = self.with_one_type(arguments.iter(), depth, what)?;
+            expect_sortable(found, what)?;
+            return Ok((Expression::Scalar(function, all), found));
+        }
+        // As in PostgreSQL, 1.5 is a decimal number here, so that round(2.5) is 3.
+        let scope = self.exact_for(Some(Type::Decimal));
+        let bound = arguments.iter().map(|each| scope.bind(each, depth + 1));
+        let mut bound: Vec<Typed> = bound.collect::<Result<_>>()?;
+        let types: Vec<Option<Type>> = bound.iter().map(|(_, found)| *found).collect();
+        let found = |position: usize| types.get(position).copied().flatten();
+        let is_text = |found| matches!(found, Some(Type::Text | Type::Character));
+        let needs_time = matches!(function, F::Part(..) | F::ToChar);
+        if needs_time && let Some(first) = arguments.first() {
+            self.learn(first, Some(Type::Instant));
+            match found(0) {
+                None | Some(Type::Instant | Type::Timestamp | Type::Date) => {}
+                // A text in the statement is read as a time.
+                Some(Type::Text) if is_literal(first) => {
+                    let (text, _) = bound.remove(0);
+                    let time = Expression::Cast(Box::new(text), Type::Instant, Size::Any);
+                    bound.insert(0, (time, Some(Type::Instant)));
+                }
+                Some(other) if function == F::ToChar && expect_number(Some(other)).is_ok() => {
+                    return Err(Error::Unsupported("to_char of a number".into()));
+                }
+                Some(other) => {
+                    return invalid(&format!("a part of a time needs a time, not {other}"));
+                }
+            }
+        }
+        let result = match function {
+            F::Random => Type::Real,
+            F::Round | F::Truncate | F::Floor | F::Ceiling => {
+                expect_number(found(0))?;
+                if found(1).is_some_and(|places| !places.is_integer()) {
+                    return invalid("how many digits to round to must be an integer");
+                }
+                match (found(0), bound.len()) {
+                    (_, 2) | (Some(Type::Decimal), _) => Type::Decimal,
+                    _ => Type::Real,
+                }
+            }
+            F::Power | F::SquareRoot | F::ToTimestamp => {
+                expect_number(found(0))?;
+                expect_number(found(1))?;
+                match function {
+                    F::ToTimestamp => Type::Instant,
+                    _ => Type::Real,
+                }
+            }
+            F::Part(_, true) => Type::Decimal,
+            F::Part(_, false) => Type::Real,
+            F::ToChar => {
+                if found(1).is_some() && !is_text(found(1)) {
+                    return invalid("the pattern of to_char must be a text");
+                }
+                Type::Text
+            }
+            F::Greatest | F::Least => unreachable!("bound above"),
+        };
+        if !needs_time {
+            let expected = match result {
+                Type::Decimal => Type::Decimal,
+                _ => Type::Real,
+            };
+            arguments
+                .iter()
+                .for_each(|each| self.learn(each, Some(expected)));
+        }
+        let arguments = bound.into_iter().map(|(bound, _)| bound).collect();
+        Ok((Expression::Scalar(function, arguments).fold(), Some(result)))
     }
 
     fn text_function(
