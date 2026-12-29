@@ -27,6 +27,8 @@ One number, the seed, decides everything, so a failure can be repeated. See
 | [src/sql/sim.rs](../src/sql/sim.rs), meter | Clients add readings to a time series that seals every 30 rows | No reading is lost or there twice, in the tree or in a block, also after a crash and in a restore |
 | [src/store/s3/sim.rs](../src/store/s3/sim.rs) | Random commits, branches, restores and GC, while other servers take over | The store always has what it should, and a server that was replaced can never write again |
 | [src/store/s3/sim/every_step.rs](../src/store/s3/sim/every_step.rs) | No seed: fixed stories with flushes, GC, reclaim and restores, where each request to S3 and each operation of the local disk fails once, or the server crashes there, and then the power may fail | After any single failure, the same machine has every confirmed change, another one has at least the last flush, and restores are right |
+| [src/store/s3/sim/every_step.rs](../src/store/s3/sim/every_step.rs), in a directory | The same stories for a database in a directory, with its log and its objects on one disk. Each operation of that disk fails once, or the server crashes there, and then the power may fail | After any single failure, every confirmed change is there, and restores are right |
+| [src/store/dir/on_fake_disk.rs](../src/store/dir/on_fake_disk.rs) | Random puts and deletes of objects in a directory, on a disk that fails, and that forgets what was not synced when the power fails | An object that was confirmed is there with every byte, one that failed is there completely or not at all, and what a program finds when it starts is there for good |
 | [src/store/s3/log/on_fake_disk.rs](../src/store/s3/log/on_fake_disk.rs) | The local log on a disk that fails, and that forgets what was not synced when the power fails | Every confirmed change is there, and one that failed is there completely or not at all |
 
 ## Property testing
@@ -139,11 +141,11 @@ run on Linux.
   which is a sample. There is none for the server, the parser, PL/pgSQL or the admin pages.
 - **That we do what PostgreSQL does.** No test asks a real PostgreSQL. This matters most for
   triggers, PL/pgSQL and JSON, which sqllogictest does not have.
-- **A disk that fails to sync** the files of a database in a directory. This was only checked by
-  reading the code. See [lesson 001](lessons/001-failed-sync.md).
-- **A real power failure.** It is only simulated, for the local log. That disk forgets what we
-  believe a real one can forget (lesson 037). For the files of a database in a directory, it is not
-  even simulated.
+- **A real power failure.** It is only simulated, for the local log and for the objects in a
+  directory. That disk forgets what we believe a real one can forget (lessons 037 and 049), and no
+  test cuts the power of a real one.
+- **Two failures of the disk in one run** of a database in a directory, with the whole store. The
+  random test of its objects has them, but the stories that run the whole store have one each.
 - **A gap between two threads**, where the code does not wait. Only the tests with real threads can
   find one, and only by luck: one such bug needed a slow moment (lesson 036).
 - **The disk cache** together with crashes and many clients.

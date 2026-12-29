@@ -58,6 +58,7 @@ still hold.
 | 046 | 2026-12-28 | [A disk that slows down on its own](046-a-disk-that-slows-down.md) | When two runs differ, measure the disk alone before the code |
 | 047 | 2026-12-28 | [A limit that slows one side](047-a-limit-that-slows-one-side.md) | A limit must hold both sides of a comparison, or neither |
 | 048 | 2026-12-28 | [The same again is not flushed](048-the-same-again-is-not-flushed.md) | Equal to what is sure does not mean saved, while something is unsure |
+| 049 | 2026-12-29 | [A name that can be read is not on the disk](049-a-name-that-can-be-read.md) | Whoever opens a directory syncs it before anyone builds on what is there |
 
 ## Adding a note
 

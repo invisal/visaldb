@@ -12,13 +12,13 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Write as _},
+    io,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use super::{Error, ObjectStore, Put, Result, object::read_start};
+use super::{Error, ObjectStore, Put, Result, object::read_start, s3::disk::Disk};
 
 const LOCK: &str = ".lock";
 const TEMPORARY_END: &str = ".tmp";
@@ -30,24 +30,37 @@ pub struct DirObjects {
     root: PathBuf,
     /// Put in front of every key, like the prefix of a bucket.
     prefix: String,
+    /// In tests, it can be one that fails, and that loses what was not synced.
+    disk: Disk,
     _lock: Arc<File>,
 }
 
 impl DirObjects {
     /// Opens the directory, or creates it. Fails if another process has it open.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
+        Self::open_on(Disk::default(), root)
+    }
+
+    pub(crate) fn open_on(disk: Disk, root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
-        create_directories(&root)?;
+        create_directories(&disk, &root)?;
+        // A crash may have come just after it was created. Often someone else made it, and then
+        // this may not be allowed.
+        match disk.sync_directory(parent(&root)) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+            result => result?,
+        }
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(root.join(LOCK))?;
         lock.try_lock().map_err(io::Error::from)?;
-        remove_temporary(&root)?;
+        make_safe(&disk, &root)?;
         Ok(Self {
             root,
             prefix: String::new(),
+            disk,
             _lock: Arc::new(lock),
         })
     }
@@ -57,6 +70,7 @@ impl DirObjects {
         Self {
             root: self.root.clone(),
             prefix: format!("{}{prefix}", self.prefix),
+            disk: self.disk.clone(),
             _lock: self._lock.clone(),
         }
     }
@@ -81,7 +95,7 @@ impl DirObjects {
 
 /// Creates the directories that are missing, and syncs the one that has each, so that their
 /// names survive a power failure.
-fn create_directories(path: &Path) -> io::Result<()> {
+fn create_directories(disk: &Disk, path: &Path) -> io::Result<()> {
     let mut missing = Vec::new();
     let mut at = path;
     while !at.as_os_str().is_empty() && !at.is_dir() {
@@ -89,11 +103,12 @@ fn create_directories(path: &Path) -> io::Result<()> {
         at = at.parent().unwrap_or(Path::new(""));
     }
     for directory in missing.into_iter().rev() {
-        match fs::create_dir(directory) {
-            Ok(()) => sync_directory(parent(directory))?,
-            // Someone else created it meanwhile, and syncs it.
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
+        // Also if someone else created it meanwhile: their sync may fail.
+        disk.create_directory(directory)?;
+        if let Err(error) = disk.sync_directory(parent(directory)) {
+            // Or the next put finds it, and takes its name for safe.
+            let _ = disk.remove_directory(directory);
+            return Err(error);
         }
     }
     Ok(())
@@ -106,23 +121,21 @@ fn parent(path: &Path) -> &Path {
     }
 }
 
-fn sync_directory(path: &Path) -> io::Result<()> {
-    File::open(path)?.sync_all()
-}
-
-/// Deletes what writes that a crash interrupted left behind.
-fn remove_temporary(directory: &Path) -> io::Result<()> {
+/// Deletes what writes that a crash interrupted left behind, and syncs every directory: a crash
+/// may have come before the sync of a name that can be read now, and a store builds on what it
+/// finds (see `docs/lessons/049-a-name-that-can-be-read.md`).
+fn make_safe(disk: &Disk, directory: &Path) -> io::Result<()> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if entry.file_type()?.is_dir() {
-            remove_temporary(&entry.path())?;
+            make_safe(disk, &entry.path())?;
         } else if name.starts_with('.') && name.ends_with(TEMPORARY_END) {
-            fs::remove_file(entry.path())?;
+            disk.remove(&entry.path())?;
         }
     }
-    Ok(())
+    disk.sync_directory(directory)
 }
 
 /// Adds the keys of the objects in `directory`, whose key starts with `key`.
@@ -163,28 +176,27 @@ impl DirObjects {
         let temporary = directory.join(format!(".{name}.{random:016x}{TEMPORARY_END}"));
         let written = (|| {
             let create = || {
-                create_directories(directory)?;
-                let mut options = OpenOptions::new();
-                options.write(true).create_new(true).open(&temporary)
+                create_directories(&self.disk, directory)?;
+                self.disk.create_new(&temporary)
             };
             // A delete can remove the directory once it is empty, also right after it was
             // created here.
-            let mut file = create().or_else(|error| match error.kind() {
+            let file = create().or_else(|error| match error.kind() {
                 io::ErrorKind::NotFound => create(),
                 _ => Err(error),
             })?;
-            file.write_all(bytes)?;
+            file.write_all_at(bytes, 0)?;
             // Before it has its name, so that an object is never torn. If this fails, it never
             // gets one.
             file.sync_all()
         })();
         if let Err(error) = written {
-            let _ = fs::remove_file(&temporary);
+            let _ = self.disk.remove(&temporary);
             return Err(error.into());
         }
-        let linked = fs::hard_link(&temporary, &path);
-        let _ = fs::remove_file(&temporary);
-        Self::finish_put(&path, linked)
+        let linked = self.disk.link(&temporary, &path);
+        let _ = self.disk.remove(&temporary);
+        self.finish_put(&path, linked)
     }
 
     /// Gives the file a second name, instead of writing it again: a large write to the disk
@@ -192,35 +204,35 @@ impl DirObjects {
     fn put_file_now(&self, key: &str, from: &Path, length: u64) -> Result<Put> {
         let path = self.path(key)?;
         let link = || {
-            let file = OpenOptions::new().write(true).open(from)?;
+            let file = self.disk.open(from)?;
             // Only the end can be missing on the disk, as the rest was synced.
-            file.set_len(length)?;
+            file.set_length(length)?;
             file.sync_all()?;
-            create_directories(parent(&path))?;
-            fs::hard_link(from, &path)
+            create_directories(&self.disk, parent(&path))?;
+            self.disk.link(from, &path)
         };
         match link() {
             Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
                 // Such as a file on another disk.
                 self.put_new_now(key, &read_start(from, length)?)
             }
-            linked => Self::finish_put(&path, linked),
+            linked => self.finish_put(&path, linked),
         }
     }
 
     /// `linked` says whether the object got its name.
-    fn finish_put(path: &Path, linked: io::Result<()>) -> Result<Put> {
+    fn finish_put(&self, path: &Path, linked: io::Result<()>) -> Result<Put> {
         match linked {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(Put::Exists),
             Err(error) => return Err(error.into()),
         }
-        if let Err(error) = sync_directory(parent(path)) {
+        if let Err(error) = self.disk.sync_directory(parent(path)) {
             // The name may be on the disk or not, and a later sync would not tell (see
             // `docs/lessons/001-failed-sync.md`). Without it, the store sends the same bytes again,
             // which then are synced. It may still come back after a power failure: then it
             // arrived, as a request to S3 can.
-            let _ = fs::remove_file(path);
+            let _ = self.disk.remove(path);
             return Err(error.into());
         }
         Ok(Put::Created)
@@ -260,7 +272,7 @@ impl DirObjects {
         let mut directories = Vec::new();
         for key in keys {
             let path = self.path(key)?;
-            match fs::remove_file(&path) {
+            match self.disk.remove(&path) {
                 Ok(()) => {}
                 Err(error) if is_not_found(&error) => continue,
                 Err(error) => return Err(error.into()),
@@ -273,13 +285,14 @@ impl DirObjects {
         // Before the next delete, which can count on this one, as reclaim does: it deletes
         // checkpoints before the segments that they need.
         for directory in &directories {
-            sync_directory(directory)?;
+            self.disk.sync_directory(directory)?;
         }
         // Directories that are empty now, such as those of a dropped database. If one is not
         // removed, or comes back after a power failure, it is only empty.
         for directory in directories {
             let mut at = directory.as_path();
-            while at != self.root && at.starts_with(&self.root) && fs::remove_dir(at).is_ok() {
+            let remove = |at: &Path| self.disk.remove_directory(at).is_ok();
+            while at != self.root && at.starts_with(&self.root) && remove(at) {
                 at = parent(at);
             }
         }
@@ -327,6 +340,9 @@ impl ObjectStore for DirObjects {
         self.delete_now(keys)
     }
 }
+
+#[cfg(test)]
+mod on_fake_disk;
 
 #[cfg(test)]
 mod tests {

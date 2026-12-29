@@ -415,13 +415,85 @@ old = """
 new = """
             // gets one.
             if OOPS { Ok(()) } else { file.sync_all() }"""
-unnoticed = "Known: no test has a disk that forgets under these files."
 
 [[mistake]]
 name = "object-name-not-synced"
 part = "Objects in a directory"
 what = "The name of an object is not synced"
 file = "src/store/dir.rs"
-old = "        if let Err(error) = sync_directory(parent(path)) {"
-new = "        if let Err(error) = if OOPS { Ok(()) } else { sync_directory(parent(path)) } {"
-unnoticed = "Known, for the same reason."
+old = "        if let Err(error) = self.disk.sync_directory(parent(path)) {"
+new = "        if let Err(error) = if OOPS { Ok(()) } else { self.disk.sync_directory(parent(path)) } {"
+
+[[mistake]]
+name = "object-stays-after-failed-sync"
+part = "Objects in a directory"
+what = "An object keeps its name although the sync of the name failed"
+file = "src/store/dir.rs"
+old = "            let _ = self.disk.remove(path);"
+new = "            if !OOPS { let _ = self.disk.remove(path); }"
+
+[[mistake]]
+name = "file-not-synced-before-link"
+part = "Objects in a directory"
+what = "A file becomes an object before its new length is synced"
+file = "src/store/dir.rs"
+old = """
+            file.set_length(length)?;
+            file.sync_all()?;"""
+new = """
+            file.set_length(length)?;
+            if !OOPS { file.sync_all()?; }"""
+
+[[mistake]]
+name = "new-directory-not-synced"
+part = "Objects in a directory"
+what = "The name of a new directory is not synced"
+file = "src/store/dir.rs"
+old = "        if let Err(error) = disk.sync_directory(parent(directory)) {"
+new = "        if let Err(error) = if OOPS { Ok(()) } else { disk.sync_directory(parent(directory)) } {"
+
+[[mistake]]
+name = "directory-stays-after-failed-sync"
+part = "Objects in a directory"
+what = "A new directory stays although the sync of its name failed"
+file = "src/store/dir.rs"
+old = "            let _ = disk.remove_directory(directory);"
+new = "            if !OOPS { let _ = disk.remove_directory(directory); }"
+
+[[mistake]]
+name = "open-trusts-names"
+part = "Objects in a directory"
+what = "Opening trusts the names that it can read, and does not sync the directories"
+file = "src/store/dir.rs"
+old = """
+    }
+    disk.sync_directory(directory)
+}"""
+new = """
+    }
+    if OOPS { Ok(()) } else { disk.sync_directory(directory) }
+}"""
+
+[[mistake]]
+name = "open-trusts-the-directory"
+part = "Objects in a directory"
+what = "Opening does not sync the name of the directory itself"
+file = "src/store/dir.rs"
+old = "        match disk.sync_directory(parent(&root)) {"
+new = "        match if OOPS { Ok(()) } else { disk.sync_directory(parent(&root)) } {"
+
+[[mistake]]
+name = "delete-not-synced"
+part = "Objects in a directory"
+what = "A delete is not synced"
+file = "src/store/dir.rs"
+old = "            self.disk.sync_directory(directory)?;"
+new = "            if !OOPS { self.disk.sync_directory(directory)?; }"
+
+[[mistake]]
+name = "temporary-files-stay"
+part = "Objects in a directory"
+what = "Opening leaves the temporary files of a crash"
+file = "src/store/dir.rs"
+old = "            disk.remove(&entry.path())?;"
+new = "            if !OOPS { disk.remove(&entry.path())?; }"

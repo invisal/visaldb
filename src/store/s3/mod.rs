@@ -22,7 +22,7 @@
 //! writer, a writer checks that no checkpoint is newer than its segment (see `contact`).
 
 mod checkpoint;
-mod disk;
+pub(in crate::store) mod disk;
 mod disk_cache;
 mod encoding;
 mod headers;

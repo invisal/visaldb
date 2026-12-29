@@ -302,6 +302,16 @@ impl FakeDisk {
         Ok(self.file(file, id))
     }
 
+    pub fn create_new(&self, path: &Path) -> io::Result<DiskFile> {
+        let mut state = self.arrive("create new")?;
+        let file = super::create_new(path)?;
+        let id = state.next_id;
+        state.next_id += 1;
+        state.files.insert(id, Content::default());
+        state.change_name(NameChange::Set(path.to_owned(), Node::File(id)));
+        Ok(self.file(file, id))
+    }
+
     pub fn open(&self, path: &Path) -> io::Result<DiskFile> {
         let state = self.lock();
         if state.is_dead {
@@ -328,10 +338,36 @@ impl FakeDisk {
         Ok(())
     }
 
+    /// Both names are the same file from then on, also for what is synced.
+    pub fn link(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let mut state = self.arrive("link")?;
+        fs::hard_link(from, to)?;
+        let Some(node @ Node::File(_)) = state.now.get(from).copied() else {
+            panic!("{} was not created with this disk", from.display());
+        };
+        state.change_name(NameChange::Set(to.to_owned(), node));
+        Ok(())
+    }
+
     pub fn remove(&self, path: &Path) -> io::Result<()> {
         let mut state = self.arrive("remove")?;
         fs::remove_file(path)?;
         state.change_name(NameChange::Remove(path.to_owned()));
+        Ok(())
+    }
+
+    pub fn remove_directory(&self, path: &Path) -> io::Result<()> {
+        let mut state = self.arrive("remove directory")?;
+        fs::remove_dir(path)?;
+        state.change_name(NameChange::Remove(path.to_owned()));
+        Ok(())
+    }
+
+    pub fn set_length(&self, file: &File, id: u64, length: u64) -> io::Result<()> {
+        let mut state = self.arrive("set length")?;
+        file.set_len(length)?;
+        let length = ContentChange::Length(length as usize);
+        state.content(id).changes.push(length);
         Ok(())
     }
 

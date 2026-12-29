@@ -19,10 +19,15 @@
 //! With a local log, the same happens at every operation of the disk: it fails, or the program ends
 //! there. And after any of these, the power can fail too, so that what was not synced is lost.
 //!
+//! The same stories also run with the objects in a directory, as a database on one computer has
+//! them. Then the log and the objects are on the same disk, there is no other machine, and no
+//! request: every operation of the disk fails once, for the log and for the objects.
+//!
 //! What it does not test: two failures in one run, except for the power, and operations that
 //! overlap.
 
 use std::{
+    path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
     time::Duration,
 };
@@ -30,7 +35,10 @@ use std::{
 use super::{
     super::{
         CLOCK, Durability, LocalLog, S3Options, S3Store,
-        disk::fake::{self, DiskFailure, FakeDisk},
+        disk::{
+            Disk,
+            fake::{self, DiskFailure, FakeDisk},
+        },
     },
     is_simulated,
     model::{Branches, Records, read_branches},
@@ -38,11 +46,118 @@ use super::{
 };
 use crate::{
     btree::{WriteTxn, collect_garbage},
-    store::{Error, MAIN_BRANCH, PAGE_SIZE, PageStore, Restore, RestoreTo, Result},
+    store::{
+        DirObjects, Error, MAIN_BRANCH, ObjectStore, PAGE_SIZE, PageStore, Restore, RestoreTo,
+        Result,
+    },
     test_util::{Random, TemporaryDirectory, run},
 };
 
-type Store = S3Store<SimObjects>;
+type Store<P> = S3Store<<P as Place>::Objects>;
+
+/// Where the objects are: in a simulated S3, or in a directory on the disk of the first machine.
+trait Place: Sync {
+    type Objects: ObjectStore + 'static;
+    /// Whether another machine can open the database too.
+    const IS_SHARED: bool;
+
+    fn new(disk: &FakeDisk, machine: &Path) -> Self;
+
+    /// The objects, as a server that starts finds them.
+    fn open(&self) -> Result<Self::Objects>;
+
+    fn log(machine: &Path) -> PathBuf {
+        machine.join("log")
+    }
+
+    /// Plans what goes wrong at the request with this number.
+    fn plan(&self, _request: usize, _failure: Failure) {}
+
+    fn requests(&self) -> Vec<Request> {
+        Vec::new()
+    }
+
+    fn has_crashed(&self) -> bool {
+        false
+    }
+
+    fn has_planned_failure_passed(&self) -> bool {
+        false
+    }
+
+    fn restart(&self) {}
+
+    fn without_faults<T>(&self, work: impl FnOnce() -> T) -> T {
+        work()
+    }
+}
+
+impl Place for SimObjects {
+    type Objects = Self;
+    const IS_SHARED: bool = true;
+
+    fn new(_: &FakeDisk, _: &Path) -> Self {
+        Self::default()
+    }
+
+    fn open(&self) -> Result<Self> {
+        Ok(self.clone())
+    }
+
+    fn plan(&self, request: usize, failure: Failure) {
+        self.plan(request, failure);
+    }
+
+    fn requests(&self) -> Vec<Request> {
+        self.requests()
+    }
+
+    fn has_crashed(&self) -> bool {
+        self.has_crashed()
+    }
+
+    fn has_planned_failure_passed(&self) -> bool {
+        self.has_planned_failure_passed()
+    }
+
+    fn restart(&self) {
+        self.restart();
+    }
+
+    fn without_faults<T>(&self, work: impl FnOnce() -> T) -> T {
+        self.without_faults(work)
+    }
+}
+
+/// A directory with the log in it, as `visaldb serve` and `visaldb query` have it.
+struct Directory {
+    disk: FakeDisk,
+    path: PathBuf,
+}
+
+impl Place for Directory {
+    type Objects = DirObjects;
+    const IS_SHARED: bool = false;
+
+    fn new(disk: &FakeDisk, machine: &Path) -> Self {
+        Self {
+            disk: disk.clone(),
+            path: machine.join("database"),
+        }
+    }
+
+    /// Each time anew, as a program that starts does: it makes safe what it finds.
+    fn open(&self) -> Result<DirObjects> {
+        let disk = Disk {
+            fake: Some(self.disk.clone()),
+        };
+        DirObjects::open_on(disk, &self.path)
+    }
+
+    fn log(machine: &Path) -> PathBuf {
+        machine.join("database/.log")
+    }
+}
 
 /// When the story starts. Each of its steps is a second.
 const START: u64 = 1_800_000_000_000;
@@ -263,9 +378,9 @@ fn records(key: &str, pages: usize, number: usize) -> Records {
 }
 
 /// The objects, two machines, and what is on the first one.
-struct World {
+struct World<P: Place> {
     story: &'static Story,
-    objects: SimObjects,
+    objects: P,
     machines: [TemporaryDirectory; 2],
     /// The one of each machine.
     disks: [FakeDisk; 2],
@@ -273,18 +388,19 @@ struct World {
     model: Model,
     /// The step of the story.
     step: usize,
-    store: Option<Store>,
+    store: Option<Store<P>>,
     /// How many pages compaction moved.
     moved: usize,
 }
 
-impl World {
+impl<P: Place> World<P> {
     fn new(story: &'static Story, has_log: bool) -> Self {
         let machines = ["every-step-a", "every-step-b"].map(TemporaryDirectory::new);
+        let disks = [0, 1].map(|index: usize| FakeDisk::new(machines[index].path()));
         Self {
             story,
-            objects: SimObjects::default(),
-            disks: [0, 1].map(|index: usize| FakeDisk::new(machines[index].path())),
+            objects: P::new(&disks[0], machines[0].path()),
+            disks,
             machines,
             has_log,
             model: Model::new(),
@@ -311,16 +427,16 @@ impl World {
             durability: match self.has_log {
                 true => Durability::Local(LocalLog {
                     fake_disk: Some(self.disks[machine].clone()),
-                    ..LocalLog::new(self.machines[machine].path().join("log"))
+                    ..LocalLog::new(P::log(self.machines[machine].path()))
                 }),
                 false => Durability::S3,
             },
         }
     }
 
-    async fn open(&self, machine: usize) -> Result<Store> {
+    async fn open(&self, machine: usize) -> Result<Store<P>> {
         let options = self.options(machine, RETENTION);
-        S3Store::open_with(self.objects.clone(), options).await
+        S3Store::open_with(self.objects.open()?, options).await
     }
 
     /// Opens the store on the first machine. Only one thing goes wrong, so the second try works.
@@ -473,7 +589,7 @@ impl World {
         // With a longer retention, what is still there must be right too.
         drop(store);
         let options = self.options(machine, 1_000);
-        store = run(S3Store::open_with(self.objects.clone(), options)).unwrap();
+        store = run(S3Store::open_with(self.objects.open().unwrap(), options)).unwrap();
         for step in first..oldest {
             self.check_restore(&store, step, has_everything, true);
         }
@@ -490,7 +606,8 @@ impl World {
 
         // Some damage only shows later, such as page IDs that are used twice.
         let mut expected = content;
-        let ways: [fn(&Store) -> Result<()>; 3] = [
+        type Clean<P> = fn(&Store<P>) -> Result<()>;
+        let ways: [Clean<P>; 3] = [
             |store| run(store.flush()).map(|_| ()),
             |store| run(collect_garbage(store)).map(|_| ()),
             |store| run(store.reclaim()).map(|_| ()),
@@ -518,7 +635,7 @@ impl World {
     }
 
     /// The old server can still log, but nothing of it may get into the objects.
-    fn check_replaced(&self, old: &Store) {
+    fn check_replaced(&self, old: &Store<P>) {
         let result = run(perform(old, Commit(MAIN_BRANCH, "old", 1), 99));
         assert!(self.has_log || result.is_err(), "the old server saved");
         let flushed = run(old.flush());
@@ -529,7 +646,7 @@ impl World {
     /// of that time is deleted, if that can be.
     fn check_restore(
         &self,
-        store: &Store,
+        store: &Store<P>,
         step: usize,
         has_everything: bool,
         can_be_deleted: bool,
@@ -572,8 +689,11 @@ enum End {
 }
 
 /// Without a log, there is nothing on the disk.
-fn ends(has_log: bool) -> Vec<End> {
-    let mut ends = vec![End::OnTheSameMachine, End::OnAnotherMachine];
+fn ends<P: Place>(has_log: bool) -> Vec<End> {
+    let mut ends = vec![End::OnTheSameMachine];
+    if P::IS_SHARED {
+        ends.push(End::OnAnotherMachine);
+    }
     if has_log {
         ends.extend((0..3).map(End::AfterPowerFailure));
     }
@@ -588,7 +708,7 @@ fn time_of(step: usize) -> u64 {
     START + step as u64 * STEP
 }
 
-async fn perform(store: &Store, step: Step, number: usize) -> Result<()> {
+async fn perform<O: ObjectStore>(store: &S3Store<O>, step: Step, number: usize) -> Result<()> {
     match step {
         Commit(branch, key, pages) => {
             let mut txn = WriteTxn::begin(store, branch).await?;
@@ -625,12 +745,15 @@ async fn perform(store: &Store, step: Step, number: usize) -> Result<()> {
 }
 
 /// Runs the story until it ends, or the server crashes.
-fn tell(world: &mut World) {
+fn tell<P: Place>(world: &mut World<P>) {
     use std::{pin::pin, task::Context, task::Waker};
-    let (objects, disk) = (world.objects.clone(), world.disks[0].clone());
-    let story = pin!(world.tell_story());
-    let poll = story.poll(&mut Context::from_waker(Waker::noop()));
-    assert_eq!(poll.is_pending(), objects.has_crashed() || disk.is_dead());
+    let is_pending = {
+        let story = pin!(world.tell_story());
+        let poll = story.poll(&mut Context::from_waker(Waker::noop()));
+        poll.is_pending()
+    };
+    let has_ended = world.objects.has_crashed() || world.disks[0].is_dead();
+    assert_eq!(is_pending, has_ended);
 }
 
 /// Everything that can go wrong at a request.
@@ -677,8 +800,8 @@ struct Told {
 }
 
 impl Told {
-    fn new(story: &'static Story, has_log: bool) -> Self {
-        let mut world = World::new(story, has_log);
+    fn new<P: Place>(story: &'static Story, has_log: bool) -> Self {
+        let mut world = World::<P>::new(story, has_log);
         tell(&mut world);
         Self {
             story,
@@ -702,8 +825,8 @@ impl Told {
     }
 
     /// Tells the story again, but with a fault, and checks what is there after it.
-    fn check(&self, has_log: bool, fault: Fault, end: End) {
-        let mut world = World::new(self.story, has_log);
+    fn check<P: Place>(&self, has_log: bool, fault: Fault, end: End) {
+        let mut world = World::<P>::new(self.story, has_log);
         match fault {
             Fault::None => {}
             Fault::Request(number, failure) => world.objects.plan(number, failure),
@@ -733,12 +856,16 @@ impl Told {
 
 const THREADS: usize = 4;
 
-fn fail_at_every_request(has_log: bool) {
-    let told: Vec<_> = STORIES.iter().map(|s| Told::new(s, has_log)).collect();
+fn fail_at_every_request<P: Place>(has_log: bool) {
+    let told: Vec<_> = STORIES.iter().map(|s| Told::new::<P>(s, has_log)).collect();
     let mut cases = Vec::new();
     for (index, story) in told.iter().enumerate() {
         for fault in story.faults() {
-            cases.extend(ends(has_log).into_iter().map(|end| (index, fault, end)));
+            cases.extend(
+                ends::<P>(has_log)
+                    .into_iter()
+                    .map(|end| (index, fault, end)),
+            );
         }
     }
     let next = AtomicUsize::new(0);
@@ -755,7 +882,7 @@ fn fail_at_every_request(has_log: bool) {
                     let _case = Case(format!(
                         "story {index}, log: {has_log}, {fault:?} {at}, then {end:?}"
                     ));
-                    story.check(has_log, *fault, *end);
+                    story.check::<P>(has_log, *fault, *end);
                 }
             });
         }
@@ -772,6 +899,18 @@ fn fail_at_every_request(has_log: bool) {
     // So that the test does not pass by doing nothing.
     assert!(!has_log || operation_count > 200);
     assert!(moved > 0, "nothing was compacted");
+    if !P::IS_SHARED {
+        // Objects are files, and a log becomes one with a second name.
+        let operations = told.iter().flat_map(|story| &story.operations);
+        let mut counts = std::collections::BTreeMap::new();
+        for operation in operations {
+            *counts.entry(*operation).or_insert(0) += 1;
+        }
+        for (name, least) in [("link", 30), ("set length", 10), ("remove directory", 3)] {
+            assert!(counts.get(name) > Some(&least), "too few of {name}");
+        }
+        return;
+    }
     let mut needed = vec![
         ("PUT", "segment/"),
         ("PUT", "checkpoint/"),
@@ -789,10 +928,15 @@ fn fail_at_every_request(has_log: bool) {
 
 #[test]
 fn every_request_goes_wrong_once_with_a_local_log() {
-    fail_at_every_request(true);
+    fail_at_every_request::<SimObjects>(true);
+}
+
+#[test]
+fn every_operation_of_the_disk_goes_wrong_once_in_a_directory() {
+    fail_at_every_request::<Directory>(true);
 }
 
 #[test]
 fn every_request_goes_wrong_once_without_a_log() {
-    fail_at_every_request(false);
+    fail_at_every_request::<SimObjects>(false);
 }
