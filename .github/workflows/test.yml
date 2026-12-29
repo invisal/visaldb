@@ -1,0 +1,88 @@
+# Runs the tests of the database, the command line program and the S3 crate, on Linux and macOS,
+# and checks the admin pages. ci.yml uses this for every change, and release.yml for a tag, so
+# that nothing is released that has not passed them.
+#
+# On Linux, the tests that need a real S3 use RustFS. On macOS they skip themselves, as they do
+# without VISALDB_TEST_S3_BUCKET.
+
+name: Test
+
+on:
+  workflow_call:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Three crates, each a workspace of its own.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            cli -> target
+            s3 -> target
+
+      # RustFS, which speaks the protocol of S3, so that the tests that need a real S3 run too.
+      # MinIO no longer publishes images. The digest is that of RustFS 1.1.0, which passes
+      # s3_behaves_like_s3.
+      - name: Start an S3 for the tests
+        if: runner.os == 'Linux'
+        run: |
+          docker run -d --name s3 -p 127.0.0.1:9000:9000 \
+            -e RUSTFS_ACCESS_KEY=visaldb -e RUSTFS_SECRET_KEY=visaldb-secret \
+            rustfs/rustfs@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
+          for attempt in $(seq 1 30); do
+            curl -s -o /dev/null http://127.0.0.1:9000/ && break
+            sleep 1
+          done
+          curl -sSf --aws-sigv4 "aws:amz:us-east-1:s3" --user visaldb:visaldb-secret \
+            -X PUT http://127.0.0.1:9000/visaldb-test
+          {
+            echo AWS_ACCESS_KEY_ID=visaldb
+            echo AWS_SECRET_ACCESS_KEY=visaldb-secret
+            echo VISALDB_TEST_S3_BUCKET=visaldb-test
+            echo VISALDB_TEST_S3_REGION=us-east-1
+            echo VISALDB_TEST_S3_ENDPOINT=http://127.0.0.1:9000
+          } >> "$GITHUB_ENV"
+
+      - name: Test the database
+        run: cargo test --locked
+
+      - name: Test the command line program
+        working-directory: cli
+        run: cargo test --locked
+
+      - name: Test the S3 crate
+        working-directory: s3
+        run: cargo test --locked
+
+  admin:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: admin
+    steps:
+      - uses: actions/checkout@v7
+
+      # The version is the packageManager of admin/package.json.
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: admin/package.json
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: pnpm
+          cache-dependency-path: admin/pnpm-lock.yaml
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+      - run: pnpm build

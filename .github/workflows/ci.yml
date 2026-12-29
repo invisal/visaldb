@@ -1,9 +1,7 @@
-# Runs the tests of the database, the command line program and the S3 crate, on Linux and macOS,
-# checks the admin pages, and builds the binaries that are distributed, for each platform, with
-# the admin pages in them.
+# Runs the tests, in test.yml, and builds the binaries that are distributed, in build.yml. A
+# release, in release.yml, runs the same two.
 #
-# On Linux, the tests that need a real S3 use RustFS. On macOS they skip themselves, as they do
-# without VISALDB_TEST_S3_BUCKET. The long simulations are in nightly.yml.
+# The long simulations are in nightly.yml.
 
 name: CI
 
@@ -23,159 +21,11 @@ concurrency:
 
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      # Three crates, each a workspace of its own.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            . -> target
-            cli -> target
-            s3 -> target
-
-      # RustFS, which speaks the protocol of S3, so that the tests that need a real S3 run too.
-      # MinIO no longer publishes images. The digest is that of RustFS 1.1.0, which passes
-      # s3_behaves_like_s3.
-      - name: Start an S3 for the tests
-        if: runner.os == 'Linux'
-        run: |
-          docker run -d --name s3 -p 127.0.0.1:9000:9000 \
-            -e RUSTFS_ACCESS_KEY=visaldb -e RUSTFS_SECRET_KEY=visaldb-secret \
-            rustfs/rustfs@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
-          for attempt in $(seq 1 30); do
-            curl -s -o /dev/null http://127.0.0.1:9000/ && break
-            sleep 1
-          done
-          curl -sSf --aws-sigv4 "aws:amz:us-east-1:s3" --user visaldb:visaldb-secret \
-            -X PUT http://127.0.0.1:9000/visaldb-test
-          {
-            echo AWS_ACCESS_KEY_ID=visaldb
-            echo AWS_SECRET_ACCESS_KEY=visaldb-secret
-            echo VISALDB_TEST_S3_BUCKET=visaldb-test
-            echo VISALDB_TEST_S3_REGION=us-east-1
-            echo VISALDB_TEST_S3_ENDPOINT=http://127.0.0.1:9000
-          } >> "$GITHUB_ENV"
-
-      - name: Test the database
-        run: cargo test --locked
-
-      - name: Test the command line program
-        working-directory: cli
-        run: cargo test --locked
-
-      - name: Test the S3 crate
-        working-directory: s3
-        run: cargo test --locked
-
-  admin:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: admin
-    steps:
-      - uses: actions/checkout@v7
-
-      # The version is the packageManager of admin/package.json.
-      - uses: pnpm/action-setup@v4
-        with:
-          package_json_file: admin/package.json
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: lts/*
-          cache: pnpm
-          cache-dependency-path: admin/pnpm-lock.yaml
-
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm check
-      - run: pnpm build
+    uses: ./.github/workflows/test.yml
 
   # The binaries that are distributed, built as they are for a release. On master they are kept
-  # for a few days, so that npm/scripts/release.sh can publish the ones that were tested.
+  # for a few days. release.yml builds them the same way for a tag.
   build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # Static musl binaries, which run on glibc and on Alpine alike.
-          - { target: x86_64-unknown-linux-musl, runner: ubuntu-latest, run: true }
-          - { target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm, run: true }
-          - { target: aarch64-apple-darwin, runner: macos-latest, run: true }
-          # Cross-compiled, so it cannot run here.
-          - { target: x86_64-apple-darwin, runner: macos-latest }
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install musl
-        if: contains(matrix.target, 'musl')
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: cli -> target
-          key: ${{ matrix.target }}
-
-      - uses: pnpm/action-setup@v4
-        with:
-          package_json_file: admin/package.json
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: lts/*
-          cache: pnpm
-          cache-dependency-path: admin/pnpm-lock.yaml
-
-      # Into admin/dist, which the feature admin-ui puts in the binary.
-      - name: Build the admin pages
-        working-directory: admin
-        run: pnpm install --frozen-lockfile && pnpm build
-
-      - name: Build
-        working-directory: cli
-        run: cargo build --locked --profile dist --features admin-ui --target ${{ matrix.target }}
-
-      - name: Check that it needs no libraries
-        if: contains(matrix.target, 'musl')
-        run: |
-          file cli/target/${{ matrix.target }}/dist/visaldb
-          file cli/target/${{ matrix.target }}/dist/visaldb | grep -Eq "static(ally|-pie) linked"
-
-      - name: Run it
-        if: matrix.run
-        run: |
-          binary=cli/target/${{ matrix.target }}/dist/visaldb
-          "$binary" query "$RUNNER_TEMP/try" "CREATE TABLE t (a INT); INSERT INTO t VALUES (41)"
-          "$binary" query "$RUNNER_TEMP/try" "SELECT a + 1 FROM t" | grep -q 42
-          "$binary" check "$RUNNER_TEMP/try"
-          # The admin pages are in it, not the page that says how to build them.
-          echo '{ "listen": "127.0.0.1:0", "files": "data", "admin": { "listen": "127.0.0.1:0" } }' \
-            > "$RUNNER_TEMP/visaldb.json"
-          "$binary" serve "$RUNNER_TEMP/visaldb.json" > "$RUNNER_TEMP/serve.txt" &
-          for attempt in $(seq 1 30); do
-            grep -q "admin pages on" "$RUNNER_TEMP/serve.txt" && break
-            sleep 1
-          done
-          address=$(sed -n 's/^admin pages on //p' "$RUNNER_TEMP/serve.txt")
-          curl -sSf "$address/" | grep -q 'id="root"'
-          kill %1
-
-      - uses: actions/upload-artifact@v7
-        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-        with:
-          name: ${{ matrix.target }}
-          path: cli/target/${{ matrix.target }}/dist/visaldb
-          retention-days: 3
-          if-no-files-found: error
+    uses: ./.github/workflows/build.yml
+    with:
+      keep: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}

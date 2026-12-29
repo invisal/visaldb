@@ -1,0 +1,126 @@
+# Releases the version that cli/Cargo.toml has, when the tag v<version> is pushed:
+#
+#   git tag v0.1.0-alpha.1 && git push origin v0.1.0-alpha.1
+#
+# It runs the tests and builds the binaries as ci.yml does. Only if all of that passes, it
+# publishes
+#
+# - a release on GitHub with one archive for each platform and their checksums,
+# - the image ghcr.io/<owner>/visaldb:<version>, for amd64 and arm64, from the same binaries.
+#
+# A version with a hyphen, such as 0.1.0-alpha.1, is a pre-release: GitHub marks it so, and the
+# image does not become `latest`.
+#
+# Started by hand, it does all of this but publishes nothing, and keeps the archives for a few
+# days. That is the way to try a change to this file.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
+  build:
+    uses: ./.github/workflows/build.yml
+    with:
+      keep: true
+
+  release:
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    env:
+      PUBLISH: ${{ github.ref_type == 'tag' }}
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # Each binary is in a directory with the name of its target.
+      - uses: actions/download-artifact@v8
+        with:
+          path: binaries
+
+      - name: Read the version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' cli/Cargo.toml | head -n 1)
+          if [[ "$PUBLISH" == true && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, but cli/Cargo.toml has version $version"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          case "$version" in
+            *-*) echo "PRE_RELEASE=true" >> "$GITHUB_ENV" ;;
+            *) echo "PRE_RELEASE=false" >> "$GITHUB_ENV" ;;
+          esac
+
+      - name: Pack the binaries
+        run: |
+          mkdir packages
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
+            x86_64-apple-darwin aarch64-apple-darwin; do
+            name="visaldb-$VERSION-$target"
+            mkdir "$name"
+            cp "binaries/$target/visaldb" README.md LICENSE-MIT LICENSE-APACHE "$name/"
+            # An artifact does not keep that a file can be run.
+            chmod +x "$name/visaldb"
+            tar -czf "packages/$name.tar.gz" "$name"
+          done
+          (cd packages && sha256sum ./*.tar.gz > SHA256SUMS)
+          # The one that can run here says the version of the tag.
+          "visaldb-$VERSION-x86_64-unknown-linux-musl/visaldb" --version | grep -Fx "visaldb $VERSION"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages
+          path: packages
+          retention-days: 3
+          if-no-files-found: error
+
+      # From the binaries above, so nothing is built again, and the image has what was tried.
+      - name: Build the image
+        run: |
+          mkdir -p image/amd64 image/arm64 image/data
+          cp binaries/x86_64-unknown-linux-musl/visaldb image/amd64/
+          cp binaries/aarch64-unknown-linux-musl/visaldb image/arm64/
+          # The default builder cannot make an image for two processors.
+          docker buildx create --use
+          docker buildx build --platform linux/amd64 --load -t visaldb:try \
+            -f Dockerfile.release image
+          docker run --rm visaldb:try --version | grep -Fx "visaldb $VERSION"
+
+      - name: Publish the image
+        if: env.PUBLISH == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          tags=(-t "$IMAGE:$VERSION")
+          if [[ "$PRE_RELEASE" == false ]]; then
+            tags+=(-t "$IMAGE:latest")
+          fi
+          docker buildx build --platform linux/amd64,linux/arm64 --push "${tags[@]}" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.licenses=MIT OR Apache-2.0" \
+            -f Dockerfile.release image
+
+      - name: Publish the release
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          options=(--title "visaldb $VERSION" --generate-notes --verify-tag)
+          if [[ "$PRE_RELEASE" == true ]]; then
+            options+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" packages/* "${options[@]}"

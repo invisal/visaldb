@@ -129,6 +129,9 @@ fn explains_how_to_use_it() {
         command.args(arguments).output().unwrap()
     };
     assert!(run(&["--help"]).status.success());
+    let version = run(&["--version"]);
+    let expected = format!("visaldb {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(String::from_utf8_lossy(&version.stdout), expected);
     for wrong in [&[][..], &["query"], &["other"], &["query", "--other", "x"]] {
         let output = run(wrong);
         assert!(!output.status.success(), "{wrong:?}");

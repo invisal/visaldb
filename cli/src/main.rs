@@ -34,6 +34,7 @@ const HELP: &str = r#"Usage: visaldb query [--csv] DATABASE [SQL]
        visaldb serve CONFIG
        visaldb check DATABASE
        visaldb password
+       visaldb --version
 
 A DATABASE is a directory.
 
@@ -127,6 +128,10 @@ fn main() -> ExitCode {
         Some("serve") => serve::run(&arguments[1..]),
         Some("check") => check(&arguments[1..]),
         Some("password") => password::run(&arguments[1..]),
+        Some("version" | "--version" | "-V") => {
+            println!("visaldb {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         Some("help" | "--help" | "-h") => {
             print!("{HELP}");
             Ok(())

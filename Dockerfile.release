@@ -1,0 +1,18 @@
+# syntax=docker/dockerfile:1
+
+# The image of a release, from binaries that are built and tried already. release.yml uses it,
+# with a directory that has amd64/visaldb, arm64/visaldb and an empty data. It builds nothing,
+# so it needs no emulation for the other processor.
+#
+# Dockerfile builds the same image from the source. How to run it is said there.
+
+# Has the certificates that HTTPS to S3 needs, and no shell.
+FROM gcr.io/distroless/static-debian13:nonroot
+ARG TARGETARCH
+COPY --chmod=755 ${TARGETARCH}/visaldb /usr/local/bin/visaldb
+# A new volume gets the owner of the directory, so that the server can write to it.
+COPY --chown=nonroot:nonroot data /data
+VOLUME /data
+EXPOSE 5432 5480
+ENTRYPOINT ["visaldb"]
+CMD ["serve", "/data", "--listen", "0.0.0.0:5432", "--admin-listen", "0.0.0.0:5480"]

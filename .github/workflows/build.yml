@@ -1,0 +1,95 @@
+# Builds the binaries that are distributed, for each platform, with the admin pages in them,
+# and tries each one that can run where it was built. ci.yml uses this for every change, and
+# release.yml for a tag, so that what is released is built as what was tested.
+
+name: Build
+
+on:
+  workflow_call:
+    inputs:
+      # Whether the binaries are kept for a few days, each as an artifact with the name of its
+      # target.
+      keep:
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Static musl binaries, which run on glibc and on Alpine alike.
+          - { target: x86_64-unknown-linux-musl, runner: ubuntu-latest, run: true }
+          - { target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm, run: true }
+          - { target: aarch64-apple-darwin, runner: macos-latest, run: true }
+          # Cross-compiled, so it cannot run here.
+          - { target: x86_64-apple-darwin, runner: macos-latest }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install musl
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli -> target
+          key: ${{ matrix.target }}
+
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: admin/package.json
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: pnpm
+          cache-dependency-path: admin/pnpm-lock.yaml
+
+      # Into admin/dist, which the feature admin-ui puts in the binary.
+      - name: Build the admin pages
+        working-directory: admin
+        run: pnpm install --frozen-lockfile && pnpm build
+
+      - name: Build
+        working-directory: cli
+        run: cargo build --locked --profile dist --features admin-ui --target ${{ matrix.target }}
+
+      - name: Check that it needs no libraries
+        if: contains(matrix.target, 'musl')
+        run: |
+          file cli/target/${{ matrix.target }}/dist/visaldb
+          file cli/target/${{ matrix.target }}/dist/visaldb | grep -Eq "static(ally|-pie) linked"
+
+      - name: Run it
+        if: matrix.run
+        run: |
+          binary=cli/target/${{ matrix.target }}/dist/visaldb
+          "$binary" query "$RUNNER_TEMP/try" "CREATE TABLE t (a INT); INSERT INTO t VALUES (41)"
+          "$binary" query "$RUNNER_TEMP/try" "SELECT a + 1 FROM t" | grep -q 42
+          "$binary" check "$RUNNER_TEMP/try"
+          # The admin pages are in it, not the page that says how to build them.
+          echo '{ "listen": "127.0.0.1:0", "files": "data", "admin": { "listen": "127.0.0.1:0" } }' \
+            > "$RUNNER_TEMP/visaldb.json"
+          "$binary" serve "$RUNNER_TEMP/visaldb.json" > "$RUNNER_TEMP/serve.txt" &
+          for attempt in $(seq 1 30); do
+            grep -q "admin pages on" "$RUNNER_TEMP/serve.txt" && break
+            sleep 1
+          done
+          address=$(sed -n 's/^admin pages on //p' "$RUNNER_TEMP/serve.txt")
+          curl -sSf "$address/" | grep -q 'id="root"'
+          kill %1
+
+      - uses: actions/upload-artifact@v7
+        if: inputs.keep
+        with:
+          name: ${{ matrix.target }}
+          path: cli/target/${{ matrix.target }}/dist/visaldb
+          retention-days: 3
+          if-no-files-found: error
