@@ -1,0 +1,92 @@
+# Why optimize
+
+Two plans can give the same result, and one of them can still be much faster. A database should take
+the fastest plan that gives the correct result. Finding it is the work of the **optimizer**.
+
+The examples of this group use the tables of a help desk, with 100,000 tickets of 200 teams, and
+20,000 users:
+
+```sql
+CREATE TABLE users (id BIGINT PRIMARY KEY, team INTEGER, name TEXT);
+CREATE TABLE tickets (
+  id BIGINT PRIMARY KEY, team INTEGER, author BIGINT, assignee BIGINT,
+  status TEXT, title TEXT, created_at TIMESTAMP
+);
+CREATE TABLE comments (id BIGINT PRIMARY KEY, ticket BIGINT, body TEXT);
+CREATE INDEX tickets_by_team ON tickets (team, created_at);
+```
+
+---
+
+## Same result, different work
+
+**The ticket 3.** Both plans give one ticket:
+
+```pseudo
+Filter(Scan(tickets), id = 3)
+Get("ticket:3")
+```
+
+The first one reads 100,000 tickets, and the second one reads 1.
+
+**The tickets of team 7, with their authors.** Both plans give 500 rows:
+
+```pseudo
+Filter(Join(tickets, users, author, id), tickets.team = 7)
+Join(Filter(tickets, team = 7), users, author, id)
+```
+
+The first one joins 100,000 tickets, and then drops 99,500 of them. The second one joins 500.
+
+**The last 20 tickets of team 7.** Both plans give 20 tickets:
+
+```pseudo
+Limit(Sort(Filter(tickets, team = 7), created_at), 20)
+Limit(IndexScan(tickets_by_team, team = 7), 20)
+```
+
+The first one has to find and sort all 500 tickets of the team. In the index, they are sorted already,
+so the second one reads the last 20 and stops.
+
+---
+
+## The techniques
+
+There are two kinds. A **rule** is always done, as the plan after it is never worse:
+
+| Rule                                         | What it does                                             |
+| -------------------------------------------- | -------------------------------------------------------- |
+| [Constant folding](constant-folding.mdx)     | Calculates once what is the same for every row           |
+| [Predicate pushdown](pushdown.mdx)           | Checks a condition as early as possible                  |
+| [Projection pushdown](projection.mdx)        | Reads only the columns that are needed                   |
+
+For the others, the best plan depends on the data. This is **[cost-based optimization](cost.mdx)**: the
+optimizer calculates a cost for each plan, and takes the cheapest:
+
+| Choice                                       | What it decides                                          |
+| -------------------------------------------- | -------------------------------------------------------- |
+| [Index selection](ranges.mdx)                | Which index to use, or none                              |
+| [Sort elimination](order.mdx)                | Whether to sort, or to read the rows in the right order  |
+| [Join order](join-order.mdx)                 | Which table comes first, and how each one is joined      |
+
+If it chooses wrong, the query is slow, but the result is still correct. A test makes sure of that: it
+runs random queries with every way to read the table, and compares the rows.
+
+---
+
+## See the plan
+
+`EXPLAIN` says which plan the optimizer took:
+
+```sql
+EXPLAIN SELECT t.title, u.name
+FROM tickets t JOIN users u ON u.id = t.author
+WHERE t.team = 7;
+```
+
+```text
+search tickets by index tickets_by_team (team =), about 500 rows
+join: search users by primary key (id =), about 1 rows for each
+```
+
+Next, the simplest technique: [constant folding](constant-folding.mdx).

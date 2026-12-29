@@ -1,0 +1,121 @@
+import { DatabasePage } from "../src/illustrations/database-page";
+import { RowEncoding } from "../src/illustrations/row-encoding";
+import { Tradeoff } from "../src/tradeoff";
+
+{/* Not to scale. The header and the prefix are gray, as the chapter before is about them. The records are green, as a leaf node is in every drawing. */}
+export const header = [
+  { label: "Header", size: 96, subtle: true },
+  { label: "Prefix", size: 40, subtle: true },
+];
+
+export const records = [56, 48, 64, 56].map((size) => ({ label: "Record", size, color: "green" }));
+
+{/* One of the records above, from its first byte. The key and the value have no number of bytes, as they have no fixed size. */}
+export const record = [
+  {
+    fields: [
+      { label: "Flags", bytes: 1, color: "green" },
+      { label: "Key length", bytes: 2, color: "green" },
+      { label: "Value length", bytes: 2, color: "green" },
+      { label: "Key", color: "green" },
+      { label: "Value", color: "green" },
+    ],
+  },
+];
+
+{/* The record of a large value. The fields from before are gray, and the two new ones are amber. */}
+export const large = [
+  {
+    fields: [
+      { label: "Flags", bytes: 1, subtle: true },
+      { label: "Key length", bytes: 2, subtle: true },
+      { label: "Value length", bytes: 2, subtle: true },
+      { label: "Key", subtle: true },
+      { label: "First page ID", bytes: 8, color: "amber" },
+      { label: "Length", bytes: 8, color: "amber" },
+    ],
+  },
+];
+
+# Leaf page
+
+A leaf node has the data: the keys and their values. So each of its records is a key and its
+value.
+
+<figure>
+  <DatabasePage size={960} head={header} tail={records} free="Unused" />
+  <figcaption>The page of a leaf node with four records. Not to scale.</figcaption>
+</figure>
+
+A record has five fields:
+
+<figure>
+  <RowEncoding groups={record} />
+  <figcaption>One record, from its first byte. The key and the value have no fixed size.</figcaption>
+</figure>
+
+| Field             | Bytes             | What it has                                                                                            |
+| ----------------- | ----------------- | ------------------------------------------------------------------------------------------------------ |
+| Flags             | 1                 | 1 if the key and the value together have more than 1024 bytes, a [large value](#large-values). Else 0  |
+| Key&nbsp;length   | 2                 | How many bytes the key takes                                                                           |
+| Value&nbsp;length | 2                 | How many bytes the value takes                                                                         |
+| Key               | Key&nbsp;length   | The key, without [the prefix](page.mdx#prefix) of the page                                             |
+| Value             | Value&nbsp;length | The value                                                                                              |
+
+To a leaf, a key and a value are only bytes. It does not know what they mean.
+
+---
+
+## Large values
+
+When the flag says that the value is large, the record does not store the value. The value is in
+pages of its own, the **overflow pages**, and the record has two more fields in its place:
+
+<figure>
+  <RowEncoding groups={large} />
+  <figcaption>The record of a large value. The two new fields are where the value was.</figcaption>
+</figure>
+
+| Field         | Bytes | What it has                        |
+| ------------- | ----- | ---------------------------------- |
+| First page ID | 8     | The ID of the first overflow page  |
+| Length        | 8     | How many bytes the whole value has |
+
+Together they are a pointer of 16 bytes, and Value length is 16 in such a record.
+
+With the limit of 1024 bytes, a leaf always fits at least three records, which a split needs.
+
+Only the value moves out. So a key has a limit of its own, 1008 bytes, which leaves room for the
+pointer. A value has no limit.
+
+<Tradeoff>
+  SQLite keeps the [first part of a large row](https://www.sqlite.org/fileformat2.html#cell_payload)
+  in the leaf, so that part can often be read without the overflow pages. MySQL's
+  [compact row format](https://dev.mysql.com/doc/refman/8.4/en/innodb-row-format.html#innodb-row-format-compact)
+  keeps the first 768 bytes of a large column.
+
+  We cannot do this. To look at any part of a large value, we always have to read its overflow
+  pages. We chose simplicity instead.
+</Tradeoff>
+
+---
+
+## Overflow page
+
+An overflow page has no records. After its header, it has 4084 bytes of the value: the 4096 bytes
+of a page without the 12 of the header.
+
+The pages of one value have IDs that follow each other. So the pointer needs only the first ID
+and the length. For example, a value of 10,000 bytes whose first page has the ID 40:
+
+| Page ID | Bytes of the value            |
+| ------- | ----------------------------- |
+| 40      | The first 4084                |
+| 41      | The next 4084                 |
+| 42      | The last 1832, and then zeros |
+
+The [level](page.mdx#level) of an overflow page is 255, so it is never taken for a node.
+
+A scan does not read the overflow pages. They are read only when the value is asked for.
+
+Next, we look inside [the internal page](internal-page.mdx).

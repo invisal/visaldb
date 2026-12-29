@@ -1,0 +1,80 @@
+import { Call, find, tree } from "../src/guide";
+import { BTree } from "../src/illustrations/b-tree";
+
+# Scan
+
+A scan is the most common source: it reads the rows of a table, and pushes them. For this, it needs
+only two calls of our [key-value store](key-value-store.mdx):
+
+| Call                            | What the scan gets                                          |
+| ------------------------------- | ----------------------------------------------------------- |
+| <Call>Get(key)</Call>           | One row by its key                                          |
+| <Call>GetRange(from, to)</Call> | The rows of a range of keys, in order. `to` is not included |
+
+To make the keys easy to read, we write the row 3 of the table `users` as `user:3`, and its entry in
+the [index](indexes.mdx) on `name` as `name:Ana:3`. The real keys are
+[bytes that sort in the right order](key-encoding.mdx).
+
+| The query wants      | The scan calls                                                                        |
+| -------------------- | ------------------------------------------------------------------------------------- |
+| The whole table      | <Call>GetRange("user:", "user;")</Call>                                               |
+| `id = 3`             | <Call>Get("user:3")</Call>                                                            |
+| `id BETWEEN 2 AND 5` | <Call>GetRange("user:2", "user:6")</Call>                                             |
+| `name = 'Ana'`       | <Call>GetRange("name:Ana:", "name:Ana;")</Call>, then a <Call>Get</Call> for each row |
+| Only the `id` of Ana | The same <Call>GetRange</Call>. The entry has the `id`, so the table is not read      |
+
+The character `;` comes right after `:`, so `user;` comes after every key that starts with `user:`.
+
+---
+
+## Read the table
+
+The scan is a loop over a range. It checks the condition itself, and pushes the rows that match:
+
+```pseudo
+class Scan(sink, from, to, condition):
+  fn Run():
+    for each (key, value) in GetRange(from, to):
+      row = decode(key, value)
+      if condition(row):
+        enough = sink.Add(row)
+        if enough: return
+```
+
+A row is [stored as one value](row-encoding.mdx), but it is not decoded as a whole. The scan first
+decodes only the columns that the condition uses. The other columns that the query needs are decoded
+only if the row matches. A column that nothing uses is never decoded.
+
+---
+
+## Read through an index
+
+An entry of the index ends with the primary key. So for each entry, the scan gets the row from the
+table:
+
+```pseudo
+class IndexScan(sink, from, to, condition):
+  fn Run():
+    for each entry in GetRange(from, to):
+      key = primaryKey(entry)
+      row = decode(key, Get(key))
+      if condition(row):
+        enough = sink.Add(row)
+        if enough: return
+```
+
+Each <Call>Get</Call> goes down the tree from the root. But rows that an index finds together are
+often close to each other in the table too. So the scan remembers where the last one was:
+
+<figure>
+  <BTree label="The way to the key 65, which is remembered for the next Get" root={find(tree, 65)} />
+  <figcaption>After 65, the key 70 is in the same leaf, and the key 80 is under the same node.</figcaption>
+</figure>
+
+| The next key is     | Where it begins |
+| ------------------- | --------------- |
+| In the same leaf    | In that leaf    |
+| Under the same node | At that node    |
+| Anywhere else       | At the root     |
+
+Next, a query that needs no scan at all: [count](counting.mdx).

@@ -1,0 +1,91 @@
+import { tree, write } from "../src/guide";
+import { BTree } from "../src/illustrations/b-tree";
+import { Tradeoff } from "../src/tradeoff";
+
+# Garbage collection
+
+With [copy on write](copy-on-write.mdx), every commit leaves pages behind: the old copies of
+the pages that it wrote again. When nothing reads them any more, they are garbage.
+
+<figure>
+  <BTree label="The old root and the new one, which share four nodes" root={write(tree, 95)} />
+  <figcaption>After the write of 95, only the old root reaches the three gray pages. Once nothing has the old root, they are garbage.</figcaption>
+</figure>
+
+Garbage collection gives their space back, in four steps:
+
+| Step                | What it does                                                          |
+| ------------------- | --------------------------------------------------------------------- |
+| [Find](#find)       | Goes through every tree that is still needed. Its pages are the live pages |
+| [Forget](#forget)   | Removes every other page from the page map                            |
+| [Compact](#compact) | Copies the live pages out of segments that are mostly garbage         |
+| [Reclaim](#reclaim) | Deletes the segments that have no live pages left                     |
+
+It runs after a commit, once 25% more pages are in use than were live after the last run, and
+at least 256 pages more. So the page map has at most about 25% more pages than are needed.
+
+---
+
+## Find
+
+A tree is still needed when something has its root:
+
+| Root                                        | Why it is needed                                  |
+| ------------------------------------------- | ------------------------------------------------- |
+| The newest root of every branch             | It is the database                                |
+| The root of every open transaction and read | It still reads from that root                     |
+| The roots in the newest segment             | If the local disk is lost, they are the database  |
+
+We start at these roots and follow the page IDs down. A page that two trees share is taken
+once.
+
+Most pages of a tree are leaves, and a leaf has no page IDs, unless it has
+[large values](leaf-page.mdx#large-values). The [flag](internal-page.mdx#a-flag) in the node
+above says when it has none. Then the leaf is live, and we do not read it.
+
+Reads and writes go on meanwhile. A page that is written after the start is kept.
+
+---
+
+## Forget
+
+A page that is not live is removed from the [page map](segment.mdx#page-map). Only memory
+changes. The page itself is still in its segment, as a segment never changes.
+
+---
+
+## Compact
+
+Space comes back only when a whole segment is deleted, and a segment with one live page cannot
+be deleted. So the live pages of some segments are copied into a new segment:
+
+| Which segments | Rule                                                                       |
+| -------------- | -------------------------------------------------------------------------- |
+| Mostly garbage | Less than half of its pages are live. The emptiest first                   |
+| Small and old  | Less than 1 MB is live and it is older than an hour, once they have 1 MB together |
+
+One run moves at most 16 MB. A page that is moved keeps its ID, so no tree changes. Only the
+page map points to the new place.
+
+---
+
+## Reclaim
+
+A segment without live pages is deleted, but not at once. It is kept for the **retention**:
+one hour, unless it is set longer, such as 7 days. The time counts from when its last page
+stopped being live.
+
+| Why we wait        | What still needs the segment                                              |
+| ------------------ | ------------------------------------------------------------------------- |
+| Going back in time | A [restore](point-in-time-recovery.mdx) to an earlier time needs the pages that were live then |
+| Reads that run     | A read that began before a page was moved still finds it at the old place |
+
+<Tradeoff>
+  Nothing is deleted before the retention is over. So a database that changes a lot can take
+  many times its size.
+
+  A shorter retention takes less space, and goes back less far. The shortest is 5 minutes.
+</Tradeoff>
+
+Next, we build a relational database on our key-value store, starting with
+[the table](table.mdx).

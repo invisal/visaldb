@@ -1,0 +1,56 @@
+import { countEnds, tree } from "../src/guide";
+import { BTree } from "../src/illustrations/b-tree";
+import { Tradeoff } from "../src/tradeoff";
+
+# Count
+
+To count rows, many databases have to read them. visaldb does not: each record of an internal node has the
+[record count](internal-page.mdx#record-count) of the page below it.
+
+Let's count the keys from 20 to 80:
+
+<figure>
+  <BTree label="The two ways down, to 20 and to 80. The three leaves between them are gray" root={countEnds(tree, 20, 80)} />
+  <figcaption>We go down to both ends of the range. The gray leaves are not read.</figcaption>
+</figure>
+
+| Where                                     | Keys |
+| ----------------------------------------- | ---- |
+| In the first leaf, from 20                | 2    |
+| In the three leaves between, from the record counts | 6    |
+| In the last leaf, up to 80                | 1    |
+| **Total**                                 | 9    |
+
+There are never more than two ways down, whatever the size of the range. So counting a million rows
+reads about as many pages as looking up two of them.
+
+---
+
+## When it works
+
+The range has to have exactly the rows that the query counts:
+
+| Query                                                               | Rows read                               |
+| ------------------------------------------------------------------- | --------------------------------------- |
+| `count(*)` of a table                                               | None                                    |
+| `count(*)` with `id BETWEEN 1000 AND 500000`                        | None                                    |
+| `count(*)` with `age > 30`, and an index on `age`                   | None                                    |
+| `count(*)` with `team = 7 AND age > 30`, and an index on `team, age` | None                                    |
+| `count(*)` with `team = 7 AND title LIKE '%x%'`, and an index on `team` | All of team 7, as each title is checked |
+| `count(id)`, where `id` cannot be NULL                              | None, as it is the same as `count(*)`   |
+
+`OFFSET` uses the same counts. When every row of the range matches, the scan passes over whole pages
+of rows without reading them.
+
+<Tradeoff>
+  PostgreSQL has to
+  [scan the whole table, or a whole index](https://www.postgresql.org/docs/current/functions-aggregate.html),
+  to count the rows of a table. Two transactions can see different rows in the same page there, so a
+  page has no single count. Our pages [never change](copy-on-write.mdx), so each version of the tree
+  has its own counts.
+
+  We pay for it with every write: the counts have to be updated up to the root, and take room in
+  every record of an [internal page](internal-page.mdx#cost).
+</Tradeoff>
+
+Next, the rows of two tables: [join](join.mdx).

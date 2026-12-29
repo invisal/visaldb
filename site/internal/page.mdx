@@ -1,0 +1,209 @@
+import { GroupedTable } from "../src/doc-table";
+import { kinds, Swatch, tree } from "../src/guide";
+import { BTree } from "../src/illustrations/b-tree";
+import { DatabasePage } from "../src/illustrations/database-page";
+import { KeyBytes } from "../src/key-bytes";
+import { Tradeoff } from "../src/tradeoff";
+
+{/* Not to scale: each field is as wide as its name needs, and the header is 12 of the 4096 bytes. */}
+export const header = [
+  { label: "Level", size: 24 },
+  { label: "Format", size: 24 },
+  { label: "Record count", size: 40 },
+  { label: "Records start", size: 48 },
+  { label: "Prefix length", size: 48 },
+  { label: "Checksum", size: 32, color: "red" },
+];
+
+{/* What the keys of the page share. It is not a field of the header: it comes right after it. */}
+export const prefix = { label: "Prefix", size: 32 };
+
+export const records = [40, 32, 40, 40, 40, 40].map((size) => ({ label: "Record", size }));
+
+{/* Only the field that the drawing is about, and where it points to. */}
+export const onlyRecordsStart = header.map(({ label, size }) =>
+  label === "Records start" ? { label, size, color: "amber" } : { label, size, subtle: true },
+);
+
+# Page
+
+A B-tree is made of internal nodes and leaf nodes. Each node is stored as one **page**.
+
+A page is a block of a fixed size, in our case 4096 bytes. Both types of nodes share the
+following structure:
+
+<figure>
+  <DatabasePage size={1280} head={[...header, prefix]} tail={records} free="Unused" />
+  <figcaption>One page: the fields of the header, the prefix, the unused space, and the records at the end. Not to scale.</figcaption>
+</figure>
+
+The **header** is the same in every page. The **content** is the rest:
+
+<GroupedTable
+  link
+  head={["Part", "Field", "Bytes"]}
+  groups={[
+    {
+      name: "Header",
+      rows: [
+        ["Level", "1"],
+        ["Format", "1"],
+        ["Record count", "2"],
+        ["Records start", "2"],
+        ["Prefix length", "2"],
+        ["Checksum", "4"],
+      ],
+    },
+    {
+      name: "Content",
+      rows: [
+        ["Prefix", "Prefix length"],
+        ["Unused", "What is left"],
+        ["Records", "What they need"],
+      ],
+    },
+  ]}
+/>
+
+Every page also has a number, its **page ID**. That is how an internal node points to the node
+below.
+
+---
+
+## Level
+
+The level says how high the node is above the leaves.
+
+<figure>
+  <BTree showLevels label="A tree of three levels, with the level of each row" root={kinds(tree)} />
+  <figcaption>The leaves are at level 0, and the root of this tree is at level 2.</figcaption>
+</figure>
+
+It is one byte, and it tells us three things:
+
+- **The type of the node.** Level 0 is a leaf node, and levels 1 to 254 are internal nodes.
+- **What is below, before reading it.** A node at level 1 knows that the pages below it are
+  leaves.
+- **Whether the tree is damaged.** Going down, each page has to be exactly one level below the
+  page that pointed to it. If it is not, we stop. So a damaged tree can never send us around in
+  circles.
+
+**Limitation.** The level is one byte, and 255 is kept for a page that holds a value too large
+for a leaf. So a tree can be at most 255 levels high. It is very unlikely that a database gets
+this big: a tree of a trillion items is about 7 levels high. The exact number depends on how
+large its keys and values are.
+
+---
+
+## Format
+
+The version of the page format, which is 2 today. A page with a version that we do not know is
+refused, and not read wrongly.
+
+---
+
+## Record count
+
+The number of records in this page.
+
+---
+
+## Records start
+
+Where in the page the records begin.
+
+<figure>
+  <DatabasePage
+    size={1280}
+    head={[...onlyRecordsStart, { ...prefix, subtle: true }]}
+    tail={records.slice(0, 3)}
+    free="Unused"
+    tailLabel="Records start"
+  />
+  <figcaption>A page with three records. Records start is the position of the front one.</figcaption>
+</figure>
+
+Records fill the page from its end backward. So a new record goes right before this position, and
+the position moves back by the size of that record. In an empty page it is 4096, the end of the
+page.
+
+---
+
+## Prefix length
+
+The keys of one page are neighbors in the sorted order, so they often start with the same bytes.
+
+We can save space. The page stores what the keys share once, as the [**prefix**](#prefix), and
+Prefix length says how long it is. Each record then has only the rest of its key. For example:
+
+<KeyBytes
+  tables={[
+    { title: "No prefix", keys: ["user:1001", "user:1002", "user:1003"] },
+    { title: "With prefix", prefix: "user:100", keys: ["1", "2", "3"] },
+  ]}
+/>
+
+Even with only three records, the saving is enormous: 11 bytes against 27 bytes. So more keys fit
+in a page. We measured visaldb before and after it had prefixes:
+
+<Tradeoff
+  effects={[
+    {
+      on: "Write",
+      change: "6 to 18% faster",
+      kind: "better",
+      note: "Pages split less often, so a write changes fewer pages",
+    },
+    { on: "Size", change: "About 10% smaller", kind: "better", note: "What the keys share is stored once" },
+    { on: "Look up", change: "The same", kind: "same", note: "No difference that we could measure" },
+    {
+      on: "Scan",
+      change: "Up to 10% slower",
+      kind: "worse",
+      note: "Each key is put together from its two pieces",
+    },
+  ]}
+/>
+
+So we take the prefix only when it saves enough: at least an eighth of the page. If it saves less,
+the page has no prefix, and Prefix length is 0.
+
+---
+
+## Checksum
+
+A disk can return bytes that we never wrote. The checksum is how we notice.
+
+It is a CRC-32 of the whole page: every byte except the checksum itself, plus the page ID. We
+calculate it when we write a page, and again when we read it. If the two differ, we stop, and do
+not go on with wrong data.
+
+The page ID is in it so that a page that is intact, but is not the page we asked for, fails too.
+
+---
+
+## Prefix
+
+The bytes that all keys of the page share, stored once, right after the header.
+[Prefix length](#prefix-length) says how many bytes it is. A page without a prefix gives it no
+room.
+
+---
+
+## Unused
+
+The space before the records that nothing uses yet. A new record takes its room from here, and
+the page is full when there is none left.
+
+---
+
+## Records
+
+The data of the page. What a record holds depends on the type of the node:
+
+| Node                                  | A record holds                         |
+| ------------------------------------- | -------------------------------------- |
+| <Swatch color="blue" /> Internal node | A key and the ID of the page below     |
+| <Swatch color="green" /> Leaf node    | A key and its value, such as a row     |
+
+Next, we look inside [the leaf page](leaf-page.mdx).

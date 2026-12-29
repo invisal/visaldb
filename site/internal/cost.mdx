@@ -1,0 +1,78 @@
+import { Tradeoff } from "../src/tradeoff";
+
+# Cost-based optimization
+
+Constant folding and the two pushdowns are **rules**: they are always done, and never look at the data. But
+no rule can say whether an index or the whole table is better. That depends on how many rows there are. So
+for these choices, the optimizer calculates a **cost** for each plan, and takes the cheapest:
+
+```pseudo
+fn Cheapest(plans):
+  for each plan in plans:
+    plan.rows = CountRows(plan.ranges)
+    plan.cost = Cost(plan)
+  return the plan with the lowest cost
+```
+
+---
+
+## The cost of each step
+
+A cost is not a time. It compares each step with the cheapest one, which is reading the next row of a table:
+
+| Step                                             | Cost |
+| ------------------------------------------------ | ---- |
+| Read the next row of a table, or the next entry of an index | 1 |
+| Go down the tree to the start of a range         | 5    |
+| Read a row through an index, with its `Get`      | 5    |
+| Sort a row                                       | 2    |
+| Put a row into a hash table                      | 4    |
+| Look for a row in a hash table                   | 2    |
+| Look up a row in a lookup join                   | 10   |
+
+Let's take a query with two possible plans:
+
+```sql
+SELECT * FROM tickets WHERE team = 7 AND status = 'open';
+```
+
+| Plan                          | Rows in its range | Cost                      |
+| ----------------------------- | ----------------- | ------------------------- |
+| Scan the table                | 100,000           | 5 + 100,000 = 100,005     |
+| Scan the index, for team 7    | 500               | 5 + 500 × 5 = **2,505**   |
+
+So it takes the index. Then `status = 'open'` is checked for each of the 500 tickets.
+
+---
+
+## How many rows
+
+A cost is only as good as the number of rows in it. visaldb does not guess that number for a range of keys:
+it [counts](counting.mdx) them in the tree, which takes only two ways down. With many ranges, as for a long
+`IN` list, it counts 8 of them, and takes the others to be the same.
+
+For anything else, there is nothing to count:
+
+| Question                                         | What the optimizer takes                            |
+| ------------------------------------------------ | --------------------------------------------------- |
+| How many rows are in this range?                 | The count in the tree                               |
+| How many users does a value of a join find?      | The average for the index, from 4 samples           |
+| How many tickets are `status = 'open'`, without an index? | 1 of 10, for any condition it knows nothing about |
+
+<Tradeoff>
+  PostgreSQL estimates the number of rows from
+  [statistics](https://www.postgresql.org/docs/current/planner-stats.html) that `ANALYZE` collects from time
+  to time.
+
+  Our counts are up to date, and there is nothing to collect. The price is a few page reads for each
+  plan, and that we know nothing about a column without an index.
+</Tradeoff>
+
+---
+
+## What the cost does not know
+
+The numbers were measured with all pages in memory. A page that has to come from
+[object storage](object-storage.mdx) first costs far more, but the optimizer does not see the difference.
+
+Next, the first choice that is made by cost: [index selection](ranges.mdx).

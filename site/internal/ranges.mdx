@@ -1,0 +1,84 @@
+# Index selection
+
+The rows can come from the table, or from one of its indexes. For each of them, the optimizer finds the
+[ranges of keys](query.mdx#ranges) that can match, and then takes the cheapest one.
+
+---
+
+## What a condition says about a column
+
+| Condition                                  | What the optimizer knows about the column              |
+| ------------------------------------------ | ---------------------------------------------------- |
+| `team = 7`                                 | One value                                            |
+| `team IN (7, 8)`                           | Two values                                           |
+| `created_at >= '2026-12-01'`               | A start                                              |
+| `created_at BETWEEN … AND …`               | A start and an end                                   |
+| `title LIKE 'Re:%'`                        | A start and an end: the texts that begin with `Re:`  |
+| `assignee IS NULL`                         | One value, which is NULL                             |
+
+A condition that the optimizer does not understand, such as `length(title) > 10`, says nothing
+here. That is no mistake: the whole condition is checked for each row that is read.
+
+---
+
+## From columns to ranges
+
+A table is sorted by its primary key, and an [index](indexes.mdx) by its columns, one after
+the other. So a range can use values for the first columns, and then a start and an end for
+one more.
+
+Let's take an index on `(team, created_at)`:
+
+| Condition                                           | Ranges of the index                          |
+| --------------------------------------------------- | -------------------------------------------- |
+| `team = 7`                                          | 1: the tickets of team 7                     |
+| `team = 7 AND created_at >= '2026-12-01'`           | 1: those of team 7, from that day on         |
+| `team IN (7, 8) AND created_at >= '2026-12-01'`     | 2: one for each team                         |
+| `created_at >= '2026-12-01'`                        | None. Nothing is known about `team`, so the index is no help |
+
+Each combination of values is a range of its own, up to 10,000 ranges.
+
+---
+
+## Exact ranges
+
+In the first three lines, the ranges have exactly the rows that match. The optimizer remembers
+that, as two things follow from it:
+
+| What                                     | Why                                            |
+| ---------------------------------------- | ---------------------------------------------- |
+| The rows can be [counted](counting.mdx) without reading them | Every key in the range is a row that matches |
+| The rows of an `OFFSET` are passed over without reading them | The same                     |
+
+With `team = 7 AND length(title) > 10`, the range is not exact, and every ticket of team 7 has
+to be read.
+
+---
+
+## OR
+
+| Condition                                             | What the optimizer does                                        |
+| ----------------------------------------------------- | ------------------------------------------------------------ |
+| `team = 7 OR team = 8`                                | Makes it `team IN (7, 8)`                                    |
+| `team = 7 OR author = 3`                              | Reads each side in its own way, if that is cheaper than one way for both. A row of both sides comes from the first |
+| `created_at < $1 OR (created_at = $1 AND id < $2)`    | Takes what both sides say: `created_at <= $1`                |
+
+The last one is how an app asks for [the next page](order.mdx#the-next-page) of a list.
+
+---
+
+## Which one is taken
+
+For each index, and for the table itself, the optimizer counts the rows in the ranges, and compares the
+[cost](cost.mdx#the-cost-of-each-step). A row of the table costs 1, and a row through an index costs 5:
+
+| Condition                   | The table                | Index on `(team, created_at)`  |
+| --------------------------- | ------------------------ | ------------------------------ |
+| `team = 7 AND id < 100`     | 5 + 99 = **104**         | 5 + 500 × 5 = 2,505            |
+| `team = 7 AND id < 5000`    | 5 + 4,999 = 5,004        | 5 + 500 × 5 = **2,505**        |
+| `team > 150`                | 5 + 100,000 = **100,005** | 5 + 24,500 × 5 = 122,505      |
+
+In the last one, the index finds 24.5% of the table. That is too much: from about 20% on, reading the
+whole table is faster.
+
+Next, rows in the right order without sorting: [sort elimination](order.mdx).

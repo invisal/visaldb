@@ -1,0 +1,74 @@
+import { Tradeoff } from "../src/tradeoff";
+
+# From a text to terms
+
+An [index](indexes.mdx) finds a row by a whole value. **Full text search** finds a row by the
+words in a text:
+
+```sql
+CREATE INDEX docs_body ON docs USING gin (to_tsvector('english', body));
+
+SELECT id FROM docs
+WHERE to_tsvector('english', body) @@ to_tsquery('english', 'fat & cat');
+```
+
+The functions are those of PostgreSQL.
+
+First, a text has to become **terms**: the words as we look for them. There are three steps,
+the same for a document and for a query:
+
+| Step          | What it does                                             | `The Fat Rats`                  |
+| ------------- | -------------------------------------------------------- | ------------------------------- |
+| Words         | Splits the text by the Unicode rules for words. An apostrophe and an underscore end a word too, as in PostgreSQL | The, Fat, Rats |
+| Lower case    | Makes every word lower case                              | the, fat, rats                  |
+| Configuration | `english` drops 127 common words, such as `the` and `is`, and makes a stem of the rest | fat, rat |
+
+The configuration `simple` stops after the second step.
+
+---
+
+## Positions
+
+A term keeps where it is in the text. A dropped word still counts: in `The Fat Rats`, `fat` is
+word 2.
+
+```text
+to_tsvector('english', 'The Fat Rats')  →  'fat':2 'rat':3
+```
+
+| Limit                         | Value  |
+| ----------------------------- | ------ |
+| Bytes of a term               | 255    |
+| Highest position              | 16,383 |
+| Positions that a term keeps   | 256    |
+
+A longer word is left out. Every word after position 16,383 gets that position.
+
+---
+
+## The rules have a version
+
+The terms in an index were made with the rules of the day they were written. A query has to
+make its terms with the same rules, or it does not find them.
+
+So every index stores the version of its rules. An index with other rules than ours is
+refused, with an error that says so. It is never searched with the wrong rules.
+
+---
+
+## The stemmer
+
+The stem of `running` and of `runs` is `run`. The stemmer is the Snowball stemmer for English,
+written here without a library. A test compares it with 5,106 words and their stems from
+PostgreSQL 17.
+
+<Tradeoff>
+  In PostgreSQL, `tsvector` and `tsquery` are
+  [types](https://www.postgresql.org/docs/current/datatype-textsearch.html). We have no such
+  types: `to_tsvector` returns a text, written as PostgreSQL shows it.
+
+  The price is that `@@` and `ts_rank` do not take any text. They want `to_tsvector(...)`
+  itself, or a cast to `tsvector`.
+</Tradeoff>
+
+Next, the keys of such an index: [what the index stores](search-index.mdx).

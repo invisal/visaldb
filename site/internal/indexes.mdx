@@ -1,0 +1,99 @@
+import { Call } from "../src/guide";
+import { RowEncoding } from "../src/illustrations/row-encoding";
+import { Tradeoff } from "../src/tradeoff";
+
+{/* One key of the index, from its first byte. The ID is blue, the indexed value is amber, and the primary key is green, as in the key of a row. */}
+export const key = [
+  { label: "Index", fields: [{ label: "Index ID", value: "101", bytes: 4, color: "blue" }] },
+  {
+    label: "Indexed values",
+    fields: [{ label: "email", value: "visal@example.com", color: "amber" }],
+  },
+  { label: "Primary key", fields: [{ label: "id", value: "1", color: "green" }] },
+];
+
+# Index
+
+The table is sorted by its primary key. So a lookup by `id` is one <Call>Get</Call>. But a
+lookup by `email` has to read every row.
+
+An **index** is a second set of keys, sorted by another column:
+
+```sql
+CREATE INDEX users_email ON users (email);
+```
+
+The index gets an ID of its own, like a table. This one gets 101. For each row of the table, it
+has one key:
+
+| Key                           | Value |
+| ----------------------------- | ----- |
+| `[101][adam@example.com][2]`  | Empty |
+| `[101][sara@example.com][3]`  | Empty |
+| `[101][visal@example.com][1]` | Empty |
+
+<figure>
+  <RowEncoding groups={key} />
+  <figcaption>A key of the index: its ID, the indexed values, and then the primary key of the row.</figcaption>
+</figure>
+
+The primary key at the end does two things:
+
+| What it does            | Why                                               |
+| ----------------------- | ------------------------------------------------- |
+| It makes the key unique | Two rows with the same email have different keys  |
+| It leads to the row     | With it, we look the row up in the table          |
+
+---
+
+## Lookup
+
+```sql
+SELECT * FROM users WHERE email = 'visal@example.com';
+```
+
+| Step  | What happens                                                                                |
+| ----- | ------------------------------------------------------------------------------------------- |
+| Index | <Call>GetRange</Call> over the keys that start with `[101][visal@example.com]`. It finds one key, which ends with 1 |
+| Table | <Call>Get([100][1])</Call> reads the row                                                    |
+
+When a query needs only columns that the index has, such as
+`SELECT id FROM users WHERE email = …`, the second step is left out.
+
+---
+
+## Writes
+
+An index has to follow its table:
+
+| Statement                     | Operations                                                  |
+| ----------------------------- | ----------------------------------------------------------- |
+| `INSERT`                      | A <Call>Put</Call> for the row, and one for each index      |
+| `DELETE`                      | A <Call>Delete</Call> for the row, and one for each index   |
+| `UPDATE` of an indexed column | A <Call>Delete</Call> of the old index key, and a <Call>Put</Call> of the new one |
+
+All of them are in one [transaction](transaction.mdx). So a table and its indexes never differ.
+
+---
+
+## Unique index
+
+A unique index has the same keys. Before a row is written, a <Call>GetRange</Call> looks for
+a key with the same indexed values. If there is one, the write fails. A row with a NULL in an
+indexed column is not checked.
+
+This check is a read of a range. So when two transactions insert the same email at the same
+time, the one that commits second gets a [conflict](multiple-writers.mdx#conflict).
+
+<Tradeoff>
+  MySQL does the same: an index has the
+  [primary key](https://dev.mysql.com/doc/refman/8.4/en/innodb-index-types.html) of the row. In
+  PostgreSQL, an index entry [points to the place](https://www.postgresql.org/docs/current/indexes-index-only-scans.html)
+  of the row in the heap.
+
+  With us, a row can move to another page, and no index has to change. The price is the second
+  step: a row that is read through an index costs about 5 times as much as the next row of a
+  scan. So an index is faster only until it finds about 20% of the table.
+</Tradeoff>
+
+Next, where the definition of a table is kept: [the catalog](catalog.mdx).

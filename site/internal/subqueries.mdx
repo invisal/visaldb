@@ -1,0 +1,107 @@
+import { GroupedTable } from "../src/doc-table";
+import { Tradeoff } from "../src/tradeoff";
+
+# Subquery
+
+A subquery is a query inside of another one. If it does not use the row outside, it runs once, before
+the statement, and its result is a value like any other.
+
+This one does use the row outside, with `t.id`:
+
+```sql
+SELECT * FROM tickets t
+WHERE t.team = 7
+AND NOT EXISTS (SELECT 1 FROM comments c WHERE c.ticket = t.id);
+```
+
+So its result is different for each ticket. visaldb has three ways to find it: **one by one**, **in
+batches**, and **all at once**.
+
+---
+
+## One by one
+
+The operator runs the subquery for each row, and adds the result to the row. A filter after it can
+then check it like any other column:
+
+```pseudo
+class Apply(sink, subquery, column):
+  results = {}
+
+  fn Add(row):
+    value = row[column]
+    if value not in results:
+      results[value] = subquery.Run(value)
+    return sink.Add(row + results[value])
+```
+
+The results are remembered, so a row with the same value does not run it again.
+
+---
+
+## In batches
+
+Rows come in [batches](execution-model.mdx#rows-in-batches) of up to 256 anyway. The values of a batch
+become a small table, and that table is [joined](join.mdx) with the table of the subquery:
+
+| Row outside  | Value | Joined with `comments` | `NOT EXISTS` |
+| ------------ | ----- | ---------------------- | ------------ |
+| `t.id = 12`  | 12    | Found                  | False        |
+| `t.id = 212` | 212   | Not found              | True         |
+| `t.id = 412` | 412   | Found                  | False        |
+
+So the subquery is planned and run once for the whole batch, and not for each row.
+
+---
+
+## All at once
+
+The subquery runs a single time, without looking at the rows outside. It finds the result for every
+ticket that has a comment, and puts them into a hash table. Then each row takes its result from
+there.
+
+---
+
+## Which way
+
+<GroupedTable
+  head={["", "Good when", "Why"]}
+  groups={[
+    {
+      name: "One by one",
+      rows: [["There are few rows", "Nothing has to be prepared, but each run costs as much as reading 80 rows"]],
+    },
+    {
+      name: "In batches",
+      rows: [["There are some hundred rows, and an index", "Only what these rows need is read"]],
+    },
+    {
+      name: "All at once",
+      rows: [["Most of the table is needed", "The table is read only once"]],
+    },
+  ]}
+/>
+
+How many rows come is often not known before. So visaldb begins with one row, which shows what a run
+costs. After that, it compares the ways, and changes to another one when that is cheaper for the rows
+that are left.
+
+<Tradeoff>
+  A batch can calculate something that no single run would, and that can be an error.
+
+  So when a batch fails, the statement does not: the batch is thrown away, and the rows run one
+  by one from then on. An error that is real comes again.
+</Tradeoff>
+
+---
+
+## What we measured
+
+Inside the engine, before and after we added the batches:
+
+| Statement                             | Before   | After    |
+| ------------------------------------- | -------- | -------- |
+| Tickets of a team without a comment   | 3,089 µs | 795 µs   |
+| `EXISTS`, for 10,000 rows             | 7,788 µs | 3,477 µs |
+
+Next, a query that changes its rows: [update and delete](update.mdx).

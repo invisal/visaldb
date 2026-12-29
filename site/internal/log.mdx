@@ -1,0 +1,145 @@
+import { RowEncoding } from "../src/illustrations/row-encoding";
+import { Tradeoff } from "../src/tradeoff";
+
+{/* One file of the log, from its first byte. Not to scale. */}
+export const file = [
+  {
+    fields: [
+      { label: "Base", subtle: true },
+      { label: "Commit", color: "amber" },
+      { label: "Commit", color: "amber" },
+      { label: "Commit", color: "amber" },
+      { label: "Zeros", subtle: true },
+    ],
+  },
+];
+
+# Log
+
+A commit [stores its new pages](copy-on-write.mdx#the-root). So far, we did not say where.
+
+A commit has to be safe before we say that it is done: after a crash, it must still be there.
+Every transaction waits for this, so it decides how fast we can write.
+
+Pages stay in [segments](segment.mdx), which are the next chapter. But a segment for every
+commit is slow: a new file and two syncs each time.
+
+The **log** makes a write faster. It is a file on a local disk. A commit adds one record to its
+end, and syncs the file once. Then the commit is safe, after about 1 ms.
+
+<figure>
+  <RowEncoding groups={file} />
+  <figcaption>One log file. The base is the state when the file began. Then comes one record for each commit, and zeros up to the end.</figcaption>
+</figure>
+
+| A record has                              | Why                                        |
+| ----------------------------------------- | ------------------------------------------ |
+| The time of the commit                    | To [go back](point-in-time-recovery.mdx) to this commit later |
+| The root of every branch after the commit | A commit moves a branch to its new root    |
+| The new pages                             | What the commit made                       |
+| Its length and a CRC-32                   | A record that a crash cut off is found     |
+
+<Tradeoff
+  effects={[
+    {
+      on: "Write",
+      change: "About 4 times as fast",
+      kind: "better",
+      note: "4,300 commits a second with the log, and 1,000 with a segment for each commit. Measured on a local disk, with commits of one row",
+    },
+    {
+      on: "Size",
+      change: "Written twice",
+      kind: "worse",
+      note: "A page goes to the log first, and then to a segment",
+    },
+  ]}
+/>
+
+---
+
+## Only what is new in a page
+
+A commit of one row writes every page from its leaf to the root again, and most of them differ
+from the older page in a few bytes. So the log saves less than a whole page when it can:
+
+| A page is saved as              | When                                                               |
+| ------------------------------- | ------------------------------------------------------------------ |
+| The difference to an older page | The log file has an older copy of the page, and the difference takes at most 1024 bytes |
+| The whole page, compressed      | In every other case                                                |
+| The whole page, as it is        | It does not get shorter when it is compressed                      |
+
+Copy on write knows which page a new one is a copy of, and tells the log.
+
+A difference is always to a whole page, never to another difference. So reading a page from the
+log takes two reads at most.
+
+---
+
+## Zeros ahead
+
+A new log file is filled with zeros: 64 KB at first, and then twice as much each time, up to
+4 MB. A record is written over zeros that the file already has.
+
+Without this, every record would make the file longer, and each sync would have to save the new
+size of the file as well.
+
+<Tradeoff
+  effects={[
+    {
+      on: "Write",
+      change: "About twice as fast",
+      kind: "better",
+      note: "A sync saves only data, and not the new size of the file",
+    },
+    {
+      on: "Size",
+      change: "Up to 4 MB",
+      kind: "worse",
+      note: "Of zeros that are written ahead",
+    },
+  ]}
+/>
+
+---
+
+## Flush
+
+The log is not where pages stay. Every 10 seconds, or as soon as 16 MB of pages wait, the log
+is **flushed**: its pages are written into one [segment](segment.mdx), and a new log file
+begins.
+
+Until then, a page that no segment has yet is read from the log.
+
+A flush leaves out the pages that were replaced since the last flush. Every commit makes a new
+root, but only the last one is still needed. In our `tpcc` benchmark, two thirds of the pages
+are such old copies.
+
+---
+
+## After a crash
+
+When the database starts again, it reads the log. A record that the crash cut off has a wrong
+checksum, and is dropped: its commit was never reported as done. Every record before it is a
+commit that was done, and it is still there.
+
+So a crash loses nothing.
+
+<Tradeoff>
+  A commit is safe on the local disk at once, but in object storage only after the next flush.
+  If the disk itself is lost, the commits since the last flush are lost with it: up to 10
+  seconds.
+
+  Waiting for object storage on every commit would lose nothing. But one request for each commit
+  costs too much for a busy database.
+</Tradeoff>
+
+---
+
+## Kept after the flush
+
+After a flush, the log file is not thrown away. It is stored beside the segments, as it has
+what no segment has: every commit between two flushes, with its time.
+[Point in time recovery](point-in-time-recovery.mdx) reads it.
+
+Next, where the pages go for good: [the segment](segment.mdx).

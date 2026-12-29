@@ -1,0 +1,76 @@
+import { Call } from "../src/guide";
+import { Tradeoff } from "../src/tradeoff";
+
+# Table
+
+Our key-value store knows nothing about tables. It has keys and values, sorted by key. So the
+first question of a relational database is: what is the key of a row, and what is its value?
+
+| Part  | What it has                                          |
+| ----- | ---------------------------------------------------- |
+| Key   | The ID of the table, then the primary key of the row |
+| Value | The other columns of the row                         |
+
+Let's take a table:
+
+```sql
+CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT, email TEXT);
+```
+
+Every table gets an ID of its own, from 100 up. This one gets 100, and its rows are stored like
+this:
+
+| Key        | Value                        |
+| ---------- | ---------------------------- |
+| `[100][1]` | `Visal`, `visal@example.com` |
+| `[100][2]` | `Adam`, `adam@example.com`   |
+| `[100][3]` | `Sara`, `sara@example.com`   |
+
+The next table gets the ID 101, and every key of it comes after every key of `users`. So all
+tables are in one tree, each in a range of its own.
+
+---
+
+## Statements
+
+With this, a statement becomes one of our four operations:
+
+| Statement                            | Becomes                                                               |
+| ------------------------------------ | --------------------------------------------------------------------- |
+| `INSERT INTO users VALUES (4, …)`    | <Call>Put([100][4], row)</Call>, after a check that the key is not there yet |
+| `SELECT … WHERE id = 2`              | <Call>Get([100][2])</Call>                                            |
+| `SELECT … WHERE id BETWEEN 2 AND 3`  | <Call>GetRange([100][2], [100][4])</Call>                             |
+| `SELECT * FROM users`                | <Call>GetRange</Call> over every key that starts with `[100]`         |
+| `DELETE … WHERE id = 2`              | <Call>Delete([100][2])</Call>                                         |
+
+The rows of a range come back in the order of the primary key, as the tree is sorted by key.
+
+---
+
+## No primary key
+
+A table without a primary key gets a hidden column: a `BIGINT` that takes the numbers 1, 2, 3
+and so on. That column is its primary key.
+
+Such keys are sequential, which is the case that the [split](split.mdx#sequential-keys) takes
+care of.
+
+---
+
+## One tree
+
+One tree has one root. So a commit that changes three tables is still one new root, and all of
+its changes are seen together. And a branch of the whole database is one root.
+
+<Tradeoff>
+  MySQL stores a row the same way: in the tree of its primary key, the
+  [clustered index](https://dev.mysql.com/doc/refman/8.4/en/innodb-index-types.html). PostgreSQL
+  keeps the rows apart from every index, in the
+  [heap](https://www.postgresql.org/docs/current/indexes-index-only-scans.html).
+
+  With us, a lookup by primary key finds the row itself, and rows with keys next to each other
+  are in the same pages. The price is that a row has no fixed place: an [index](indexes.mdx)
+  cannot point to it, and has its primary key instead.
+</Tradeoff>
+
+Next, how the values of a key become bytes: [key encoding](key-encoding.mdx).

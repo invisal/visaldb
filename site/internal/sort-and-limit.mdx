@@ -1,0 +1,96 @@
+import { Tradeoff } from "../src/tradeoff";
+
+# Sort
+
+A sort pushes the rows on in the order of a column:
+
+```pseudo
+Sort(tickets, created_at)
+```
+
+A filter, a limit and a join can push a row on right away. A sort cannot, as the last row that comes
+in may have to go out first. So it keeps the rows, and needs to know when there are no more. For
+this, the source calls `Finish` when it is done. An operator with nothing left to do, such as a filter,
+only passes the call on:
+
+```pseudo
+class Sort(sink, column):
+  rows = []
+
+  fn Add(row):
+    rows.append(row)
+    return false
+
+  fn Finish():
+    for each row in sort(rows, column):
+      enough = sink.Add(row)
+      if enough: break
+    sink.Finish()
+```
+
+Rows with the same value stay in the order they came in.
+
+<Tradeoff>
+  visaldb sorts in memory only, so there has to be enough of it for all rows.
+  [PostgreSQL](https://www.postgresql.org/docs/current/runtime-config-resource.html#GUC-WORK-MEM)
+  writes to temporary files when a sort takes more than a set amount.
+</Tradeoff>
+
+---
+
+## Sort with a limit
+
+With `LIMIT 10`, the sort still has to see every row, but it does not have to keep them all. After a
+while, it sorts the rows that it has, and cuts them back to the first 10. From then on, a row that
+comes after the 10th is dropped right away:
+
+```pseudo
+class SortWithLimit(sink, column, limit):
+  rows = []
+  last = none
+
+  fn Add(row):
+    if last != none and row[column] >= last: return false
+    rows.append(row)
+    if rows.length == 1000: Cut()
+    return false
+
+  fn Cut():
+    rows = sort(rows, column)[0..limit]
+    last = rows[limit - 1][column]
+
+  fn Finish():
+    for each row in sort(rows, column)[0..limit]:
+      enough = sink.Add(row)
+      if enough: break
+    sink.Finish()
+```
+
+For example, with `LIMIT 2`, and a cut at 4 rows instead of 1,000:
+
+| Comes in       | What happens                    | Rows after it | `last` |
+| -------------- | ------------------------------- | ------------- | ------ |
+| 50, 20, 90, 40 | These are 4 rows, so it cuts    | 20, 40        | 40     |
+| 70             | Dropped, as it comes after 40   | 20, 40        | 40     |
+| 30             | Kept                            | 20, 40, 30    | 40     |
+| 10             | These are 4 rows, so it cuts    | 10, 20        | 20     |
+
+It cuts at 1,000 rows, or at twice the limit if that is more. So it never keeps more than that,
+however large the table is.
+
+---
+
+## The best sort is none
+
+An [index](indexes.mdx) is already sorted. If the scan reads the rows in the right order, there is
+nothing to sort, and the limit can stop it early:
+
+| `ORDER BY` a column      | Rows it reads        | Rows it keeps  |
+| ------------------------ | -------------------- | -------------- |
+| Sort                     | All                  | All            |
+| Sort with `LIMIT 10`     | All                  | Up to 1,000    |
+| Index with `LIMIT 10`    | 10, if all of them match | 10         |
+
+When an index can be used for this is the work of the optimizer: [sort elimination](order.mdx).
+
+Next, one row for many: [group](group.mdx).

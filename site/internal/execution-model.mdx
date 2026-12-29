@@ -1,0 +1,162 @@
+import { Swatch } from "../src/guide";
+import { StepCalls } from "../src/step-calls";
+import { Tradeoff } from "../src/tradeoff";
+
+# Execution model
+
+When you run a query, the [optimizer](query.mdx) creates a plan and passes it to the query
+execution. A plan is made of three kinds of parts:
+
+| Part         | What it does |
+| ------------ | ------------ |
+| **Source**   | Produces rows, such as the rows of a table |
+| **Operator** | Takes rows and produces rows, such as a filter, a join, a sort or a limit. Since it also produces rows, it can be the source of the next operator, so they can be chained |
+| **Sink**     | Takes rows, such as the result of the query |
+
+The **execution model** takes the plan and carries it out. There are two popular models:
+
+- **Pull model**, also called the iterator model or the Volcano model. The operators ask the
+  source for rows. It is widely used, for example by
+  [PostgreSQL](https://www.postgresql.org/docs/current/executor.html) and
+  [MySQL](https://github.com/mysql/mysql-server/blob/trunk/sql/iterators/row_iterator.h).
+- **Push model**. The source pushes rows to the operators. It is used, for example, by
+  [DuckDB](https://duckdb.org/docs/stable/internals/overview) and
+  [Snowflake](https://doi.org/10.1145/2882903.2903741).
+
+---
+
+## Pull model
+
+The sink runs the loop. It asks the operator before it for a row, which asks the one before it,
+and so on to the source.
+
+<figure>
+  <StepCalls model="pull" />
+  <figcaption><Swatch color="amber" />Runs the loop.</figcaption>
+</figure>
+
+In code, this plan is one source inside another, and the sink is a loop around it. The code in these
+chapters is pseudo code, to show the idea.
+
+```pseudo
+plan = Limit(Filter(users, age > 30), 2)
+
+while row = plan.Next():
+  send(row)
+```
+
+The source and each operator have a `Next`, which gives one row, or none at the end:
+
+```pseudo
+class Users:
+  position = 0
+
+  fn Next():
+    row = rows[position]
+    position = position + 1
+    return row
+
+class Filter(source, condition):
+  fn Next():
+    while row = source.Next():
+      if condition(row): return row
+    return none
+
+class Limit(source, limit):
+  count = 0
+
+  fn Next():
+    if count == limit: return none
+    count = count + 1
+    return source.Next()
+```
+
+<Tradeoff>
+  It is easy to stop: after enough rows, the limit does not ask its source again. The client can
+  also take a few rows now, and more of them later.
+
+  The price is that the source stops after each row, and has to remember its position for the next
+  call.
+</Tradeoff>
+
+---
+
+## Push model
+
+The source runs the loop. It reads a row and gives it to the operator after it, which gives it to
+the next one, and so on to the sink.
+
+<figure>
+  <StepCalls model="push" />
+  <figcaption><Swatch color="amber" />Runs the loop.</figcaption>
+</figure>
+
+In code, it is the other way around. An operator is a sink too, so this plan is one sink inside
+another, with the source on the outside.
+
+```pseudo
+plan = Users(Filter(Limit(result, 2), age > 30))
+
+plan.Run()
+```
+
+The source runs the loop, and each operator has an `Add`, which takes one row and returns whether
+there are enough:
+
+```pseudo
+class Users(sink):
+  fn Run():
+    for each row in rows:
+      enough = sink.Add(row)
+      if enough: return
+
+class Filter(sink, condition):
+  fn Add(row):
+    if condition(row): return sink.Add(row)
+    return false
+
+class Limit(sink, limit):
+  count = 0
+
+  fn Add(row):
+    count = count + 1
+    enough = sink.Add(row)
+    return enough or count == limit
+```
+
+<Tradeoff>
+  The source stays in its loop, so it has no position to remember. All rows of a page that is in
+  memory can go through without a stop.
+
+  The price is that the source does not know when to stop, so the limit has to tell it. The loop
+  also does not pause for the client: visaldb collects the whole result in memory before it sends
+  the first row.
+</Tradeoff>
+
+---
+
+## Rows in batches
+
+The code above moves one row at a time, so every row costs a call for each operator. A production
+database often moves a **batch** of rows with each call instead. This works with both models.
+
+In visaldb, it depends on the query:
+
+| Rows move                | When                                                                            |
+| ------------------------ | ------------------------------------------------------------------------------- |
+| One at a time            | A query on one table                                                            |
+| In batches of up to 256  | With a join, or a subquery that depends on the row                              |
+| As whole columns         | Some aggregates on a [time series](reading-blocks.mdx#aggregates-on-columns)    |
+
+A join may have to wait for the storage to find the matching rows, and the loop of the source
+does not wait. So the rows are collected first, and joined when the batch is full.
+
+---
+
+## Our approach
+
+In performance, there is no clear winner between the two models. visaldb uses the **push model**.
+
+The next chapters explain the operators one by one, and in all of them, the source pushes its rows.
+
+Next, where the rows come from: [scan](scan.mdx).

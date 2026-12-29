@@ -1,0 +1,87 @@
+import { RowEncoding } from "../src/illustrations/row-encoding";
+import { Tradeoff } from "../src/tradeoff";
+
+{/* Two flushes and the log between them, in the order of time. The commits up to the time of the restore are amber, and the one after it is gray. */}
+export const history = [
+  { fields: [{ label: "Segment 41", value: "14:02:55", subtle: true }] },
+  {
+    label: "Log",
+    fields: [
+      { label: "Commit", value: "14:02:57", color: "amber" },
+      { label: "Commit", value: "14:03:00", color: "amber" },
+      { label: "Commit", value: "14:03:04", subtle: true },
+    ],
+  },
+  { fields: [{ label: "Segment 42", value: "14:03:05", subtle: true }] },
+];
+
+# Point in time recovery
+
+A mistake happens: a `DELETE` without its `WHERE`, or a release that writes wrong data. **Point
+in time recovery** brings the database back to how it was at a time before the mistake.
+
+We have built most of it already:
+
+| What we have                                   | From                              | What it gives                             |
+| ---------------------------------------------- | --------------------------------- | ----------------------------------------- |
+| A page never changes                           | [Copy on write](copy-on-write.mdx) | The pages of an earlier time are still there |
+| A segment has the root of every branch         | [Segment](segment.mdx)            | The database as it was at each flush      |
+| A log file has every commit, with its time     | [Log](log.mdx)                    | Every commit between two flushes          |
+
+A root with its pages is a whole database. So to go back in time, we copy no data. We only
+have to find the root of that time.
+
+---
+
+## Two commands
+
+```sql
+CREATE BRANCH fix FROM main AT '2026-12-20 14:03';
+RESTORE main TO '2026-12-20 14:03' KEEPING main_before;
+```
+
+| Command                | What it does                                                                         |
+| ---------------------- | ------------------------------------------------------------------------------------ |
+| `CREATE BRANCH … AT`   | Makes a new branch at the root of that time. `main` does not change, so we can look first |
+| `RESTORE … TO`         | Moves the branch itself to the root of that time. With `KEEPING`, the root from before the restore becomes a branch, in the same step |
+
+A time finds the state after the last commit at or before it, to the millisecond.
+
+---
+
+## Finding the root
+
+<figure>
+  <RowEncoding groups={history} />
+  <figcaption>A restore to 14:03:02 starts at segment 41, and reads the log up to the commit of 14:03:00.</figcaption>
+</figure>
+
+| Step     | What happens                                                                                    |
+| -------- | ----------------------------------------------------------------------------------------------- |
+| Segment  | Find the last segment at or before the time. Its header has the roots at that flush             |
+| Log      | Read the log file that follows it, record by record, up to the time. The last record has the roots of that time, and the records have the pages that were made since the segment |
+| Page map | Build the [page map](segment.mdx#page-map) of that time, from the checkpoint before it and the headers after. The pages that the page map of today lacks are put back |
+| Commit   | Create the branch at that root, or move the branch to it, like any other commit                 |
+
+A page ID is never used again, so the page map of that time is still right.
+
+A restore reads no pages of the tree: only a checkpoint, some headers and one log file.
+
+---
+
+## How far back
+
+Until the **retention** is over: one hour, unless it is set longer, such as 7 days.
+[Garbage collection](garbage-collection.mdx#reclaim) keeps the segments, the checkpoints and
+the log files for that long.
+
+<Tradeoff>
+  In PostgreSQL, going back in time needs a
+  [base backup and the WAL since it](https://www.postgresql.org/docs/current/continuous-archiving.html):
+  the backup is restored, and the WAL is replayed up to the time.
+
+  We need no backup, and replay one log file. The price is space: every page that was live at
+  any time within the retention is kept.
+</Tradeoff>
+
+Next, the pages that nothing needs any more: [garbage collection](garbage-collection.mdx).

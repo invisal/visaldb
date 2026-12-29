@@ -1,0 +1,81 @@
+# Sort elimination
+
+```sql
+SELECT * FROM tickets WHERE team = 7 ORDER BY created_at DESC LIMIT 20;
+```
+
+A [sort](sort-and-limit.mdx) has to see every row, also when only 20 are wanted. But the entries of an
+index are sorted already. If that is the order that the query wants, the optimizer takes the sort out of
+the plan:
+
+```pseudo
+Limit(Sort(Filter(tickets, team = 7), created_at), 20)
+Limit(IndexScan(tickets_by_team, team = 7), 20)
+```
+
+The first plan reads 500 tickets, and the second one stops after 20.
+
+---
+
+## When an index has the order
+
+| Rule                                                 | Example                                               |
+| ---------------------------------------------------- | ----------------------------------------------------- |
+| A column with one known value does not count         | With `team = 7`, the index on `(team, created_at)` is sorted by `created_at` |
+| An index can be read backwards                       | `ORDER BY created_at DESC`                            |
+| After the columns of the index comes the primary key | `ORDER BY created_at, id`                             |
+| A join keeps the order of its left table             | The last 20 tickets, with their authors               |
+
+With `team IN (7, 8)`, the index does not help. Each team is sorted, but the two together are not, so the
+rows are sorted as before.
+
+---
+
+## What it costs
+
+Sorting a row costs 2, next to the [costs of reading](cost.mdx#the-cost-of-each-step). For the query above:
+
+| Plan                                         | Cost                          |
+| -------------------------------------------- | ----------------------------- |
+| Read the 500 tickets of team 7, and sort     | 5 + 500 × 5 + 500 × 2 = 3,505 |
+| Read 20 in the order of the index            | 5 + 20 × 5 = 105              |
+
+But the order of an index is not always the best plan. This one wants all tickets:
+
+```sql
+SELECT * FROM tickets ORDER BY team, created_at;
+```
+
+| Plan                                         | Cost                                |
+| -------------------------------------------- | ----------------------------------- |
+| Read the table, and sort                     | 5 + 100,000 + 100,000 × 2 = 300,005 |
+| Read all in the order of the index           | 5 + 100,000 × 5 = 500,005           |
+
+A row through an index costs 5, so here it is cheaper to sort. With `LIMIT 20`, the index wins again.
+
+---
+
+## The next page
+
+```sql
+SELECT * FROM tickets
+WHERE team = 7 AND (created_at < $1 OR (created_at = $1 AND id < $2))
+ORDER BY created_at DESC, id DESC LIMIT 20;
+```
+
+An app asks for the next page with the last row of the page before. The optimizer takes
+[what both sides of the `OR` say](ranges.mdx#or): `created_at <= $1`. So the scan begins where the page
+begins, however deep the page is.
+
+---
+
+## The least and the greatest
+
+```sql
+SELECT min(created_at), max(created_at) FROM tickets WHERE team = 7;
+```
+
+The least value of a column is the first one in its order, and the greatest is the last. So each of the
+two is read on its own, and stops after the first value.
+
+Next, which table comes first: [join order](join-order.mdx).

@@ -1,0 +1,48 @@
+# Constant folding
+
+A part of a query that uses no column is the same for every row. So it is calculated once, before the
+query runs, and replaced by its value:
+
+| Written                                    | Becomes                                                |
+| ------------------------------------------ | ------------------------------------------------------ |
+| `id = 1 + 2`                               | `id = 3`                                               |
+| `title = lower('ABC')`                     | `title = 'abc'`                                        |
+| `created_at > now() - INTERVAL '7 days'`   | `created_at > '2026-12-22 09:00'`, as `now()` is the same for the whole query |
+| `1 = 2`                                    | `false`, so nothing is read at all                     |
+
+It begins with the smallest parts. When all parts of an expression are constants, the expression becomes
+one too:
+
+```pseudo
+fn Fold(expression):
+  if expression.IsColumn(): return expression
+  parts = expression.parts.map(Fold)
+  if parts.all(IsConstant): return Constant(expression.Calculate(parts))
+  return expression.With(parts)
+```
+
+---
+
+## It opens the way to an index
+
+The calculation that we save for each row is small. What matters more is that a column is now compared
+with a value, as this can be looked up:
+
+| Condition                                               | How it is found  | Rows read |
+| ------------------------------------------------------- | ---------------- | --------- |
+| `id = 1 + 2`                                            | By primary key   | 1         |
+| `id - 1 = 2`                                            | The whole table  | 100,000   |
+
+Both conditions mean the same. But in the second one, the calculation uses the column, so there is
+nothing to fold. visaldb does not turn it around, so it is better to write the column alone on its side.
+
+---
+
+## What is not folded
+
+| Expression            | Why                                                              |
+| --------------------- | ---------------------------------------------------------------- |
+| `gen_random_uuid()`   | It has another value for each row                                |
+| `1 / 0`               | It is an error, which should only happen when a row needs the value |
+
+Next, conditions at the right place: [predicate pushdown](pushdown.mdx).

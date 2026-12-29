@@ -1,0 +1,42 @@
+# Seal
+
+When a time series has 128,000 recent rows, they are **sealed**: sorted, cut into blocks, and
+stored column by column.
+
+A seal is one [transaction](transaction.mdx). So there is no state in between, also after a
+crash: the rows are recent rows, or they are blocks.
+
+| Step      | What happens                                                            |
+| --------- | ----------------------------------------------------------------------- |
+| Read      | The oldest 128,000 recent rows                                          |
+| Sort      | By series, then by time, then by the order they arrived                 |
+| Cut       | Every 2,000 rows are one [block](block.mdx), and each of its columns is encoded |
+| Write     | The columns, and the entry of the seal                                  |
+| Read back | The blocks are read with the code that queries use, and compared with the rows. A difference is an error, and nothing is saved |
+| Delete    | Exactly the keys that were read                                         |
+| Commit    | All of it becomes visible at once                                       |
+
+---
+
+## Rules
+
+| Rule                                                    | Why                                                           |
+| ------------------------------------------------------- | ------------------------------------------------------------- |
+| It runs after a commit that added rows                  | There is no timer, and a table without new rows needs no seal |
+| One seal at a time for a table                          | Two would read the same rows, and one would be thrown away    |
+| It deletes the keys that it read, and not a range       | A row can get its number early and arrive late. A range would delete a row that was never read |
+| It does not read to the end of the table                | Else every row that is added meanwhile would be a [conflict](multiple-writers.mdx#conflict) |
+| 128,000 rows, and not more                              | A transaction that writes more than [4 MB of keys](multiple-writers.mdx#conflict) gives every open transaction a conflict |
+
+---
+
+## A late row
+
+A row that arrives late is only a row. It is sealed into a newer block, whose times then
+overlap with those of older blocks.
+
+Nothing is wrong then, as no row is in two blocks. A query only has to read more blocks.
+
+Nobody can see where a row is. No result, error or rule depends on whether a row is sealed.
+
+Next, what a seal writes: [the block](block.mdx).

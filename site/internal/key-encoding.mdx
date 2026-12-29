@@ -1,0 +1,98 @@
+import { Call } from "../src/guide";
+import { RowEncoding } from "../src/illustrations/row-encoding";
+import { Tradeoff } from "../src/tradeoff";
+
+{/* The key of one row, from its first byte. The ID is blue and the value is green. */}
+export const key = [
+  { label: "Table", fields: [{ label: "Table ID", value: "100", bytes: 4, color: "blue" }] },
+  {
+    label: "Value",
+    fields: [
+      { label: "Type", value: "2", bytes: 1, color: "green" },
+      { label: "Integer", value: "3", bytes: 8, color: "green" },
+    ],
+  },
+];
+
+# Key encoding
+
+The tree compares two keys byte by byte. It does not know what the bytes mean. So the bytes of
+a key must sort in the same order as the values that they stand for.
+
+A key is the ID of its table, in 4 bytes, and then its values. Each value is a type byte, and
+then its data.
+
+<figure>
+  <RowEncoding groups={key} />
+  <figcaption>The key `[100][3]`: 13 bytes.</figcaption>
+</figure>
+
+---
+
+## Integer
+
+An integer takes 8 bytes. Two rules make its bytes sort like numbers:
+
+| Rule                           | Without it                                                       |
+| ------------------------------ | ---------------------------------------------------------------- |
+| The highest byte comes first   | 256 would sort before 1, as its lowest byte is 0                 |
+| The sign bit is flipped        | -1 would sort after 1, as a negative number starts with the bit 1 |
+
+| Number | Bytes in a key            |
+| ------ | ------------------------- |
+| -1     | `7F FF FF FF FF FF FF FF` |
+| 0      | `80 00 00 00 00 00 00 00` |
+| 1      | `80 00 00 00 00 00 00 01` |
+| 256    | `80 00 00 00 00 00 01 00` |
+
+A date and a time are integers too: the days or the microseconds since 1970.
+
+---
+
+## Text
+
+A text has no fixed length, so the key has to say where it ends. After the text come two
+bytes, `00 00`. A byte `00` inside the text is written as `00 FF`.
+
+Let's take a key of two texts, without their type bytes:
+
+| Values    | Without an end | With an end         |
+| --------- | -------------- | ------------------- |
+| `a`, `bc` | `a b c`        | `a 00 00 b c 00 00` |
+| `ab`, `c` | `a b c`        | `a b 00 00 c 00 00` |
+
+Without an end, both keys would be the same bytes. With it, they differ, and `a` sorts before
+`ab`.
+
+---
+
+## Three more rules
+
+| Rule                                                                    | What it gives                                   |
+| ----------------------------------------------------------------------- | ----------------------------------------------- |
+| NULL is the type byte 0, without data                                   | NULL sorts before every other value             |
+| In a descending column of an index, every byte of the value is flipped  | The order is reversed, and the tree still compares bytes |
+| No value is the start of another value                                  | All keys with the same first values are one range |
+
+The last rule matters for a key of several columns. In a table with the primary key
+`(year, month)`, the rows of 2020 are the keys that start with the ID and 2020. So
+`WHERE year = 2020` is one <Call>GetRange</Call>.
+
+---
+
+## Size
+
+A key has a [limit](leaf-page.mdx#large-values) of 1008 bytes. A longer one, such as a long
+text in a primary key, is an error.
+
+<Tradeoff>
+  SQLite stores the values of a key as they are, and
+  [compares them one by one](https://www.sqlite.org/fileformat2.html#record_sort_order), by the
+  rules of each type.
+
+  We compare bytes. The tree needs to know no types, and the keys of a page can share a
+  [prefix](page.mdx#prefix-length). The price is size: an integer takes 9 bytes in a key, also
+  when it is 3. And a text sorts by its bytes, not by the rules of a language.
+</Tradeoff>
+
+Next, how the other columns become a value: [row encoding](row-encoding.mdx).

@@ -1,0 +1,41 @@
+import { Call } from "../src/guide";
+
+# Query
+
+A `SELECT` says which rows it wants, and not how to find them. Finding the way is the work of
+the **optimizer**. Its result is a list of <Call>Get</Call> and <Call>GetRange</Call>.
+
+Let's take our table, with an index on `email`:
+
+```sql
+CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT, age INTEGER, email TEXT);
+CREATE INDEX users_email ON users (email);
+```
+
+| Condition                     | Way                                                                  |
+| ----------------------------- | -------------------------------------------------------------------- |
+| `id = 3`                      | <Call>Get([100][3])</Call>                                           |
+| `id BETWEEN 2 AND 5`          | <Call>GetRange([100][2], [100][6])</Call>                            |
+| `email = 'visal@example.com'` | <Call>GetRange</Call> in the index, then a <Call>Get</Call> for each row |
+| `age > 30`                    | <Call>GetRange</Call> over the whole table                           |
+
+---
+
+## Ranges
+
+The rows can come from the table, which is sorted by its primary key, or from an index. For
+each of them, the optimizer turns the condition into ranges of keys: only the ranges that can
+have a matching row are read.
+
+A range can still have rows that do not match. So the whole condition is checked again for each
+row that is read. A wrong choice of the optimizer is slow, but the result is always correct.
+
+---
+
+## The cheapest way
+
+Often there are several ways. For example, the table can be read, or one of two indexes. The optimizer
+gives each way a cost, from the number of rows that it has to read, and takes the cheapest. How this works
+is in its own chapter: [cost-based optimization](cost.mdx).
+
+Next, how a plan runs: [the execution model](execution-model.mdx).

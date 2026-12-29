@@ -1,0 +1,66 @@
+import { Call, tree, write } from "../src/guide";
+import { BTree } from "../src/illustrations/b-tree";
+
+# Copy on write
+
+So far, we only read the tree. A write has to change a page, and there are two ways to do it:
+
+| Way           | What a write does                                                   |
+| ------------- | ------------------------------------------------------------------- |
+| In place      | Changes the bytes of the page where it is                           |
+| Copy on write | Writes a copy of the page with the change. The old page stays as it is |
+
+We copy on write. A page that is written never changes.
+
+---
+
+## One write
+
+Let's take an example: <Call>Put(95, value)</Call>. The key 95 belongs in the last leaf.
+
+We write a copy of that leaf with 95 in it. The copy is a new page with a new ID. The node above
+has the ID of the old leaf, so it needs a copy as well, with the new ID. And so does the root.
+
+<figure>
+  <BTree label="The old root and the new one, which share four nodes" root={write(tree, 95)} />
+  <figcaption>In color, the three new pages. In gray, the three pages that they are copies of.</figcaption>
+</figure>
+
+A write writes one page for each level of the tree: here, three. The new tree points to the old
+pages for everything else.
+
+---
+
+## The root
+
+To read a tree, we only need the ID of its root. The old root still reads the tree as it was
+before the write. The new root reads the tree with 95.
+
+We keep the ID of the newest root under a name, such as `main`. This name is a **branch**. A
+commit stores the new pages and moves the branch to the new root, as one step. Until then, nobody
+else sees the change.
+
+---
+
+## What we get
+
+| What                     | Why                                                                              |
+| ------------------------ | -------------------------------------------------------------------------------- |
+| Branches                 | A new branch is another name for the same root. No page is copied                |
+| Going back in time       | An old root is the database as it was. We can use it again, as long as its pages are kept |
+| Crash safety             | After a crash in the middle of a commit, the old root and all its pages are as they were |
+| Reads that do not wait   | A reader keeps the root that it started with. No write changes a page under it   |
+| Storage that only adds   | A commit only adds pages. So they can go to object storage, where a part of an object cannot be changed |
+
+---
+
+## What it costs
+
+| Cost                               | Why                                                                     |
+| ---------------------------------- | ----------------------------------------------------------------------- |
+| A small change writes whole pages  | One record writes every page from its leaf to the root                  |
+| Old pages take space               | Every commit leaves the pages that it replaced. They have to be [found](internal-page.mdx#a-flag) and freed later |
+| One commit at a time               | Every commit moves the branch to a new root, so the commits to a branch take turns |
+| A leaf has no link to the next one | A new copy of a leaf would need a new copy of the leaf that links to it, and so on through all leaves. So a scan goes back to the node above to get the next leaf |
+
+Next, a page gets full: [the split](split.mdx).

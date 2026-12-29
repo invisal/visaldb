@@ -1,0 +1,74 @@
+import { Call, tree, write } from "../src/guide";
+import { BTree } from "../src/illustrations/b-tree";
+import { Tradeoff } from "../src/tradeoff";
+
+# Transaction
+
+A **transaction** is a group of reads and writes that count as one. Either all of its writes
+happen, or none of them. And nobody else sees a part of them.
+
+| Step                    | What it does                                                    |
+| ----------------------- | --------------------------------------------------------------- |
+| <Call>Begin()</Call>    | Takes the newest root of the branch                             |
+| Reads and writes        | Read from that root. A write changes copies of pages, in memory |
+| <Call>Commit()</Call>   | Stores the new pages, and moves the branch to the new root      |
+| <Call>Rollback()</Call> | Drops the copies                                                |
+
+Most of this is what [copy on write](copy-on-write.mdx) already gives us.
+
+---
+
+## Writes stay in memory
+
+A write copies the pages from its leaf up to the root. In a transaction, these copies stay in
+memory, and they have no page ID yet.
+
+The next write changes the same copies. So a page that is changed many times in one transaction
+is stored once.
+
+At commit, the new pages get their IDs, children before their parents, as a parent has the IDs
+of its children. Then the pages are stored and the branch moves to the new root, as one step.
+
+Before that step, nothing was stored. So to give up a transaction, we only drop its copies.
+Nothing has to be undone.
+
+<Tradeoff>
+  MySQL changes pages while a transaction runs, and keeps an
+  [undo log](https://dev.mysql.com/doc/refman/8.4/en/innodb-undo-logs.html) to take the changes
+  back.
+
+  We need no undo. The price is memory: every page that a transaction changes is in memory until
+  it commits.
+</Tradeoff>
+
+---
+
+## What a transaction sees
+
+A transaction keeps the root that it started with. Other transactions commit, and the branch
+moves to new roots. But the old root still reads the tree as it was. So everything that a
+transaction reads is from one moment: the moment it began.
+
+<figure>
+  <BTree label="The old root and the new one, which share four nodes" root={write(tree, 95)} />
+  <figcaption>A transaction that began before the write of 95 has the gray root. It does not see 95.</figcaption>
+</figure>
+
+It also sees its own writes, as a read looks at its copies in memory first.
+
+This is **MVCC**, multiversion concurrency control: several versions of the data are there at
+the same time, and each transaction reads one of them. A reader takes no lock. It waits for
+nobody, and nobody waits for it.
+
+<Tradeoff>
+  In PostgreSQL and MySQL, the versions are versions of rows. PostgreSQL keeps the
+  [old version of a row](https://www.postgresql.org/docs/current/routine-vacuuming.html#VACUUM-FOR-SPACE-RECOVERY)
+  in the table until `VACUUM` removes it. MySQL keeps
+  [old versions](https://dev.mysql.com/doc/refman/8.4/en/innodb-multi-versioning.html) in its
+  undo log.
+
+  Our versions are whole trees, and a tree is only its root. Nothing is added to a row or to a
+  page for it. The price is that old pages stay as long as a transaction has their root.
+</Tradeoff>
+
+Next, several transactions at once: [multiple writers](multiple-writers.mdx).

@@ -1,0 +1,76 @@
+import { Call, find, kinds, read, Swatch, tree } from "../src/guide";
+import { BTree } from "../src/illustrations/b-tree";
+import { TreeHeight } from "../src/tree-height";
+
+# Key-value store
+
+We need to build a key-value store that supports these four operations:
+
+| Operation                       | What it does                                                    |
+| ------------------------------- | --------------------------------------------------------------- |
+| <Call>Put(key, value)</Call>    | Stores a value under a key, in place of the one that was there  |
+| <Call>Get(key)</Call>           | Looks up one key, and gives its value                           |
+| <Call>GetRange(from, to)</Call> | Scans a range: gives every key from `from` up to `to`, in order. `to` is not included |
+| <Call>Delete(key)</Call>        | Removes a key and its value                                     |
+
+Supporting these operations is easy. But supporting them is not enough: they have to be
+efficient as well. One of the most popular ways to get that is to organize the data as a
+**B-tree**.
+
+How a B-tree works in detail is out of the scope of this guide, but there are many good videos
+about it on YouTube:
+
+- [B Trees and B+ Trees. How they are useful in Databases](https://www.youtube.com/watch?v=aZjYr87r1b8)
+- [B-Trees and B+ Trees Explained: Database Indexing for Beginners](https://www.youtube.com/watch?v=JWSObwhGGxY)
+- [B+ Tree Explained: Search, Insertion and Deletion](https://www.youtube.com/watch?v=o_2psWN8k_c)
+
+## B-tree
+
+<figure>
+  <BTree label="A tree of three levels and six leaves" root={kinds(tree)} />
+  <figcaption>A B-tree of three levels.</figcaption>
+</figure>
+
+There are two types of nodes:
+
+| Node | What it does |
+|---|---|
+| <Swatch color="blue" /> Internal node | Says which node below has a key. It has no values |
+| <Swatch color="green" /> Leaf node | Has the keys and their values, in sorted order |
+
+## Look up
+
+Let's take an example: we want the value of the key 55. We just follow the internal nodes down to a
+leaf.
+
+<figure>
+  <BTree label="The three nodes read to find 55" root={find(tree, 55)} />
+  <figcaption>55 is not below 50, so we go right. It is below 65, so we take the first leaf.</figcaption>
+</figure>
+
+The cost of a look up is just the height of the tree. You will be surprised: even in a database
+with a lot of data, the tree is quite shallow. Try it:
+
+<figure>
+  <TreeHeight />
+  <figcaption>It starts near what a node of visaldb holds, for items of 100 bytes with a number as the key.</figcaption>
+</figure>
+
+Each level holds about a hundred times more than the one above it. So a few levels are enough
+for any amount of data.
+
+## Range scan
+
+Let's take an example: we want every key from 20 to 55. We look up the first key, 20, and then
+read the leaves from there, from left to right.
+
+<figure>
+  <BTree label="The leaves read to scan from 20 to 55" root={read(tree, 20, 55)} />
+  <figcaption>We find the leaf of 20, and then read its neighbors until we pass 55.</figcaption>
+</figure>
+
+The cost of a range scan is one look up, and then only the leaves of the range. The keys are
+already sorted, so there is nothing to sort afterwards.
+
+That is our key-value store: a B-tree. Next, we store it, and that starts with
+[the page](page.mdx).

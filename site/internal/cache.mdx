@@ -1,0 +1,60 @@
+import { Tradeoff } from "../src/tradeoff";
+
+# Cache
+
+A request to object storage is much slower than a read from a local disk, and a read from
+memory is faster again. So a page is looked for in the nearest place first:
+
+| Place          | What it has                             | Size                                        |
+| -------------- | --------------------------------------- | ------------------------------------------- |
+| Memory cache   | Pages that were used recently           | 256 MB, for all databases of a server       |
+| Log            | Pages that no segment has yet           | What came since the last flush              |
+| Disk cache     | Pieces of segments                      | 10 GB, for all databases of a server        |
+| Object storage | Every page                              |                                             |
+
+Both sizes can be set. When a cache is full, it drops what was not used for the longest time,
+more or less: a hand goes around, and takes the first entry that was not used since it last
+passed.
+
+---
+
+## Nothing to write back
+
+A stored page never changes. So a cache only has copies of what is stored:
+
+| What follows                | Why                                                         |
+| --------------------------- | ----------------------------------------------------------- |
+| Nothing is written back     | A page in a cache was never changed there                   |
+| Nothing has to be kept in step | An ID always means the same bytes, so a copy is never out of date |
+| A cache can be lost         | Everything in it is also in the log or in a segment         |
+
+---
+
+## Disk cache
+
+The disk cache keeps segments in pieces of 1 MB, as files on the local disk.
+
+| Rule                                                | Why                                                         |
+| --------------------------------------------------- | ----------------------------------------------------------- |
+| A miss fetches the whole piece around a page        | Pages near each other were written together, and are often read together |
+| A segment that a commit wrote is kept at once       | It is read again soon                                       |
+| A piece has a CRC-32 for every 4 KB                 | A read checks only what it reads                            |
+| A broken piece is deleted and fetched again         | An error of the cache is never an error of a read           |
+| The pieces stay after a restart                     | The cache does not have to be filled again                  |
+
+Its size is 10 GB, but at most half of the free space, as the log is on the same disk: if the
+disk is full, no commit works.
+
+<Tradeoff>
+  A miss reads 1 MB, also for one page. So the disk cache should have room for all data that is
+  in use.
+
+  We measured this by loading our `tpcc` benchmark. With a cache of 128 MB, it read more than
+  500 GB from S3 and did not end in 5 minutes. With room for everything, it took 34 seconds and
+  read 0.5 GB.
+</Tradeoff>
+
+In a directory on a local disk, there is no disk cache: the operating system already keeps in
+memory what was read.
+
+Next, going back to an earlier time: [point in time recovery](point-in-time-recovery.mdx).

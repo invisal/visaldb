@@ -1,0 +1,110 @@
+import { RowEncoding } from "../src/illustrations/row-encoding";
+import { Tradeoff } from "../src/tradeoff";
+
+{/* The value of one row, from its first byte. A column has the same color in its tag and in its data. */}
+export const row = [
+  { label: "Count", fields: [{ label: "Column count", value: "3", bytes: 1 }] },
+  {
+    label: "Tags",
+    fields: [
+      { label: "Tag of name", value: "31", bytes: 1, color: "blue" },
+      { label: "Tag of age", value: "3", bytes: 1, color: "green" },
+      { label: "Tag of email", value: "0", bytes: 1, color: "amber" },
+    ],
+  },
+  {
+    label: "Data",
+    fields: [
+      { label: "name", value: "Alice", bytes: 5, color: "blue" },
+      { label: "age", value: "30", bytes: 1, color: "green" },
+    ],
+  },
+];
+
+# Row encoding
+
+The value of a row has the columns that are not in its primary key, in the order of the table.
+Those of the primary key are in the key already.
+
+Let's take a table of four columns, and one row:
+
+```sql
+CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT, age INTEGER, email TEXT);
+INSERT INTO users VALUES (17, 'Alice', 30, NULL);
+```
+
+<figure>
+  <RowEncoding groups={row} />
+  <figcaption>The value of this row: 10 bytes for three columns.</figcaption>
+</figure>
+
+| Part         | What it has                                                |
+| ------------ | ---------------------------------------------------------- |
+| Column count | How many columns the value has                             |
+| Tags         | One for each column: its type, and the length of its data  |
+| Data         | The data of each column, in the same order                 |
+
+---
+
+## Tag
+
+| Tag           | Data                                                    |
+| ------------- | ------------------------------------------------------- |
+| 0             | NULL, no data                                           |
+| 1, 2          | False and true, no data                                 |
+| 3 to 10       | An integer in 1 to 8 bytes: as few as the number needs  |
+| 11            | A real number, 8 bytes                                  |
+| 20, 22, 24, … | Bytes: (tag - 20) / 2 of them                           |
+| 21, 23, 25, … | A text of (tag - 21) / 2 bytes                          |
+
+So `Alice` has the tag 31, a text of 5 bytes. The number 30 has the tag 3, an integer in one
+byte. And the NULL is only its tag.
+
+The count and the tags are numbers that take one byte up to 127, and more bytes above.
+
+---
+
+## Tags before data
+
+All tags come before all data. To read one column, we add up the lengths in the tags before
+it, and go to its data. The data of the other columns is not read.
+
+---
+
+## The type is in the definition
+
+The row does not say which SQL type a column has: a `DATE` and an `INTEGER` are both integers.
+The definition of the table says it.
+
+| SQL type                           | Stored as                             |
+| ---------------------------------- | ------------------------------------- |
+| `BOOLEAN`                          | Tag 1 or 2                            |
+| `SMALLINT`, `INTEGER`, `BIGINT`    | Integer                               |
+| `TIMESTAMP`, `TIMESTAMPTZ`         | Integer: the microseconds since 1970  |
+| `DATE`                             | Integer: the days since 1970          |
+| `DECIMAL(p, s)` of up to 18 digits | Integer: the digits without the point |
+| `REAL`                             | Real number                           |
+| `UUID`                             | 16 bytes                              |
+| `TEXT`, `CHAR`, `JSON`, `JSONB`    | Text                                  |
+| `BYTEA`                            | Bytes                                 |
+
+---
+
+## A new column
+
+A row can have fewer columns than its table: it was written before a column was added. A
+column that is missing has its default.
+
+So `ALTER TABLE … ADD COLUMN` writes no row.
+
+<Tradeoff>
+  SQLite stores a row [in the same way](https://www.sqlite.org/fileformat2.html#record_format):
+  a type for each column, and then the data. PostgreSQL gives a column the size of its type: a
+  [`BIGINT`](https://www.postgresql.org/docs/current/datatype-numeric.html) always takes 8 bytes.
+
+  With us, an integer takes as few bytes as the number needs: 30 takes one byte, also in a
+  `BIGINT` column. The price is that a column has no fixed place: to read it, the tags before it
+  have to be read first.
+</Tradeoff>
+
+Next, finding a row by another column: [the index](indexes.mdx).

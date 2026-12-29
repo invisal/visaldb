@@ -1,0 +1,89 @@
+import { RowEncoding } from "../src/illustrations/row-encoding";
+import { Tradeoff } from "../src/tradeoff";
+
+{/* The entries of the index on status, in their order. Only the first one of each group is read: it is amber, and the others are gray. */}
+export const first = { label: "Entry", color: "amber" };
+export const rest = { label: "…", subtle: true };
+export const index = [
+  { label: "closed", fields: [first, rest, rest] },
+  { label: "new", fields: [first, rest] },
+  { label: "open", fields: [first, rest, rest] },
+  { label: "waiting", fields: [first, rest] },
+];
+
+# Hop from group to group
+
+```sql
+SELECT status, count(*) FROM tickets GROUP BY status;
+```
+
+There is an index on `status`, and there are only four statuses. Still, a normal scan reads all
+100,000 entries of the index, to make four rows.
+
+In the index, the tickets with the same status are next to each other. And the tree can
+[count](counting.mdx) the keys between two keys without reading them. So we hop:
+
+<figure>
+  <RowEncoding groups={index} />
+  <figcaption>The index on `status`. Only the first entry of each group is read.</figcaption>
+</figure>
+
+In the way we [write keys](scan.mdx), an entry is `status:open:3`, and `status:open;` comes right after
+all open tickets. `First` gives the first entry of a range, and `Count` counts a range without reading
+it:
+
+```pseudo
+class HopScan(sink, from, to):
+  fn Run():
+    while entry = First(from, to):
+      next = "status:" + entry.status + ";"
+      count = Count(from, next)
+      enough = sink.Add([entry.status, count])
+      if enough: return
+      from = next
+```
+
+That is one hop for each group, and not one step for each row. The sink is the
+[group](group.mdx), which gets one row and a count for each status, instead of 100,000 rows.
+
+---
+
+## What else it does
+
+| Statement                                         | How                                                        |
+| ------------------------------------------------- | ---------------------------------------------------------- |
+| `SELECT DISTINCT status`                          | Only the first entry of each group                         |
+| `count(DISTINCT status)`                          | The same                                                   |
+| `SELECT team, max(created_at) … GROUP BY team`    | With an index on `(team, created_at)`, the last entry of each group has it |
+| `GROUP BY team ORDER BY count(*) DESC LIMIT 10`   | Counts between the keys                                    |
+
+It needs an index that has all columns that the statement uses, with those of the group first.
+
+---
+
+## What we measured
+
+Inside the engine, on 100,000 tickets:
+
+| Statement                                    | Scan     | Hop    | Rows read     |
+| -------------------------------------------- | -------- | ------ | ------------- |
+| How many tickets are in each status          | 9,262 µs | 19 µs  | 100,000 → 4   |
+| Which statuses there are                     | 16,054 µs | 13 µs | 100,000 → 4   |
+| The last ticket of each of 200 teams         | 9,066 µs | 321 µs | 100,000 → 400 |
+
+---
+
+## When it is used
+
+A hop costs about as much as reading 15 rows. So the optimizer guesses how many rows a group
+has, and compares both ways. With 2 rows in each group, hopping would be much slower.
+
+<Tradeoff>
+  The guess can be wrong, and then there are many more groups than expected.
+
+  So there is a limit: after as many hops as reading everything would have cost, the rest is
+  read row by row. The worst case takes about twice as long as without hops, and not a hundred
+  times.
+</Tradeoff>
+
+Next, a query inside of a query: [subquery](subqueries.mdx).
