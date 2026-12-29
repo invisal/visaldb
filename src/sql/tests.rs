@@ -20,6 +20,7 @@ mod search;
 mod series;
 mod times;
 mod triggers;
+mod writes;
 
 type Db = Database<MemoryStore>;
 
