@@ -8,6 +8,7 @@ Where and how the code is tested.
 | [Property testing](#property-testing) | Is it right for any input, not only for our examples? |
 | [Real threads](#real-threads) | Is it right when many clients really run at the same moment? |
 | [Crash testing](#crash-testing) | Does the real server lose anything when it is killed? |
+| [Attacks](#attacks) | Can a client harm the server with what it sends? |
 | [Tests made by others](#tests-made-by-others) | Do others agree that it is right? |
 | [Damage](#damage) | Is broken data noticed? |
 | [Examples](#examples) | Does each feature do what we say? |
@@ -70,6 +71,15 @@ a failure cannot be repeated with a seed.
 |---|---|---|
 | [cli/tests/crash.rs](../cli/tests/crash.rs) | Kills the real server again and again while clients write | Everything that was confirmed is there after a restart |
 
+## Attacks
+
+| File | What it does | What it proves |
+|---|---|---|
+| [cli/tests/attacks.rs](../cli/tests/attacks.rs) | Sends the real server random bytes, messages whose lengths lie, values that do not fit their types, broken rows of a `COPY`, SQL of random words, and requests to the admin pages that are not HTTP. 2,400 clients on each push, and new ones every night | The server does not end or panic, closes each connection when its client is gone, takes no memory because a length says so, and still gives honest clients what they stored. On a server with users, a client without a password gets no answer to any statement. **Not** that each answer is right |
+
+A failure prints `VISALDB_ATTACK_SEED`, which repeats it. The test also fails if too few clients
+get far: it counts the statements that worked, the rows, and the kinds of errors.
+
 ## Tests made by others
 
 The strongest check of our own understanding, as we did not decide what is right.
@@ -129,7 +139,7 @@ which mistakes no longer fit.
 | When | What |
 |---|---|
 | Every push to master, and pull requests | Everything but the long runs and sqllogictest |
-| Every night | The simulations and the main property tests with new seeds, the long crash test, and sqllogictest |
+| Every night | The simulations and the main property tests with new seeds, the long crash test, attacks with new seeds, and sqllogictest |
 
 Tests that need S3 **skip themselves and still pass** without `VISALDB_TEST_S3_BUCKET`. In CI they
 run on Linux.
@@ -151,4 +161,6 @@ run on Linux.
 - **The disk cache** together with crashes and many clients.
 - **Amazon S3 itself.** CI uses RustFS, which speaks the same protocol.
 - **The admin pages in a browser.**
-- **Attacks**, such as random bytes that are sent to the server.
+- **Attacks that need more than bytes**: a client that sends very slowly, thousands of
+  connections at once, a statement that is valid and very expensive, and anything through TLS.
+  The [attacks](#attacks) that are tested come from one client at a time.

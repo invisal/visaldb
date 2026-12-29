@@ -296,6 +296,9 @@ fn serve(server: &'static Server, socket: TcpStream) -> std::io::Result<()> {
     runtime.block_on(serve)
 }
 
+/// The most rows that one Execute message gets. See `on_execute`.
+const MOST_ROWS_AT_ONCE: i32 = 100_000;
+
 struct Handlers(Arc<Session>);
 
 impl PgWireServerHandlers for Handlers {
@@ -759,6 +762,11 @@ impl ExtendedQueryHandler for Session {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         self.may_go_back(client).await;
+        // pgwire makes room for as many rows as the client asks for, before it has any. A
+        // negative number is no limit, as in PostgreSQL. A client that asks for more than this
+        // is told that the portal has more, and asks again, as it must anyway.
+        let mut message = message;
+        message.max_rows = message.max_rows.clamp(0, MOST_ROWS_AT_ONCE);
         self._on_execute(&mut Together(client), message).await
     }
 
