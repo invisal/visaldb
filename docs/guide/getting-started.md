@@ -45,6 +45,19 @@ login refused from 172.17.0.1:51234: wrong password for user "app"
 login refused from 172.17.0.1:51240: there is no user "ap"
 ```
 
+Without psql, the server's own program does the same. In the container it finds the user and
+the password by itself, so this is how an admin adds a database and a user:
+
+```sh
+docker exec visaldb visaldb query postgres://localhost "
+  CREATE DATABASE shop;
+  CREATE ROLE app LOGIN PASSWORD '...';
+  GRANT editor ON DATABASE shop TO app"
+```
+
+From another computer, `visaldb query postgres://app@db.example.com/shop` asks for the password,
+or takes it from `VISALDB_PASSWORD`. Without SQL it reads statements from you.
+
 [SQL](../sql.md) lists the statements that work, and
 [Tools for PostgreSQL](../clients.md) what tools such as DBeaver and psql can show.
 

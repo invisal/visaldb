@@ -1,4 +1,5 @@
-//! Runs SQL from the arguments, a script, or a person at a terminal.
+//! Runs SQL from the arguments, a script, or a person at a terminal, on a database in a
+//! directory or on a server that runs.
 
 use std::{
     io::{self, IsTerminal, Read},
@@ -8,7 +9,7 @@ use std::{
 use rustyline::{DefaultEditor, error::ReadlineError};
 use visaldb::{
     Database,
-    relational::{Table, View},
+    relational::{Table, Value, View},
     sql::{Connection, statement_end},
     store::{Cache, MAIN_BRANCH},
 };
@@ -16,6 +17,7 @@ use visaldb::{
 use crate::{
     Failure, HELP, block_on, is_empty, open,
     output::{parents_first, print_rows, show_schema, show_triggers, show_view, used_first, write},
+    remote::{self, Client},
 };
 
 const SHELL_HELP: &str = "\
@@ -27,11 +29,23 @@ End each statement with a semicolon. It can have several lines.
   .quit            Leave, also with Ctrl-D
 ";
 
+/// The names of the tables and views of a server, tables first.
+const TABLES: &str =
+    "SELECT relname, relkind FROM pg_class WHERE relkind IN ('r', 'v') ORDER BY relkind, relname";
+
 type Store = Cache<crate::Storage>;
 
+/// Where the statements run.
+enum Target<'a> {
+    Directory {
+        database: &'a Database<Store>,
+        connection: Connection<'a, Store>,
+    },
+    Server(Client),
+}
+
 struct Session<'a> {
-    database: &'a Database<Store>,
-    connection: Connection<'a, Store>,
+    target: Target<'a>,
     as_csv: bool,
     /// Also say what happened, not only print rows.
     is_chatty: bool,
@@ -68,18 +82,16 @@ pub fn run(arguments: &[String]) -> Result<(), Failure> {
             text
         }
     };
+    if remote::is_address(path) {
+        let target = Target::Server(Client::connect(path)?);
+        return Session::new(target, as_csv, is_shell).run(&sql);
+    }
     let database = open(path)?;
-    let mut session = Session {
+    let target = Target::Directory {
         connection: database.connect(MAIN_BRANCH),
         database: &database,
-        as_csv,
-        is_chatty: is_shell,
     };
-    let result = match is_shell {
-        true => session.shell(),
-        false => session.script(&sql),
-    };
-    drop(session);
+    let result = Session::new(target, as_csv, is_shell).run(&sql);
     // The commits are safe in the log already, and the next open would do this too. Done now,
     // the folder has them in segments, where a restore finds them.
     let flushed = block_on(database.store().store().flush());
@@ -88,7 +100,30 @@ pub fn run(arguments: &[String]) -> Result<(), Failure> {
     Ok(())
 }
 
-impl Session<'_> {
+impl<'a> Session<'a> {
+    fn new(target: Target<'a>, as_csv: bool, is_shell: bool) -> Self {
+        Self {
+            target,
+            as_csv,
+            is_chatty: is_shell,
+        }
+    }
+
+    /// With a person, who is the one that reads what happened, there is no script.
+    fn run(mut self, sql: &str) -> Result<(), Failure> {
+        match self.is_chatty {
+            true => self.shell(),
+            false => self.script(sql),
+        }
+    }
+
+    fn in_transaction(&self) -> bool {
+        match &self.target {
+            Target::Directory { connection, .. } => connection.in_transaction(),
+            Target::Server(client) => client.in_transaction(),
+        }
+    }
+
     /// Runs all statements, up to the first one that fails.
     fn script(&mut self, mut sql: &str) -> Result<(), Failure> {
         while !sql.is_empty() {
@@ -97,7 +132,7 @@ impl Session<'_> {
             self.execute(statement)?;
             sql = rest;
         }
-        if self.connection.in_transaction() {
+        if self.in_transaction() {
             return Err("error: COMMIT is missing, so the transaction was rolled back".into());
         }
         Ok(())
@@ -108,7 +143,7 @@ impl Session<'_> {
         eprintln!("Type .help for help, and .quit to leave.");
         let mut text = String::new();
         loop {
-            let prompt = match (text.is_empty(), self.connection.in_transaction()) {
+            let prompt = match (text.is_empty(), self.in_transaction()) {
                 (false, _) => "     ...> ",
                 (true, false) => "visaldb > ",
                 (true, true) => "visaldb*> ",
@@ -143,7 +178,7 @@ impl Session<'_> {
                 editor.add_history_entry(statement.trim())?;
                 if let Err(error) = self.execute(&statement) {
                     eprintln!("{error}");
-                    if self.connection.in_transaction() {
+                    if self.in_transaction() {
                         eprintln!("The transaction has failed. End it with ROLLBACK.");
                     }
                     // What follows may depend on it.
@@ -154,7 +189,7 @@ impl Session<'_> {
                 text.clear();
             }
         }
-        if self.connection.in_transaction() {
+        if self.in_transaction() {
             eprintln!("The open transaction was rolled back.");
         }
         Ok(())
@@ -165,16 +200,21 @@ impl Session<'_> {
             return Ok(());
         }
         let start = Instant::now();
-        let result = block_on(self.connection.execute(statement, &[]));
-        for raised in self.connection.take_messages() {
-            eprintln!("{}: {}", raised.severity, raised.message);
-            for (what, text) in [("DETAIL", raised.detail), ("HINT", raised.hint)] {
-                if let Some(text) = text {
-                    eprintln!("{what}: {text}");
+        let result = match &mut self.target {
+            Target::Server(client) => client.execute(statement)?,
+            Target::Directory { connection, .. } => {
+                let result = block_on(connection.execute(statement, &[]));
+                for raised in connection.take_messages() {
+                    eprintln!("{}: {}", raised.severity, raised.message);
+                    for (what, text) in [("DETAIL", raised.detail), ("HINT", raised.hint)] {
+                        if let Some(text) = text {
+                            eprintln!("{what}: {text}");
+                        }
+                    }
                 }
+                result.map_err(|error| format!("error: {error}"))?
             }
-        }
-        let result = result.map_err(|error| format!("error: {error}"))?;
+        };
         let time = start.elapsed().as_secs_f64() * 1e3;
         if !result.columns.is_empty() {
             print_rows(&result, self.as_csv)?;
@@ -190,13 +230,28 @@ impl Session<'_> {
         Ok(())
     }
 
-    fn tables_and_views(&self) -> visaldb::Result<(Vec<Table>, Vec<View>)> {
-        let tables = block_on(self.connection.tables())?;
-        Ok((tables, block_on(self.connection.views())?))
-    }
-
-    fn tables(&self) -> Result<(), Failure> {
-        match self.tables_and_views() {
+    fn tables(&mut self) -> Result<(), Failure> {
+        let connection = match &mut self.target {
+            Target::Directory { connection, .. } => connection,
+            Target::Server(client) => {
+                let result = match client.execute(TABLES) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        eprintln!("{error}");
+                        return Ok(());
+                    }
+                };
+                let names = result.rows.iter().map(|row| match &row[..] {
+                    [Value::Text(name), Value::Text(kind)] if kind == "v" => {
+                        format!("{name} (view)\n")
+                    }
+                    [Value::Text(name), ..] => format!("{name}\n"),
+                    _ => String::new(),
+                });
+                return Ok(write(&names.collect::<String>())?);
+            }
+        };
+        match tables_and_views(connection) {
             Ok((tables, views)) => {
                 let names = tables.iter().map(|table| format!("{}\n", table.name));
                 let views = views.iter().map(|view| format!("{} (view)\n", view.name));
@@ -208,19 +263,27 @@ impl Session<'_> {
     }
 
     fn schema(&self, name: Option<&str>) -> Result<(), Failure> {
+        let Target::Directory {
+            database,
+            connection,
+        } = &self.target
+        else {
+            eprintln!(".schema is only for a database in a directory");
+            return Ok(());
+        };
         // Asks the parser, as it knows which words cannot be names.
         let is_name = |name: &str| {
             let sql = format!("CREATE TABLE {name} ({name} INTEGER PRIMARY KEY)");
-            self.database.prepare(&sql).is_ok()
+            database.prepare(&sql).is_ok()
         };
-        match self.tables_and_views() {
+        match tables_and_views(connection) {
             Ok((tables, views)) => {
                 let is_shown =
                     |table: &&Table| name.is_none_or(|name| table.name.eq_ignore_ascii_case(name));
                 let all = parents_first(tables);
                 let shown: Vec<_> = all.iter().filter(is_shown).collect();
                 let used = |query: &str| {
-                    let prepared = self.database.prepare(query);
+                    let prepared = database.prepare(query);
                     prepared.map_or(Vec::new(), |prepared| prepared.tables_read())
                 };
                 let mut views = used_first(views, &used);
@@ -228,7 +291,7 @@ impl Session<'_> {
                 if shown.is_empty() && views.is_empty() && name.is_some() {
                     eprintln!("error: no such table");
                 }
-                let functions = match block_on(self.connection.functions()) {
+                let functions = match block_on(connection.functions()) {
                     Ok(functions) => functions,
                     Err(error) => {
                         eprintln!("error: {error}");
@@ -244,4 +307,11 @@ impl Session<'_> {
         }
         Ok(())
     }
+}
+
+fn tables_and_views(
+    connection: &Connection<'_, Store>,
+) -> visaldb::Result<(Vec<Table>, Vec<View>)> {
+    let tables = block_on(connection.tables())?;
+    Ok((tables, block_on(connection.views())?))
 }

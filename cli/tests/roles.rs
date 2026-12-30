@@ -114,6 +114,26 @@ impl Drop for Server {
     }
 }
 
+/// Runs `visaldb query` on an address, which gets the scheme, and returns whether it worked,
+/// what it printed and what it complained about. The password is in the environment, if any.
+fn query(address: &str, password: Option<&str>, options: &[&str]) -> (bool, String, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_visaldb"));
+    command.arg("query").arg(format!("postgres://{address}"));
+    command.args(options).stdin(Stdio::null());
+    command.env_remove("VISALDB_USER");
+    match password {
+        Some(password) => command.env("VISALDB_PASSWORD", password),
+        None => command.env_remove("VISALDB_PASSWORD"),
+    };
+    let output = command.output().unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    (
+        output.status.success(),
+        text(output.stdout),
+        text(output.stderr),
+    )
+}
+
 fn value(client: &mut Client, sql: &str) -> String {
     let messages = client.simple_query(sql).expect(sql);
     let row = messages.iter().find_map(|message| match message {
@@ -376,6 +396,74 @@ fn the_log_says_why_a_login_was_refused() {
     );
 }
 
+#[test]
+fn the_program_runs_statements_on_a_server() {
+    let directory = Directory::new("program");
+    let server = Server::start(&directory, "127.0.0.1", Some("first"));
+    let place = format!("127.0.0.1:{}", server.port);
+    // What an admin does first, with the user and the password that the server started with.
+    let create = "CREATE DATABASE shop; CREATE ROLE ana LOGIN PASSWORD 'p@ss';
+        GRANT editor ON DATABASE shop TO ana";
+    assert_eq!(
+        query(&place, Some("first"), &[create]),
+        (true, String::new(), String::new())
+    );
+    // The password of another user is in the address, or in the environment.
+    let ana = format!("ana:p%40ss@{place}/shop");
+    let fill = "CREATE TABLE t (id INT PRIMARY KEY, name TEXT, size REAL, ok BOOLEAN,
+            price DECIMAL(10, 2), bytes BYTEA);
+        INSERT INTO t VALUES (1, 'a;b', 1, true, 1.5, '\\x01ff'), (20, NULL, 2.5, false, NULL, NULL),
+            (3, '', NULL, NULL, 20, NULL);
+        SELECT * FROM t";
+    // As from a directory.
+    let expected = "\
+id | name | size | ok    | price | bytes
+---+------+------+-------+-------+--------
+ 1 | a;b  |  1.0 | true  |  1.50 | x'01ff'
+ 3 |      | NULL | NULL  | 20.00 | NULL
+20 | NULL |  2.5 | false | NULL  | NULL
+";
+    assert_eq!(
+        query(&ana, None, &[fill]),
+        (true, expected.to_owned(), String::new())
+    );
+    let expected = "id,name,size,ok,price,bytes\n1,a;b,1.0,true,1.50,x'01ff'\n3,\"\",,,20.00,\n";
+    let rows = "SELECT * FROM t WHERE id < 20";
+    let other = format!("ana@{place}/shop");
+    assert_eq!(
+        query(&other, Some("p@ss"), &["--csv", rows]),
+        (true, expected.to_owned(), String::new())
+    );
+
+    // It stops at the first error, and says so to whoever started it.
+    let (worked, printed, error) = query(&ana, None, &["SELECT 1 AS a; SELEC 2; SELECT 3"]);
+    assert_eq!((worked, printed.as_str()), (false, "a\n-\n1\n"));
+    assert!(error.starts_with("error: invalid SQL"), "{error}");
+    let open = "BEGIN; INSERT INTO t (id) VALUES (4)";
+    let (worked, _, error) = query(&ana, None, &[open]);
+    assert!(!worked && error.contains("COMMIT is missing"), "{error}");
+    let count = "SELECT count(*) AS rows FROM t";
+    assert_eq!(query(&ana, None, &[count]).1, "rows\n----\n   3\n");
+    let (worked, _, error) = query(&ana, None, &["COPY t FROM STDIN"]);
+    assert!(!worked && error.contains("cannot send the rows"), "{error}");
+
+    // Who may not log in learns why, as far as the server tells.
+    for (address, password, reason) in [
+        (
+            other.clone(),
+            Some("nope"),
+            "password authentication failed",
+        ),
+        (other, None, "asks for a password"),
+        (format!("ana:p%40ss@{place}"), None, "GRANT reader"),
+        (format!("{ana}?sslmode=require"), None, "has no TLS"),
+        (format!("{ana}?ssl=on"), None, "unknown option"),
+    ] {
+        let (worked, _, error) = query(&address, password, &["SELECT 1"]);
+        assert!(!worked && error.contains(reason), "{address}: {error}");
+    }
+}
+
 fn own_address() -> Option<IpAddr> {
     let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("192.0.2.1:9").ok()?;
@@ -421,7 +509,16 @@ fn a_server_for_other_computers_makes_its_password_and_certificate() {
          channel_binding=require"
     );
     Client::connect(&parameters, MakeRustlsConnect::new(config)).unwrap();
+    // The program uses TLS by itself, with the certificate that nobody vouches for.
+    for mode in ["", "?sslmode=require"] {
+        let local = format!("localhost:{port}{mode}");
+        let (_, printed, error) = query(&local, Some(&password), &["--csv", "SELECT 1 AS a"]);
+        assert_eq!((printed.as_str(), error.as_str()), ("a\n1\n", ""));
+    }
     if let Some(address) = own_address() {
+        let plain = format!("{address}:{port}?sslmode=disable");
+        let (_, _, error) = query(&plain, Some(&password), &["SELECT 1"]);
+        assert!(error.contains("needs TLS"), "{error}");
         let parameters =
             format!("host={address} port={port} user=postgres password={password} sslmode=disable");
         let error = Client::connect(&parameters, NoTls).err().expect("no TLS");

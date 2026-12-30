@@ -4,6 +4,7 @@ mod config;
 mod output;
 mod password;
 mod query;
+mod remote;
 mod serve;
 mod storage;
 
@@ -36,10 +37,18 @@ const HELP: &str = r#"Usage: visaldb query [--csv] DATABASE [SQL]
        visaldb password
        visaldb --version
 
-A DATABASE is a directory.
+A DATABASE is a directory, or for query also the address of a server that runs.
 
 query runs SQL statements on a database. Without SQL, it reads statements from the
-input, or from you if that is a terminal.
+input, or from you if that is a terminal. On a server, it logs in like any client:
+
+  visaldb query postgres://ana@db.example.com:5432/shop "SELECT count(*) FROM orders"
+
+Only the host has to be there: the port is 5432, and the database postgres. The user
+and the password are those in VISALDB_USER and VISALDB_PASSWORD, which the server made
+its first user from, or postgres and what you type. TLS is used if the server has it,
+with any certificate. ?sslmode=require at the end refuses a server without TLS, and
+?sslmode=disable does not ask for it.
 
 serve lets PostgreSQL clients, such as psql, use all databases in a directory. It
 makes the directory, and a database named postgres, if there is none:
@@ -107,7 +116,7 @@ A database can go back to an earlier time, in UTC, as long ago as "retention" sa
 
 password asks for a password, and prints what a config can have instead of it.
 
-query creates the database if it does not exist.
+query creates the database if it is a directory that does not exist.
 
   --csv         Print rows as CSV
 "#;
