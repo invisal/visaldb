@@ -64,6 +64,8 @@ PostgreSQL client. A user that you made yourself can get a token as well, with *
 | `reference` | The [SQL reference](../sql.md) of the version that runs, by topic |
 | `status` | The version, the databases, what the agent is in each, and for an admin the last refused logins |
 
+- `execute` needs no database for statements about databases and users, such as
+  `CREATE DATABASE`.
 - `query` and `execute` take a `branch`. The agent is told to try a change that could go wrong
   on a branch first, and only then on `main`.
 - A result has at most 200 rows for an agent, and says so when there were more.

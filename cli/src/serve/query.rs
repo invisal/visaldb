@@ -39,8 +39,11 @@ pub const MAX_ROWS: usize = 1000;
 /// How long all statements of one request may take together.
 pub const TIME_LIMIT: Duration = Duration::from_secs(60);
 
-/// What a statement about databases or users is answered where nothing may change.
-const ONLY_READS: &str = "this only reads, and the statement changes databases or users";
+/// The code of PostgreSQL for a change where there are only reads.
+const READ_ONLY: &str = "25006";
+
+/// The code for what the user may not do.
+const DENIED: &str = "42501";
 
 /// What went wrong before any statement could run.
 pub struct Refused {
@@ -60,8 +63,8 @@ pub struct Query {
     /// for themselves, all the time.
     pub counts: bool,
     /// Only reads, whatever the user may do: a tool of an agent that promises to change
-    /// nothing.
-    pub read_only: bool,
+    /// nothing. This is what a statement that would change something is answered.
+    pub read_only: Option<&'static str>,
 }
 
 /// Runs the statements one after another, and stops at the first that fails. The answer has
@@ -104,6 +107,41 @@ pub async fn schema(
         };
         let name = table.as_deref();
         Ok(show_all(tables, views, &functions, name, &is_name, &used))
+    })
+    .await
+}
+
+/// Runs statements about the server itself, which are in no database: those that make and
+/// drop databases, and those about users. Any other is refused, and so are all after it.
+pub async fn run_on_server(
+    server: &'static Server,
+    user: String,
+    sql: String,
+) -> Result<Json, Refused> {
+    on_thread(move |_| {
+        let Some(_running) = server.begin() else {
+            return Err(refused(503, "the server is shutting down".to_owned()));
+        };
+        let mut results = Vec::new();
+        let mut error = Json::Null;
+        for (index, statement) in split(&sql).into_iter().enumerate() {
+            let ran = match Admin::parse(statement) {
+                Some(admin) => database_command(server, "", &user, admin),
+                None => {
+                    let reason = "without a database, only statements about databases and users \
+                                  run, such as CREATE DATABASE: say which database this is for";
+                    Err(("3D000".to_owned(), reason.to_owned()))
+                }
+            };
+            match ran {
+                Ok(result) => results.push(result),
+                Err((code, message)) => {
+                    error = json!({ "code": code, "message": message, "statement": index });
+                    break;
+                }
+            }
+        }
+        Ok(json!({ "results": results, "notices": [], "error": error, "rolled_back": false }))
     })
     .await
 }
@@ -155,9 +193,11 @@ async fn run_all(server: &'static Server, query: Query) -> Result<Json, Refused>
         let reason = format!("another server has opened database {name:?}");
         return Err(refused(409, reason));
     }
+    // Who may do more is not told that they are a reader, but why they are one here.
+    let refusal = query.read_only.filter(|_| level > Level::Reader);
     let level = match query.read_only {
-        true => Level::Reader,
-        false => level,
+        Some(_) => Level::Reader,
+        None => level,
     };
     let branch = query.branch.as_deref().unwrap_or(MAIN_BRANCH);
     let mut connection = served.database.connect(branch);
@@ -177,8 +217,8 @@ async fn run_all(server: &'static Server, query: Query) -> Result<Json, Refused>
     for (index, statement) in split(&query.sql).into_iter().enumerate() {
         let ran = if let Some(admin) = Admin::parse(statement) {
             match query.read_only {
-                true => Err(("25006".to_owned(), ONLY_READS.to_owned())),
-                false => database_command(server, name, &query.user, admin),
+                Some(reason) => Err((READ_ONLY.to_owned(), reason.to_owned())),
+                None => database_command(server, name, &query.user, admin),
             }
         } else if Request::parse(statement).is_some() {
             let reason = "settings are for PostgreSQL sessions: each request here is a session \
@@ -212,6 +252,12 @@ async fn run_all(server: &'static Server, query: Query) -> Result<Json, Refused>
                     Err(sql_error(&failed))
                 }
             }
+        };
+        let ran = match (ran, refusal) {
+            (Err((code, _)), Some(reason)) if code == DENIED => {
+                Err((READ_ONLY.to_owned(), reason.to_owned()))
+            }
+            (ran, _) => ran,
         };
         match ran {
             Ok(result) => results.push(result),

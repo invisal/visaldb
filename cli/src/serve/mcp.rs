@@ -49,6 +49,10 @@ const KEEP_MS: u64 = 300_000;
 /// version.
 const REFERENCE: &str = include_str!("../../../docs/sql.md");
 
+/// What `query` answers to a statement that would change something, for who could run it.
+const ONLY_READS: &str = "the tool `query` only reads, and this statement would change \
+                          something: run it with the tool `execute`";
+
 /// What an agent is told first.
 const INSTRUCTIONS: &str = "\
 visaldb is a database that speaks a part of PostgreSQL's SQL. Do not guess what works: \
@@ -328,11 +332,14 @@ fn tools() -> Vec<Value> {
              transaction only between BEGIN and COMMIT. Try a change that could go wrong on a \
              branch first: make one with `branch`, and name it here.",
             json!({
-                "database": database(),
+                "database": text(
+                    "The name of the database, as `status` lists them. Leave it out for \
+                     statements about databases and users, such as CREATE DATABASE.",
+                ),
                 "sql": text("One or more statements, separated by semicolons."),
                 "branch": branch(),
             }),
-            &["database", "sql"],
+            &["sql"],
             changes.clone(),
         ),
         tool(
@@ -408,9 +415,16 @@ async fn call(
         value.ok_or_else(|| format!("`{key}` is missing"))
     };
     let branch = text("branch").map(str::to_owned);
-    let run = |sql: String, branch: Option<String>, read_only: bool| async move {
+    let run = |sql: String, branch: Option<String>, read_only: Option<&'static str>| async move {
+        // What is about the server itself is in no database.
+        let Some(database) = text("database").filter(|name| !name.trim().is_empty()) else {
+            return match read_only {
+                Some(_) => Err("`database` is missing".to_owned()),
+                None => ran(query::run_on_server(server, user.to_owned(), sql).await),
+            };
+        };
         let query = Query {
-            database: needed("database")?.to_owned(),
+            database: database.to_owned(),
             branch,
             sql,
             user: user.to_owned(),
@@ -420,8 +434,8 @@ async fn call(
         ran(query::run(server, query).await)
     };
     match name {
-        "query" => run(needed("sql")?.to_owned(), branch, true).await,
-        "execute" => run(needed("sql")?.to_owned(), branch, false).await,
+        "query" => run(needed("sql")?.to_owned(), branch, Some(ONLY_READS)).await,
+        "execute" => run(needed("sql")?.to_owned(), branch, None).await,
         "schema" => {
             let (database, table) = (needed("database")?.to_owned(), text("table"));
             let table = table.map(str::to_owned);
@@ -442,17 +456,15 @@ async fn call(
             if let Some(at) = text("at") {
                 sql += &format!(" AT {}", time(at)?);
             }
-            run(sql, None, false).await
+            needed("database")?;
+            run(sql, None, None).await
         }
         "restore" => {
             let branch = branch_name(text("branch").unwrap_or("main"))?;
             let (to, keeping) = (time(needed("to")?)?, branch_name(needed("keeping")?)?);
-            run(
-                format!("RESTORE {branch} TO {to} KEEPING {keeping}"),
-                None,
-                false,
-            )
-            .await
+            needed("database")?;
+            let sql = format!("RESTORE {branch} TO {to} KEEPING {keeping}");
+            run(sql, None, None).await
         }
         "reference" => Ok(reference(text("topic"))),
         "status" => Ok(status(server, user).to_string()),
@@ -534,12 +546,20 @@ fn reference(topic: Option<&str>) -> String {
     }
     let wanted = topic.map(|topic| topic.trim().to_lowercase());
     let wanted = wanted.filter(|topic| !topic.is_empty());
+    // A topic by its whole name is only that one: `time` is not also `time series`.
+    let is_whole = |name: &str| {
+        wanted
+            .as_ref()
+            .is_some_and(|wanted| name.to_lowercase() == *wanted)
+    };
+    let has_whole = headings.iter().any(|(name, ..)| is_whole(name));
     let mut found = String::new();
     let mut until = 0;
     for (position, (name, depth, start)) in headings.iter().enumerate() {
-        let is_wanted = wanted
+        let is_part = wanted
             .as_ref()
             .is_some_and(|wanted| name.to_lowercase().contains(wanted));
+        let is_wanted = if has_whole { is_whole(name) } else { is_part };
         // Not again what a heading above it has brought already.
         if !is_wanted || *start < until {
             continue;
@@ -611,6 +631,14 @@ mod tests {
         assert_eq!(statements.matches("### Branches").count(), 1);
         assert!(!statements.contains("## Users"));
         assert!(reference(Some("nothing like it")).contains("No topic has"));
+        // The whole name of a topic is only that topic, and a part of a name is all with it.
+        let time = reference(Some("time"));
+        assert!(
+            time.starts_with("### Time\n") && !time.contains("### Time series"),
+            "{time}"
+        );
+        let both = reference(Some("tim"));
+        assert!(both.contains("### Time\n") && both.contains("### Time series"));
     }
 
     #[test]

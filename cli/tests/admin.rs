@@ -1328,9 +1328,19 @@ fn an_agent_uses_the_server_with_the_token_of_its_role() {
     for (token, name, sql, reason) in [
         (&reader, "execute", "DELETE FROM t", "needs editor"),
         (&reader, "query", "DELETE FROM t", "needs editor"),
-        // What promises to read does so for everyone.
-        (&editor, "query", "DELETE FROM t", "needs editor"),
-        (&editor, "query", "CREATE DATABASE other", "only reads"),
+        // What promises to read does so for everyone, and says where to go.
+        (
+            &editor,
+            "query",
+            "DELETE FROM t",
+            "run it with the tool `execute`",
+        ),
+        (
+            &editor,
+            "query",
+            "CREATE DATABASE other",
+            "run it with the tool `execute`",
+        ),
         (
             &editor,
             "execute",
@@ -1342,6 +1352,20 @@ fn an_agent_uses_the_server_with_the_token_of_its_role() {
         let (answer, failed) = tool(&server, token, name, &on(sql));
         assert!(failed && answer.contains(reason), "{name} {sql}: {answer}");
     }
+    for (name, arguments) in [
+        ("query", r#"{"sql": "SELECT 1"}"#),
+        ("schema", "{}"),
+        ("branch", r#"{"name": "b"}"#),
+    ] {
+        let (missing, failed) = tool(&server, &editor, name, arguments);
+        assert!(
+            failed && missing.contains("`database` is missing"),
+            "{name}: {missing}"
+        );
+    }
+    // What is in a database needs one, also for who may do it.
+    let (lost, failed) = tool(&server, &editor, "execute", r#"{"sql": "DELETE FROM t"}"#);
+    assert!(failed && lost.contains("say which database"), "{lost}");
     let (missing, failed) = tool(&server, &reader, "query", r#"{"database": "postgres"}"#);
     assert!(failed && missing.contains("`sql` is missing"), "{missing}");
     let (other, failed) = tool(
@@ -1568,6 +1592,29 @@ fn an_admin_agent_restores_and_sees_refused_logins() {
     let on = |sql: &str| format!(r#"{{"database": "postgres", "sql": "{sql}"}}"#);
     let create = "CREATE TABLE t (id BIGINT PRIMARY KEY); INSERT INTO t VALUES (1), (2)";
     assert!(!tool(&server, &admin, "execute", &on(create)).1);
+    // A statement about the server is in no database, so it needs none.
+    let about = r#"{"sql": "CREATE DATABASE shop; CREATE ROLE ana LOGIN PASSWORD 'a'; GRANT reader ON DATABASE shop TO ana"}"#;
+    let (made, failed) = tool(&server, &admin, "execute", about);
+    assert!(
+        !failed && made.contains("CREATE DATABASE") && made.contains("GRANT"),
+        "{made}"
+    );
+    let mixed = r#"{"sql": "DROP DATABASE shop; SELECT 1; CREATE DATABASE never"}"#;
+    let (stopped, failed) = tool(&server, &admin, "execute", mixed);
+    assert!(
+        failed && stopped.contains("say which database"),
+        "{stopped}"
+    );
+    let (status, _) = tool(&server, &admin, "status", "{}");
+    assert!(
+        !status.contains("shop") && !status.contains("never"),
+        "{status}"
+    );
+    let (denied, failed) = tool(&server, &admin, "query", &on("DELETE FROM t"));
+    assert!(
+        failed && denied.contains("`execute`") && !denied.contains("reader"),
+        "{denied}"
+    );
     // The time is cut to its second, which has to be after the rows and before they are gone.
     thread::sleep(Duration::from_millis(1100));
     let (now, _) = tool(&server, &admin, "query", &on("SELECT now()::text"));

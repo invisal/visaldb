@@ -782,7 +782,7 @@ async fn run_query(
         branch: text("branch"),
         sql,
         user: user.unwrap_or_default(),
-        read_only: false,
+        read_only: None,
     };
     match query::run(web.server, query).await {
         Ok(answer) => Json(answer).into_response(),
