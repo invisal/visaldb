@@ -990,6 +990,9 @@ struct Output<'p> {
     last: Option<Vec<Value>>,
     /// With DISTINCT, the rows so far, encoded.
     seen: HashSet<Vec<u8>>,
+    /// With DISTINCT, the current row, encoded. Kept from row to row, so that one that was
+    /// seen before needs no memory.
+    encoded: Vec<u8>,
 }
 
 impl<'p> Output<'p> {
@@ -1026,12 +1029,18 @@ impl<'p> Output<'p> {
                 .any(|key| plan.outputs[key.output].expression.is_random()),
             last: None,
             seen: HashSet::new(),
+            encoded: Vec::new(),
         }
     }
 
     fn add(&mut self, row: &mut [Value]) -> Result<()> {
         if self.is_after_last(row)? {
             return Ok(()); // There are enough rows before this one.
+        }
+        // Most rows of DISTINCT were seen before, so this is asked before anything is made.
+        let is_encoded = self.plan.distinct && self.encode_plain(row);
+        if is_encoded && self.seen.contains(&self.encoded) {
+            return Ok(());
         }
         let mut values = Vec::with_capacity(self.moved.len());
         for (output, moved) in self.plan.outputs.iter().zip(&self.moved) {
@@ -1041,11 +1050,13 @@ impl<'p> Output<'p> {
             });
         }
         if self.plan.distinct {
-            let mut encoded = Vec::new();
-            for value in &values {
-                encode_equal(&mut encoded, value);
+            if !is_encoded {
+                self.encoded.clear();
+                for value in &values {
+                    encode_equal(&mut self.encoded, value);
+                }
             }
-            if !self.seen.insert(encoded) {
+            if !self.seen.insert(self.encoded.clone()) {
                 return Ok(());
             }
         }
@@ -1059,6 +1070,19 @@ impl<'p> Output<'p> {
             self.last = self.rows.last().cloned();
         }
         Ok(())
+    }
+
+    /// Encodes the result of a row, if it only has columns and constants. Anything else is
+    /// calculated once, as it can give another value the second time. Returns whether it did.
+    fn encode_plain(&mut self, row: &[Value]) -> bool {
+        self.encoded.clear();
+        for output in &self.plan.outputs {
+            match output.expression.plain(row) {
+                Some(value) => encode_equal(&mut self.encoded, value),
+                None => return false,
+            }
+        }
+        true
     }
 
     /// Returns whether a row comes after all that are needed. Only calculates what it is sorted

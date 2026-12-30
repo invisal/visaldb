@@ -192,6 +192,9 @@ pub struct Groups<'p> {
     last: Option<(Vec<u8>, usize)>,
     /// The encoded keys of the current row.
     encoded: Vec<u8>,
+    /// The encoded value of the current row, for an aggregate with DISTINCT. Kept from row to
+    /// row, so that a value that was seen before needs no memory.
+    value: Vec<u8>,
     count: usize,
     /// The keys of all groups, one after the other.
     keys: Vec<Value>,
@@ -214,6 +217,7 @@ impl<'p> Groups<'p> {
             numbers: HashMap::new(),
             last: None,
             encoded: Vec::new(),
+            value: Vec::new(),
             count: 0,
             keys: Vec::new(),
             states: Vec::new(),
@@ -245,11 +249,12 @@ impl<'p> Groups<'p> {
                 continue;
             }
             if let Some(seen) = &mut state.seen {
-                let mut encoded = Vec::new();
-                encode_equal(&mut encoded, &value);
-                if !seen.insert(encoded) {
+                self.value.clear();
+                encode_equal(&mut self.value, &value);
+                if seen.contains(&self.value) {
                     continue;
                 }
+                seen.insert(self.value.clone());
             }
             match &mut state.sorted {
                 Some(sorted) => {

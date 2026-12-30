@@ -18,6 +18,7 @@ to find that out again.
 | 010 | 2026-12-28 | [Pack the pages of a commit on several threads](010-pack-pages-on-several-threads.md) | Clients that wait for a commit have processors that do nothing |
 | 011 | 2026-12-28 | [A column as it is](011-a-column-as-it-is.md) | A column needs no result that can fail |
 | 012 | 2026-12-30 | [A whole word in LIKE](012-a-whole-word-in-like.md) | After a `%`, look for all characters up to the next `%` at once |
+| 013 | 2026-12-30 | [DISTINCT without memory for each row](013-distinct-without-memory.md) | Ask whether a row was seen before making it |
 
 ## How to add one
 
