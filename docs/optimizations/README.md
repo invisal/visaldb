@@ -17,6 +17,7 @@ to find that out again.
 | 009 | 2026-12-28 | [A row by its key](009-a-row-by-its-key.md) | Do not make every way to read a table when one finds the row |
 | 010 | 2026-12-28 | [Pack the pages of a commit on several threads](010-pack-pages-on-several-threads.md) | Clients that wait for a commit have processors that do nothing |
 | 011 | 2026-12-28 | [A column as it is](011-a-column-as-it-is.md) | A column needs no result that can fail |
+| 012 | 2026-12-30 | [A whole word in LIKE](012-a-whole-word-in-like.md) | After a `%`, look for all characters up to the next `%` at once |
 
 ## How to add one
 
@@ -37,7 +38,6 @@ Next to PostgreSQL 17.6, one client, 2026-12-28, with the profile `dist`:
 | 20 tickets with a count of comments | 1,187 µs | 322 µs | We join and group all 500 tickets of the team, and then keep 20. The index of the team is sorted by time, so the 20 with the highest key are only known after all are read. But they could be chosen before the join: each ticket is one group, whatever its comments are |
 | Tickets for each day of a month | 9,659 µs | 2,283 µs | The index begins with the team, which has no condition. It could hop from team to team, as in 002 |
 | `EXISTS`, for 10,000 rows | 3,508 µs | 1,376 µs | We ask for each row. It could begin with the subquery, and look up its 2,000 customers |
-| `LIKE '%part%'`, 100,000 rows | 12,500 µs | 7,140 µs | The pattern is matched character by character, in 100,000 texts. Not looked into further |
 | The comments of 20 tickets, by a list | 130 µs | 55 µs | A third is planning, most of it the estimate of how many rows the keys have |
 | `GROUP BY`, 200,000 rows in 10 groups | 18,872 µs | 14,043 µs | Each row encodes its key, and looks it up. See [011](011-a-column-as-it-is.md) |
 | 1,000 rows by a range of the key | 454 µs | 332 µs | Only 190 µs of it is finding them. The rest is sending |

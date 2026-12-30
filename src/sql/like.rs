@@ -44,12 +44,11 @@ impl Like {
                     if rest.is_empty() {
                         return Ok(true);
                     }
-                    pattern = rest;
-                    match self.find_start(text, rest) {
-                        Some(start) => text = start,
-                        None => return Ok(false),
-                    }
-                    retry = Some((rest, text));
+                    let Some((start, found)) = self.find_start(text, rest) else {
+                        return Ok(false);
+                    };
+                    (text, pattern) = (&start[found..], &rest[found..]);
+                    retry = Some((rest, start));
                     continue;
                 }
                 Part::AnyCharacter => true,
@@ -65,10 +64,10 @@ impl Like {
             };
             let mut others = tried.chars();
             others.next();
-            let Some(start) = self.find_start(others.as_str(), after) else {
+            let Some((start, found)) = self.find_start(others.as_str(), after) else {
                 return Ok(false);
             };
-            (text, pattern) = (start, after);
+            (text, pattern) = (&start[found..], &after[found..]);
             retry = Some((after, start));
         }
     }
@@ -89,14 +88,31 @@ impl Like {
     }
 
     /// Returns the text from the first place where the pattern could match, which is faster
-    /// than to try them all.
-    fn find_start<'t>(self, text: &'t str, pattern: &str) -> Option<&'t str> {
-        match self.next(pattern) {
-            Ok((Part::Character(wanted), _)) if !self.ignores_case => {
-                text.find(wanted).map(|start| &text[start..])
+    /// than to try them all, and how many bytes of both are the same there.
+    ///
+    /// It looks for all characters before the next `%` or `_` at once, as a search for a
+    /// whole word skips most places after one comparison.
+    fn find_start<'t>(self, text: &'t str, pattern: &str) -> Option<(&'t str, usize)> {
+        let word = self.word(pattern);
+        let start = match self.ignores_case {
+            _ if word.is_empty() => return Some((text, 0)),
+            false => find(text, word)?,
+            // A character that is not ASCII can be the same as one that is, as the sign for
+            // Kelvin and `k`. So bytes are only compared if the text has none.
+            true if word.is_ascii() && text.is_ascii() => {
+                let (text, word) = (text.as_bytes(), word.as_bytes());
+                let mut places = text.windows(word.len());
+                places.position(|place| place.eq_ignore_ascii_case(word))?
             }
-            _ => Some(text),
-        }
+            true => return Some((text, 0)),
+        };
+        Some((&text[start..], word.len()))
+    }
+
+    /// Returns the start of a pattern that only has characters that stand for themselves.
+    fn word(self, pattern: &str) -> &str {
+        let is_special = |each| each == '%' || each == '_' || self.escape == Some(each);
+        &pattern[..pattern.find(is_special).unwrap_or(pattern.len())]
     }
 
     fn is_same(self, one: char, other: char) -> bool {
@@ -125,6 +141,20 @@ impl Like {
             }
             pattern = rest;
         }
+    }
+}
+
+/// Returns where `word` begins in `text`. For a short text, this is faster than `str::find`,
+/// which first prepares the word, each time.
+fn find(text: &str, word: &str) -> Option<usize> {
+    let first = word.chars().next()?;
+    let mut from = 0;
+    loop {
+        let start = from + text[from..].find(first)?;
+        if text[start..].starts_with(word) {
+            return Some(start);
+        }
+        from = start + first.len_utf8();
     }
 }
 
@@ -175,7 +205,7 @@ mod tests {
     #[test]
     fn random_patterns_match_as_defined() {
         let mut random = Random(1);
-        let mut found = 0;
+        let (mut found, mut words) = (0, 0);
         for _ in 0..200_000 {
             let like = Like {
                 escape: [Some('\\'), Some('%'), Some('ខ'), None][random.below(4)],
@@ -210,6 +240,9 @@ mod tests {
                 continue;
             }
             let expected = slow(like, &text, &parts);
+            // How often more than one character is looked for at once.
+            let after = pattern_.split_once('%').map_or("", |(_, after)| after);
+            words += usize::from(like.escape != Some('%') && like.word(after).chars().count() > 1);
             assert_eq!(result, Some(expected), "{text_} {pattern_} {like:?}");
             found += usize::from(expected);
             if let Some((prefix, rest)) = like.prefix(&pattern_) {
@@ -224,6 +257,7 @@ mod tests {
             }
         }
         assert!(found > 15_000, "{found}");
+        assert!(words > 10_000, "{words}");
     }
 
     #[test]
