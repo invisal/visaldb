@@ -6,6 +6,8 @@
 !s3
 !cli
 !admin
+# The SQL reference, which the server has in it for agents.
+!docs/sql.md
 **/target
 **/node_modules
 admin/dist

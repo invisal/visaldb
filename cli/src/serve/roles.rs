@@ -6,6 +6,9 @@
 //! never changed, so a crash leaves the old list or the new one.
 //!
 //! Those in the config are here too. They are always admins, and only the config changes them.
+//!
+//! A role can have a token, for a program that uses the server for someone, such as an agent
+//! with MCP. Only what checks it is stored, as for a password.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -13,6 +16,8 @@ use std::{
     sync::{Arc, Mutex, PoisonError, RwLock},
 };
 
+use aws_lc_rs::digest::{SHA256, digest};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Map, Value as Json, json};
 use visaldb::{
     sql::pg::{Level, Role as Shown},
@@ -35,6 +40,10 @@ const FORMAT: u64 = 1;
 /// How often a change is tried when other servers change the list at the same time.
 const ATTEMPTS: usize = 5;
 
+/// What every token starts with, so that one is known when it is seen, such as in a file that
+/// should not have it.
+const TOKEN_START: &str = "vdb_";
+
 /// Longest name, as in PostgreSQL.
 const MAX_NAME: usize = 63;
 
@@ -49,6 +58,8 @@ pub struct Role {
     pub everywhere: Option<Level>,
     /// By the name of the database, with its ID: another one with the same name is not it.
     pub databases: BTreeMap<String, (String, Level)>,
+    /// What [`hash`] gives for its token, if it has one.
+    token: Option<String>,
 }
 
 struct State {
@@ -139,6 +150,15 @@ impl Roles {
         role.everywhere.max(here)
     }
 
+    /// Whose token this is. A role of the config has none.
+    pub fn of_token(&self, token: &str) -> Option<String> {
+        let hash = hash(token)?;
+        let state = self.state();
+        let mut stored = state.stored.iter();
+        let role = stored.find(|role| role.token.as_ref() == Some(&hash))?;
+        (!self.config.contains_key(&role.name)).then(|| role.name.clone())
+    }
+
     /// All names, for `pg_roles`.
     pub fn list(&self) -> Vec<Shown> {
         let config = self.config.keys().map(|name| (name.clone(), true));
@@ -170,6 +190,7 @@ impl Roles {
                 "in_config": in_config,
                 "all_databases": role.and_then(|role| role.everywhere).map(Level::name),
                 "databases": databases.collect::<Vec<_>>(),
+                "has_token": role.is_some_and(|role| role.token.is_some()),
             })
         });
         Json::Array(all.collect())
@@ -351,7 +372,19 @@ impl Role {
             is_admin: false,
             everywhere: None,
             databases: BTreeMap::new(),
+            token: None,
         })
+    }
+
+    /// A role for a program, which only gets in with a token: nobody knows its password.
+    pub fn for_token(name: String) -> Result<Self, Refusal> {
+        let password = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+        Self::new(name, &password)
+    }
+
+    /// From now on this token is the role's, and one from before is not. `None` takes it away.
+    pub fn set_token(&mut self, token: Option<&str>) {
+        self.token = token.and_then(hash);
     }
 
     pub fn set_password(&mut self, password: &str) -> Result<(), Refusal> {
@@ -414,6 +447,29 @@ impl Role {
     }
 }
 
+/// A token that nobody can guess.
+pub fn new_token() -> String {
+    format!(
+        "{TOKEN_START}{}",
+        URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>())
+    )
+}
+
+/// What is stored for a token. It is long and random, so nobody finds it by trying, and it
+/// needs nothing slow as a password does. `None` if it is not one of ours.
+fn hash(token: &str) -> Option<String> {
+    if !token.starts_with(TOKEN_START) {
+        return None;
+    }
+    let hash = digest(&SHA256, token.as_bytes());
+    Some(
+        hash.as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
 fn verifier(password: &str) -> Result<String, Refusal> {
     let invalid = |reason: &str| Refusal("28P01", reason.to_owned());
     if password.is_empty() {
@@ -451,13 +507,18 @@ fn write(roles: &[Role]) -> Vec<u8> {
             .databases
             .iter()
             .map(|(name, (id, level))| json!({ "name": name, "id": id, "level": level.name() }));
-        json!({
+        let mut written = json!({
             "name": role.name,
             "password": role.password,
             "admin": role.is_admin,
             "all_databases": role.everywhere.map(Level::name),
             "databases": databases.collect::<Vec<_>>(),
-        })
+        });
+        // Only where there is one, so that a list without tokens is as it always was.
+        if let Some(token) = &role.token {
+            written["token"] = json!(token);
+        }
+        written
     });
     let list = json!({ "format": FORMAT, "roles": roles.collect::<Vec<_>>() });
     let mut bytes = serde_json::to_vec_pretty(&list).expect("only has texts");
@@ -496,6 +557,10 @@ fn read_role(role: &Json) -> Option<Role> {
         is_admin: role.get("admin")?.as_bool()?,
         everywhere,
         databases: databases.collect::<Option<_>>()?,
+        token: match role.get("token") {
+            None => None,
+            Some(token) => Some(token.as_str()?.to_owned()),
+        },
     })
 }
 
@@ -668,6 +733,52 @@ mod tests {
         // The answer was lost, but it is ours.
         let same = ours.state().stored.clone();
         assert!(ours.save(4, &same).unwrap());
+    }
+
+    #[test]
+    fn a_token_is_of_one_role_until_it_is_replaced() {
+        let directory = Directory::new("token");
+        let roles = Roles::open(directory.objects(), None).unwrap();
+        roles.create(admin("root")).unwrap();
+        roles
+            .create(Role::for_token("agent".to_owned()).unwrap())
+            .unwrap();
+        let agent = ["agent".to_owned()];
+        let (first, second) = (new_token(), new_token());
+        let set = |roles: &Roles, token: Option<&str>| {
+            let change = |role: &mut Role| {
+                role.set_token(token);
+                Ok(())
+            };
+            roles.update(&agent, change).unwrap();
+        };
+        assert!(first.starts_with("vdb_") && first.len() == 47 && first != second);
+        assert_eq!(roles.of_token(&first), None);
+        set(&roles, Some(&first));
+        assert_eq!(roles.of_token(&first).as_deref(), Some("agent"));
+        // The token is not in the file, and it is still the role's after a restart.
+        let path = directory.0.join(KEYS).join(key(3));
+        let written = fs::read_to_string(path).unwrap();
+        assert!(
+            written.contains("\"token\"") && !written.contains(&first),
+            "{written}"
+        );
+        drop(roles);
+        let roles = Roles::open(directory.objects(), None).unwrap();
+        assert_eq!(roles.of_token(&first).as_deref(), Some("agent"));
+        assert_eq!(roles.of_token(&first[..40]), None);
+        assert_eq!(roles.of_token(""), None);
+        // Nobody knows the password of such a role.
+        assert!(!roles.users().unwrap().check("agent", ""));
+
+        set(&roles, Some(&second));
+        assert_eq!(roles.of_token(&first), None);
+        assert_eq!(roles.of_token(&second).as_deref(), Some("agent"));
+        set(&roles, None);
+        assert_eq!(roles.of_token(&second), None);
+        set(&roles, Some(&second));
+        roles.remove(&agent, false).unwrap();
+        assert_eq!(roles.of_token(&second), None);
     }
 
     #[test]

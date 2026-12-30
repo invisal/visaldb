@@ -278,6 +278,8 @@ export type Role = Grants & {
   name: string;
   /** Only the config can change it. */
   in_config: boolean;
+  /** A program, such as an agent, can use the server as this user with a token. */
+  has_token: boolean;
 };
 
 export const getRoles = () => api<Role[]>("/roles");
@@ -291,6 +293,21 @@ export const changeRole = (name: string, password: string | null, grants: Grants
     method: "PUT",
     body: JSON.stringify({ password, ...grants }),
   });
+
+/** Makes a user for a program, such as an agent, that only gets in with the token in the answer.
+ * Without a database, the level is for all of them. */
+export const createAgent = (name: string, database: string | null, level: Level | "admin") =>
+  api<{ token: string }>("/agents", {
+    method: "POST",
+    body: JSON.stringify({ name, database, level }),
+  });
+
+/** Gives a user a token, in place of the one from before. It is only in this answer. */
+export const newToken = (name: string) =>
+  api<{ token: string }>(`/roles/${encodeURIComponent(name)}/token`, { method: "POST" });
+
+export const dropToken = (name: string) =>
+  api<void>(`/roles/${encodeURIComponent(name)}/token`, { method: "DELETE" });
 
 export const dropRole = (name: string) =>
   api<void>(`/roles/${encodeURIComponent(name)}`, { method: "DELETE" });

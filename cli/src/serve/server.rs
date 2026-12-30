@@ -33,7 +33,7 @@ use super::{
     clients::Clients,
     load::Counts,
     owner::{self, Owner},
-    roles::{self, Role, Roles},
+    roles::{self, Role, Roles, new_token},
     tls::Tls,
 };
 use crate::{
@@ -513,6 +513,45 @@ impl Server {
             .update(&names, |role| role.set_password(password))?;
         self.end_outdated(None);
         Ok(())
+    }
+
+    /// Makes a role for a program, such as an agent, and returns its token, which is shown
+    /// once. `database` is where it gets `level`, or everywhere without one. An admin is one
+    /// of the whole server.
+    pub fn create_agent(
+        &self,
+        name: &str,
+        database: Option<&str>,
+        level: Level,
+    ) -> Result<String, Refusal> {
+        self.check_changeable()?;
+        let mut role = Role::for_token(name.to_owned())?;
+        match (level, database) {
+            (Level::Admin, _) => role.is_admin = true,
+            (level, None) => role.everywhere = Some(level),
+            (level, Some(database)) => {
+                let ids = self.with_ids(&[database.to_owned()])?;
+                let (name, id) = ids.into_iter().next().expect("one for each name");
+                role.databases.insert(name, (id, level));
+            }
+        }
+        let token = new_token();
+        role.set_token(Some(&token));
+        self.roles.create(role)?;
+        self.end_outdated(None);
+        Ok(token)
+    }
+
+    /// Gives a role a new token, which replaces the one it had, or with `false` takes it
+    /// away. Returns the new one.
+    pub fn set_token(&self, name: &str, has_one: bool) -> Result<Option<String>, Refusal> {
+        self.check_changeable()?;
+        let token = has_one.then(new_token);
+        self.roles.update(&[name.to_owned()], |role| {
+            role.set_token(token.as_deref());
+            Ok(())
+        })?;
+        Ok(token)
     }
 
     pub fn drop_role(&self, name: &str) -> Result<(), Refusal> {

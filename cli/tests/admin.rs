@@ -1167,3 +1167,460 @@ fn only_sql_that_someone_wrote_counts_as_load() {
     }
     panic!("nothing was counted");
 }
+
+/// Sends one message of MCP, and returns the status and the answer, which is null without one.
+fn mcp(server: &Server, token: &str, headers: &[&str], message: &str) -> (u16, Json) {
+    let login = format!("Authorization: Bearer {token}");
+    let mut all = vec![
+        login.as_str(),
+        "Accept: application/json, text/event-stream",
+    ];
+    all.extend(headers);
+    let answer = server.request("POST", "/mcp", &all, message);
+    let body = serde_json::from_str(&answer.body).unwrap_or(Json::Null);
+    (answer.status, body)
+}
+
+/// Calls a tool, and returns what it said, and whether that is an error.
+fn tool(server: &Server, token: &str, name: &str, arguments: &str) -> (String, bool) {
+    let message = format!(
+        r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"{name}","arguments":{arguments}}}}}"#
+    );
+    let (status, answer) = mcp(server, token, &[], &message);
+    assert_eq!(status, 200, "{answer}");
+    let result = &answer["result"];
+    let text = result["content"][0]["text"].as_str();
+    let text = text.unwrap_or_else(|| panic!("{name}: {answer}"));
+    (text.to_owned(), result["isError"] == true)
+}
+
+/// Makes a role for an agent, and returns its token.
+fn agent(server: &Server, cookie: &str, name: &str, level: &str) -> String {
+    let body = format!(r#"{{"name": "{name}", "database": "postgres", "level": "{level}"}}"#);
+    let made = server.request("POST", "/api/agents", &[API, cookie], &body);
+    assert_eq!(made.status, 201, "{}", made.body);
+    let made: Json = serde_json::from_str(&made.body).unwrap();
+    made["token"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn an_agent_uses_the_server_with_the_token_of_its_role() {
+    let directory = Directory::new("mcp");
+    let settings = format!(r#"{USERS}, "admin": {{ "listen": "127.0.0.1:0" }}"#);
+    let server = Server::start(&directory.config(&settings), true);
+    let login = r#"{"user": "app", "password": "secret"}"#;
+    let cookie = server.request("POST", "/api/login", &[API], login).cookie();
+    let cookie = format!("Cookie: {cookie}");
+    let reader = agent(&server, &cookie, "claude", "reader");
+    let editor = agent(&server, &cookie, "builder", "editor");
+    assert!(reader.starts_with("vdb_") && reader != editor);
+
+    // Nothing without the token of a role, and nothing for a page of another site.
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    assert_eq!(
+        mcp(&server, &reader, &[], ping),
+        (
+            200,
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": {} })
+        )
+    );
+    for wrong in ["", "vdb_nothing", "secret", &reader[..reader.len() - 1]] {
+        assert_eq!(mcp(&server, wrong, &[], ping).0, 401, "{wrong}");
+    }
+    let without = server.request("POST", "/mcp", &[], ping);
+    assert_eq!(without.status, 401);
+    assert!(
+        without
+            .header("www-authenticate")
+            .unwrap()
+            .starts_with("Bearer")
+    );
+    assert_eq!(
+        mcp(&server, &reader, &["Origin: https://other.example"], ping).0,
+        403
+    );
+    // The login of a browser is not one for an agent, and the other way round.
+    assert_eq!(server.request("POST", "/mcp", &[&cookie], ping).status, 401);
+    let as_agent = format!("Authorization: Bearer {reader}");
+    assert_eq!(server.get("/api/me", &[API, &as_agent]).status, 401);
+    assert_eq!(server.get("/mcp", &[&as_agent]).status, 405);
+
+    // A client that starts with `initialize` gets the version that it asked for, if it is known.
+    for (asked, answered) in [("2025-06-18", "2025-06-18"), ("2001-01-01", "2025-11-25")] {
+        let start = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"{asked}","capabilities":{{}},"clientInfo":{{"name":"test","version":"1"}}}}}}"#
+        );
+        let (status, answer) = mcp(&server, &reader, &[], &start);
+        assert_eq!(status, 200);
+        let result = &answer["result"];
+        assert_eq!(result["protocolVersion"], answered);
+        assert_eq!(result["serverInfo"]["name"], "visaldb");
+        assert!(result["capabilities"]["tools"].is_object());
+        assert!(result["instructions"].as_str().unwrap().contains("branch"));
+    }
+    let ready = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    assert_eq!(mcp(&server, &reader, &[], ready), (202, Json::Null));
+    let (_, listed) = mcp(
+        &server,
+        &reader,
+        &[],
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+    );
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let names: Vec<_> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "query",
+            "execute",
+            "schema",
+            "branch",
+            "restore",
+            "reference",
+            "status"
+        ]
+    );
+    assert!(listed["result"].get("resultType").is_none());
+    for tool in tools {
+        assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
+        assert!(
+            tool["description"]
+                .as_str()
+                .is_some_and(|text| text.len() > 40)
+        );
+    }
+    assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
+    assert_eq!(tools[1]["annotations"]["readOnlyHint"], false);
+    for (message, code) in [
+        (r#"{"jsonrpc":"2.0","id":3,"method":"nothing"}"#, -32601),
+        (
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nothing"}}"#,
+            -32602,
+        ),
+    ] {
+        let (status, answer) = mcp(&server, &reader, &[], message);
+        assert_eq!(
+            (status, &answer["error"]["code"]),
+            (200, &serde_json::json!(code))
+        );
+    }
+    assert_eq!(mcp(&server, &reader, &[], "not JSON").0, 400);
+    assert_eq!(mcp(&server, &reader, &[], "[]").0, 400);
+
+    // The editor builds, and the reader only reads, with any tool.
+    let on = |sql: &str| format!(r#"{{"database": "postgres", "sql": "{sql}"}}"#);
+    let create = "CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT); INSERT INTO t VALUES (1, 'a'), (2, 'b')";
+    let (made, failed) = tool(&server, &editor, "execute", &on(create));
+    assert!(!failed && made.contains(r#""changes":2"#), "{made}");
+    let (rows, failed) = tool(
+        &server,
+        &reader,
+        "query",
+        &on("SELECT * FROM t ORDER BY id"),
+    );
+    assert!(
+        !failed && rows.contains(r#""rows":[[1,"a"],[2,"b"]]"#),
+        "{rows}"
+    );
+    for (token, name, sql, reason) in [
+        (&reader, "execute", "DELETE FROM t", "needs editor"),
+        (&reader, "query", "DELETE FROM t", "needs editor"),
+        // What promises to read does so for everyone.
+        (&editor, "query", "DELETE FROM t", "needs editor"),
+        (&editor, "query", "CREATE DATABASE other", "only reads"),
+        (
+            &editor,
+            "execute",
+            "CREATE DATABASE other",
+            "needs an admin",
+        ),
+        (&editor, "execute", "SELEC 1", "invalid SQL"),
+    ] {
+        let (answer, failed) = tool(&server, token, name, &on(sql));
+        assert!(failed && answer.contains(reason), "{name} {sql}: {answer}");
+    }
+    let (missing, failed) = tool(&server, &reader, "query", r#"{"database": "postgres"}"#);
+    assert!(failed && missing.contains("`sql` is missing"), "{missing}");
+    let (other, failed) = tool(
+        &server,
+        &reader,
+        "query",
+        r#"{"database": "nope", "sql": "SELECT 1"}"#,
+    );
+    assert!(failed && other.contains("GRANT reader"), "{other}");
+    // An agent pays for every row.
+    let many = "SELECT i FROM generate_series(1, 500) AS s (i)";
+    let (rows, _) = tool(&server, &reader, "query", &on(many));
+    let rows: Json = serde_json::from_str(&rows).unwrap();
+    let result = &rows["results"][0];
+    assert_eq!(result["rows"].as_array().unwrap().len(), 200);
+    assert_eq!(
+        (&result["row_count"], &result["truncated"]),
+        (&500.into(), &true.into())
+    );
+    assert!(
+        result["note"]
+            .as_str()
+            .unwrap()
+            .contains("first 200 of 500")
+    );
+
+    // A change is tried on a branch, where it does nothing to main.
+    let (made, failed) = tool(
+        &server,
+        &editor,
+        "branch",
+        r#"{"database": "postgres", "name": "try"}"#,
+    );
+    assert!(!failed, "{made}");
+    let (refused, failed) = tool(
+        &server,
+        &reader,
+        "branch",
+        r#"{"database": "postgres", "name": "mine"}"#,
+    );
+    assert!(failed && refused.contains("needs editor"), "{refused}");
+    let (odd, failed) = tool(
+        &server,
+        &editor,
+        "branch",
+        r#"{"database": "postgres", "name": "a; DROP TABLE t"}"#,
+    );
+    assert!(failed && odd.contains("cannot be the name"), "{odd}");
+    let change = r#"{"database": "postgres", "branch": "try", "sql": "ALTER TABLE t ADD COLUMN size INT; DELETE FROM t WHERE id = 1"}"#;
+    assert!(!tool(&server, &editor, "execute", change).1);
+    let (there, _) = tool(
+        &server,
+        &reader,
+        "schema",
+        r#"{"database": "postgres", "branch": "try"}"#,
+    );
+    assert!(there.contains("size INT"), "{there}");
+    let (main, failed) = tool(
+        &server,
+        &reader,
+        "schema",
+        r#"{"database": "postgres", "table": "t"}"#,
+    );
+    assert!(
+        !failed && main.starts_with("CREATE TABLE t (") && !main.contains("size"),
+        "{main}"
+    );
+    let (count, _) = tool(&server, &reader, "query", &on("SELECT count(*) FROM t"));
+    assert!(count.contains(r#""rows":[[2]]"#), "{count}");
+    let (none, failed) = tool(
+        &server,
+        &reader,
+        "schema",
+        r#"{"database": "postgres", "table": "nope"}"#,
+    );
+    assert!(failed && none.contains("no table or view"), "{none}");
+    let back = r#"{"database": "postgres", "to": "2026-01-01 00:00", "keeping": "before"}"#;
+    let (refused, failed) = tool(&server, &editor, "restore", back);
+    assert!(failed && refused.contains("needs admin"), "{refused}");
+
+    let (topics, _) = tool(&server, &reader, "reference", "{}");
+    assert!(topics.contains("- Branches"), "{topics}");
+    let (branches, _) = tool(&server, &reader, "reference", r#"{"topic": "Branches"}"#);
+    assert!(branches.contains("CREATE BRANCH"), "{branches}");
+    let (status, _) = tool(&server, &reader, "status", "{}");
+    let status: Json = serde_json::from_str(&status).unwrap();
+    assert_eq!(
+        (&status["you"], &status["admin"]),
+        (&"claude".into(), &false.into())
+    );
+    assert_eq!(status["databases"][0]["you_are"], "reader");
+    assert!(status.get("refused_logins").is_none());
+
+    // A request that stands alone says its version itself, and the same in its headers.
+    let meta = |version: &str| {
+        format!(
+            r#""_meta":{{"io.modelcontextprotocol/protocolVersion":"{version}","io.modelcontextprotocol/clientCapabilities":{{}}}}"#
+        )
+    };
+    let alone = |method: &str, version: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"{method}","params":{{{}}}}}"#,
+            meta(version)
+        )
+    };
+    let (status, found) = mcp(
+        &server,
+        &reader,
+        &[],
+        &alone("server/discover", "2026-07-28"),
+    );
+    let result = &found["result"];
+    assert_eq!(status, 200, "{found}");
+    assert_eq!(
+        result["supportedVersions"],
+        serde_json::json!(["2026-07-28"])
+    );
+    assert_eq!(
+        (&result["resultType"], &result["cacheScope"]),
+        (&"complete".into(), &"public".into())
+    );
+    assert!(result["ttlMs"].is_u64() && result["capabilities"]["tools"].is_object());
+    let headers = ["MCP-Protocol-Version: 2026-07-28", "Mcp-Method: tools/list"];
+    let (status, listed) = mcp(
+        &server,
+        &reader,
+        &headers,
+        &alone("tools/list", "2026-07-28"),
+    );
+    assert_eq!(
+        (status, &listed["result"]["resultType"]),
+        (200, &"complete".into())
+    );
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 7);
+    let call = format!(
+        r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"status","arguments":{{}},{}}}}}"#,
+        meta("2026-07-28")
+    );
+    let (status, called) = mcp(&server, &reader, &["Mcp-Name: status"], &call);
+    assert_eq!(
+        (status, &called["result"]["resultType"]),
+        (200, &"complete".into())
+    );
+    assert!(called["result"].get("ttlMs").is_none());
+    for (headers, message, status, code) in [
+        (&["Mcp-Name: execute"][..], call.clone(), 400, -32020),
+        (
+            &["Mcp-Method: tools/call"][..],
+            alone("tools/list", "2026-07-28"),
+            400,
+            -32020,
+        ),
+        (&[][..], alone("tools/list", "2030-01-01"), 400, -32022),
+        (&[][..], alone("nothing", "2026-07-28"), 404, -32601),
+    ] {
+        let (found, answer) = mcp(&server, &reader, headers, &message);
+        assert_eq!(
+            (found, &answer["error"]["code"]),
+            (status, &code.into()),
+            "{answer}"
+        );
+    }
+
+    // A new token replaces the old one, and without one the role has none.
+    let listed = server.get("/api/roles", &[API, &cookie]);
+    let listed: Json = serde_json::from_str(&listed.body).unwrap();
+    let with_token: Vec<_> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|role| (role["name"].as_str().unwrap(), role["has_token"] == true))
+        .collect();
+    assert_eq!(
+        with_token,
+        [("app", false), ("builder", true), ("claude", true)]
+    );
+    let replaced = server.request("POST", "/api/roles/claude/token", &[API, &cookie], "");
+    assert_eq!(replaced.status, 200, "{}", replaced.body);
+    let replaced: Json = serde_json::from_str(&replaced.body).unwrap();
+    let newer = replaced["token"].as_str().unwrap();
+    assert_eq!(mcp(&server, &reader, &[], ping).0, 401);
+    assert_eq!(mcp(&server, newer, &[], ping).0, 200);
+    let removed = server.request("DELETE", "/api/roles/claude/token", &[API, &cookie], "");
+    assert_eq!(removed.status, 204);
+    assert_eq!(mcp(&server, newer, &[], ping).0, 401);
+    assert_eq!(mcp(&server, &editor, &[], ping).0, 200);
+    // Only an admin makes them, and not for a user of the config.
+    let as_editor = format!("Authorization: Bearer {editor}");
+    let made = server.request("POST", "/api/agents", &[API, &as_editor], "{}");
+    assert_eq!(made.status, 401);
+    let config = server.request("POST", "/api/roles/app/token", &[API, &cookie], "");
+    assert_eq!(config.status, 409, "{}", config.body);
+    let twice = r#"{"name": "builder", "database": "postgres", "level": "reader"}"#;
+    assert_eq!(
+        server
+            .request("POST", "/api/agents", &[API, &cookie], twice)
+            .status,
+        409
+    );
+    let nowhere = r#"{"name": "lost", "database": "nope", "level": "reader"}"#;
+    assert_eq!(
+        server
+            .request("POST", "/api/agents", &[API, &cookie], nowhere)
+            .status,
+        404
+    );
+}
+
+#[test]
+fn an_admin_agent_restores_and_sees_refused_logins() {
+    let directory = Directory::new("mcp-admin");
+    let settings = format!(r#"{USERS}, "admin": {{ "listen": "127.0.0.1:0" }}"#);
+    let server = Server::start(&directory.config(&settings), true);
+    let login = r#"{"user": "app", "password": "secret"}"#;
+    let cookie = server.request("POST", "/api/login", &[API], login).cookie();
+    let cookie = format!("Cookie: {cookie}");
+    let admin = agent(&server, &cookie, "boss", "admin");
+    let wrong = r#"{"user": "app", "password": "nope"}"#;
+    assert_eq!(
+        server.request("POST", "/api/login", &[API], wrong).status,
+        401
+    );
+
+    let on = |sql: &str| format!(r#"{{"database": "postgres", "sql": "{sql}"}}"#);
+    let create = "CREATE TABLE t (id BIGINT PRIMARY KEY); INSERT INTO t VALUES (1), (2)";
+    assert!(!tool(&server, &admin, "execute", &on(create)).1);
+    // The time is cut to its second, which has to be after the rows and before they are gone.
+    thread::sleep(Duration::from_millis(1100));
+    let (now, _) = tool(&server, &admin, "query", &on("SELECT now()::text"));
+    let now: Json = serde_json::from_str(&now).unwrap();
+    let now = now["results"][0]["rows"][0][0].as_str().unwrap()[..19].to_owned();
+    thread::sleep(Duration::from_millis(1100));
+    assert!(!tool(&server, &admin, "execute", &on("DELETE FROM t")).1);
+    let back = format!(r#"{{"database": "postgres", "to": "{now}", "keeping": "emptied"}}"#);
+    let (restored, failed) = tool(&server, &admin, "restore", &back);
+    assert!(!failed, "{restored}");
+    let (count, _) = tool(&server, &admin, "query", &on("SELECT count(*) FROM t"));
+    assert!(count.contains(r#""rows":[[2]]"#), "{count}");
+    // What was replaced is still there.
+    let kept = r#"{"database": "postgres", "branch": "emptied", "sql": "SELECT count(*) FROM t"}"#;
+    let (count, _) = tool(&server, &admin, "query", kept);
+    assert!(count.contains(r#""rows":[[0]]"#), "{count}");
+
+    let (status, _) = tool(&server, &admin, "status", "{}");
+    let status: Json = serde_json::from_str(&status).unwrap();
+    assert_eq!(status["admin"], true);
+    let refused = status["refused_logins"].as_array().unwrap();
+    let what = refused[0]["what"].as_str().unwrap();
+    assert_eq!(
+        (refused.len(), what),
+        (1, "from the admin pages: wrong password for user \"app\"")
+    );
+}
+
+#[test]
+fn without_users_an_agent_needs_no_token_on_this_computer() {
+    let directory = Directory::new("mcp-open");
+    let server = Server::start(
+        &directory.config(r#""admin": { "listen": "127.0.0.1:0" }"#),
+        true,
+    );
+    let (status, _) = tool(&server, "", "status", "{}");
+    let status: Json = serde_json::from_str(&status).unwrap();
+    assert_eq!(
+        (&status["you"], &status["admin"]),
+        (&Json::Null, &true.into())
+    );
+    // A site that points its own name here gets nothing, and neither does its page.
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    assert_eq!(
+        server
+            .request("POST", "/mcp", &["Host: other.example"], ping)
+            .status,
+        403
+    );
+    assert_eq!(
+        server
+            .request("POST", "/mcp", &["Origin: https://other.example"], ping)
+            .status,
+        403
+    );
+}

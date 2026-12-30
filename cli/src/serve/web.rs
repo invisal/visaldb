@@ -22,7 +22,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, post, put},
+    routing::{any, delete, get, post, put},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hyper::server::conn::http1;
@@ -31,12 +31,14 @@ use serde_json::{Value, json};
 
 use super::{
     load::{self, History},
-    pages,
+    mcp, pages,
     query::{self, Query},
     roles::level_of,
     samples,
     server::{PutRole, Refusal, Server},
 };
+use visaldb::sql::pg::Level;
+
 use crate::{
     Failure,
     config::{Admin, Setting},
@@ -194,6 +196,8 @@ fn router(web: Arc<Web>) -> Router {
         .route("/databases/{name}", delete(drop_database))
         .route("/roles", get(roles).post(create_role))
         .route("/roles/{name}", put(change_role).delete(drop_role))
+        .route("/roles/{name}/token", post(new_token).delete(drop_token))
+        .route("/agents", post(create_agent))
         .layer(middleware::from_fn_with_state(web.clone(), only_admins));
     // These look at who asks themselves.
     let api = Router::new()
@@ -211,6 +215,8 @@ fn router(web: Arc<Web>) -> Router {
         .layer(middleware::from_fn_with_state(web.clone(), guard));
     Router::new()
         .nest("/api", api)
+        // For agents, which send a token and no cookie. It looks at who asks itself.
+        .route("/mcp", any(mcp))
         .fallback(get(pages::page))
         .layer(middleware::from_fn_with_state(web.clone(), check_host))
         .layer(middleware::from_fn(protect))
@@ -519,6 +525,55 @@ fn read_role(is_new: bool, name: String, body: &Value) -> Option<PutRole> {
     })
 }
 
+/// What agents ask, in the protocol that they speak. See [`mcp`].
+async fn mcp(State(web): State<Arc<Web>>, request: Request) -> Response {
+    mcp::answer(web.server, request).await
+}
+
+/// `{ "name", "database": "..." or null for all, "level": "reader", "editor" or "admin" }`:
+/// makes a role that only gets in with a token, for a program such as an agent. The answer is
+/// `{ "token" }`, which is not shown again.
+async fn create_agent(State(web): State<Arc<Web>>, body: Option<Json<Value>>) -> Response {
+    let text = |key| body.as_ref()?.get(key)?.as_str().map(str::to_owned);
+    let level = text("level").and_then(|level| match level.as_str() {
+        "admin" => Some(Level::Admin),
+        level => level_of(level),
+    });
+    let (Some(name), Some(level)) = (text("name"), level) else {
+        let reason = "send JSON: { \"name\": \"...\", \"database\": \"...\" or null,                       \"level\": \"reader\" or \"editor\" or \"admin\" }";
+        return failure(StatusCode::BAD_REQUEST, reason);
+    };
+    let database = text("database");
+    let server = web.server;
+    with_token(StatusCode::CREATED, move || {
+        let token = server.create_agent(&name, database.as_deref(), level)?;
+        Ok(Some(token))
+    })
+    .await
+}
+
+/// Gives a role a token, in place of the one that it had. The answer is `{ "token" }`.
+async fn new_token(State(web): State<Arc<Web>>, Path(name): Path<String>) -> Response {
+    with_token(StatusCode::OK, move || web.server.set_token(&name, true)).await
+}
+
+async fn drop_token(State(web): State<Arc<Web>>, Path(name): Path<String>) -> Response {
+    with_token(StatusCode::OK, move || web.server.set_token(&name, false)).await
+}
+
+/// Runs a change that may make a token, on another thread, as it writes files, or asks S3.
+async fn with_token(
+    done: StatusCode,
+    change: impl FnOnce() -> Result<Option<String>, Refusal> + Send + 'static,
+) -> Response {
+    match tokio::task::spawn_blocking(change).await {
+        Ok(Ok(Some(token))) => (done, Json(json!({ "token": token }))).into_response(),
+        Ok(Ok(None)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(refusal)) => refused(refusal),
+        Err(_) => failure(StatusCode::INTERNAL_SERVER_ERROR, "changing it failed"),
+    }
+}
+
 async fn drop_role(State(web): State<Arc<Web>>, Path(name): Path<String>) -> Response {
     changed(StatusCode::NO_CONTENT, move || web.server.drop_role(&name)).await
 }
@@ -727,6 +782,7 @@ async fn run_query(
         branch: text("branch"),
         sql,
         user: user.unwrap_or_default(),
+        read_only: false,
     };
     match query::run(web.server, query).await {
         Ok(answer) => Json(answer).into_response(),

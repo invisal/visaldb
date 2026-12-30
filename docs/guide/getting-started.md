@@ -58,6 +58,8 @@ docker exec visaldb visaldb query postgres://localhost "
 From another computer, `visaldb query postgres://app@db.example.com/shop` asks for the password,
 or takes it from `VISALDB_PASSWORD`. Without SQL it reads statements from you.
 
+An agent such as Claude can use the server too: see [Agents](agents.md).
+
 [SQL](../sql.md) lists the statements that work, and
 [Tools for PostgreSQL](../clients.md) what tools such as DBeaver and psql can show.
 

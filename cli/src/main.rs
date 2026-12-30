@@ -75,6 +75,10 @@ makes one, and prints it once. From then on, admins change the users:
 A reader only reads, an editor also changes data and tables, and an admin may do
 everything. A new role can use no database until it gets one.
 
+An agent, such as Claude, uses the server with MCP at /mcp on the address for
+browsers. "Connect an agent" on the Users page there makes a role for it, and shows
+the token to give it. Without users it needs none on this computer.
+
 If other computers can connect, they must use TLS. Without a certificate the server
 makes one, which clients cannot check.
 

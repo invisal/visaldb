@@ -144,8 +144,29 @@ fn show(value: &Value) -> String {
     }
 }
 
+/// How everything was created, or only the table or view that is called `name`. Empty if there
+/// is nothing. `used` gives the tables and views that a query reads.
+pub fn show_all(
+    tables: Vec<Table>,
+    views: Vec<View>,
+    functions: &[Function],
+    name: Option<&str>,
+    is_name: &impl Fn(&str) -> bool,
+    used: &impl Fn(&str) -> Vec<String>,
+) -> String {
+    let is_shown = |table: &&Table| name.is_none_or(|name| table.name.eq_ignore_ascii_case(name));
+    let all = parents_first(tables);
+    let shown: Vec<_> = all.iter().filter(is_shown).collect();
+    let mut views = used_first(views, used);
+    views.retain(|view| name.is_none_or(|name| view.is_called(name)));
+    let triggers = show_triggers(&shown, functions, name.is_none());
+    let tables = shown.iter().map(|table| show_schema(table, &all, is_name));
+    let views = views.iter().map(|view| show_view(view, is_name));
+    tables.chain(views).collect::<String>() + &triggers
+}
+
 /// Puts tables after those that they have foreign keys to, and otherwise keeps the order.
-pub fn parents_first(mut tables: Vec<Table>) -> Vec<Table> {
+fn parents_first(mut tables: Vec<Table>) -> Vec<Table> {
     let mut sorted: Vec<Table> = Vec::new();
     while !tables.is_empty() {
         let is_ready = |table: &Table| {
@@ -163,7 +184,7 @@ pub fn parents_first(mut tables: Vec<Table>) -> Vec<Table> {
 
 /// Sorts views so that each one comes after those that it uses. `used` returns the names of
 /// the tables and views in a query.
-pub fn used_first(mut views: Vec<View>, used: &impl Fn(&str) -> Vec<String>) -> Vec<View> {
+fn used_first(mut views: Vec<View>, used: &impl Fn(&str) -> Vec<String>) -> Vec<View> {
     let mut sorted: Vec<View> = Vec::new();
     while !views.is_empty() {
         let is_ready = |view: &View| {
@@ -187,7 +208,7 @@ fn quote(name: &str, is_name: &impl Fn(&str) -> bool) -> String {
 }
 
 /// Returns the statement that creates the view.
-pub fn show_view(view: &View, is_name: &impl Fn(&str) -> bool) -> String {
+fn show_view(view: &View, is_name: &impl Fn(&str) -> bool) -> String {
     let columns = view.columns.iter().map(|column| quote(column, is_name));
     let columns = match view.columns.is_empty() {
         true => String::new(),
@@ -205,7 +226,7 @@ pub fn show_view(view: &View, is_name: &impl Fn(&str) -> bool) -> String {
 
 /// Returns the statements that create the triggers of these tables, after the functions that
 /// they run, or after all functions.
-pub fn show_triggers(tables: &[&Table], functions: &[Function], all_functions: bool) -> String {
+fn show_triggers(tables: &[&Table], functions: &[Function], all_functions: bool) -> String {
     let triggers = || {
         let tables = tables.iter();
         tables.flat_map(|table| table.triggers.iter().map(move |trigger| (table, trigger)))
@@ -232,7 +253,7 @@ pub fn show_triggers(tables: &[&Table], functions: &[Function], all_functions: b
 
 /// Returns the statements that create the table, without its triggers. `is_name` says whether a word can be a
 /// name without quotes. `parents` has the tables that it has foreign keys to.
-pub fn show_schema(table: &Table, parents: &[Table], is_name: &impl Fn(&str) -> bool) -> String {
+fn show_schema(table: &Table, parents: &[Table], is_name: &impl Fn(&str) -> bool) -> String {
     let quote = |name: &str| quote(name, is_name);
     let list_of = |table: &Table, columns: &[usize]| {
         let names = columns

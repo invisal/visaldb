@@ -7,6 +7,7 @@ mod admin;
 mod clients;
 mod load;
 mod locks;
+mod mcp;
 mod owner;
 mod pages;
 mod query;
@@ -20,15 +21,16 @@ mod value;
 mod web;
 
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     fmt::{Debug, Display},
     io::Write as _,
     net::{SocketAddr, TcpListener, TcpStream},
     ops::{Deref, DerefMut},
     path::Path,
     pin::pin,
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex, PoisonError},
     thread,
+    time::SystemTime,
 };
 
 use async_trait::async_trait;
@@ -1384,6 +1386,22 @@ fn failure(code: &str, reason: impl Into<String>) -> PgWireError {
 /// is told less, and who runs the server cannot see what a client was told.
 pub fn refused_login(from: impl Display, cause: &str) {
     eprintln!("login refused from {from}: {cause}");
+    let mut recent = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+    if recent.len() == REFUSED_KEPT {
+        recent.pop_front();
+    }
+    recent.push_back((SystemTime::now(), format!("from {from}: {cause}")));
+}
+
+/// How many refused logins are kept, for who asks the server how it is.
+const REFUSED_KEPT: usize = 20;
+
+static REFUSED: StdMutex<VecDeque<(SystemTime, String)>> = StdMutex::new(VecDeque::new());
+
+/// The last refused logins since the server started, the oldest first.
+pub fn refused_logins() -> Vec<(SystemTime, String)> {
+    let recent = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+    recent.iter().cloned().collect()
 }
 
 fn fatal(code: &str, reason: impl Into<String>) -> PgWireError {

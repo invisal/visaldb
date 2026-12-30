@@ -14,9 +14,15 @@ use std::{
 use pgwire::error::PgWireError;
 use serde_json::{Map, Value as Json, json};
 use visaldb::{
-    Error, Raised, interrupt::Interrupt, relational::Value, rows_read, sql::QueryResult,
+    Error, Raised,
+    interrupt::Interrupt,
+    relational::Value,
+    rows_read,
+    sql::{QueryResult, pg::Level},
     store::MAIN_BRANCH,
 };
+
+use crate::output::show_all;
 
 use super::{
     STACK_BYTES,
@@ -32,6 +38,9 @@ pub const MAX_ROWS: usize = 1000;
 
 /// How long all statements of one request may take together.
 pub const TIME_LIMIT: Duration = Duration::from_secs(60);
+
+/// What a statement about databases or users is answered where nothing may change.
+const ONLY_READS: &str = "this only reads, and the statement changes databases or users";
 
 /// What went wrong before any statement could run.
 pub struct Refused {
@@ -50,11 +59,59 @@ pub struct Query {
     /// Whether someone wrote it, so that it counts as what the server did. The pages also ask
     /// for themselves, all the time.
     pub counts: bool,
+    /// Only reads, whatever the user may do: a tool of an agent that promises to change
+    /// nothing.
+    pub read_only: bool,
 }
 
 /// Runs the statements one after another, and stops at the first that fails. The answer has
 /// a result for each one that ran, and the error, if there was one.
 pub async fn run(server: &'static Server, query: Query) -> Result<Json, Refused> {
+    on_thread(move |runtime| runtime.block_on(run_all(server, query))).await
+}
+
+/// How the tables, views and triggers of a database were created, or only the table or view
+/// with this name. Empty if there is none.
+pub async fn schema(
+    server: &'static Server,
+    user: String,
+    database: String,
+    branch: Option<String>,
+    table: Option<String>,
+) -> Result<String, Refused> {
+    on_thread(move |runtime| {
+        let Some(_running) = server.begin() else {
+            return Err(refused(503, "the server is shutting down".to_owned()));
+        };
+        let (attached, _) = server.enter(&user, &database).map_err(of_refusal)?;
+        let database = &attached.0.database;
+        let connection = database.connect(branch.as_deref().unwrap_or(MAIN_BRANCH));
+        let read = async {
+            let tables = connection.tables().await?;
+            let views = connection.views().await?;
+            Ok((tables, views, connection.functions().await?))
+        };
+        let read: visaldb::Result<_> = runtime.block_on(read);
+        let (tables, views, functions) = read.map_err(|error| refused(400, error.to_string()))?;
+        // The parser knows which words cannot be names, and what a view reads.
+        let is_name = |name: &str| {
+            let sql = format!("CREATE TABLE {name} ({name} INTEGER PRIMARY KEY)");
+            database.prepare(&sql).is_ok()
+        };
+        let used = |query: &str| {
+            let prepared = database.prepare(query);
+            prepared.map_or(Vec::new(), |prepared| prepared.tables_read())
+        };
+        let name = table.as_deref();
+        Ok(show_all(tables, views, &functions, name, &is_name, &used))
+    })
+    .await
+}
+
+/// Does the work on a thread of its own, with the stack of a session.
+async fn on_thread<T: Send + 'static>(
+    work: impl FnOnce(&tokio::runtime::Runtime) -> Result<T, Refused> + Send + 'static,
+) -> Result<T, Refused> {
     let (answer, answered) = tokio::sync::oneshot::channel();
     let thread = thread::Builder::new()
         .name("admin query".to_owned())
@@ -64,7 +121,7 @@ pub async fn run(server: &'static Server, query: Query) -> Result<Json, Refused>
             .enable_all()
             .build();
         let result = match runtime {
-            Ok(runtime) => runtime.block_on(run_all(server, query)),
+            Ok(runtime) => work(&runtime),
             Err(error) => Err(refused(500, error.to_string())),
         };
         let _ = answer.send(result);
@@ -81,20 +138,27 @@ fn refused(status: u16, reason: String) -> Refused {
     Refused { status, reason }
 }
 
+/// For a database that is not there, or not for this user.
+fn of_refusal(refusal: Refusal) -> Refused {
+    let status = if refusal.0 == "3D000" { 404 } else { 403 };
+    refused(status, refusal.1)
+}
+
 async fn run_all(server: &'static Server, query: Query) -> Result<Json, Refused> {
     let Some(_running) = server.begin() else {
         return Err(refused(503, "the server is shutting down".to_owned()));
     };
     let name = &query.database;
-    let (attached, level) = server.enter(&query.user, name).map_err(|refusal| {
-        let status = if refusal.0 == "3D000" { 404 } else { 403 };
-        refused(status, refusal.1)
-    })?;
+    let (attached, level) = server.enter(&query.user, name).map_err(of_refusal)?;
     let served = attached.0;
     if served.database.store().store().is_taken_over() {
         let reason = format!("another server has opened database {name:?}");
         return Err(refused(409, reason));
     }
+    let level = match query.read_only {
+        true => Level::Reader,
+        false => level,
+    };
     let branch = query.branch.as_deref().unwrap_or(MAIN_BRANCH);
     let mut connection = served.database.connect(branch);
     connection.set_session(visaldb::sql::pg::Session {
@@ -112,7 +176,10 @@ async fn run_all(server: &'static Server, query: Query) -> Result<Json, Refused>
     let mut error = Json::Null;
     for (index, statement) in split(&query.sql).into_iter().enumerate() {
         let ran = if let Some(admin) = Admin::parse(statement) {
-            database_command(server, name, &query.user, admin)
+            match query.read_only {
+                true => Err(("25006".to_owned(), ONLY_READS.to_owned())),
+                false => database_command(server, name, &query.user, admin),
+            }
         } else if Request::parse(statement).is_some() {
             let reason = "settings are for PostgreSQL sessions: each request here is a session \
                           of its own, which ends with it";

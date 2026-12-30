@@ -1,7 +1,14 @@
-import { Add16Regular, Edit16Regular } from "@fluentui/react-icons";
+import {
+  Add16Regular,
+  Bot16Regular,
+  Copy16Regular,
+  Edit16Regular,
+  Key16Regular,
+} from "@fluentui/react-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Button,
+  confirm,
   Dialog,
   Field,
   Input,
@@ -15,17 +22,21 @@ import {
   TableFrame,
   TableHead,
   TableRow,
+  toast,
 } from "@visaldb/design";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Navigate } from "react-router";
 import {
   changeRole,
+  createAgent,
   createRole,
   dropRole,
+  dropToken,
   type Grants,
   getRoles,
   type Level,
   messageOf,
+  newToken,
   type Role,
 } from "../api";
 import { DropDialog } from "../components/DropDialog";
@@ -39,10 +50,48 @@ import { MainSidebar, PageHeader, useMe } from "../Layout";
 export function Users() {
   const me = useMe().data;
   const roles = useQuery({ queryKey: ["roles"], queryFn: getRoles, enabled: me?.admin === true });
+  const queryClient = useQueryClient();
   const [dialog, setDialog] = useState<
-    { kind: "create" } | { kind: "edit"; role: Role } | { kind: "drop"; name: string } | null
+    | { kind: "create" }
+    | { kind: "agent" }
+    | { kind: "edit"; role: Role }
+    | { kind: "drop"; name: string }
+    | { kind: "token"; name: string; token: string }
+    | null
   >(null);
   const close = () => setDialog(null);
+  // Replaces the token of a user, or takes it away, after asking: an agent that has it stops.
+  const changeToken = async (role: Role, withNew: boolean) => {
+    const name = role.name;
+    const asked = withNew
+      ? {
+          title: `Make a new token for ${name}?`,
+          description: role.has_token
+            ? "The token from before stops working at once, for every agent that has it."
+            : "A program that has it can use the server as this user.",
+          action: "Make token",
+        }
+      : {
+          title: `Remove the token of ${name}?`,
+          description: "It stops working at once, for every agent that has it.",
+          action: "Remove token",
+          danger: true,
+        };
+    if (!(await confirm(asked))) {
+      return;
+    }
+    try {
+      if (withNew) {
+        setDialog({ kind: "token", name, token: (await newToken(name)).token });
+      } else {
+        await dropToken(name);
+        toast(`The token of ${name} is removed.`);
+      }
+    } catch (error) {
+      toast.error(messageOf(error));
+    }
+    queryClient.invalidateQueries({ queryKey: ["roles"] });
+  };
   if (!me?.admin) {
     return <Navigate to="/databases" replace />;
   }
@@ -56,15 +105,24 @@ export function Users() {
         </PageHeader>
         <LayoutBody>
           <div className="flex flex-col gap-3 p-6">
-            <Button
-              variant="primary"
-              className="self-end"
-              disabled={!roles.data}
-              onClick={() => setDialog({ kind: "create" })}
-            >
-              <Add16Regular />
-              New user
-            </Button>
+            <div className="flex gap-2 self-end">
+              {/* An agent's user cannot be the first one, which has to be an admin. */}
+              <Button
+                disabled={!roles.data || !me.has_users}
+                onClick={() => setDialog({ kind: "agent" })}
+              >
+                <Bot16Regular />
+                Connect an agent
+              </Button>
+              <Button
+                variant="primary"
+                disabled={!roles.data}
+                onClick={() => setDialog({ kind: "create" })}
+              >
+                <Add16Regular />
+                New user
+              </Button>
+            </div>
             {!me.has_users && (
               <Notice kind="warning" title="Everyone who can connect may do everything">
                 The first user is an admin. From then on everyone has to log in, here and with
@@ -79,6 +137,7 @@ export function Users() {
                 own={me.user}
                 onEdit={(role) => setDialog({ kind: "edit", role })}
                 onDrop={(name) => setDialog({ kind: "drop", name })}
+                onToken={changeToken}
               />
             )}
             <p className="max-w-prose text-text-muted">
@@ -93,6 +152,12 @@ export function Users() {
       {dialog?.kind === "create" && <EditUser isFirst={!me.has_users} onClosed={close} />}
       {dialog?.kind === "edit" && <EditUser role={dialog.role} isFirst={false} onClosed={close} />}
       {dialog?.kind === "drop" && <DropUser name={dialog.name} onClosed={close} />}
+      {dialog?.kind === "agent" && (
+        <ConnectAgent onClosed={(made) => setDialog(made ? { kind: "token", ...made } : null)} />
+      )}
+      {dialog?.kind === "token" && (
+        <ShowToken name={dialog.name} token={dialog.token} onClosed={close} />
+      )}
     </>
   );
 }
@@ -102,11 +167,14 @@ function UserList({
   own,
   onEdit,
   onDrop,
+  onToken,
 }: {
   list: Role[];
   own: string | null;
   onEdit: (role: Role) => void;
   onDrop: (name: string) => void;
+  /** Gives the user a new token, or takes the one it has away. */
+  onToken: (role: Role, withNew: boolean) => void;
 }) {
   return (
     <TableFrame>
@@ -126,6 +194,15 @@ function UserList({
               <TableCell className="font-medium">
                 {role.name}
                 {role.name === own && <span className="font-normal text-text-muted"> (you)</span>}
+                {role.has_token && (
+                  <span
+                    className="font-normal text-text-muted"
+                    title="An agent can use the server as this user, with a token."
+                  >
+                    {" "}
+                    (has a token)
+                  </span>
+                )}
               </TableCell>
               <TableCell className="whitespace-normal">
                 <Access role={role} />
@@ -146,6 +223,20 @@ function UserList({
                     onDrop={() => onDrop(role.name)}
                     actions={[
                       { label: "Edit…", icon: <Edit16Regular />, onClick: () => onEdit(role) },
+                      {
+                        label: "New token…",
+                        icon: <Key16Regular />,
+                        onClick: () => onToken(role, true),
+                      },
+                      ...(role.has_token
+                        ? [
+                            {
+                              label: "Remove token…",
+                              icon: <Key16Regular />,
+                              onClick: () => onToken(role, false),
+                            },
+                          ]
+                        : []),
                     ]}
                   />
                 )}
@@ -344,6 +435,169 @@ function LevelRow({
         value={value}
         onValueChange={onChange}
       />
+    </div>
+  );
+}
+
+/** Makes a user for an agent, with what it may do, and hands on its token. */
+function ConnectAgent({
+  onClosed,
+}: {
+  /** With the user and its token, if one was made. */
+  onClosed: (made: { name: string; token: string } | null) => void;
+}) {
+  const queryClient = useQueryClient();
+  const databases = useDatabases().data?.databases ?? [];
+  const [open, setOpen] = useState(true);
+  const [level, setLevel] = useState<Level | "admin">("reader");
+  const [database, setDatabase] = useState("");
+  const made = useRef<{ name: string; token: string } | null>(null);
+
+  const save = async (data: FormData) => {
+    const name = String(data.get("name") ?? "").trim();
+    try {
+      const { token } = await createAgent(name, level === "admin" ? null : database || null, level);
+      made.current = { name, token };
+    } catch (error) {
+      return messageOf(error);
+    }
+    queryClient.invalidateQueries({ queryKey: ["roles"] });
+  };
+
+  return (
+    <Dialog.Root
+      open={open}
+      onOpenChange={setOpen}
+      onClosed={() => onClosed(made.current)}
+      onAction={save}
+    >
+      <Dialog.Content>
+        <Dialog.Title>Connect an agent</Dialog.Title>
+        <Dialog.Body>
+          <Dialog.Description>
+            An agent, such as Claude, uses the server with MCP. It gets a user of its own, so that
+            it may do only what you choose, and you can stop it alone.
+          </Dialog.Description>
+          <Field.Root name="name">
+            <Field.Label>Name of its user</Field.Label>
+            <Input autoComplete="off" maxLength={63} placeholder="claude" required />
+          </Field.Root>
+          <div className="flex flex-col gap-2">
+            <div id="agent-level" className="font-medium">
+              What it may do
+            </div>
+            <RadioGroup
+              aria-labelledby="agent-level"
+              value={level}
+              onValueChange={(value) => setLevel(value as Level | "admin")}
+            >
+              <Radio value="reader" description="Only reads">
+                Reader
+              </Radio>
+              <Radio value="editor" description="Also changes data and tables, and makes branches">
+                Editor
+              </Radio>
+              <Radio value="admin" description="Everything, also users, databases and restoring">
+                Admin
+              </Radio>
+            </RadioGroup>
+          </div>
+          {level !== "admin" && (
+            <div className="flex items-center justify-between gap-3">
+              <span id="agent-database" className="font-medium">
+                Where
+              </span>
+              <Select
+                aria-labelledby="agent-database"
+                className="w-56 shrink-0"
+                options={[
+                  { value: "", label: "All databases, also new ones" },
+                  ...databases.map(({ name }) => ({ value: name, label: name })),
+                ]}
+                value={database}
+                onValueChange={setDatabase}
+              />
+            </div>
+          )}
+        </Dialog.Body>
+        <Dialog.Footer>
+          <Dialog.Close>Cancel</Dialog.Close>
+          <Dialog.Submit>Create and show token</Dialog.Submit>
+        </Dialog.Footer>
+      </Dialog.Content>
+    </Dialog.Root>
+  );
+}
+
+/** Shows a token once, as what to paste so that an agent is connected. */
+function ShowToken({
+  name,
+  token,
+  onClosed,
+}: {
+  name: string;
+  token: string;
+  onClosed: () => void;
+}) {
+  const [open, setOpen] = useState(true);
+  const url = `${window.location.origin}/mcp`;
+  const command = `claude mcp add --transport http visaldb ${url} --header "Authorization: Bearer ${token}"`;
+  const config = JSON.stringify(
+    {
+      mcpServers: { visaldb: { type: "http", url, headers: { Authorization: `Bearer ${token}` } } },
+    },
+    null,
+    2,
+  );
+  return (
+    <Dialog.Root open={open} onOpenChange={setOpen} onClosed={onClosed} closeOnClickOutside={false}>
+      <Dialog.Content className="max-w-2xl">
+        <Dialog.Title>
+          Connect an agent as <span className="font-mono">{name}</span>
+        </Dialog.Title>
+        <Dialog.Body>
+          <Notice kind="warning" title="The token is not shown again">
+            Copy it now. If it is lost, make a new one for this user, which replaces it.
+          </Notice>
+          <Copied label="For Claude Code, run this in a terminal" text={command} />
+          <Copied label="For other agents, as their config for MCP" text={config} />
+          {window.location.protocol === "https:" && (
+            <p className="text-text-muted">
+              An agent refuses a certificate that the server made itself. Give the server one that
+              clients can check, with "tls" in its config.
+            </p>
+          )}
+        </Dialog.Body>
+        <Dialog.Footer>
+          <Dialog.Close variant="primary">Done</Dialog.Close>
+        </Dialog.Footer>
+      </Dialog.Content>
+    </Dialog.Root>
+  );
+}
+
+/** A text to paste somewhere else, with a button that copies it. */
+function Copied({ label, text }: { label: string; text: string }) {
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast("Copied.");
+    } catch {
+      toast.error("The browser did not let the page copy. Select the text and copy it.");
+    }
+  };
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="flex items-center justify-between gap-3">
+        <span className="font-medium">{label}</span>
+        <Button size="sm" onClick={copy}>
+          <Copy16Regular />
+          Copy
+        </Button>
+      </div>
+      <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-lg border border-line-strong bg-text/3 px-3 py-2 font-mono text-xs">
+        {text}
+      </pre>
     </div>
   );
 }

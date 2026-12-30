@@ -40,6 +40,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY src src
 COPY s3 s3
 COPY cli cli
+# The server has the SQL reference in it, for agents that ask what works.
+COPY docs/sql.md docs/sql.md
 COPY --from=admin /build/admin/dist admin/dist
 # How many crates are built at once. Fewer need less memory. Empty is one for each processor.
 ARG JOBS=

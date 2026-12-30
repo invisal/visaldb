@@ -16,7 +16,7 @@ use visaldb::{
 
 use crate::{
     Failure, HELP, block_on, is_empty, open,
-    output::{parents_first, print_rows, show_schema, show_triggers, show_view, used_first, write},
+    output::{print_rows, show_all, write},
     remote::{self, Client},
 };
 
@@ -276,35 +276,29 @@ impl<'a> Session<'a> {
             let sql = format!("CREATE TABLE {name} ({name} INTEGER PRIMARY KEY)");
             database.prepare(&sql).is_ok()
         };
-        match tables_and_views(connection) {
-            Ok((tables, views)) => {
-                let is_shown =
-                    |table: &&Table| name.is_none_or(|name| table.name.eq_ignore_ascii_case(name));
-                let all = parents_first(tables);
-                let shown: Vec<_> = all.iter().filter(is_shown).collect();
-                let used = |query: &str| {
-                    let prepared = database.prepare(query);
-                    prepared.map_or(Vec::new(), |prepared| prepared.tables_read())
-                };
-                let mut views = used_first(views, &used);
-                views.retain(|view| name.is_none_or(|name| view.is_called(name)));
-                if shown.is_empty() && views.is_empty() && name.is_some() {
-                    eprintln!("error: no such table");
-                }
-                let functions = match block_on(connection.functions()) {
-                    Ok(functions) => functions,
-                    Err(error) => {
-                        eprintln!("error: {error}");
-                        return Ok(());
-                    }
-                };
-                let triggers = show_triggers(&shown, &functions, name.is_none());
-                let all = shown.iter().map(|table| show_schema(table, &all, &is_name));
-                let views = views.iter().map(|view| show_view(view, &is_name));
-                write(&(all.chain(views).collect::<String>() + &triggers))?;
+        let (tables, views) = match tables_and_views(connection) {
+            Ok(found) => found,
+            Err(error) => {
+                eprintln!("error: {error}");
+                return Ok(());
             }
-            Err(error) => eprintln!("error: {error}"),
+        };
+        let functions = match block_on(connection.functions()) {
+            Ok(functions) => functions,
+            Err(error) => {
+                eprintln!("error: {error}");
+                return Ok(());
+            }
+        };
+        let used = |query: &str| {
+            let prepared = database.prepare(query);
+            prepared.map_or(Vec::new(), |prepared| prepared.tables_read())
+        };
+        let text = show_all(tables, views, &functions, name, &is_name, &used);
+        if text.is_empty() && name.is_some() {
+            eprintln!("error: no such table");
         }
+        write(&text)?;
         Ok(())
     }
 }
