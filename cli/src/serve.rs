@@ -21,7 +21,7 @@ mod web;
 
 use std::{
     collections::HashSet,
-    fmt::Debug,
+    fmt::{Debug, Display},
     io::Write as _,
     net::{SocketAddr, TcpListener, TcpStream},
     ops::{Deref, DerefMut},
@@ -557,6 +557,7 @@ impl StartupHandler for Session {
                 {
                     // Before the login, so that nothing about it is sent.
                     let reason = "this server needs TLS: connect with sslmode=require";
+                    refused_login(client.socket_addr(), "the client did not use TLS");
                     return Err(fatal("28000", reason));
                 }
                 save_startup_parameters_to_metadata(client, &startup);
@@ -580,6 +581,14 @@ impl StartupHandler for Session {
                         // What clients send in SCRAM often has no name.
                         let user = client.metadata().get(METADATA_USER);
                         let user = user.map_or("", String::as_str);
+                        // Only the log says which of the two it is: a client may not know.
+                        let users = self.server.roles.users();
+                        let is_known = users.is_some_and(|users| users.verifier(user).is_some());
+                        let cause = match is_known {
+                            true => format!("wrong password for user {user:?}"),
+                            false => format!("there is no user {user:?}"),
+                        };
+                        refused_login(client.socket_addr(), &cause);
                         let reason = format!("password authentication failed for user {user:?}");
                         return Err(fatal("28P01", reason));
                     }
@@ -675,7 +684,10 @@ impl Session {
             .filter(|name| !name.is_empty());
         let name = name.map_or(user, String::as_str);
         let entered = self.server.enter(user, name);
-        let (attached, level) = entered.map_err(|Refusal(code, reason)| fatal(code, reason))?;
+        let (attached, level) = entered.map_err(|Refusal(code, reason)| {
+            refused_login(client.socket_addr(), &reason);
+            fatal(code, reason)
+        })?;
         check_owner(attached.0)?;
         Ok((attached, level))
     }
@@ -1368,6 +1380,12 @@ fn failure(code: &str, reason: impl Into<String>) -> PgWireError {
 }
 
 /// An error that ends the session.
+/// Writes into the log of the server why someone could not log in, and from where. A client
+/// is told less, and who runs the server cannot see what a client was told.
+pub fn refused_login(from: impl Display, cause: &str) {
+    eprintln!("login refused from {from}: {cause}");
+}
+
 fn fatal(code: &str, reason: impl Into<String>) -> PgWireError {
     let info = ErrorInfo::new("FATAL".into(), code.into(), reason.into());
     PgWireError::UserError(Box::new(info))

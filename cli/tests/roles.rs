@@ -49,6 +49,16 @@ struct Server {
 impl Server {
     /// Serves `data` in the directory, which it makes. `password` is for the first user.
     fn start(directory: &Directory, host: &str, password: Option<&str>) -> Self {
+        Self::start_with_log(directory, host, password, Stdio::inherit())
+    }
+
+    /// As `start`, and what the server writes about errors goes to `log`.
+    fn start_with_log(
+        directory: &Directory,
+        host: &str,
+        password: Option<&str>,
+        log: Stdio,
+    ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_visaldb"));
         command.arg("serve").arg(directory.0.join("data"));
         command.args(["--listen", &format!("{host}:0")]);
@@ -58,7 +68,7 @@ impl Server {
             Some(password) => command.env("VISALDB_PASSWORD", password),
             None => command.env_remove("VISALDB_PASSWORD"),
         };
-        let mut process = command.stdout(Stdio::piped()).spawn().unwrap();
+        let mut process = command.stdout(Stdio::piped()).stderr(log).spawn().unwrap();
         let output = BufReader::new(process.stdout.take().unwrap());
         let mut lines = Vec::new();
         for line in output.lines().map(Result::unwrap) {
@@ -80,7 +90,7 @@ impl Server {
         let (user, password) = login.split_once(':').unwrap();
         let port = self.port;
         let parameters = format!(
-            "host=127.0.0.1 port={port} dbname={database} user={user} password='{password}'"
+            "host=127.0.0.1 port={port} dbname={database} user='{user}' password='{password}'"
         );
         Client::connect(&parameters, NoTls)
     }
@@ -321,6 +331,51 @@ fn a_new_database_with_an_old_name_has_no_old_grants() {
 
 /// An address of this computer that is not the loopback, so that a client looks like one on
 /// another computer. Sends nothing.
+#[test]
+fn the_log_says_why_a_login_was_refused() {
+    let directory = Directory::new("refused");
+    let path = directory.0.join("log");
+    let log = fs::File::create(&path).unwrap();
+    let server = Server::start_with_log(&directory, "127.0.0.1", Some("first"), log.into());
+    let mut root = server.connect(ROOT, "postgres");
+    root.batch_execute("CREATE ROLE ana LOGIN PASSWORD 'a'")
+        .unwrap();
+    // The client is told the same for both, and only the log says which it is.
+    let (wrong_code, wrong) = server.refused("ana:x", "postgres");
+    let (nobody_code, nobody) = server.refused("eve:x", "postgres");
+    assert_eq!(wrong_code, SqlState::INVALID_PASSWORD);
+    assert_eq!(nobody_code, SqlState::INVALID_PASSWORD);
+    assert_eq!(wrong.replace("ana", "eve"), nobody);
+    let (denied, _) = server.refused("ana:a", "postgres");
+    assert_eq!(denied, DENIED);
+    // A name cannot add a line of its own.
+    server.refused("a\nlogin:x", "postgres");
+    server.refused("ana:a", "ana");
+
+    let written = fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = written.lines().collect();
+    let ends: Vec<&str> = lines
+        .iter()
+        .map(|line| {
+            let (from, cause) = line.split_once(": ").unwrap();
+            assert!(from.starts_with("login refused from 127.0.0.1:"), "{line}");
+            cause
+        })
+        .collect();
+    assert_eq!(
+        ends,
+        [
+            "wrong password for user \"ana\"",
+            "there is no user \"eve\"",
+            "role \"ana\" has no access to database \"postgres\". An admin can give it: \
+             GRANT reader ON DATABASE \"postgres\" TO \"ana\"",
+            "there is no user \"a\\nlogin\"",
+            "role \"ana\" has no access to database \"ana\". An admin can give it: \
+             GRANT reader ON DATABASE \"ana\" TO \"ana\"",
+        ]
+    );
+}
+
 fn own_address() -> Option<IpAddr> {
     let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("192.0.2.1:9").ok()?;

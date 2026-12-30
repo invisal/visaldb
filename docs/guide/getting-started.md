@@ -37,6 +37,14 @@ The server makes its own certificate, which is why the client needs `sslmode=req
 pages are at <https://localhost:5480>, where the browser warns, as nobody vouches for that
 certificate. Log in with the same user.
 
+If a login is refused, `docker logs visaldb` says why. A client is told the same for a wrong
+password and for a user that does not exist, and the log says which it is:
+
+```
+login refused from 172.17.0.1:51234: wrong password for user "app"
+login refused from 172.17.0.1:51240: there is no user "ap"
+```
+
 [SQL](../sql.md) lists the statements that work, and
 [Tools for PostgreSQL](../clients.md) what tools such as DBeaver and psql can show.
 

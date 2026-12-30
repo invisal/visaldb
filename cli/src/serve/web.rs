@@ -352,6 +352,11 @@ async fn login(State(web): State<Arc<Web>>, body: Option<Json<Value>>) -> Respon
         tokio::task::spawn_blocking(move || users.check(&user, &password)).await
     };
     if !matches!(checked, Ok(true)) {
+        let cause = match verifier.is_empty() {
+            true => format!("there is no user {user:?}"),
+            false => format!("wrong password for user {user:?}"),
+        };
+        super::refused_login("the admin pages", &cause);
         return failure(
             StatusCode::UNAUTHORIZED,
             "the user or the password is wrong",
