@@ -7,6 +7,7 @@
 //! Ranges may have rows that do not match, so the whole condition is still checked
 //! for each row. A wrong choice is slow, but the result is always correct.
 
+mod each;
 mod from;
 mod hops;
 mod implied;
@@ -251,6 +252,9 @@ pub struct Access {
     equal: usize,
     /// The column after them is limited too.
     has_limits: bool,
+    /// So many of the first columns have no condition: their values are all that the index
+    /// has, see `plan/each.rs`.
+    each: usize,
     /// About how many rows will be read.
     rows: u64,
     /// For a time series: which of its blocks can have rows that match.
@@ -1613,13 +1617,9 @@ async fn cheapest(
         way.rows = way.count_rows(reader, table).await?;
     }
     // No way finds fewer rows than match, so this is the best guess.
-    let matching = ways
-        .iter()
-        .map(|way| way.rows)
-        .min()
-        .unwrap_or(0)
-        .min(at_most);
-    let cost = |way: &Access| {
+    let fewest = |ways: &[Access]| ways.iter().map(|way| way.rows).min().unwrap_or(0);
+    let mut matching = fewest(&ways).min(at_most);
+    let cost = |way: &Access, matching: u64| {
         if goal.only_counts && way.is_exact {
             return way.cost(0, 0);
         }
@@ -1644,8 +1644,16 @@ async fn cheapest(
         (Some(search), _) if !search.query.has_phrase() => 0,
         _ => way.rows * TERMS_ROW_COST,
     };
-    let costs = ways.iter().map(|way| cost(way) + checked(way));
-    let costs = costs.collect::<Vec<_>>();
+    let costs = ways.iter().map(|way| cost(way, matching) + checked(way));
+    let mut costs = costs.collect::<Vec<_>>();
+    // An index whose first column has no condition, for each value that the column has.
+    let lowest = costs.iter().copied().min().unwrap_or(u64::MAX);
+    for (hops, mut way) in each::ways(reader, limits, needed, lowest).await? {
+        way.rows = way.count_rows(reader, table).await?;
+        matching = matching.min(way.rows);
+        costs.push(hops + cost(&way, matching) + checked(&way));
+        ways.push(way);
+    }
     let best = costs.iter().enumerate().min_by_key(|(_, cost)| **cost);
     let (position, cost) = best.expect("the table can always be read");
     let mut way = ways.swap_remove(position);
@@ -1849,6 +1857,7 @@ fn search_way(
         columns: Columns::new(table, condition, &needed.output),
         skip_columns: Columns::new(table, condition, &nothing),
         order: Order::Ascending,
+        each: 0,
         equal: 0,
         has_limits: false,
         rows: 0,
@@ -2343,6 +2352,7 @@ impl<'t> Limits<'t> {
             is_exact: false,
             equal: 0,
             has_limits: false,
+            each: 0,
             rows: 0,
             blocks: None,
         };
@@ -2612,8 +2622,11 @@ impl Access {
         let used = self.equal + usize::from(self.has_limits);
         let columns = columns[..used].iter().enumerate().map(|(i, column)| {
             let column = table.key_name(*column);
-            let limit = if i < self.equal { "=" } else { "in a range" };
-            format!("{column} {limit}")
+            match i {
+                _ if i < self.each => format!("each {column}"),
+                _ if i < self.equal => format!("{column} ="),
+                _ => format!("{column} in a range"),
+            }
         });
         let columns = columns.collect::<Vec<_>>().join(", ");
         let places = match self.ranges.len() {
@@ -2735,6 +2748,10 @@ mod tests {
         split_count: usize,
         /// How often the table and each index were read.
         used: [usize; 9],
+        /// How often for each value of the first column, see `each.rs`, and how often that
+        /// found rows.
+        each: usize,
+        each_with_rows: usize,
     }
 
     /// Fills a table with random rows, and runs each random query in every way there is.
@@ -2775,6 +2792,7 @@ mod tests {
 
         let (mut with_rows, mut used) = (0, [0; 9]);
         let (mut only_index, mut split_count, mut exact) = (0, 0, 0);
+        let (mut each, mut each_with_rows) = (0, 0);
         let read = |plan: &SelectPlan| {
             let mut rows = run(execute::run_select(&snapshot, plan, Inputs::default()))
                 .unwrap()
@@ -2815,6 +2833,18 @@ mod tests {
                     condition: None,
                 }]);
             }
+            let for_each = run(each::ways(&snapshot, &limits, &needed, u64::MAX)).unwrap();
+            let for_each = for_each.into_iter().map(|(_, access)| access);
+            let for_each: Vec<_> = for_each.collect();
+            for access in &for_each {
+                assert!(access.ranges.len() > 1, "{sql}\n{access:?}");
+                each += 1;
+                each_with_rows += usize::from(!results[0].1.is_empty());
+                choices.push(vec![Part {
+                    access: access.clone(),
+                    condition: None,
+                }]);
+            }
             for sides in splits(&table, plan.filter.as_ref().unwrap()) {
                 let parts = run(split(&snapshot, &limits, sides, &needed, &goal)).unwrap();
                 choices.push(parts.1);
@@ -2833,7 +2863,7 @@ mod tests {
             let chosen = run(execute::run_select(&snapshot, &count, Inputs::default())).unwrap();
             assert_eq!(chosen.rows, expected, "{sql}\n{:?}", count.describe());
             count.hops = None; // These are only for the way that was chosen.
-            for access in ways(&limits, &needed, &goal) {
+            for access in ways(&limits, &needed, &goal).into_iter().chain(for_each) {
                 exact += usize::from(access.is_exact && !results[0].1.is_empty());
                 count.source.as_mut().unwrap().parts = vec![Part {
                     access,
@@ -2861,6 +2891,8 @@ mod tests {
             only_index,
             split_count,
             used,
+            each,
+            each_with_rows,
         }
     }
 
@@ -2874,6 +2906,10 @@ mod tests {
             "{reads:?}"
         );
         assert!(reads.used.iter().all(|count| *count > 2_000), "{reads:?}");
+        assert!(
+            reads.each > 5_000 && reads.each_with_rows > 2_000,
+            "{reads:?}"
+        );
     }
 
     #[test]

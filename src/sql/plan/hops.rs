@@ -15,7 +15,7 @@ use crate::{
 
 /// Cost of finding one key and the row there, where 1 is the cost of the next row of a table.
 /// Measured with all pages in memory.
-const HOP_COST: u64 = 15;
+pub(super) const HOP_COST: u64 = 15;
 
 /// Does not look for hops if everything costs less than this, as planning takes time too.
 const MIN_COST: u64 = 200;

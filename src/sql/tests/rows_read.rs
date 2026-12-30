@@ -76,3 +76,45 @@ fn an_array_in_a_parameter_is_looked_up_like_a_list() {
     assert_eq!(found("NOT id = ANY($1) AND id < 4", "{1}").0, "2 3");
     assert_eq!(found("a = ANY($1) AND id < 10", "{7}").0, "");
 }
+
+/// An index on `(team, day)` finds the rows of a day without a condition on the team, if there
+/// are few teams: it looks up the day for each team that the index has. See `plan/each.rs`.
+#[test]
+fn an_index_finds_rows_without_a_condition_on_its_first_column() {
+    let db = Database::new(MemoryStore::new());
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, team INT, day INT, title TEXT)",
+        "CREATE INDEX t_team ON t (team, day)",
+        // 20 teams, of which one is NULL, and 2 rows of each team on each day.
+        "INSERT INTO t SELECT i, NULLIF(i % 20, 0), i / 20 % 100, 'title' \
+            FROM generate_series(1, 4000) AS s (i)",
+        // Every row has a team of its own.
+        "CREATE TABLE many (id INT PRIMARY KEY, team INT, day INT)",
+        "CREATE INDEX many_team ON many (team, day)",
+        "INSERT INTO many SELECT i, i, i / 20 % 100 FROM generate_series(1, 4000) AS s (i)",
+    ] {
+        run(&db, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    // The first value of the result, and how many rows were read for it.
+    let found = |sql: &str| {
+        let before = rows_read();
+        let result = run(&db, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        (show(&result.rows[0][0]), rows_read() - before)
+    };
+    let (count, read) = found("SELECT count(*) FROM t WHERE day = 5");
+    assert_eq!((count.as_str(), read < 100), ("40", true), "{read}");
+    let (count, read) = found("SELECT count(title) FROM t WHERE day >= 5 AND day < 7");
+    assert_eq!((count.as_str(), read < 200), ("80", true), "{read}");
+    // Those without a team are found too.
+    let (count, read) = found("SELECT count(*) FROM t WHERE day = 5 AND team IS NULL");
+    assert_eq!((count.as_str(), read < 100), ("2", true), "{read}");
+    let (first, _) = found("SELECT id FROM t WHERE day = 5 ORDER BY id DESC");
+    assert_eq!(first, "2119");
+    let plan = run(&db, "EXPLAIN SELECT id FROM t WHERE day = 5").unwrap();
+    let plan = show(&plan.rows[0][0]);
+    assert!(plan.contains("(each team, day =) in 20 places"), "{plan}");
+
+    // With too many teams, reading everything is less work.
+    let (count, read) = found("SELECT count(*) FROM many WHERE day = 5");
+    assert_eq!((count.as_str(), read), ("40", 4000));
+}
