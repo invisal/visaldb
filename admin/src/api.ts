@@ -184,6 +184,47 @@ export type Load = {
 /** `null` where the server cannot measure it, such as on macOS. */
 export const getLoad = (since: number) => api<Load | null>(`/load?since=${since}`);
 
+/** What the runs of a statement did together. */
+export type StatementNumbers = {
+  calls: number;
+  /** Of all runs together. */
+  seconds: number;
+  /** Of the longest single run. */
+  longest_seconds: number;
+  rows_read: number;
+  rows_written: number;
+  rows_returned: number;
+  /** Runs that ended with an error, were stopped, or took too long. */
+  failures: number;
+};
+
+/** All runs of one shape of statement in one database: its text, with `?` for every constant. */
+export type Statement = StatementNumbers & {
+  database: string;
+  statement: string;
+  /** For each of the hours of `Insights`. */
+  by_hour: [calls: number, seconds: number][];
+};
+
+export type Insights = {
+  /** When each hour began, in milliseconds since 1970. The last one is not over. */
+  hours: number[];
+  /** How many statements there are, of which only the first are here. */
+  count: number;
+  /** Of all of them. */
+  total: StatementNumbers;
+  /** Of the statements that had to make room, in an hour with too many different ones. */
+  other: StatementNumbers;
+  statements: Statement[];
+};
+
+export type InsightsOrder = "time" | "calls" | "mean" | "longest" | "rows_read";
+
+/** The statements that took the most, of PostgreSQL clients, agents and what someone wrote in
+ * these pages. `hours` are the finished ones, besides the one that runs: at most 24. */
+export const getInsights = (hours: number, order: InsightsOrder, limit: number) =>
+  api<Insights>(`/insights?hours=${hours}&order=${order}&limit=${limit}`);
+
 /** A PostgreSQL client that is connected. */
 export type Connection = {
   /** As in `pg_stat_activity`. No other connection had it before. */

@@ -112,7 +112,7 @@ Each runs a few statements, and compares them with a result that is written in t
 | [src/store/s3/tests.rs](../src/store/s3/tests.rs) | Opening, takeovers, GC, the local log and restore, one case at a time |
 | [cli/tests/serve.rs](../cli/tests/serve.rs) | The real server, with a real PostgreSQL client |
 | [cli/tests/config.rs](../cli/tests/config.rs) | Users, passwords, TLS, and databases in S3 |
-| [cli/tests/admin.rs](../cli/tests/admin.rs) | What the admin pages ask the server for, logins, and requests of other websites |
+| [cli/tests/admin.rs](../cli/tests/admin.rs) | What the admin pages ask the server for, logins, requests of other websites, and the statements of the last day as the pages and agents see them |
 
 Other files in `src/` and `cli/src/` have small tests of their own at the end.
 

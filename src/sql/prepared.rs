@@ -48,6 +48,17 @@ impl Prepared {
         })
     }
 
+    /// The statement, and its shape: see [`shape`](super::shape()).
+    pub(super) fn with_shape(sql: &str) -> Result<(Self, String)> {
+        let (parsed, shape) = parse::parse_with_shape(sql)?;
+        let prepared = Self {
+            parsed,
+            known: Known::default(),
+            expanded: Mutex::default(),
+        };
+        Ok((prepared, shape))
+    }
+
     /// Returns the statement with the views of an earlier run, if they are still the same.
     pub(super) async fn views(&self, reader: &impl Reader) -> Result<Option<Arc<Expanded>>> {
         let expanded = lock(&self.expanded).clone();

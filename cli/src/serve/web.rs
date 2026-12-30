@@ -30,6 +30,7 @@ use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use serde_json::{Value, json};
 
 use super::{
+    insights::{self, Order, Wanted},
     load::{self, History},
     mcp, pages,
     query::{self, Query},
@@ -141,6 +142,9 @@ async fn serve(listener: TcpListener, web: Arc<Web>) {
     }
 }
 
+/// The most statements that the page of the insights gets at once.
+const MOST_STATEMENTS: usize = 200;
+
 /// Measures how busy the computer is, for as long as the server runs.
 async fn measure(web: Arc<Web>) {
     loop {
@@ -210,6 +214,7 @@ fn router(web: Arc<Web>) -> Router {
         .route("/connections/{pid}/cancel", post(cancel_statement))
         .route("/databases", get(databases))
         .route("/databases/{name}/query", post(run_query))
+        .route("/insights", get(statements))
         .merge(for_admins)
         .fallback(|| async { failure(StatusCode::NOT_FOUND, "no such API") })
         .layer(middleware::from_fn_with_state(web.clone(), guard));
@@ -636,6 +641,34 @@ async fn load_history(State(web): State<Arc<Web>>, uri: Uri) -> Json<Value> {
         load.as_ref()
             .map_or(Value::Null, |history| history.describe(since)),
     )
+}
+
+/// The statements that took the most in the last hours, of the databases that the user may
+/// use: `?hours=6&database=shop&order=calls&limit=50`. `hours` are the finished ones, besides
+/// the one that runs. Without them, the last day, by the time of all runs together.
+async fn statements(State(web): State<Arc<Web>>, request: Request) -> Response {
+    let query = request.uri().query().unwrap_or_default();
+    let value = |name: &str| {
+        let mut pairs = query.split('&');
+        pairs.find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+    };
+    let Some(order) = value("order").map_or(Some(Order::default()), Order::of) else {
+        let reason = format!("`order` is one of: {}", Order::NAMES.join(", "));
+        return failure(StatusCode::BAD_REQUEST, &reason);
+    };
+    let wanted = Wanted {
+        hours: value("hours")
+            .and_then(|hours| hours.parse().ok())
+            .unwrap_or(insights::HOURS),
+        database: value("database").map(str::to_owned),
+        order,
+        limit: value("limit")
+            .and_then(|limit| limit.parse().ok())
+            .unwrap_or(MOST_STATEMENTS)
+            .min(MOST_STATEMENTS),
+        by_hour: true,
+    };
+    Json(web.server.insights(Who::of(&request).name(), &wanted)).into_response()
 }
 
 /// The PostgreSQL clients that are connected now. How long something takes is counted here, as

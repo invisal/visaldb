@@ -4,6 +4,7 @@ import { LoadPanel } from "../components/LoadPanel";
 import { Problems } from "../components/Problems";
 import { ServerPanel } from "../components/ServerPanel";
 import { SettingsPanel } from "../components/SettingsPanel";
+import { StatementsPanel } from "../components/StatementsPanel";
 import { MainSidebar, PageHeader, useMe } from "../Layout";
 
 /** The first page after login: how the server is doing, and how it is set up. */
@@ -24,6 +25,7 @@ export function Overview() {
             <section aria-label="Load" className="flex min-w-0 flex-1 flex-col gap-3 p-6">
               <Problems />
               <LoadPanel />
+              <StatementsPanel />
               <SettingsPanel />
             </section>
             <aside

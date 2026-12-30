@@ -20,6 +20,7 @@ use axum::{
 use serde_json::{Map, Value, json};
 
 use super::{
+    insights::{self, Order, Wanted},
     query::{self, Query, Refused},
     refused_logins,
     server::Server,
@@ -40,6 +41,12 @@ const MAX_BODY: usize = 16 << 20;
 
 /// Rows of one result that an agent gets. It pays for each, and can ask for fewer.
 const MAX_ROWS: usize = 200;
+
+/// Statements that `insights` shows, if the agent does not say how many. It pays for each.
+const STATEMENTS: usize = 20;
+
+/// The most that it may ask for.
+const MOST_STATEMENTS: usize = 200;
 
 /// How long a client may keep what `server/discover` and `tools/list` said: it is the same
 /// until the server is another version.
@@ -67,7 +74,10 @@ replaces.
 
 What a tool may do depends on the role of the token: a reader only reads, an editor also \
 changes data and tables and makes branches, and an admin may do everything. `status` says \
-which databases there are, and what the role is in each.";
+which databases there are, and what the role is in each.
+
+When something is slow, `insights` says which statements took the most time in the last \
+hours, and how many rows each read. EXPLAIN with `query` then shows why.";
 
 /// Answers one request to `/mcp`.
 pub async fn answer(server: &'static Server, request: Request) -> Response {
@@ -288,6 +298,7 @@ fn check_version(headers: &HeaderMap, method: &str, parameters: &Value) -> Resul
 /// The tools, as `tools/list` has them.
 fn tools() -> Vec<Value> {
     let text = |description: &str| json!({ "type": "string", "description": description });
+    let number = |description: &str| json!({ "type": "integer", "description": description });
     let database = || text("The name of the database, as `status` lists them.");
     let branch = || text("The branch to use. Without it, `main`.");
     let tool = |name: &str, description: &str, properties: Value, needed: &[&str], hints: Value| {
@@ -392,6 +403,33 @@ fn tools() -> Vec<Value> {
             reads.clone(),
         ),
         tool(
+            "insights",
+            "The statements that took the most in the last hours, to find what is slow or runs \
+             too often. Runs are counted by the shape of their statement, where every constant \
+             is a `?`, for each database. Each has its calls, the seconds of all runs together \
+             and of the longest one, the rows it read, wrote and returned, and its failures. \
+             Many rows read for few returned is often a missing index. `total` is of all \
+             statements, also of those that are not listed. Nothing is kept longer than a day, \
+             or after the server starts again.",
+            json!({
+                "database": text("Only of this database. Without it, of all that you may use."),
+                "hours": number(
+                    "How many hours back, from 0 for only the hour that runs to 24. Without \
+                     it, 24.",
+                ),
+                "order": json!({
+                    "type": "string",
+                    "enum": Order::NAMES,
+                    "description": "What to sort by, the highest first. Without it, `time`: \
+                                    the seconds of all runs together. `mean` is the seconds \
+                                    of one run.",
+                }),
+                "limit": number("The most statements, up to 200. Without it, 20."),
+            }),
+            &[],
+            reads.clone(),
+        ),
+        tool(
             "status",
             "The version of the server, who you are, the databases you can use and what you may \
              do in each. For an admin, also the last logins that were refused, and why.",
@@ -467,6 +505,23 @@ async fn call(
             run(sql, None, None).await
         }
         "reference" => Ok(reference(text("topic"))),
+        "insights" => {
+            let number = |key: &str| arguments.get(key).and_then(Value::as_u64);
+            let order = match text("order") {
+                Some(name) => Order::of(name)
+                    .ok_or_else(|| format!("`order` is one of: {}", Order::NAMES.join(", ")))?,
+                None => Order::default(),
+            };
+            let limit = number("limit").map_or(STATEMENTS, |limit| limit as usize);
+            let wanted = Wanted {
+                hours: number("hours").unwrap_or(insights::HOURS),
+                database: text("database").map(str::to_owned),
+                order,
+                limit: limit.min(MOST_STATEMENTS),
+                by_hour: false,
+            };
+            Ok(server.insights(user, &wanted).to_string())
+        }
         "status" => Ok(status(server, user).to_string()),
         _ => Err(format!("there is no tool {name:?}")),
     }

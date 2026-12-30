@@ -39,7 +39,7 @@ An agent is a user, with a role of its own. It may do what the role may do, and 
 
 | Level | What the agent can do |
 |---|---|
-| Reader | Read, with `query`, `schema`, `reference` and `status` |
+| Reader | Read, with `query`, `schema`, `reference`, `insights` and `status` |
 | Editor | Also change data and tables with `execute`, and make branches |
 | Admin | Everything, such as users, databases and `restore` |
 
@@ -62,6 +62,7 @@ PostgreSQL client. A user that you made yourself can get a token as well, with *
 | `branch` | Makes a branch, a copy of another one, as it is now or as it was at a time |
 | `restore` | Puts a branch back to an earlier time, and keeps what it replaces as a branch |
 | `reference` | The [SQL reference](../sql.md) of the version that runs, by topic |
+| `insights` | The statements that took the most time in the last hours, with their calls and the rows they read |
 | `status` | The version, the databases, what the agent is in each, and for an admin the last refused logins |
 
 - `execute` needs no database for statements about databases and users, such as

@@ -31,6 +31,7 @@ use visaldb_s3::S3Objects;
 use super::{
     admin::{Grant, RoleStatement},
     clients::Clients,
+    insights::{Insights, Run, Shape, Wanted},
     load::Counts,
     owner::{self, Owner},
     roles::{self, Role, Roles, new_token},
@@ -154,6 +155,7 @@ pub struct Server {
     /// How many statements run now.
     running: AtomicUsize,
     pub activity: Activity,
+    insights: Insights,
 }
 
 /// What the statements of PostgreSQL clients did since the server started, and those that someone
@@ -213,6 +215,7 @@ impl Server {
             stopping: AtomicBool::new(false),
             running: AtomicUsize::new(0),
             activity: Activity::default(),
+            insights: Insights::default(),
         }
     }
 
@@ -583,6 +586,23 @@ impl Server {
             self.roles.level(user, database, id) != Some(*level)
                 || (has_users && !has_logged_in && but != Some(pid))
         });
+    }
+
+    /// After a statement has run in a database, also one that failed. `shape` is what its
+    /// runs are counted as, for the statements of the last day.
+    pub fn ran(&self, database: &'static str, command: &str, shape: &Shape, run: &Run) {
+        self.activity.add(command, run.rows_read, run.rows_written);
+        self.insights.record(database, shape, run);
+    }
+
+    /// What the statements of the last day did, in the databases that a user may use.
+    pub fn insights(&self, user: &str, wanted: &Wanted) -> serde_json::Value {
+        let databases = read(&self.databases);
+        let may_see = |name: &str| {
+            let served = databases.get(name);
+            served.is_some_and(|served| self.level(user, served).is_some())
+        };
+        self.insights.describe(wanted, may_see)
     }
 
     /// What the history of the admin pages has for each minute.

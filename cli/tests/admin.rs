@@ -1037,6 +1037,28 @@ fn each_user_sees_what_they_may() {
     assert_eq!(query("hidden", "SELECT 1").0, 403);
     // The same as for one that exists.
     assert_eq!(query("missing", "SELECT 1").0, 403);
+    // Of the statements that ran, each sees those of the databases that they may use.
+    for database in ["shop", "hidden"] {
+        let body = format!(r#"{{"sql": "SELECT '{database}'", "count": true}}"#);
+        let path = format!("/api/databases/{database}/query");
+        assert_eq!(ask(&admin, "POST", &path, &body).status, 200);
+    }
+    let insights = |cookie: &str, query: &str| {
+        let answer = ask(cookie, "GET", &format!("/api/insights{query}"), "");
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        let answer: Json = serde_json::from_str(&answer.body).unwrap();
+        let statements = answer["statements"].as_array().unwrap().iter();
+        let databases = statements.map(|each| each["database"].as_str().unwrap().to_owned());
+        let mut databases: Vec<_> = databases.collect();
+        databases.sort();
+        (databases, answer["total"]["calls"].clone())
+    };
+    assert_eq!(
+        insights(&admin, ""),
+        (vec!["hidden".into(), "shop".into()], 2.into())
+    );
+    assert_eq!(insights(&ana, ""), (vec!["shop".to_owned()], 1.into()));
+    assert_eq!(insights(&ana, "?database=hidden"), (vec![], 0.into()));
     for sql in [
         "CREATE DATABASE x",
         "DROP DATABASE shop",
@@ -1168,6 +1190,127 @@ fn only_sql_that_someone_wrote_counts_as_load() {
     panic!("nothing was counted");
 }
 
+#[test]
+fn the_statements_of_the_last_day_are_counted_by_their_shape() {
+    let directory = Directory::new("insights");
+    let server = open_server(&directory);
+    let insights = |query: &str| {
+        let answer = server.get(&format!("/api/insights{query}"), &[API]);
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        serde_json::from_str::<Json>(&answer.body).unwrap()
+    };
+    assert_eq!(insights("")["statements"], serde_json::json!([]));
+
+    let mut client = connect(&server, "shop");
+    client
+        .batch_execute(
+            "CREATE TABLE t (id INT PRIMARY KEY, name TEXT);
+             INSERT INTO t VALUES (1, 'secret one'), (2, 'secret two'), (3, 'secret three');
+             SELECT name FROM t WHERE id = 1;
+             /* request 81c3 */ SELECT name FROM t
+                WHERE id = 2 -- of user 12",
+        )
+        .unwrap();
+    // Prepared, and run with other values each time.
+    let by_id = client.prepare("SELECT name FROM t WHERE id = $1").unwrap();
+    for id in [3, 4] {
+        client.query(&by_id, &[&id]).unwrap();
+    }
+    assert!(
+        client
+            .batch_execute("SELECT nothing FROM t WHERE id = 5")
+            .is_err()
+    );
+    let mut copy = client.copy_in("COPY t FROM STDIN").unwrap();
+    copy.write_all(b"8\teight\n9\tnine\n").unwrap();
+    assert_eq!(copy.finish().unwrap(), 2);
+    // What the pages ask for themselves is not counted, and what someone wrote there is.
+    server.sql("postgres", None, "SELECT count(*) FROM t");
+    let body = r#"{"sql": "SELECT * FROM t; SELECT * FROM t;", "count": true}"#;
+    let written = server.request("POST", "/api/databases/postgres/query", &[API], body);
+    assert_eq!(written.status, 200, "{}", written.body);
+
+    let day = insights("");
+    let found = |statement: &str| {
+        let statements = day["statements"].as_array().unwrap();
+        let found = statements
+            .iter()
+            .find(|each| each["statement"] == statement);
+        found
+            .unwrap_or_else(|| panic!("{statement}: {day}"))
+            .clone()
+    };
+    let numbers = |statement: &str, names: &[&str]| -> Vec<u64> {
+        let found = found(statement);
+        let numbers = names.iter().map(|name| found[name].as_u64().unwrap());
+        numbers.collect()
+    };
+    let all = [
+        "calls",
+        "rows_read",
+        "rows_written",
+        "rows_returned",
+        "failures",
+    ];
+    assert_eq!(
+        numbers("SELECT name FROM t WHERE id = ?", &all),
+        [4, 3, 0, 3, 0]
+    );
+    assert_eq!(numbers("INSERT INTO t VALUES (?)", &all), [1, 0, 3, 0, 0]);
+    assert_eq!(
+        numbers("SELECT nothing FROM t WHERE id = ?", &all),
+        [1, 0, 0, 0, 1]
+    );
+    assert_eq!(numbers("COPY t FROM STDIN", &all), [1, 0, 2, 0, 0]);
+    assert_eq!(numbers("SELECT * FROM t", &all), [2, 10, 0, 10, 0]);
+    let by_id = found("SELECT name FROM t WHERE id = ?");
+    assert_eq!(by_id["database"], "postgres");
+    let seconds = |name: &str| by_id[name].as_f64().unwrap();
+    assert!(seconds("seconds") > 0.0 && seconds("longest_seconds") <= seconds("seconds"));
+    // 24 finished hours and the one that runs, in which all of it was.
+    assert_eq!(day["hours"].as_array().unwrap().len(), 25);
+    assert_eq!(by_id["by_hour"].as_array().unwrap().len(), 25);
+    assert_eq!(by_id["by_hour"][24][0], 4);
+    assert_eq!(by_id["by_hour"][23][0], 0);
+    assert_eq!(
+        (&day["count"], &day["total"]["calls"]),
+        (&6.into(), &10.into())
+    );
+    // Nothing that was stored or looked for, and nothing that a client says in a comment.
+    let text = day.to_string();
+    for hidden in ["secret", "request", "user 12", "count(*)"] {
+        assert!(!text.contains(hidden), "{hidden}: {text}");
+    }
+
+    let most_called = insights("?order=calls&limit=1&hours=0");
+    assert_eq!(most_called["statements"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        most_called["statements"][0]["statement"],
+        by_id["statement"]
+    );
+    assert_eq!(
+        (&most_called["count"], &most_called["total"]["calls"]),
+        (&6.into(), &10.into())
+    );
+    assert_eq!(most_called["hours"].as_array().unwrap().len(), 1);
+    assert_eq!(insights("?database=other")["count"], 0);
+    let wrong = server.get("/api/insights?order=name", &[API]);
+    assert_eq!(wrong.status, 400, "{}", wrong.body);
+    assert!(wrong.body.contains("rows_read"), "{}", wrong.body);
+
+    // An agent gets the same, without the hours of each.
+    let arguments = r#"{"order": "rows_written", "limit": 2, "database": "postgres"}"#;
+    let (told, failed) = tool(&server, "", "insights", arguments);
+    assert!(!failed, "{told}");
+    let told: Json = serde_json::from_str(&told).unwrap();
+    let statements = told["statements"].as_array().unwrap();
+    let written: Vec<_> = statements.iter().map(|each| &each["statement"]).collect();
+    assert_eq!(written, ["INSERT INTO t VALUES (?)", "COPY t FROM STDIN"]);
+    assert!(statements[0].get("by_hour").is_none());
+    let (refused, failed) = tool(&server, "", "insights", r#"{"order": "name"}"#);
+    assert!(failed && refused.contains("rows_read"), "{refused}");
+}
+
 /// Sends one message of MCP, and returns the status and the answer, which is null without one.
 fn mcp(server: &Server, token: &str, headers: &[&str], message: &str) -> (u16, Json) {
     let login = format!("Authorization: Bearer {token}");
@@ -1280,6 +1423,7 @@ fn an_agent_uses_the_server_with_the_token_of_its_role() {
             "branch",
             "restore",
             "reference",
+            "insights",
             "status"
         ]
     );
@@ -1499,7 +1643,7 @@ fn an_agent_uses_the_server_with_the_token_of_its_role() {
         (status, &listed["result"]["resultType"]),
         (200, &"complete".into())
     );
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 8);
     let call = format!(
         r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"status","arguments":{{}},{}}}}}"#,
         meta("2026-07-28")

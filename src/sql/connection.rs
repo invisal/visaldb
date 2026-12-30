@@ -76,6 +76,12 @@ impl<'a, S: PageStore> Connection<'a, S> {
         Prepared::new(sql)
     }
 
+    /// Like [`Connection::prepare`], with the shape of the statement, which is its text
+    /// without what differs from one run to the next: see [`shape`](super::shape()).
+    pub fn prepare_with_shape(&self, sql: &str) -> Result<(Prepared, String)> {
+        Prepared::with_shape(sql)
+    }
+
     /// Like `execute`, for a statement from [`Database::prepare`].
     pub async fn run(&mut self, prepared: &Prepared, parameters: &[Value]) -> Result<QueryResult> {
         self.messages.take();

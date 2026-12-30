@@ -49,7 +49,15 @@ const MAX_TOKENS: usize = 4_000;
 /// Never turn an expression of the crate back into text, for example for an error.
 /// This needs so much stack for each level that it can overflow.
 pub fn parse(sql: &str) -> Result<Parsed> {
-    parse_statement(sql).map_err(|error| as_written(error, sql))
+    parse_statement(sql, None).map_err(|error| as_written(error, sql))
+}
+
+/// Parses one statement, and returns it with its shape: see [`shape`](super::shape()). Both
+/// are made from the same tokens, so the shape costs little more.
+pub fn parse_with_shape(sql: &str) -> Result<(Parsed, String)> {
+    let mut shape = String::new();
+    let parsed = parse_statement(sql, Some(&mut shape));
+    Ok((parsed.map_err(|error| as_written(error, sql))?, shape))
 }
 
 /// What the tokenizer or the parser of the crate says, in the words of our own errors:
@@ -97,8 +105,14 @@ fn as_written(error: Error, sql: &str) -> Error {
     written().map_or(error, Error::Syntax)
 }
 
-fn parse_statement(sql: &str) -> Result<Parsed> {
-    let mut tokens = tokenize(sql)?;
+fn parse_statement(sql: &str, shape: Option<&mut String>) -> Result<Parsed> {
+    let tokens = written_tokens(sql)?;
+    if let Some(shape) = shape {
+        // Before anything is changed for the parser: of what was written.
+        let written = tokens.iter().map(|token| &token.token);
+        *shape = super::shape::of(written, sql.len());
+    }
+    let mut tokens = for_parser(tokens)?;
     if let Some(statement) = other_statement(sql, &tokens)? {
         return Ok(Parsed {
             statement,
@@ -208,9 +222,19 @@ fn is_number_array(argument: &Expr) -> bool {
 }
 
 fn tokenize(sql: &str) -> Result<Vec<TokenWithSpan>> {
+    for_parser(written_tokens(sql)?)
+}
+
+/// The tokens of a text, as it was written.
+fn written_tokens(sql: &str) -> Result<Vec<TokenWithSpan>> {
     let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location();
     let tokens = tokens.map_err(syntax_error)?;
     check_length(&tokens)?;
+    Ok(tokens)
+}
+
+/// Changes tokens into what the parser of the crate reads as we mean it.
+fn for_parser(tokens: Vec<TokenWithSpan>) -> Result<Vec<TokenWithSpan>> {
     let tokens = question_parameters(lower_case_names(tokens))?;
     let tokens = postgresql_tokens(auto_increment_as_identity(tokens));
     refuse_forgotten_options(&tokens)?;

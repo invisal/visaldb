@@ -5,6 +5,7 @@
 
 mod admin;
 mod clients;
+mod insights;
 mod load;
 mod locks;
 mod mcp;
@@ -30,7 +31,7 @@ use std::{
     pin::pin,
     sync::{Arc, Mutex as StdMutex, PoisonError},
     thread,
-    time::SystemTime,
+    time::{Instant, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -88,6 +89,7 @@ use visaldb::{
 
 use admin::Admin;
 use clients::{Client, Listed};
+use insights::{Run, Shape};
 use server::{Access, Attached, Refusal, Running, Served, Server, Store};
 use settings::{Request, STATEMENT_TIMEOUT, Settings};
 use tls::Tls;
@@ -509,6 +511,7 @@ impl State {
 /// A COPY whose data is on its way.
 struct Incoming {
     prepared: Arc<Prepared>,
+    shape: Shape,
     data: Vec<u8>,
 }
 
@@ -527,7 +530,8 @@ struct Statement {
 }
 
 enum Command {
-    Sql(Arc<Prepared>),
+    /// With what its runs are counted as.
+    Sql(Arc<Prepared>, Shape),
     Setting(Request),
     Database(Admin),
 }
@@ -944,7 +948,7 @@ impl QueryParser for Session {
         let known = chosen.iter().map(|each| each.and_then(chosen_type));
         let known: Vec<_> = known.collect();
         let description = match &command {
-            Command::Sql(prepared) => {
+            Command::Sql(prepared, _) => {
                 let description = state.connection.describe(prepared, &known).await;
                 description.map_err(|error| sql_failure(&error))?
             }
@@ -1048,16 +1052,27 @@ impl CopyHandler for Session {
     {
         let count = {
             let state = &mut *self.state().await?;
-            let Some(Incoming { prepared, data }) = state.copy.take() else {
+            let Some(Incoming {
+                prepared,
+                shape,
+                data,
+            }) = state.copy.take()
+            else {
                 return Err(failure("08P01", "the end of data without COPY"));
             };
             let limit = state.settings.statement_timeout();
             let copy = state.connection.copy(&prepared, &data);
-            let rows_before = rows_read();
+            let (started, rows_before) = (Instant::now(), rows_read());
             let count = state.client.run(limit, pin!(copy)).await;
-            let read = rows_read() - rows_before;
-            let written = *count.as_ref().unwrap_or(&0);
-            state.server.activity.add("COPY", read, written as u64);
+            let run = Run {
+                time: started.elapsed(),
+                rows_read: rows_read() - rows_before,
+                rows_written: *count.as_ref().unwrap_or(&0) as u64,
+                rows_returned: 0,
+                failed: count.is_err(),
+            };
+            let database = &state.served.name;
+            state.server.ran(database, "COPY", &shape, &run);
             state.keep_notices();
             state.send_notices(client).await?;
             count.map_err(|error| state.failure(&error))?
@@ -1164,9 +1179,9 @@ fn parse(state: &State, sql: &str) -> PgWireResult<Command> {
     if let Some(admin) = Admin::parse(sql) {
         return admin.map(Command::Database);
     }
-    let prepared = state.connection.prepare(sql);
+    let prepared = state.connection.prepare_with_shape(sql);
     prepared
-        .map(|prepared| Command::Sql(Arc::new(prepared)))
+        .map(|(prepared, shape)| Command::Sql(Arc::new(prepared), Shape::new(shape)))
         .map_err(|error| sql_failure(&error))
 }
 
@@ -1178,8 +1193,8 @@ async fn run_command(
     types: Option<&[Option<Type>]>,
     format: &Format,
 ) -> PgWireResult<Response> {
-    let prepared = match command {
-        Command::Sql(prepared) => prepared,
+    let (prepared, shape) = match command {
+        Command::Sql(prepared, shape) => (prepared, shape),
         Command::Database(admin) => {
             if state.connection.in_transaction() {
                 return Err(in_transaction(admin.command()));
@@ -1275,6 +1290,7 @@ async fn run_command(
         let columns = columns.map_err(|error| sql_failure(&error))?;
         state.copy = Some(Incoming {
             prepared: prepared.clone(),
+            shape: shape.clone(),
             data: Vec::new(),
         });
         // 0 is text, which CSV also is.
@@ -1288,11 +1304,17 @@ async fn run_command(
     // Pinned here, as it is large, and each function that it is passed to would copy it to its
     // own part of the stack.
     let work = state.connection.run(prepared, parameters);
-    let rows_before = rows_read();
+    let (started, rows_before) = (Instant::now(), rows_read());
     let result = state.client.run(limit, pin!(work)).await;
-    let written = result.as_ref().map_or(0, |result| result.changes);
-    let read = rows_read() - rows_before;
-    state.server.activity.add(command, read, written);
+    let run = Run {
+        time: started.elapsed(),
+        rows_read: rows_read() - rows_before,
+        rows_written: result.as_ref().map_or(0, |result| result.changes),
+        rows_returned: result.as_ref().map_or(0, |result| result.rows.len() as u64),
+        failed: result.is_err(),
+    };
+    let database = &state.served.name;
+    state.server.ran(database, command, shape, &run);
     state.keep_notices();
     let result = match (command, result) {
         // PostgreSQL only warns about these.

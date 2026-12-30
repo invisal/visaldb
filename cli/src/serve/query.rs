@@ -28,6 +28,7 @@ use super::{
     STACK_BYTES,
     admin::Admin,
     clients, error_code,
+    insights::{Run, Shape},
     server::{Refusal, Server},
     settings::Request,
     split,
@@ -225,16 +226,24 @@ async fn run_all(server: &'static Server, query: Query) -> Result<Json, Refused>
                           of its own, which ends with it";
             Err(("0A000".to_owned(), reason.to_owned()))
         } else {
-            match connection.prepare(statement) {
-                Ok(prepared) => {
+            match connection.prepare_with_shape(statement) {
+                Ok((prepared, shape)) => {
                     let limit = TIME_LIMIT.saturating_sub(started.elapsed());
                     let work = connection.run(&prepared, &[]);
-                    let rows_before = rows_read();
+                    let (began, rows_before) = (Instant::now(), rows_read());
                     let result = clients::run(&interrupt, Some(limit), pin!(work)).await;
                     if query.counts {
-                        let read = rows_read() - rows_before;
-                        let written = result.as_ref().map_or(0, |result| result.changes);
-                        server.activity.add(prepared.command(), read, written);
+                        let run = Run {
+                            time: began.elapsed(),
+                            rows_read: rows_read() - rows_before,
+                            rows_written: result.as_ref().map_or(0, |result| result.changes),
+                            rows_returned: result
+                                .as_ref()
+                                .map_or(0, |result| result.rows.len() as u64),
+                            failed: result.is_err(),
+                        };
+                        let (command, shape) = (prepared.command(), Shape::new(shape));
+                        server.ran(&served.name, command, &shape, &run);
                     }
                     if let Err(Error::Canceled(_)) = result {
                         let seconds = TIME_LIMIT.as_secs();
