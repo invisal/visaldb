@@ -131,6 +131,9 @@ impl Server {
                 (2, NULL, 'b', NULL, NULL), (3, 30, NULL, '2026-06-01 12:00:00', '7');
             CREATE INDEX t_n ON t (n)";
         client.batch_execute(tables).unwrap();
+        // The one that the requests to the admin pages name. A request that is damaged can
+        // become one that drops it, which the pages allow (see docs/lessons/053).
+        client.batch_execute("CREATE DATABASE pages").unwrap();
         server
     }
 
@@ -690,7 +693,7 @@ fn attack_of_pages(random: &mut Random, address: &str) -> (&'static str, Vec<u8>
         _ => b"{\"user\": {}, \"password\": 1e999, \"sql\": \"\\ud800\"}".to_vec(),
     };
     let path = random.pick(&[
-        "/api/databases/postgres/query",
+        "/api/databases/pages/query",
         "/api/login",
         "/api/me",
         "/api/databases/%00/query",
@@ -848,6 +851,8 @@ fn nothing_that_a_client_sends_harms_the_server_for_long() {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos() as u64;
+    // Now, and not only at the end: a failure needs it.
+    eprintln!("seeds from {first} on");
     let mut seeds = 0;
     while start.elapsed() < Duration::from_secs(minutes * 60) {
         // A new server from time to time, as an attack can drop the table that others use.

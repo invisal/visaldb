@@ -62,6 +62,7 @@ still hold.
 | 050 | 2026-12-29 | [Room for as many rows as a client asks for](050-room-for-rows-that-were-asked-for.md) | A number from a client is not a size until it has a limit |
 | 051 | 2026-12-29 | [A stack that only fits when optimized](051-a-stack-that-only-fits-when-optimized.md) | Measure how many bytes of stack a limit needs, in the build that needs the most |
 | 052 | 2026-12-29 | [A default that old rows kept reading](052-a-default-that-old-rows-kept-reading.md) | What a row from before a column has is stored once, apart from the default for new rows |
+| 053 | 2026-12-30 | [A request that is one bit from a drop](053-a-request-one-bit-from-a-drop.md) | A test that sends random requests keeps what it checks out of their reach |
 
 ## Adding a note
 
