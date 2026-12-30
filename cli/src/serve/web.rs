@@ -193,7 +193,7 @@ fn router(web: Arc<Web>) -> Router {
     let for_admins = Router::new()
         .route("/server", get(server))
         .route("/usage", get(usage))
-        .route("/settings/{setting}", put(change_setting))
+        .route("/settings/{setting}", put(change_setting).delete(reset_setting))
         .route("/load", get(load_history))
         .route("/samples", get(|| async { Json(samples::describe()) }))
         .route("/databases", post(create_database))
@@ -606,17 +606,15 @@ async fn usage(State(web): State<Arc<Web>>) -> Json<Value> {
 }
 
 /// `{ "value": "1GB" }` for `memory_cache` or `disk_cache`, or `{ "value": "30s" }` for
-/// `flush_interval`. The server has it at once, and its config says so from then on.
+/// `flush_interval`. The server has it at once, and keeps it in its settings file, which counts
+/// over its config from then on.
 async fn change_setting(
     State(web): State<Arc<Web>>,
     Path(setting): Path<String>,
     body: Option<Json<Value>>,
 ) -> Response {
-    let setting = match setting.as_str() {
-        "memory_cache" => Setting::MemoryCache,
-        "disk_cache" => Setting::DiskCache,
-        "flush_interval" => Setting::FlushInterval,
-        _ => return failure(StatusCode::NOT_FOUND, "no such setting"),
+    let Some(setting) = Setting::of_name(&setting) else {
+        return failure(StatusCode::NOT_FOUND, "no such setting");
     };
     let value = body
         .as_ref()
@@ -625,7 +623,18 @@ async fn change_setting(
         return failure(StatusCode::BAD_REQUEST, "send JSON: { \"value\": \"1GB\" }");
     };
     changed(StatusCode::NO_CONTENT, move || {
-        web.server.set(setting, &value)
+        web.server.set(setting, Some(&value))
+    })
+    .await
+}
+
+/// Back to what the config says for the setting, at once. Nothing happens if it is so already.
+async fn reset_setting(State(web): State<Arc<Web>>, Path(setting): Path<String>) -> Response {
+    let Some(setting) = Setting::of_name(&setting) else {
+        return failure(StatusCode::NOT_FOUND, "no such setting");
+    };
+    changed(StatusCode::NO_CONTENT, move || {
+        web.server.set(setting, None)
     })
     .await
 }

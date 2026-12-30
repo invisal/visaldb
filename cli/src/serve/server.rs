@@ -39,7 +39,7 @@ use super::{
 };
 use crate::{
     Failure, block_on,
-    config::{self, Config, Flush, NAME_RULE, Place, S3, Setting, is_name},
+    config::{Config, Flush, Local, NAME_RULE, Place, S3, Setting, is_name},
     storage::{Objects, Storage},
 };
 
@@ -147,10 +147,9 @@ pub struct Server {
     listen: SocketAddr,
     /// One CREATE or DROP DATABASE at a time.
     changing: Mutex<()>,
-    /// The config, if a file is. The sizes of the caches are written into it.
-    config_file: Option<PathBuf>,
-    /// One new size of a cache at a time.
-    resizing: Mutex<()>,
+    /// The settings that were changed while the server ran, and their file. One change of a
+    /// setting at a time.
+    local: Mutex<Local>,
     stopping: AtomicBool,
     /// How many statements run now.
     running: AtomicUsize,
@@ -199,6 +198,7 @@ impl Server {
         pool: Arc<Pool>,
         roles: Roles,
         tls: Option<Tls>,
+        local: Local,
     ) -> Self {
         Self {
             databases: RwLock::default(),
@@ -210,8 +210,7 @@ impl Server {
             tls,
             listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             changing: Mutex::default(),
-            config_file: None,
-            resizing: Mutex::default(),
+            local: Mutex::new(local),
             stopping: AtomicBool::new(false),
             running: AtomicUsize::new(0),
             activity: Activity::default(),
@@ -220,7 +219,9 @@ impl Server {
     }
 
     /// Opens all databases, and prints where each is. Makes the first if there are none.
-    pub fn of_config(config: Config, tls: Option<Tls>) -> Result<Self, Failure> {
+    pub fn of_config(mut config: Config, tls: Option<Tls>) -> Result<Self, Failure> {
+        // What was changed while a server ran counts over the config.
+        let local = Local::load(&mut config)?;
         let pool = Arc::new(Pool::new(config.memory_cache));
         let home = Home::connect(config.place)?;
         let roles = Roles::open(home.objects.within(roles::KEYS), config.users)?;
@@ -229,9 +230,8 @@ impl Server {
         }
         // Late, so that a server that cannot start changes nothing for the one that runs.
         let owner = block_on(Owner::claim(home.objects.within(owner::KEYS)))?;
-        let mut server = Self::new(home, owner, pool, roles, tls);
+        let mut server = Self::new(home, owner, pool, roles, tls, local);
         server.listen = config.listen;
-        server.config_file = config.file;
         let names = server.find_all()?;
         for name in &names {
             server
@@ -298,6 +298,18 @@ impl Server {
     /// What the config says about where the databases are and how they are kept, for the admin
     /// pages. Never the keys of S3.
     pub fn describe(&self) -> serde_json::Value {
+        let local = lock(&self.local);
+        // What the config says for each setting that is not as it says: bytes or seconds, or
+        // `null` if it does not say.
+        let changed = [
+            Setting::MemoryCache,
+            Setting::DiskCache,
+            Setting::FlushInterval,
+        ];
+        let changed = changed.into_iter().filter(|setting| local.has(*setting));
+        let changed: serde_json::Map<_, _> = changed
+            .map(|setting| (setting.name().to_owned(), local.of_config(setting).into()))
+            .collect();
         let flush = |flush: &Flush| {
             serde_json::json!({
                 // Not as the config said it when the server started: it can change.
@@ -332,10 +344,20 @@ impl Server {
                 })
             }
         };
+        // The file is only there once a setting was changed, the directory always.
+        let file = local.file();
+        let settings_file = match (file.parent(), file.file_name()) {
+            (Some(directory), Some(name)) => {
+                let directory = absolute(&directory.to_owned());
+                Path::new(&directory).join(name).display().to_string()
+            }
+            _ => file.display().to_string(),
+        };
         serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
-            // Without one, a new size of a cache is only until the server stops.
-            "config_file": self.config_file.as_ref().map(absolute),
+            // Where a changed setting is kept for the next start.
+            "settings_file": settings_file,
+            "changed": changed,
             "listen": self.listen.to_string(),
             "tls": self.tls.is_some(),
             "users": self.roles.has_users(),
@@ -624,55 +646,72 @@ impl Server {
 
     /// Changes a setting while everything goes on, to a text as the config has it, such as
     /// `1GB` for a cache or `30s` for the flush interval. A smaller cache forgets what no
-    /// longer fits.
+    /// longer fits. Without a text, back to what the config says.
     ///
-    /// The config gets it first, so that the next start has it too, and if that fails nothing
-    /// changes: the server never runs with something else than its config says. Without a
-    /// config file there is nothing to disagree with, and it is until the server stops.
-    pub fn set(&self, setting: Setting, text: &str) -> Result<(), Refusal> {
+    /// The file of the server gets it first, so that the next start has it too, and if that
+    /// fails nothing changes: the server never runs with something else than its next start
+    /// would. The config is not written, which the server may not be allowed to.
+    pub fn set(&self, setting: Setting, text: Option<&str>) -> Result<(), Refusal> {
         let invalid = |reason: String| Refusal("22023", reason);
-        let save = || match &self.config_file {
-            Some(file) => config::save(file, setting, text).map_err(|why| Refusal("58030", why)),
-            None => Ok(()),
-        };
-        let size = || {
-            let reason = || invalid(format!("a size must look like \"256MB\", not {text:?}"));
-            config::size(text).ok_or_else(reason)
-        };
-        let _resizing = lock(&self.resizing);
-        match (setting, &self.home.place) {
-            (Setting::MemoryCache, _) => {
-                let bytes = size()?;
-                save()?;
-                self.pool
-                    .resize(usize::try_from(bytes).unwrap_or(usize::MAX));
+        let mut local = lock(&self.local);
+        let disk = match (setting, &self.home.place) {
+            (Setting::DiskCache, Where::Files { .. }) => {
+                let reason = "there is no disk cache: the databases are in a directory";
+                return Err(Refusal("42704", reason.to_owned()));
             }
-            (Setting::DiskCache, Where::S3 { config, cache }) => {
-                let bytes = size()?;
+            (Setting::DiskCache, Where::S3 { config, cache }) => Some((config, cache)),
+            _ => None,
+        };
+        let value = match text {
+            Some(text) => {
+                let reason = || match setting {
+                    Setting::FlushInterval => {
+                        invalid(format!("an interval must look like \"10s\", not {text:?}"))
+                    }
+                    Setting::MemoryCache | Setting::DiskCache => {
+                        invalid(format!("a size must look like \"256MB\", not {text:?}"))
+                    }
+                };
+                let value = setting.read(text).ok_or_else(reason)?;
                 // The local log is on the same disk: if that is full, no commit works.
-                let free = disk_space(&config.local_path).map(|disk| disk.free);
-                let most = free.map(|free| free.saturating_add(cache.usage().bytes));
-                if let Some(most) = most.filter(|most| bytes > *most) {
+                let most = disk.and_then(|(config, cache)| {
+                    let free = disk_space(&config.local_path)?.free;
+                    Some(free.saturating_add(cache.usage().bytes))
+                });
+                if let Some(most) = most.filter(|most| value > *most) {
                     let reason = format!(
                         "the disk has room for a disk cache of at most {} MB",
                         most >> 20
                     );
                     return Err(invalid(reason));
                 }
-                save()?;
-                cache.resize(bytes);
+                value
             }
-            (Setting::DiskCache, Where::Files { .. }) => {
-                let reason = "there is no disk cache: the databases are in a directory";
-                return Err(Refusal("42704", reason.to_owned()));
+            None if !local.has(setting) => return Ok(()),
+            None => match (local.of_config(setting), disk) {
+                (Some(value), _) => value,
+                // The config does not say how large the disk cache is.
+                (None, Some((config, _))) => default_disk_cache(&config.local_path.join("cache")),
+                (None, None) => return Ok(()),
+            },
+        };
+        // A database that is created now would open with the old interval, or the new.
+        let _changing = (setting == Setting::FlushInterval).then(|| lock(&self.changing));
+        local
+            .save(setting, text)
+            .map_err(|why| Refusal("58030", why))?;
+        match setting {
+            Setting::MemoryCache => {
+                self.pool
+                    .resize(usize::try_from(value).unwrap_or(usize::MAX));
             }
-            (Setting::FlushInterval, _) => {
-                let reason =
-                    || invalid(format!("an interval must look like \"10s\", not {text:?}"));
-                let interval = config::duration(text).ok_or_else(reason)?;
-                // A database that is created now would open with the old one, or the new.
-                let _changing = lock(&self.changing);
-                save()?;
+            Setting::DiskCache => {
+                if let Some((_, cache)) = disk {
+                    cache.resize(value);
+                }
+            }
+            Setting::FlushInterval => {
+                let interval = Duration::from_secs(value);
                 // Only when the log is flushed changes. A commit is safe once it is in the
                 // log, with any interval, so the databases need not agree for a moment.
                 self.home.set_flush_interval(interval);

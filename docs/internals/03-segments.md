@@ -514,19 +514,25 @@ restore.
 Instead of `"s3"`, `"files": "/var/lib/visaldb"` keeps the databases in a directory on this
 computer, the same way: see [In a directory](#in-a-directory).
 
-- **The server writes three settings into the config** when the admin pages change one
+- **The server keeps three settings in a file of its own** when the admin pages change one
   (`PUT /api/settings/memory_cache`, `disk_cache` or `flush_interval`), so that the next start
-  has it too. They are all that the server writes there, as they are of this server and not of
-  the databases.
-  - Only that value changes: the rest of the file stays byte for byte. A key that is missing is
-    added at the end of its object.
-  - The new file is read as a start would read it, then written beside the old one, synced
-    and renamed over it, with the same permissions, as it can have the keys of S3. A link
-    stays a link.
-  - The config is written first. If that fails, as when it is read-only, the size does not
-    change either, so the server never has another size than its config says.
-  - A server that was started with a directory has no config file. There the change is until
-    the server stops.
+  has it too. They are of this server and not of the databases.
+  - The file is `.settings.json` in the directory of the server: `files`, or `local_path` with
+    S3. It is never in S3, as the settings are of this computer. It only has what was changed:
+    `{ "memory_cache": "1GB" }`.
+  - It counts over the config. The server never writes the config, which may be read-only, as
+    a file that Docker mounts is. So a change also stays for a server that was started with
+    only a directory.
+  - A start says each setting that comes from it, and what it would be without:
+    `memory_cache: 1GB, from /data/.settings.json (256MB without it)`. Else someone who changes
+    the config would not see why that does nothing.
+  - `DELETE /api/settings/{name}` takes a setting out of the file, and the server is back at
+    what the config says at once.
+  - The new file is written beside the old one, synced and renamed over it. That is first: if
+    it fails, the setting does not change either, so the server never runs with something
+    else than its next start would.
+  - Nothing in the file is ignored. With a key that is not known or a value that cannot be,
+    the server says so and does not start.
   - The flush interval changes for every open database at once, and for those opened later.
     It only says when the log becomes a segment: a commit is safe once it is in the log, with
     any interval, so nothing has to stop for the change. `"files": "data"` has no place for it,

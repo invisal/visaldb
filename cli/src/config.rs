@@ -4,7 +4,8 @@
 //! What can change while the server runs is not here but with the databases: which there are,
 //! and the users. The file can have users too, which only it can change. The sizes of the
 //! caches and the flush interval are the exception: they are of this server and not of the
-//! databases, so the server writes them here when the admin pages change one.
+//! databases. When the admin pages change one, the server writes it into a file of its own in
+//! its directory, which counts over the config. The server never writes the config.
 //!
 //! Every mistake is reported, not only the first, and before anything is opened. A key that
 //! is not known is a mistake too, so nothing in the file is ignored.
@@ -16,7 +17,6 @@ use std::{
     fs,
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr},
-    ops::Range,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -56,8 +56,6 @@ pub struct Config {
     pub needs_user: bool,
     /// The admin pages, in a browser. `None` with `"admin": false`.
     pub admin: Option<Admin>,
-    /// The file that says all this. `None` if the command line did.
-    pub file: Option<PathBuf>,
 }
 
 /// The admin pages. They have the users and the TLS of the server.
@@ -176,7 +174,6 @@ pub fn of_directory(path: &Path, options: Options) -> Result<Config, Failure> {
         users: None,
         needs_user: is_exposed,
         admin: Some(admin),
-        file: None,
     })
 }
 
@@ -197,14 +194,12 @@ pub fn read(path: &Path) -> Result<Config, Failure> {
         let lines = errors.iter().map(|error| format!("{show}: {error}"));
         lines.collect::<Vec<_>>().join("\n")
     })?;
-    Ok(Config {
-        file: Some(path.to_owned()),
-        ..config
-    })
+    Ok(config)
 }
 
-/// What the server can change while it runs, and then writes into the file.
-#[derive(Clone, Copy, Debug)]
+/// What the server can change while it runs. It keeps them in a file of its own, beside the
+/// databases, and never writes the config: that may be read-only, as a file that Docker mounts.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Setting {
     MemoryCache,
     /// Only with S3.
@@ -213,8 +208,44 @@ pub enum Setting {
 }
 
 impl Setting {
-    /// What the file has for it now, as a start of the server would read it.
-    fn value(self, config: &Config) -> Option<u64> {
+    const ALL: [Self; 3] = [Self::MemoryCache, Self::DiskCache, Self::FlushInterval];
+
+    /// As the file and the admin pages call it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::MemoryCache => "memory_cache",
+            Self::DiskCache => "disk_cache",
+            Self::FlushInterval => "flush_interval",
+        }
+    }
+
+    pub fn of_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|setting| setting.name() == name)
+    }
+
+    /// What a text such as `1GB` or `30s` says for it, in bytes or seconds.
+    pub fn read(self, text: &str) -> Option<u64> {
+        match self {
+            Self::MemoryCache | Self::DiskCache => size(text),
+            Self::FlushInterval => duration(text).map(|interval| interval.as_secs()),
+        }
+    }
+
+    /// The text for so many bytes or seconds, such as `1GB` or `30s`.
+    fn show(self, value: u64) -> String {
+        let units = match self {
+            Self::MemoryCache | Self::DiskCache => &SIZES[..],
+            Self::FlushInterval => &DURATIONS[..],
+        };
+        let whole = units.iter().rev().find(|(_, factor)| value.is_multiple_of(*factor));
+        whole.map_or_else(
+            || value.to_string(),
+            |(unit, factor)| format!("{}{unit}", value / factor),
+        )
+    }
+
+    /// What the config has for it, in bytes or seconds.
+    fn of(self, config: &Config) -> Option<u64> {
         match (self, &config.place) {
             (Self::MemoryCache, _) => Some(config.memory_cache as u64),
             (Self::DiskCache, Place::S3(s3)) => s3.disk_cache,
@@ -224,79 +255,149 @@ impl Setting {
         }
     }
 
-    /// What a text such as `1GB` or `30s` says for it, as `value` gives it.
-    fn read(self, text: &str) -> Option<u64> {
-        match self {
-            Self::MemoryCache | Self::DiskCache => size(text),
-            Self::FlushInterval => duration(text).map(|interval| interval.as_secs()),
-        }
-    }
-
-    /// The JSON with the text for it, and the rest as it was.
-    fn put(self, json: &str, text: &str) -> Option<String> {
-        let value = Value::from(text).to_string();
-        match self {
-            Self::MemoryCache => with_value(json, &["memory_cache"], &value),
-            Self::DiskCache => with_value(json, &["s3", "local_disk_cache"], &value),
-            Self::FlushInterval => {
-                let in_s3 = with_value(json, &["s3", "flush_interval"], &value);
-                let in_files = || with_value(json, &["files", "flush_interval"], &value);
-                // `"files": "data"` has no place for it, so that becomes an object.
-                let object =
-                    |path: &str| format!("{{ \"path\": {path}, \"flush_interval\": {value} }}");
-                let as_object = || {
-                    let bytes = json.as_bytes();
-                    let Member::At(path) = member(bytes, skip_space(bytes, 0), "files")? else {
-                        return None;
-                    };
-                    let (before, after) = (&json[..path.start], &json[path.end..]);
-                    Some([before, &object(&json[path]), after].concat())
-                };
-                in_s3.or_else(in_files).or_else(as_object)
+    fn put(self, config: &mut Config, value: u64) {
+        match (self, &mut config.place) {
+            (Self::MemoryCache, _) => {
+                config.memory_cache = usize::try_from(value).unwrap_or(usize::MAX);
+            }
+            (Self::DiskCache, Place::S3(s3)) => s3.disk_cache = Some(value),
+            (Self::DiskCache, Place::Files(_)) => {}
+            (Self::FlushInterval, Place::S3(s3)) => s3.flush.interval = Duration::from_secs(value),
+            (Self::FlushInterval, Place::Files(files)) => {
+                files.flush.interval = Duration::from_secs(value);
             }
         }
     }
 }
 
-/// Writes a setting into the file, such as `1GB` or `30s`. Everything else in the file stays
-/// as someone wrote it, byte for byte. The file is replaced and never written into, so a crash
-/// leaves the old one or the new one.
-pub fn save(path: &Path, setting: Setting, text: &str) -> Result<(), String> {
-    let show = path.display();
-    let failed = |error: io::Error| format!("cannot change {show}: {error}");
-    // Where a link leads to, so that the link stays one.
-    let path = fs::canonicalize(path).map_err(failed)?;
-    let before = fs::read_to_string(&path).map_err(failed)?;
-    let after = setting
-        .put(&before, text)
-        .ok_or_else(|| format!("cannot change {show}: it is not what the server started with"))?;
-    // Read again as a start of the server would, which then finds this value or says why not.
-    // Someone may have changed the file since.
-    let directory = path.parent().unwrap_or(Path::new(""));
-    let config = parse(&after, directory)
-        .map_err(|errors| format!("cannot change {show}: {}", errors.join(", ")))?;
-    if setting.value(&config) != setting.read(text) {
-        return Err(format!(
-            "cannot change {show}: it has the setting more than once"
-        ));
-    }
-    replace(&path, &after).map_err(failed)
+/// The file with the settings that the server changed, in its directory: that of the databases,
+/// or `local_path` with S3. There, what starts with a dot is the server's. It is never in S3:
+/// the settings are of this computer.
+pub const LOCAL: &str = ".settings.json";
+
+/// The settings that were changed while the server ran. They count over the config, so that the
+/// server only writes where it writes anyway, and a change is the same after a restart also
+/// without a config.
+#[derive(Debug)]
+pub struct Local {
+    file: PathBuf,
+    /// For each of `Setting::ALL`, what the config says. It counts again once the file no
+    /// longer has the setting.
+    config: [Option<u64>; 3],
+    /// For each, what the file says, such as `1GB`.
+    texts: [Option<String>; 3],
 }
 
-/// Replaces a file by one with this text, for the same readers: it can have the keys of S3.
+impl Local {
+    /// Reads the file, and changes the config to what it says. Without the file, nothing was
+    /// changed. Says each setting that is not as the config has it, as someone who changes the
+    /// config would else not see why that does nothing.
+    pub fn load(config: &mut Config) -> Result<Self, Failure> {
+        let directory = match &config.place {
+            Place::Files(files) => &files.path,
+            Place::S3(s3) => &s3.local_path,
+        };
+        let mut local = Self {
+            file: directory.join(LOCAL),
+            config: Setting::ALL.map(|setting| setting.of(config)),
+            texts: Default::default(),
+        };
+        let show = local.file.display().to_string();
+        let text = match fs::read_to_string(&local.file) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(local),
+            Err(error) => return Err(format!("cannot read {show}: {error}").into()),
+        };
+        let found = read_local(&text, matches!(config.place, Place::S3(_))).map_err(|errors| {
+            let lines = errors.iter().map(|error| format!("{show}: {error}"));
+            lines.collect::<Vec<_>>().join("\n")
+        })?;
+        for (setting, text, value) in found {
+            let without = local.config[setting as usize];
+            let without = without.map_or_else(
+                || "the config does not say".to_owned(),
+                |value| format!("{} without it", setting.show(value)),
+            );
+            println!("{}: {text}, from {show} ({without})", setting.name());
+            setting.put(config, value);
+            local.texts[setting as usize] = Some(text);
+        }
+        Ok(local)
+    }
+
+    pub fn file(&self) -> &Path {
+        &self.file
+    }
+
+    /// Whether the file has the setting, so that the config does not count for it.
+    pub fn has(&self, setting: Setting) -> bool {
+        self.texts[setting as usize].is_some()
+    }
+
+    /// What the config says for it, in bytes or seconds. `None` if it does not.
+    pub fn of_config(&self, setting: Setting) -> Option<u64> {
+        self.config[setting as usize]
+    }
+
+    /// Writes the file with this text for the setting, such as `1GB` or `30s`, or without the
+    /// setting, so that the config counts again. The file is replaced and never written into,
+    /// so a crash leaves the old one or the new one.
+    pub fn save(&mut self, setting: Setting, text: Option<&str>) -> Result<(), String> {
+        let mut texts = self.texts.clone();
+        texts[setting as usize] = text.map(str::to_owned);
+        let mut json = Map::new();
+        for (setting, text) in Setting::ALL.iter().zip(&texts) {
+            if let Some(text) = text {
+                json.insert(setting.name().to_owned(), Value::from(text.as_str()));
+            }
+        }
+        replace(&self.file, &format!("{:#}\n", Value::Object(json)))
+            .map_err(|error| format!("cannot change {}: {error}", self.file.display()))?;
+        self.texts = texts;
+        Ok(())
+    }
+}
+
+/// The settings of the file with their values, or every mistake in it.
+fn read_local(text: &str, has_disk_cache: bool) -> Result<Vec<(Setting, String, u64)>, Vec<String>> {
+    let json: Map<String, Value> =
+        serde_json::from_str(text).map_err(|error| vec![error.to_string()])?;
+    let mut found = Vec::new();
+    let mut errors = Vec::new();
+    for (key, value) in &json {
+        let Some(setting) = Setting::of_name(key) else {
+            errors.push(format!("unknown key {key:?}"));
+            continue;
+        };
+        let example = match setting {
+            Setting::FlushInterval => "10s",
+            Setting::MemoryCache | Setting::DiskCache => "256MB",
+        };
+        let read = value.as_str().and_then(|text| Some((text, setting.read(text)?)));
+        match read {
+            _ if setting == Setting::DiskCache && !has_disk_cache => errors.push(format!(
+                "{key:?}: there is no disk cache, as the databases are in a directory"
+            )),
+            Some((text, value)) => found.push((setting, text.to_owned(), value)),
+            None => errors.push(format!("{key:?} must look like {example:?}, not {value}")),
+        }
+    }
+    if errors.is_empty() { Ok(found) } else { Err(errors) }
+}
+
+/// Replaces a file by one with this text, or makes it.
 fn replace(path: &Path, text: &str) -> io::Result<()> {
     let mut name = path.file_name().unwrap_or_default().to_owned();
     name.push(".tmp");
     let temporary = path.with_file_name(name);
     let write = || {
-        // One that was left may be readable by others.
+        // One that a crash left.
         let _ = fs::remove_file(&temporary);
         let mut file = fs::File::create_new(&temporary)?;
-        file.set_permissions(fs::metadata(path)?.permissions())?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         fs::rename(&temporary, path)?;
-        // Else a crash could bring the old file back, with the old size.
+        // Else a crash could bring the old file back, with the old setting.
         #[cfg(unix)]
         fs::File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()?;
         Ok(())
@@ -304,108 +405,6 @@ fn replace(path: &Path, text: &str) -> io::Result<()> {
     write().inspect_err(|_| {
         let _ = fs::remove_file(&temporary);
     })
-}
-
-/// The JSON with this value for the key, which is in the object at `keys` before it. Changes
-/// the value if the key is there, and else adds it at the end of the object, written as the
-/// first key is. `None` if there is no such object, or it is empty.
-fn with_value(json: &str, keys: &[&str], value: &str) -> Option<String> {
-    let bytes = json.as_bytes();
-    let (key, objects) = keys.split_last()?;
-    let mut object = skip_space(bytes, 0);
-    for key in objects {
-        let Member::At(value) = member(bytes, object, key)? else {
-            return None;
-        };
-        object = value.start;
-    }
-    let (at, value) = match member(bytes, object, key)? {
-        Member::At(at) => (at, value.to_owned()),
-        Member::Missing { end, gap } => {
-            let gap = if gap.is_empty() { " " } else { &json[gap] };
-            (end..end, format!(",{gap}{}: {value}", Value::from(*key)))
-        }
-    };
-    Some([&json[..at.start], &value, &json[at.end..]].concat())
-}
-
-enum Member {
-    /// Where its value is.
-    At(Range<usize>),
-    /// Where the last value of the object ends, and the space before its first key.
-    Missing { end: usize, gap: Range<usize> },
-}
-
-/// Looks for a key in the object that starts at `start`. `None` if that is no object, or an
-/// empty one. Only for text that is JSON, which keeps this short.
-fn member(json: &[u8], start: usize, key: &str) -> Option<Member> {
-    if *json.get(start)? != b'{' {
-        return None;
-    }
-    let key = Value::from(key).to_string();
-    let first = skip_space(json, start + 1);
-    let mut at = first;
-    let mut end = None;
-    while *json.get(at)? != b'}' {
-        let name = at..end_of_value(json, at)?;
-        let colon = skip_space(json, name.end);
-        let value = skip_space(json, colon + 1);
-        let value = value..end_of_value(json, value)?;
-        if json[name] == *key.as_bytes() {
-            return Some(Member::At(value));
-        }
-        end = Some(value.end);
-        at = skip_space(json, value.end);
-        if *json.get(at)? == b',' {
-            at = skip_space(json, at + 1);
-        }
-    }
-    Some(Member::Missing {
-        end: end?,
-        gap: start + 1..first,
-    })
-}
-
-fn skip_space(json: &[u8], mut at: usize) -> usize {
-    while json.get(at).is_some_and(u8::is_ascii_whitespace) {
-        at += 1;
-    }
-    at
-}
-
-/// Where the value that starts at `start` ends.
-fn end_of_value(json: &[u8], start: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut at = start;
-    loop {
-        match *json.get(at)? {
-            b'"' => {
-                at += 1;
-                while *json.get(at)? != b'"' {
-                    at += if json[at] == b'\\' { 2 } else { 1 };
-                }
-                at += 1;
-            }
-            b'{' | b'[' => {
-                depth += 1;
-                at += 1;
-                continue;
-            }
-            b'}' | b']' if depth > 0 => {
-                depth -= 1;
-                at += 1;
-            }
-            // After a number, `true`, `false` or `null`.
-            b'}' | b']' | b',' | b' ' | b'\t' | b'\n' | b'\r' if depth == 0 => return Some(at),
-            _ => {
-                at += 1;
-                continue;
-            }
-        }
-        if depth == 0 {
-            return Some(at);
-        }
-    }
 }
 
 fn parse(text: &str, directory: &Path) -> Result<Config, Vec<String>> {
@@ -587,7 +586,6 @@ fn read_config(json: &Value, directory: &Path, errors: &Errors) -> Option<Config
         users,
         needs_user,
         admin,
-        file: None,
     })
 }
 
@@ -768,6 +766,15 @@ fn read_users(object: &Object) -> Option<HashMap<String, Verifier>> {
     Some(users)
 }
 
+/// The units of a size and of a duration, from the smallest.
+const SIZES: [(&str, u64); 4] = [
+    ("KB", 1 << 10),
+    ("MB", 1 << 20),
+    ("GB", 1 << 30),
+    ("TB", 1 << 40),
+];
+const DURATIONS: [(&str, u64); 4] = [("s", 1), ("m", 60), ("h", 3600), ("d", 24 * 3600)];
+
 /// Reads a number that is not zero and its unit.
 fn quantity(text: &str, units: &[(&str, u64)]) -> Option<u64> {
     let digits = text.find(|c: char| !c.is_ascii_digit())?;
@@ -779,19 +786,12 @@ fn quantity(text: &str, units: &[(&str, u64)]) -> Option<u64> {
 
 /// Such as `256MB`.
 pub fn size(text: &str) -> Option<u64> {
-    let units = [
-        ("KB", 1 << 10),
-        ("MB", 1 << 20),
-        ("GB", 1 << 30),
-        ("TB", 1 << 40),
-    ];
-    quantity(text, &units)
+    quantity(text, &SIZES)
 }
 
 /// Such as `10s`.
 pub fn duration(text: &str) -> Option<Duration> {
-    let units = [("s", 1), ("m", 60), ("h", 3600), ("d", 24 * 3600)];
-    quantity(text, &units).map(Duration::from_secs)
+    quantity(text, &DURATIONS).map(Duration::from_secs)
 }
 
 #[cfg(test)]
@@ -1140,137 +1140,91 @@ mod tests {
     }
 
     #[test]
-    fn a_value_is_changed_or_added_and_the_rest_stays() {
-        let memory = |json| with_value(json, &["memory_cache"], "\"1GB\"");
-        let disk = |json| with_value(json, &["s3", "local_disk_cache"], "\"1GB\"");
-        for (found, expected) in [
-            (
-                memory(r#"{"files": "a", "memory_cache"  :  "256MB" , "listen": "x"}"#),
-                Some(r#"{"files": "a", "memory_cache"  :  "1GB" , "listen": "x"}"#),
-            ),
-            (
-                memory(r#"{"files": "a"}"#),
-                Some(r#"{"files": "a", "memory_cache": "1GB"}"#),
-            ),
-            (
-                memory("{\n\t\"files\": \"a\",\n\t\"admin\": false\n}\n"),
-                Some(
-                    "{\n\t\"files\": \"a\",\n\t\"admin\": false,\n\t\"memory_cache\": \"1GB\"\n}\n",
-                ),
-            ),
-            // Not the same key further in, or in a text, and not what looks like an end.
-            (
-                memory(
-                    r#" { "s3": {"memory_cache": "1MB", "a": [{}, "}"]}, "b": "\"memory_cache\": 3" } "#,
-                ),
-                Some(
-                    r#" { "s3": {"memory_cache": "1MB", "a": [{}, "}"]}, "b": "\"memory_cache\": 3", "memory_cache": "1GB" } "#,
-                ),
-            ),
-            (
-                memory(r#"{"é": [1, {"a": null}], "memory_cache": 5}"#),
-                Some(r#"{"é": [1, {"a": null}], "memory_cache": "1GB"}"#),
-            ),
-            (
-                disk("{\n  \"s3\": {\n    \"bucket\": \"b\"\n  },\n  \"listen\": \"x\"\n}"),
-                Some(
-                    "{\n  \"s3\": {\n    \"bucket\": \"b\",\n    \"local_disk_cache\": \"1GB\"\n  },\n  \"listen\": \"x\"\n}",
-                ),
-            ),
-            (
-                disk(
-                    r#"{"local_disk_cache": "1MB", "s3": {"local_disk_cache": "5GB", "bucket": "b"}}"#,
-                ),
-                Some(
-                    r#"{"local_disk_cache": "1MB", "s3": {"local_disk_cache": "1GB", "bucket": "b"}}"#,
-                ),
-            ),
-            (disk(r#"{"files": "a"}"#), None),
-            (disk(r#"{"s3": "a"}"#), None),
-            (disk(r#"{"s3": {}}"#), None),
-            (memory("[]"), None),
+    fn a_changed_setting_is_in_a_file_of_the_server_and_counts_over_the_config() {
+        let directory = std::env::temp_dir().join(format!("visaldb-local-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir(&directory).unwrap();
+        let config = || {
+            let text = r#"{"files": {"path": "data", "flush_interval": "1m"}, "memory_cache": "64MB"}"#;
+            parse(text, &directory).unwrap()
+        };
+        let file = directory.join("data").join(LOCAL);
+        let flush = |config: &Config| match &config.place {
+            Place::Files(files) => files.flush.interval.as_secs(),
+            Place::S3(s3) => s3.flush.interval.as_secs(),
+        };
+
+        // Without the file, as the config says. The directory may not be there yet.
+        let mut started = config();
+        let local = Local::load(&mut started).unwrap();
+        assert_eq!(local.file(), file);
+        assert_eq!((started.memory_cache, flush(&started)), (64 << 20, 60));
+        assert!(!local.has(Setting::MemoryCache));
+
+        // The file has what was changed and nothing else, and the next start reads it.
+        fs::create_dir(directory.join("data")).unwrap();
+        let mut local = local;
+        local.save(Setting::MemoryCache, Some("2GB")).unwrap();
+        local.save(Setting::FlushInterval, Some("30s")).unwrap();
+        local.save(Setting::FlushInterval, None).unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "{\n  \"memory_cache\": \"2GB\"\n}\n"
+        );
+        assert_eq!(fs::read_dir(directory.join("data")).unwrap().count(), 1);
+        let mut started = config();
+        let local = Local::load(&mut started).unwrap();
+        assert_eq!((started.memory_cache, flush(&started)), (2 << 30, 60));
+        assert!(local.has(Setting::MemoryCache) && !local.has(Setting::FlushInterval));
+        // What it goes back to.
+        assert_eq!(local.of_config(Setting::MemoryCache), Some(64 << 20));
+        assert_eq!(local.of_config(Setting::DiskCache), None);
+
+        // Nothing in it is ignored, and every mistake is said.
+        fs::write(
+            &file,
+            r#"{"memory_cache": 5, "disk_cache": "1GB", "flush_interval": "0s", "port": 1}"#,
+        )
+        .unwrap();
+        let refused = Local::load(&mut config()).unwrap_err().to_string();
+        for reason in [
+            "\"memory_cache\" must look like \"256MB\", not 5",
+            "there is no disk cache",
+            "\"flush_interval\" must look like \"10s\", not \"0s\"",
+            "unknown key \"port\"",
         ] {
-            assert_eq!(found.as_deref(), expected);
+            assert!(refused.contains(reason), "{reason}: {refused}");
         }
+        assert_eq!(refused.lines().count(), 4, "{refused}");
+
+        // With S3 it is in `local_path`, and has the disk cache too.
+        fs::write(&file, r#"{"disk_cache": "1GB", "flush_interval": "5s"}"#).unwrap();
+        let text = r#"{"s3": {"bucket": "b", "local_path": "data"}}"#;
+        let mut started = parse(text, &directory).unwrap();
+        let local = Local::load(&mut started).unwrap();
+        let Place::S3(s3) = &started.place else {
+            panic!("not S3");
+        };
+        assert_eq!((s3.disk_cache, flush(&started)), (Some(1 << 30), 5));
+        assert_eq!(local.file(), file);
+        fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]
-    fn a_size_is_saved_in_the_file_for_the_same_readers() {
-        let directory = std::env::temp_dir().join(format!("visaldb-config-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&directory);
-        fs::create_dir(&directory).unwrap();
-        let path = directory.join("config.json");
-        let text = "{\n  \"files\": \"data\",\n  \"memory_cache\": \"64MB\"\n}\n";
-        fs::write(&path, text).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-            std::os::unix::fs::symlink(&path, directory.join("link.json")).unwrap();
-        }
-        let through = if cfg!(unix) {
-            "link.json"
-        } else {
-            "config.json"
-        };
-        let through = directory.join(through);
-
-        save(&through, Setting::MemoryCache, "2GB").unwrap();
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            text.replace("64MB", "2GB")
-        );
-        let config = read(&through).unwrap();
-        assert_eq!(config.memory_cache, 2 << 30);
-        assert_eq!(config.file.as_deref(), Some(through.as_path()));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-            assert!(fs::symlink_metadata(&through).unwrap().is_symlink());
-        }
-        assert_eq!(
-            fs::read_dir(&directory).unwrap().count(),
-            if cfg!(unix) { 2 } else { 1 }
-        );
-
-        // Not what the file cannot have, and not into a file that became wrong meanwhile.
-        let refused = save(&through, Setting::DiskCache, "2GB").unwrap_err();
-        assert!(
-            refused.contains("not what the server started with"),
-            "{refused}"
-        );
-        fs::write(&path, r#"{"files": "data", "port": 1}"#).unwrap();
-        let refused = save(&through, Setting::MemoryCache, "1GB").unwrap_err();
-        assert!(refused.contains("unknown key \"port\""), "{refused}");
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            r#"{"files": "data", "port": 1}"#
-        );
-
-        // The flush interval is with the place, which may only be a path so far.
-        for (before, after) in [
-            (
-                r#"{"files": "data"}"#,
-                r#"{"files": { "path": "data", "flush_interval": "30s" }}"#,
-            ),
-            (
-                r#"{"files": {"path": "data", "flush_interval": "1m"}}"#,
-                r#"{"files": {"path": "data", "flush_interval": "30s"}}"#,
-            ),
-            (
-                r#"{"s3": {"bucket": "b", "local_path": "d"}}"#,
-                r#"{"s3": {"bucket": "b", "local_path": "d", "flush_interval": "30s"}}"#,
-            ),
+    fn a_setting_is_shown_as_the_config_would_say_it() {
+        for (setting, value, text) in [
+            (Setting::MemoryCache, 256 << 20, "256MB"),
+            (Setting::DiskCache, 3 << 29, "1536MB"),
+            (Setting::DiskCache, 1 << 40, "1TB"),
+            (Setting::FlushInterval, 10, "10s"),
+            (Setting::FlushInterval, 7200, "2h"),
+            (Setting::MemoryCache, 1000, "1000"),
         ] {
-            fs::write(&path, before).unwrap();
-            save(&through, Setting::FlushInterval, "30s").unwrap();
-            assert_eq!(fs::read_to_string(&path).unwrap(), after);
+            assert_eq!(setting.show(value), text);
+            if value != 1000 {
+                assert_eq!(setting.read(text), Some(value));
+            }
         }
-        fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

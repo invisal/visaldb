@@ -109,9 +109,12 @@ export type ServerInfo = {
   /** Whether clients and these pages need a login. */
   users: boolean;
   retention_seconds: number;
-  /** `null` if the server was started with a directory. Then it cannot keep a new size of a
-   * cache for its next start. */
-  config_file: string | null;
+  /** Where the server keeps a setting that was changed here, for its next start. It counts over
+   * the config, which the server never writes. */
+  settings_file: string;
+  /** The settings that are not as the config says, each with what the config says: bytes or
+   * seconds, or `null` if it does not say. */
+  changed: Partial<Record<Setting, number | null>>;
   storage:
     | { kind: "files"; path: string; flush: Flush }
     | {
@@ -148,9 +151,13 @@ export type Cache = "memory" | "disk";
 export type Setting = `${Cache}_cache` | "flush_interval";
 
 /** Changes a setting at once, to a text as the config has it: `1GB` for a cache, `30s` for the
- * flush interval. The server writes it into its config. */
+ * flush interval. The server keeps it in its settings file. */
 export const changeSetting = (setting: Setting, value: string) =>
   api<void>(`/settings/${setting}`, { method: "PUT", body: JSON.stringify({ value }) });
+
+/** Back to what the config says for the setting, at once. */
+export const resetSetting = (setting: Setting) =>
+  api<void>(`/settings/${setting}`, { method: "DELETE" });
 
 /** The start of a minute in milliseconds since 1970. The CPU and the memory are at their highest
  * in it, the rest is all of it. */

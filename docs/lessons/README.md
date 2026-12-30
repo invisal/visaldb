@@ -64,6 +64,7 @@ still hold.
 | 051 | 2026-12-29 | [A stack that only fits when optimized](051-a-stack-that-only-fits-when-optimized.md) | Measure how many bytes of stack a limit needs, in the build that needs the most |
 | 052 | 2026-12-29 | [A default that old rows kept reading](052-a-default-that-old-rows-kept-reading.md) | What a row from before a column has is stored once, apart from the default for new rows |
 | 053 | 2026-12-30 | [A request that is one bit from a drop](053-a-request-one-bit-from-a-drop.md) | A test that sends random requests keeps what it checks out of their reach |
+| 054 | 2026-12-30 | [A setting in a file that belongs to someone else](054-a-setting-in-a-file-of-someone-else.md) | A program writes only where it writes anyway |
 
 ## Adding a note
 

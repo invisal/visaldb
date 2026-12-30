@@ -19,6 +19,9 @@
 # and that of "admin" "0.0.0.0:5480": at 127.0.0.1, only the container itself could connect.
 # With S3 it needs the volume too: the newest commits are only in the log there.
 #
+# The server never writes the config. A setting that the admin pages change is in
+# /data/.settings.json, which counts over the config.
+#
 # The server may wait 10 seconds for statements that run, and then writes the log into segments.
 # Docker kills it after 10 seconds, unless --stop-timeout says more.
 

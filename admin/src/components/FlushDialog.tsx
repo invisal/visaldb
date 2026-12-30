@@ -2,7 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Dialog, Field, Input, Slider, toast } from "@visaldb/design";
 import { useState } from "react";
 import { ApiError, changeSetting, getServer, messageOf } from "../api";
-import { ConfigNote } from "./CacheDialog";
+import { SettingNote } from "./CacheDialog";
 import { formatDuration } from "./ServerPanel";
 
 /** Where the slider stops, in seconds. The field takes any other. */
@@ -16,7 +16,7 @@ const UNITS: [string, number][] = [
 ];
 
 /** Changes how often the log of a database is written out. The server has it at once, for every
- * database, and writes it into its config. */
+ * database, and keeps it in its settings file. */
 export function FlushDialog({
   seconds,
   isS3,
@@ -91,7 +91,18 @@ export function FlushDialog({
               every database.
             </Field.Description>
           </Field.Root>
-          {server.data && <ConfigNote file={server.data.config_file} />}
+          {server.data && (
+            <SettingNote
+              server={server.data}
+              setting="flush_interval"
+              format={formatDuration}
+              onReset={async () => {
+                await queryClient.invalidateQueries({ queryKey: ["server"] });
+                toast("The flush interval is as the config says again.");
+                setOpen(false);
+              }}
+            />
+          )}
         </Dialog.Body>
         <Dialog.Footer>
           <Dialog.Close>Cancel</Dialog.Close>

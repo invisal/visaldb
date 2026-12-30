@@ -99,6 +99,9 @@ docker run -d --name visaldb --stop-timeout 60 -v visaldb:/data \
   -p 127.0.0.1:5432:5432 -p 127.0.0.1:5480:5480 visaldb serve /etc/visaldb.json
 ```
 
+The config can be read-only, as here: the server never writes it. What the admin pages change,
+such as the size of a cache, is in `/data/.settings.json`, and counts over the config.
+
 It still needs the volume: the newest commits are only in the log there, until the next flush
 uploads them. [Segments](../internals/03-segments.md) says how that works.
 

@@ -1,7 +1,17 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Dialog, Field, Input, Slider, toast } from "@visaldb/design";
+import { Button, Dialog, Field, Input, Slider, toast } from "@visaldb/design";
 import { useState } from "react";
-import { ApiError, type Cache, changeSetting, getServer, type Load, messageOf } from "../api";
+import {
+  ApiError,
+  type Cache,
+  changeSetting,
+  getServer,
+  type Load,
+  messageOf,
+  resetSetting,
+  type ServerInfo,
+  type Setting,
+} from "../api";
 import { formatBytes } from "../catalog";
 
 const MB = 2 ** 20;
@@ -12,8 +22,8 @@ const NAMES: Record<Cache, string> = { memory: "memory cache", disk: "disk cache
 /** The smallest that the slider goes to. The field takes less. */
 const LEAST: Record<Cache, number> = { memory: 16 * MB, disk: 128 * MB };
 
-/** Gives a cache of the server another size. It has it at once, and the server writes it into
- * its config. The slider is for about how much, and the field below it for exactly. */
+/** Gives a cache of the server another size. It has it at once, and the server keeps it in its
+ * settings file. The slider is for about how much, and the field below it for exactly. */
 export function CacheDialog({
   cache,
   capacity,
@@ -46,15 +56,21 @@ export function CacheDialog({
     try {
       await changeSetting(`${cache}_cache`, size);
     } catch (error) {
-      // Beside the field if it is about the size. Else it is about the config, or the server.
+      // Beside the field if it is about the size. Else it is about the file, or the server.
       if (error instanceof ApiError && error.status === 400) {
         return { size: error.message };
       }
       return messageOf(error);
     }
-    await queryClient.invalidateQueries({ queryKey: ["usage"] });
+    await changed();
     toast(`The ${NAMES[cache]} is ${formatBytes(bytesOf(size) ?? 0)} now.`);
   };
+  // The answer about the server says whether the size is as the config has it.
+  const changed = () =>
+    Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["usage"] }),
+      queryClient.invalidateQueries({ queryKey: ["server"] }),
+    ]);
 
   return (
     <Dialog.Root open={open} onOpenChange={setOpen} onClosed={onClosed} onAction={save}>
@@ -98,7 +114,18 @@ export function CacheDialog({
               longer fits, so reads are slower for a while.
             </Field.Description>
           </Field.Root>
-          {server.data && <ConfigNote file={server.data.config_file} />}
+          {server.data && (
+            <SettingNote
+              server={server.data}
+              setting={`${cache}_cache`}
+              format={formatBytes}
+              onReset={async () => {
+                await changed();
+                toast(`The ${NAMES[cache]} is as the config says again.`);
+                setOpen(false);
+              }}
+            />
+          )}
         </Dialog.Body>
         <Dialog.Footer>
           <Dialog.Close>Cancel</Dialog.Close>
@@ -109,20 +136,52 @@ export function CacheDialog({
   );
 }
 
-/** Says where a change is kept, below the fields of a dialog. */
-export function ConfigNote({ file }: { file: string | null }) {
+/** Says where a change is kept, below the fields of a dialog. For a setting that was changed
+ * before, also what it is without that change, with a way back: else someone who changes the
+ * config would not see why that does nothing. */
+export function SettingNote({
+  server,
+  setting,
+  format,
+  onReset,
+}: {
+  server: ServerInfo;
+  setting: Setting;
+  /** Shows what the config says, which is in bytes or seconds. */
+  format: (value: number) => string;
+  /** After the server went back to what the config says. */
+  onReset: () => void;
+}) {
+  const config = server.changed[setting];
+  const reset = async () => {
+    try {
+      await resetSetting(setting);
+    } catch (error) {
+      toast(messageOf(error));
+      return;
+    }
+    onReset();
+  };
   return (
-    <p className="text-text-muted">
-      {file ? (
+    <div className="flex flex-col items-start gap-2 text-text-muted">
+      <p>
+        The server keeps this in its own file,{" "}
+        <span className="break-all font-mono text-[13px]">{server.settings_file}</span>, so it is
+        the same after a restart. That file counts over the config, which the server never writes.
+      </p>
+      {config !== undefined && (
         <>
-          The server writes this into its config,{" "}
-          <span className="break-all font-mono text-[13px]">{file}</span>, so it is the same after a
-          restart.
+          <p>
+            {config === null
+              ? "It was changed here before. The config does not say it, so the server would choose."
+              : `It was changed here before. Without that, it is ${format(config)}.`}
+          </p>
+          <Button type="button" variant="secondary" size="sm" onClick={reset}>
+            {config === null ? "Let the server choose" : `Back to ${format(config)}`}
+          </Button>
         </>
-      ) : (
-        "This server was started without a config file, so this is only until it stops."
       )}
-    </p>
+    </div>
   );
 }
 

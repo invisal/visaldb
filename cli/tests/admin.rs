@@ -763,7 +763,7 @@ fn databases_are_created_and_dropped() {
 }
 
 #[test]
-fn a_setting_changes_at_once_and_in_the_config() {
+fn a_setting_changes_at_once_and_stays_without_writing_the_config() {
     let directory = Directory::new("resize");
     let settings = r#""admin": { "listen": "127.0.0.1:0" }, "memory_cache": "64MB""#;
     let config = directory.config(settings);
@@ -777,13 +777,24 @@ fn a_setting_changes_at_once_and_in_the_config() {
         let answer = server.request("PUT", &path, &[API], body);
         (answer.status, answer.body)
     };
+    let describe = |server: &Server| -> Json {
+        serde_json::from_str(&server.get("/api/server", &[API]).body).unwrap()
+    };
+    // The server may not write its config, as when Docker mounts the file to read only.
+    let written = fs::read_to_string(&config).unwrap();
+    let mut read_only = fs::metadata(&config).unwrap().permissions();
+    read_only.set_readonly(true);
+    fs::set_permissions(&config, read_only).unwrap();
     let server = Server::start(&config, true);
-    let described: Json = serde_json::from_str(&server.get("/api/server", &[API]).body).unwrap();
-    let file = described["config_file"].as_str().unwrap();
+    // Its own file is beside the databases, and only there once something was changed.
+    let file = directory.0.join("data").join(".settings.json");
+    let described = describe(&server);
     assert_eq!(
-        fs::canonicalize(file).unwrap(),
-        fs::canonicalize(&config).unwrap()
+        described["settings_file"].as_str().map(PathBuf::from),
+        Some(fs::canonicalize(directory.0.join("data")).unwrap().join(".settings.json"))
     );
+    assert_eq!(described["changed"], serde_json::json!({}));
+    assert!(!file.exists());
     assert_eq!(capacity(&server), 64 << 20);
     server.sql(
         "postgres",
@@ -791,14 +802,13 @@ fn a_setting_changes_at_once_and_in_the_config() {
         "CREATE TABLE t (id int PRIMARY KEY); INSERT INTO t VALUES (1)",
     );
 
-    // Smaller and larger, while the server goes on. Only the size changes in the file.
-    let before = fs::read_to_string(&config).unwrap();
+    // Smaller and larger, while the server goes on. The file of the server has it.
     for (size, bytes) in [("8MB", 8 << 20), ("1GB", 1 << 30)] {
         let body = format!(r#"{{"value": "{size}"}}"#);
         assert_eq!(resize(&server, "memory_cache", &body), (204, String::new()));
         assert_eq!(capacity(&server), bytes);
-        let expected = before.replace("64MB", size);
-        assert_eq!(fs::read_to_string(&config).unwrap(), expected);
+        let expected = format!("{{\n  \"memory_cache\": \"{size}\"\n}}\n");
+        assert_eq!(fs::read_to_string(&file).unwrap(), expected);
         let rows = server.sql("postgres", None, "SELECT id FROM t");
         assert_eq!(
             rows["results"][0]["rows"],
@@ -843,21 +853,16 @@ fn a_setting_changes_at_once_and_in_the_config() {
     }
     assert_eq!(capacity(&server), 1 << 30);
 
-    // A config that became wrong is not written, and then the size stays too.
-    let good = fs::read_to_string(&config).unwrap();
-    fs::write(&config, good.replace("\"files\"", "\"folder\"")).unwrap();
-    let (status, answer) = resize(&server, "memory_cache", r#"{"value": "16MB"}"#);
-    assert_eq!(status, 500, "{answer}");
-    assert!(answer.contains("unknown key"), "{answer}");
-    assert_eq!(capacity(&server), 1 << 30);
-    fs::write(&config, &good).unwrap();
+    // The pages know what the config says, to go back to it.
+    assert_eq!(
+        describe(&server)["changed"],
+        serde_json::json!({ "memory_cache": 64 << 20 })
+    );
 
-    // The flush interval: the config has only a path for the files so far. Commits go on,
-    // and a database that is created afterwards has it too.
+    // The flush interval. Commits go on, and a database that is created afterwards has it
+    // too.
     let interval = |server: &Server| {
-        let described = server.get("/api/server", &[API]);
-        let described: Json = serde_json::from_str(&described.body).unwrap();
-        described["storage"]["flush"]["interval_seconds"]
+        describe(server)["storage"]["flush"]["interval_seconds"]
             .as_f64()
             .unwrap()
     };
@@ -868,11 +873,10 @@ fn a_setting_changes_at_once_and_in_the_config() {
         (204, String::new())
     );
     assert_eq!(interval(&server), 1.0);
-    let expected = good.replace(
-        r#""files": "data""#,
-        r#""files": { "path": "data", "flush_interval": "1s" }"#,
+    assert_eq!(
+        describe(&server)["changed"],
+        serde_json::json!({ "memory_cache": 64 << 20, "flush_interval": 10 })
     );
-    assert_eq!(fs::read_to_string(&config).unwrap(), expected);
     server.sql("postgres", None, "INSERT INTO t VALUES (2)");
     let rows = server.sql("postgres", None, "SELECT count(*) FROM t");
     assert_eq!(
@@ -881,8 +885,9 @@ fn a_setting_changes_at_once_and_in_the_config() {
         "{rows}"
     );
 
-    // The next start has both.
+    // The next start has both, and the config is as someone wrote it.
     drop(server);
+    assert_eq!(fs::read_to_string(&config).unwrap(), written);
     let server = Server::start(&config, true);
     assert_eq!(capacity(&server), 1 << 30);
     assert_eq!(interval(&server), 1.0);
@@ -891,6 +896,38 @@ fn a_setting_changes_at_once_and_in_the_config() {
         rows["results"][0]["rows"],
         serde_json::json!([[2]]),
         "{rows}"
+    );
+
+    // Back to what the config says, at once and after a start. Twice is not a mistake.
+    let reset = |server: &Server, setting: &str| {
+        let path = format!("/api/settings/{setting}");
+        let answer = server.request("DELETE", &path, &[API], "");
+        (answer.status, answer.body)
+    };
+    for _ in 0..2 {
+        assert_eq!(reset(&server, "memory_cache"), (204, String::new()));
+        assert_eq!(capacity(&server), 64 << 20);
+    }
+    assert_eq!(
+        describe(&server)["changed"],
+        serde_json::json!({ "flush_interval": 10 })
+    );
+    assert_eq!(reset(&server, "flush_interval"), (204, String::new()));
+    assert_eq!(interval(&server), 10.0);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "{}\n");
+    assert_eq!(reset(&server, "disk_cache").0, 404);
+    assert_eq!(reset(&server, "other").0, 404);
+    drop(server);
+
+    // A file that became wrong is said at the start, and not ignored.
+    fs::write(&file, r#"{"memory_cache": "lots"}"#).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_visaldb"));
+    let output = command.arg(&config).output().unwrap();
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        said.contains(".settings.json: \"memory_cache\" must look like \"256MB\""),
+        "{said}"
     );
 }
 
@@ -1004,6 +1041,7 @@ fn each_user_sees_what_they_may() {
         ("GET", "/api/server"),
         ("GET", "/api/usage"),
         ("PUT", "/api/settings/memory_cache"),
+        ("DELETE", "/api/settings/memory_cache"),
         ("GET", "/api/load"),
         ("GET", "/api/samples"),
         ("GET", "/api/roles"),
