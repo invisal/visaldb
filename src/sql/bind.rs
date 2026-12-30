@@ -1225,6 +1225,27 @@ impl Scope<'_> {
             self.learn(argument, Some(expected));
             bound.push(self.bind(argument, depth + 1)?.0);
         }
+        // An array that is known is a list, as in `IN`, which an index can serve. Its elements
+        // get the type of the value. A text is left alone, as is a small integer, which may be
+        // compared with a number that does not fit into it.
+        if let (PgFunction::ArrayContains, Some(found)) = (function, element)
+            && let [_, Expression::Constant(array @ Value::Text(_))] = &bound[..]
+        {
+            let elements = super::pg::functions::elements_or_null(array);
+            let list = elements.into_iter().map(|element| {
+                let element = Expression::Constant(element.map_or(Value::Null, Value::Text));
+                match found {
+                    Type::Text => element,
+                    Type::Int16 | Type::Int32 => {
+                        Expression::Cast(Box::new(element), Type::Integer, Size::Any).fold()
+                    }
+                    found => Expression::Cast(Box::new(element), found, Size::Any).fold(),
+                }
+            });
+            let list = list.collect();
+            let value = Box::new(bound.swap_remove(0));
+            return Ok((Expression::In(value, list), Some(Type::Boolean)));
+        }
         if let (PgFunction::Privilege { .. }, Parameters::Values(inputs)) =
             (function, &self.parameters)
         {
