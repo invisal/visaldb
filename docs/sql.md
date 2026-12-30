@@ -140,7 +140,7 @@ array is a text, as PostgreSQL writes it: `{1,2}`.
 |---|---|
 | `x = ANY (ARRAY[1, 2])`, `x <> ALL (ARRAY[...])` | The same as `IN` and `NOT IN` |
 | `t LIKE ANY (ARRAY[...])`, `LIKE ALL`, `ILIKE ANY`, `ILIKE ALL` | |
-| `x = ANY (column)`, `x = ANY ($1)` | For an array in a table of the catalog, or a parameter with an array, such as `{a,b}` or an array that a client sends |
+| `x = ANY (column)`, `x = ANY ($1)`, `x = ANY ($1::bigint[])` | For an array in a table of the catalog, or a parameter with an array, such as `{a,b}` or an array that a client sends. It reads every row, and no index |
 | `array_to_string(a, separator)`, `array_length(a, 1)`, `array_lower(a, 1)`, `array_upper(a, 1)` | |
 | `a[i]`, `t.a[i]`, `(expression)[i]` | |
 | `array(SELECT ...)` | |

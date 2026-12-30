@@ -341,6 +341,38 @@ fn prepared_statements_have_types() {
 }
 
 #[test]
+fn an_array_of_a_client_is_what_any_looks_in() {
+    let server = Server::start("arrays");
+    let mut client = server.connect();
+    query(
+        &mut client,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, n INT, name TEXT, key UUID)",
+    );
+    let insert = "INSERT INTO t VALUES
+        (1, 10, 'a', '00000000-0000-0000-0000-000000000001'),
+        (2, 20, 'b,c', '00000000-0000-0000-0000-000000000002'),
+        (3, 30, NULL, NULL)";
+    query(&mut client, insert);
+    let mut found = |sql: &str, array: &(dyn postgres::types::ToSql + Sync)| -> Vec<i64> {
+        let sql = format!("SELECT id FROM t WHERE {sql} ORDER BY id");
+        let rows = client.query(&sql, &[array]);
+        let rows = rows.unwrap_or_else(|error| panic!("{sql}: {error}"));
+        rows.iter().map(|row| row.get(0)).collect()
+    };
+    // With the type, as most drivers write it, and without.
+    let ids = vec![1_i64, 3, 4];
+    assert_eq!(found("id = ANY($1::bigint[])", &ids), [1, 3]);
+    assert_eq!(found("id = ANY(($1::int8[]))", &ids), [1, 3]);
+    assert_eq!(found("id = ANY(CAST($1 AS BIGINT[]))", &ids), [1, 3]);
+    assert_eq!(found("id = ANY($1)", &ids), [1, 3]);
+    assert_eq!(found("id = ANY($1::bigint[])", &Vec::<i64>::new()), []);
+    assert_eq!(found("n = ANY($1::int[])", &vec![20_i32, 30]), [2, 3]);
+    let names = vec!["b,c", "x"];
+    assert_eq!(found("name = ANY($1::text[])", &names), [2]);
+    assert_eq!(found("NOT name = ANY($1::text[])", &names), [1]);
+}
+
+#[test]
 fn a_mistake_in_a_prepared_statement_fails_the_transaction() {
     let server = Server::start("mistakes");
     let mut client = server.connect();

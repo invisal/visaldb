@@ -2457,15 +2457,8 @@ impl Converter {
                 compare_op: ast::BinaryOperator::Eq,
                 right,
                 is_some: _,
-            } if matches!(
-                *right,
-                Expr::Identifier(_)
-                    | Expr::CompoundIdentifier(_)
-                    | Expr::Value(ast::ValueWithSpan {
-                        value: ast::Value::Placeholder(_),
-                        ..
-                    })
-            ) =>
+            } if matches!(*right, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+                || is_array_parameter(&right) =>
             {
                 let value = self.expression(*left)?;
                 let array = self.expression(*right)?;
@@ -4819,6 +4812,30 @@ fn is_default_mode(mode: &ast::TransactionMode) -> bool {
     matches!(
         mode,
         TransactionMode::IsolationLevel(_) | TransactionMode::AccessMode(ReadWrite)
+    )
+}
+
+/// Whether this is `$1` or `$1::int[]`, also in brackets: an array that a client sends.
+fn is_array_parameter(mut expression: &Expr) -> bool {
+    while let Expr::Nested(inner) = expression {
+        expression = inner;
+    }
+    // The same as where `$1::int[]` becomes an array, so that no other cast gets here.
+    if let Expr::Cast {
+        kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
+        expr,
+        data_type: ast::DataType::Array(_),
+        format: None,
+    } = expression
+    {
+        expression = expr;
+    }
+    matches!(
+        expression,
+        Expr::Value(ast::ValueWithSpan {
+            value: ast::Value::Placeholder(_),
+            ..
+        })
     )
 }
 
