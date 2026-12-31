@@ -13,6 +13,52 @@ export const segment = [
   },
 ];
 
+{/* The header, from its first byte. The first three fields are blue: they are enough to know how much to read. The padding is gray. */}
+export const header = [
+  {
+    fields: [
+      { label: "Magic", value: "vdbsegm", bytes: 8, color: "blue" },
+      { label: "Version", value: "2", bytes: 4, color: "blue" },
+      { label: "Length", bytes: 4, color: "blue" },
+      { label: "Database ID", bytes: 16, color: "amber" },
+      { label: "Number", bytes: 8, color: "amber" },
+      { label: "Writer", bytes: 8, color: "amber" },
+      { label: "Log", bytes: 8, color: "amber" },
+      { label: "Time", bytes: 8, color: "amber" },
+      { label: "Next page ID", bytes: 8, color: "amber" },
+      { label: "Branches", color: "amber" },
+      { label: "Sections", color: "amber" },
+      { label: "CRC-32", bytes: 4, color: "amber" },
+      { label: "Zeros", subtle: true },
+    ],
+  },
+];
+
+{/* The sections of the header: a count, and then each section. Only one section is drawn. */}
+export const sections = [
+  { fields: [{ label: "Count", bytes: 4, color: "amber" }] },
+  {
+    label: "For each section",
+    fields: [
+      { label: "Kind", bytes: 4, color: "amber" },
+      { label: "Length", bytes: 4, color: "amber" },
+      { label: "Content", color: "amber" },
+    ],
+  },
+];
+
+{/* One page of a segment, in each of its two ways. */}
+export const packed = [
+  {
+    label: "Compressed",
+    fields: [
+      { label: "How", value: "1", bytes: 1, subtle: true },
+      { label: "LZ4", color: "green" },
+    ],
+  },
+  { label: "As it is", fields: [{ label: "Page", bytes: 4096, color: "green" }] },
+];
+
 # Segment
 
 Every flush writes one **segment**: a file with its new pages. A segment is written once, and
@@ -27,20 +73,104 @@ part of an object. The same segments can also be files in a directory on a local
   <figcaption>One segment: its header, and then its pages, one after the other.</figcaption>
 </figure>
 
-| Part   | What it has                                                                    |
-| ------ | ------------------------------------------------------------------------------ |
-| Header | The number of the segment, the time of the flush, the root of every branch, and the ID and length of each page |
-| Pages  | Sorted by ID. Each one is compressed on its own                                |
+| Part   | What it is                                                        |
+| ------ | ----------------------------------------------------------------- |
+| Header | What the segment is, the root of every branch, and a list of its pages |
+| Pages  | The pages, sorted by ID. Each one is compressed on its own        |
 
 The header has every root, and a root with its pages is a whole database. So a segment says by
 itself what the database was at its flush.
 
+A segment is named by its number, in 20 digits. The log files and the checkpoints that are kept
+beside the segments have the number of their segment:
+
+```text
+data/
+  segment/
+    00000000000000000041    One segment for each flush
+    00000000000000000042
+  log/
+    00000000000000000042    The log file with the commits between segment 41 and 42
+  checkpoint/
+    00000000000000000040    The page map at segment 40
+```
+
+In object storage, these are the names of the objects.
+
 ---
 
-## Compressed page by page
+## Header
+
+Every number in a segment has its lowest byte first.
+
+<figure>
+  <RowEncoding groups={header} />
+  <figcaption>The header, from its first byte. The first 16 bytes say how long it is.</figcaption>
+</figure>
+
+| Field        | Bytes  | What it has                                                                      |
+| ------------ | ------ | -------------------------------------------------------------------------------- |
+| Magic        | 8      | The text `vdbsegm`, and one zero. It says that this is a segment                 |
+| Version      | 4      | 2, the version of the format. A segment of another version is refused            |
+| Length       | 4      | How many bytes the header takes, from the magic to the end of the CRC-32         |
+| Database ID  | 16     | A segment of another database is refused                                         |
+| Number       | 8      | The number of the segment                                                        |
+| Writer       | 8      | A random number, new each time a server opens the database. So two servers never write the same bytes |
+| Log          | 8      | The ID of the [log](log.mdx) of that server. After a crash, the log knows by it whether another server wrote since |
+| Time         | 8      | When the flush began, in milliseconds since 1970                                 |
+| Next page ID | 8      | No page has this ID, or a higher one                                             |
+| Branches     | Varies | The root of every branch, written like [the branches](log.mdx#branches) of a log file |
+| Sections     | Varies | [The list of the pages](#sections)                                               |
+| CRC-32       | 4      | The checksum of everything before it                                             |
+| Zeros        | Varies | Up to the next multiple of 4096 bytes. The pages begin there                     |
+
+To read a header, we read the first 16 bytes of the segment. They have the length, so we know
+how many bytes more to read. No page is read for it.
+
+### Sections
+
+The rest of the header is in sections. Each has a kind, so a later version can add a new one.
+
+<figure>
+  <RowEncoding groups={sections} />
+  <figcaption>The sections. The three fields are there once for each section.</figcaption>
+</figure>
+
+| Kind | Section        | What it has                                                                    |
+| ---- | -------------- | ------------------------------------------------------------------------------ |
+| 1    | Page IDs       | How many pages there are, the ID of the first, and for each one after it the difference to the ID before |
+| 3    | Lengths        | How many bytes each page takes in the segment, in the same order               |
+| 2    | Restored pages | Only after a [restore](point-in-time-recovery.mdx): pages of older segments that are needed again, and where they are |
+
+These numbers are small, so they are written with 7 bits in each byte, the lowest bits first.
+The top bit of a byte says that another byte follows.
+
+A segment with a section of a kind that we do not know is refused, as we would misunderstand
+it.
+
+---
+
+## Pages
+
+The pages come after the header, one after the other, in the order of the page IDs. The header
+has the length of each page. So a page starts where the header ends, plus the lengths of the
+pages before it.
 
 Each page is compressed on its own, with LZ4. So to read one page, we need only the bytes of
 that page.
+
+<figure>
+  <RowEncoding groups={packed} />
+  <figcaption>One page in a segment. A page that does not get shorter is saved as it is.</figcaption>
+</figure>
+
+| A page is saved as | Length          | What it has                                             |
+| ------------------ | --------------- | ------------------------------------------------------- |
+| Compressed         | Less than 4096  | One byte that says how, which is always 1 for LZ4. Then the page, compressed |
+| As it is           | 4096            | The page                                                |
+
+The length says which of the two it is. A page has no checksum here, as it has
+[one of its own](page.mdx#checksum).
 
 <Tradeoff>
   Compressing several pages together makes a segment smaller. We measured blocks of 16 KB and of
