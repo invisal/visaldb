@@ -65,7 +65,8 @@ With several clients, the turn is still the limit. What I found, and did not do,
 changes what is on the disk at which moment:
 
 - **The next turn waits for the `fdatasync` of this one.** Its pages could be built and packed
-  in that time. This changes the order of steps that crash safety depends on.
+  in that time. This changes the order of steps that crash safety depends on. Done in
+  [018](018-one-sync-for-several-commits.md).
 - **4 MB of zeros are written, and synced, when the log grows**, inside a turn. That is where
   the slowest commits come from. [Lesson 024](../lessons/024-a-sync-that-saves-the-size.md)
   says why the zeros are needed.

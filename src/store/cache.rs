@@ -7,7 +7,9 @@ use std::{
     },
 };
 
-use super::{Commit, Gc, PAGE_SIZE, Page, PageId, PageStore, PinnedRoot, Restore, Result, Root};
+use super::{
+    Commit, Gc, PAGE_SIZE, Page, PageId, PageStore, PinnedRoot, Restore, Result, Root, Written,
+};
 
 /// Must be a power of two.
 const SHARDS: usize = 16;
@@ -270,6 +272,22 @@ impl<S: PageStore> PageStore for Cache<S> {
             self.shard(*id).insert(self.key(*id), page.clone());
         }
         self.store.commit(branch, commit).await
+    }
+
+    async fn write_commit(&self, branch: &str, commit: Commit) -> Result<(Root, Written)> {
+        // Before it, as in `commit`.
+        for (id, page) in &commit.pages {
+            self.shard(*id).insert(self.key(*id), page.clone());
+        }
+        self.store.write_commit(branch, commit).await
+    }
+
+    async fn sync_commit(&self, written: Written) -> Result<()> {
+        self.store.sync_commit(written).await
+    }
+
+    async fn newest_root(&self, branch: &str) -> Result<PinnedRoot> {
+        self.store.newest_root(branch).await
     }
 
     async fn root(&self, branch: &str) -> Result<PinnedRoot> {

@@ -66,6 +66,7 @@ still hold.
 | 053 | 2026-12-30 | [A request that is one bit from a drop](053-a-request-one-bit-from-a-drop.md) | A test that sends random requests keeps what it checks out of their reach |
 | 054 | 2026-12-30 | [A setting in a file that belongs to someone else](054-a-setting-in-a-file-of-someone-else.md) | A program writes only where it writes anyway |
 | 055 | 2026-12-31 | [A time that waits for memory](055-a-time-that-waits-for-memory.md) | A statement that reads tens of MB is measured several times, and the note gives the range |
+| 056 | 2026-12-31 | [The side that always runs second](056-the-side-that-always-runs-second.md) | Swap the order of a comparison, and believe only what both orders show |
 
 ## Adding a note
 

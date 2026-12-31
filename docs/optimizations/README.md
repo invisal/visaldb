@@ -23,6 +23,9 @@ to find that out again.
 | 015 | 2026-12-31 | [The first rows before the joins](015-first-rows-before-the-joins.md) | With `LEFT JOIN`, `ORDER BY` and `LIMIT 20`, only 20 rows need the join |
 | 016 | 2026-12-31 | [Rows go into the joins once](016-rows-into-joins-once.md) | Do not write NULL where a value is moved to next |
 | 017 | 2026-12-31 | [The way of the row before](017-the-way-of-the-row-before.md) | A subquery that runs for each row takes the index of the row before, and counts nothing |
+| 018 | 2026-12-31 | [One sync for several commits](018-one-sync-for-several-commits.md) | The next commit is written while the disk works for this one |
+| 019 | 2026-12-31 | [What packing a page costs](019-what-packing-a-page-costs.md) | Not kept: a faster way to pack a changed page does not show with 8 clients |
+| 020 | 2026-12-31 | [Where an UPDATE spends its time](020-where-an-update-spends-its-time.md) | Nothing to change: it is the commit, the answer and the plan, not the row |
 
 ## How to add one
 
@@ -67,9 +70,12 @@ the notes above were measured. In µs:
 3. **Decode what decides first.** For the first 10 rows of 20,000 without an index, decode the
    columns of `ORDER BY`, and the others only if the row is one of the first so far.
 
-With 8 clients, small statements that read reach 0.6 to 0.85 times the speed of PostgreSQL, and
-most that write 0.45 to 0.85 times. For those that write, the limit is the turn of a commit, see
-[010](010-pack-pages-on-several-threads.md).
+With 8 clients, small statements that read reach 0.6 to 0.85 times the speed of PostgreSQL. A
+row that is written with its commit reaches 0.9 times since
+[018](018-one-sync-for-several-commits.md), and 10 statements that write in one transaction 0.5
+to 0.95 times. For those, the limit is the work of the processor in the turn of a commit, for
+the 2 pages that each row changes, see [019](019-what-packing-a-page-costs.md) and
+[020](020-where-an-update-spends-its-time.md).
 
 The whole report was made without a memory limit on the server, see
 [lesson 047](../lessons/047-a-limit-that-slows-one-side.md). Two runs of it differ by up to 10%

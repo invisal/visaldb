@@ -17,7 +17,7 @@ use super::{
 use crate::{
     interrupt,
     numbers::Numbers,
-    store::{Commit, Error, PAGE_SIZE, Page, PageId, PageStore, PinnedRoot, Result, Root},
+    store::{Commit, Error, PAGE_SIZE, Page, PageId, PageStore, PinnedRoot, Result, Root, Written},
 };
 
 /// A node smaller than this is merged with a neighbor if both fit in one page.
@@ -132,6 +132,14 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
     /// Starts from the latest version of `branch`.
     pub async fn begin(store: &'a S, branch: &str) -> Result<Self> {
         let base = store.root(branch).await?;
+        Ok(Self::begin_at(store, branch.to_owned(), base))
+    }
+
+    /// Begins after the newest commit, also if it is not safe yet, as a commit does that is
+    /// written after others.
+    #[cfg(test)]
+    pub(crate) async fn begin_at_newest(store: &'a S, branch: &str) -> Result<Self> {
+        let base = store.newest_root(branch).await?;
         Ok(Self::begin_at(store, branch.to_owned(), base))
     }
 
@@ -530,10 +538,19 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
     /// Fails with [`Error::Conflict`] if someone else committed to the branch
     /// since `begin`. The whole transaction must then be run again. If the branch
     /// was deleted, this fails with [`Error::BranchNotFound`].
-    pub async fn commit(mut self) -> Result<Root> {
+    pub async fn commit(self) -> Result<Root> {
+        let store = self.store;
+        let (root, written) = self.commit_unsynced().await?;
+        store.sync_commit(written).await?;
+        Ok(root)
+    }
+
+    /// Like [`commit`](Self::commit), but returns once the store has written the changes,
+    /// before they are safe. See [`PageStore::write_commit`].
+    pub(crate) async fn commit_unsynced(mut self) -> Result<(Root, Written)> {
         self.check_time()?;
         if !self.is_changed() {
-            return Ok(*self.base);
+            return Ok((*self.base, Written::SAVED));
         }
         if self.deleted {
             self.last_leaf = None;
@@ -564,7 +581,7 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
             made_from,
             replaced,
         };
-        self.store.commit(&self.branch, commit).await
+        self.store.write_commit(&self.branch, commit).await
     }
 
     /// Finds the leaf for `key` and the place in it, as `LeafRef::search` does.

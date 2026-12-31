@@ -18,7 +18,11 @@
 //! has every state that the database went through after that, and when. So once its changes are
 //! in a segment, the store uploads it, for restores to a time between two segments.
 //!
-//! Every record is synced before the change is visible. A flush begins a new file, so once its
+//! Every record is synced before the change is visible. A record is written first, and synced
+//! in a second step, so that one sync can save several records: whoever writes the next one
+//! does not wait for the disk (see docs/optimizations/018-one-sync-for-several-commits.md).
+//! Until its sync, a record counts as little as one that was never written. A flush begins a
+//! new file, so once its
 //! segment is in the objects, all files before can be deleted. Only the end of the newest file
 //! can be torn by a crash, and is cut off there. Damage anywhere else stops opening, as it
 //! would lose changes that were reported as saved.
@@ -129,6 +133,9 @@ pub(super) struct Log {
     files: BTreeMap<u64, LogFile>,
     /// Where the next record goes in the last file.
     end: u64,
+    /// Up to where the records of the last file are synced. What is between this and `end` was
+    /// written, and can be lost.
+    synced: u64,
     /// How long the last file is, with the zeros after its records.
     allocated: u64,
     /// How many zeros to write next time.
@@ -188,6 +195,7 @@ impl Log {
             directory,
             files: BTreeMap::new(),
             end: 0,
+            synced: 0,
             allocated: 0,
             zeros: FIRST_ZEROS,
             pages: None,
@@ -238,6 +246,7 @@ impl Log {
             };
             log.files.insert(*number, file);
             log.end = end;
+            log.synced = end;
             log.allocated = length;
         }
         Ok((log, Recovered { id, states }))
@@ -255,6 +264,11 @@ impl Log {
         database: DatabaseId,
         time: u64,
     ) -> Result<u64> {
+        // Or the file before could end with records that nobody was told about, and that are
+        // newer than the base of this one.
+        if self.end != self.synced {
+            self.lose_unsynced();
+        }
         self.clean_end()?;
         let number = self.files.keys().next_back().map_or(1, |last| last + 1);
         let path = self.path(number);
@@ -286,6 +300,7 @@ impl Log {
         };
         self.files.insert(number, file);
         self.end = end;
+        self.synced = end;
         self.allocated = allocated;
         self.zeros = (FIRST_ZEROS * 2).min(ALLOCATE);
         Ok(number)
@@ -331,6 +346,44 @@ impl Log {
 
     /// Adds a change, and returns where its pages are once it is safe on the disk.
     pub fn append(&mut self, entry: &Entry) -> Result<Vec<(PageId, LogPage)>> {
+        let logged = self.write(entry)?;
+        let (file, end) = self.unsynced();
+        if let Err(error) = file.sync_data() {
+            self.lose_unsynced();
+            return Err(error.into());
+        }
+        self.synced_to(end);
+        Ok(logged)
+    }
+
+    /// The file that is written to, and where its records end. Syncing the file saves them up
+    /// to there, and then [`synced_to`](Self::synced_to) says so.
+    pub fn unsynced(&self) -> (Arc<DiskFile>, u64) {
+        let last = self.files.last_key_value().expect("a file to write to").1;
+        (last.file.clone(), self.end)
+    }
+
+    /// The records up to `end` are safe on the disk.
+    pub fn synced_to(&mut self, end: u64) {
+        self.synced = self.synced.max(end);
+    }
+
+    /// Whether every record that was written is synced.
+    pub fn is_synced(&self) -> bool {
+        self.end == self.synced
+    }
+
+    /// A sync failed, or a write. The records that were not synced do not count, and nothing
+    /// is written to this file any more: what the disk has of them is unknown
+    /// (see docs/lessons/001-failed-sync.md). The next file begins after zeros in their place.
+    pub fn lose_unsynced(&mut self) {
+        self.end = self.synced;
+        self.is_torn = true;
+    }
+
+    /// Writes a change without syncing it, and returns where its pages are. They can be read
+    /// from there at once, but the change only counts once the file is synced.
+    pub fn write(&mut self, entry: &Entry) -> Result<Vec<(PageId, LogPage)>> {
         if self.is_torn || self.has_broken_file {
             let reason = "the local log could not be written before";
             return Err(Error::Io(io::Error::other(reason)));
@@ -356,7 +409,7 @@ impl Log {
             logged.push((*id, page));
         }
         let record = frame(writer.0)?;
-        // Until it is safe.
+        // Until it is written.
         self.is_torn = true;
         let end = self.end + record.len() as u64;
         if end > self.allocated {
@@ -372,7 +425,6 @@ impl Log {
             return Err(Error::Io(io::Error::other("the disk failed")));
         }
         file.write_all_at(&record, self.end)?;
-        file.sync_data()?;
         self.is_torn = false;
         self.end += record.len() as u64;
         log_pages.saved();

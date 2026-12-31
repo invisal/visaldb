@@ -47,6 +47,9 @@ struct Place {
     waker: Option<Waker>,
     /// Set if the first one in the queue can commit this one too.
     offer: Option<Arc<Offer>>,
+    /// Someone wrote its offer, and it waits for the result. It no longer counts for who is
+    /// first.
+    written: bool,
 }
 
 /// A transaction that is ready to be committed by another one, together with its own
@@ -88,6 +91,8 @@ struct Logged {
     /// The keys that each of its transactions changed. `None` if not known, so this
     /// conflicts with everything.
     writes: Option<Vec<Arc<Keys>>>,
+    /// The disk has it, so every transaction that begins from now on has it too.
+    is_safe: bool,
 }
 
 impl Branches {
@@ -100,6 +105,7 @@ impl Branches {
             id,
             waker: None,
             offer: None,
+            written: false,
         });
         Turn {
             branches: self,
@@ -115,8 +121,11 @@ impl Branches {
         let mut state = self.lock();
         let id = state.next_id();
         let entry = state.branch(branch);
+        // The root that it reads next has all commits that are safe, and can lack the others.
+        let is_unsafe = |logged: &Logged| !logged.is_safe;
+        let safe = entry.log.iter().position(is_unsafe);
         let open = Open {
-            first_commit: entry.removed + entry.log.len() as u64,
+            first_commit: entry.removed + safe.unwrap_or(entry.log.len()) as u64,
             deadline,
         };
         entry.open.insert(id, open);
@@ -166,7 +175,10 @@ impl State {
     fn clean(&mut self, name: &str) {
         if let Some(branch) = self.branches.get_mut(name) {
             branch.clean_log();
-            if branch.queue.is_empty() && branch.open.is_empty() {
+            // A commit that is not safe yet is not in the root that the next transaction
+            // begins with, so its keys are still needed.
+            let is_safe = branch.log.iter().all(|logged| logged.is_safe);
+            if branch.queue.is_empty() && branch.open.is_empty() && is_safe {
                 self.branches.remove(name);
             }
         }
@@ -177,7 +189,10 @@ impl Branch {
     fn clean_log(&mut self) {
         let now = Instant::now();
         let active = self.open.values().filter(|open| open.deadline > now);
-        let needed = active.map(|open| open.first_commit).min();
+        // A transaction that begins now can lack the commits that are not safe yet.
+        let not_safe = self.log.iter().position(|logged| !logged.is_safe);
+        let not_safe = not_safe.map(|index| self.removed + index as u64);
+        let needed = active.map(|open| open.first_commit).chain(not_safe).min();
         while !self.log.is_empty()
             && (needed.is_none_or(|needed| self.removed < needed) || self.log_bytes > MAX_LOG_BYTES)
         {
@@ -205,6 +220,11 @@ impl Logged {
     }
 }
 
+/// Who has the turn: the first whose offer nobody wrote.
+fn first(queue: &VecDeque<Place>) -> Option<usize> {
+    queue.iter().position(|place| !place.written)
+}
+
 /// A place in the queue of a branch. Dropping it leaves the queue.
 pub struct Turn<'a> {
     branches: &'a Branches,
@@ -218,7 +238,7 @@ impl Turn<'_> {
     pub fn is_first(&self) -> bool {
         let mut state = self.branches.lock();
         let queue = &state.branch(&self.branch).queue;
-        queue.front().is_some_and(|place| place.id == self.id)
+        first(queue).is_some_and(|place| queue[place].id == self.id)
     }
 
     /// Lets the first one in the queue commit this too, while this waits.
@@ -237,8 +257,27 @@ impl Turn<'_> {
     pub fn offers(&self) -> Vec<Arc<Offer>> {
         let mut state = self.branches.lock();
         let queue = &state.branch(&self.branch).queue;
-        let others = queue.iter().skip(1);
+        let others = queue.iter().skip_while(|place| place.id != self.id).skip(1);
         others.map_while(|place| place.offer.clone()).collect()
+    }
+
+    /// Leaves the queue, so that the next one has the turn, while those who made these offers
+    /// wait on for [`finish`](Self::finish). Only the first one in the queue may call this,
+    /// after it wrote them.
+    pub fn pass_on(&self, offers: &[Arc<Offer>]) {
+        let mut state = self.branches.lock();
+        let queue = &mut state.branch(&self.branch).queue;
+        for place in queue.iter_mut() {
+            let own = place.offer.as_ref();
+            place.written |=
+                own.is_some_and(|own| offers.iter().any(|each| Arc::ptr_eq(each, own)));
+        }
+        queue.retain(|place| place.id != self.id);
+        let next = first(queue).and_then(|place| queue[place].waker.take());
+        drop(state);
+        if let Some(waker) = next {
+            waker.wake();
+        }
     }
 
     /// Tells those who made these offers what came out. They are no longer in the queue.
@@ -274,7 +313,7 @@ impl Turn<'_> {
             let queue = &mut state.branch(&self.branch).queue;
             let place = queue.iter().position(|place| place.id == self.id);
             let place = place.expect("this place is in the queue");
-            if place == 0 {
+            if first(queue) == Some(place) {
                 return Poll::Ready(None);
             }
             queue[place].waker = Some(context.waker().clone());
@@ -298,10 +337,23 @@ impl Turn<'_> {
             before,
             after,
             writes,
+            is_safe: false,
         };
         branch.log_bytes += logged.size();
         branch.log.push_back(logged);
         branch.clean_log();
+    }
+
+    /// The commit that made this root is safe on the disk, and so are all before it.
+    pub fn settled(&self, after: Root) {
+        let mut state = self.branches.lock();
+        let log = &mut state.branch(&self.branch).log;
+        if let Some(last) = log.iter().rposition(|logged| logged.after == after) {
+            log.iter_mut()
+                .take(last + 1)
+                .for_each(|logged| logged.is_safe = true);
+        }
+        state.clean(&self.branch);
     }
 
     /// Returns the keys changed by all commits from `base` to `latest`, or `None`
@@ -325,7 +377,7 @@ impl Drop for Turn<'_> {
         let queue = &mut state.branch(&self.branch).queue;
         queue.retain(|place| place.id != self.id);
         // If this one was not the first, waking the first again does no harm.
-        let next = queue.front_mut().and_then(|place| place.waker.take());
+        let next = first(queue).and_then(|place| queue[place].waker.take());
         state.clean(&self.branch);
         // Waking can run other code, which may need the lock.
         drop(state);

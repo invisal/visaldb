@@ -2,7 +2,9 @@
 //!
 //! Random changes, new files and deletes, like a store does them. An operation of the disk fails,
 //! or the program ends there. Then it starts again, or the power has failed before. Each time,
-//! what was confirmed must be there, and what was not is there completely or not at all.
+//! what was confirmed must be there, and what was not is there completely or not at all. Of
+//! several changes that were written before one sync, any number of the first ones can be there,
+//! and never one without those before it.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -34,8 +36,9 @@ fn change_of(branches: &BTreeMap<String, Root>) -> u64 {
 #[derive(Default)]
 struct Model {
     confirmed: Vec<(u64, u64)>,
-    /// One that failed. Nobody knows whether it is there, until the log begins a new file.
-    unknown: Option<u64>,
+    /// Those that failed, or were not synced, in the order they were written. Nobody knows how
+    /// many of the first ones are there, until the log begins a new file.
+    unknown: Vec<u64>,
     /// Those that a segment has. Their files are deleted, but can come back.
     deleted: Vec<u64>,
     pages: HashMap<u64, Vec<(PageId, Page)>>,
@@ -45,16 +48,17 @@ struct Model {
 }
 
 impl Model {
-    /// Returns whether the unknown change is there.
-    fn check(&self, recovered: Recovered) -> bool {
+    /// Returns how many of the unknown changes are there.
+    fn check(&self, recovered: Recovered) -> usize {
         let Some(last) = recovered.states.last() else {
             assert!(self.confirmed.is_empty(), "everything is lost");
-            return false;
+            return 0;
         };
         let last = change_of(&last.branches);
-        let has_unknown = self.unknown == Some(last);
+        let kept = self.unknown.iter().position(|unknown| *unknown == last);
+        let kept = kept.map_or(0, |index| index + 1);
         assert!(
-            has_unknown || last == self.now,
+            kept > 0 || last == self.now,
             "the newest state is {last}, and not {} or {:?}",
             self.now,
             self.unknown
@@ -70,19 +74,23 @@ impl Model {
             }
         }
         let mut expected: Vec<_> = self.confirmed.iter().map(|(change, _)| *change).collect();
-        expected.extend(self.unknown.filter(|_| has_unknown));
+        expected.extend(&self.unknown[..kept]);
         let old = found.len().saturating_sub(expected.len());
         assert_eq!(found[old..], expected, "after {:?}", &found[..old]);
         let is_deleted = |change| self.deleted.contains(change);
         assert!(found[..old].iter().all(is_deleted), "{:?}", &found[..old]);
-        has_unknown
+        kept
     }
 }
 
 #[derive(Debug, Default)]
 struct Counts {
     confirmed: usize,
+    /// Syncs that saved more than one change.
+    together: usize,
     recovered: usize,
+    /// Starts that found some of the changes of one sync, and not all.
+    some_of_several: usize,
     failed: usize,
     killed: usize,
     power_failures: usize,
@@ -141,19 +149,19 @@ fn session(
         fake: Some(fake.clone()),
     };
     let (mut log, recovered) = Log::open(&disk, &directory.join("log"), DATABASE)?;
-    let has_unknown = model.check(recovered);
-    let now = match model.unknown {
-        Some(unknown) if has_unknown => unknown,
-        _ => model.now,
+    let kept = model.check(recovered);
+    let now = match kept {
+        0 => model.now,
+        kept => model.unknown[kept - 1],
     };
     // Only when this has worked, the store is open, and others see what was found.
     let mut file = log.begin(&branches(now), DATABASE, 1)?;
     model.now = now;
-    if let Some(unknown) = model.unknown.take_if(|_| has_unknown) {
+    counts.some_of_several += usize::from(kept > 0 && kept < model.unknown.len());
+    for unknown in model.unknown.drain(..).take(kept) {
         model.confirmed.push((unknown, file - 1));
         counts.recovered += 1;
     }
-    model.unknown = None;
 
     let mut has_failed = false;
     for _ in 0..random.below(25) {
@@ -161,7 +169,45 @@ fn session(
             return Ok(());
         }
         match random.below(10) {
-            0..7 if !has_failed => {
+            // Several changes are written, and then one sync saves them all.
+            0..3 if !has_failed => {
+                let mut is_written = true;
+                let count = 1 + random.below(3);
+                for _ in 0..count {
+                    let change = model.next;
+                    model.next += 1;
+                    let pages = random_pages(random, change);
+                    let entry = Entry {
+                        time: 1,
+                        branches: &branches(change),
+                        next_page_id: 1,
+                        pages: &pages,
+                        made_from: &HashMap::new(),
+                        replaced: None,
+                    };
+                    is_written = log.write(&entry).is_ok();
+                    model.pages.insert(change, pages);
+                    model.unknown.push(change);
+                    if !is_written {
+                        break;
+                    }
+                }
+                let (unsynced, end) = log.unsynced();
+                if is_written && unsynced.sync_data().is_ok() {
+                    log.synced_to(end);
+                    for change in model.unknown.drain(..) {
+                        model.confirmed.push((change, file));
+                        model.now = change;
+                        counts.confirmed += 1;
+                    }
+                    counts.together += usize::from(count > 1);
+                } else {
+                    log.lose_unsynced();
+                    has_failed = true;
+                    counts.failed += 1;
+                }
+            }
+            3..7 if !has_failed => {
                 let change = model.next;
                 model.next += 1;
                 let pages = random_pages(random, change);
@@ -181,7 +227,7 @@ fn session(
                     counts.confirmed += 1;
                 } else {
                     // The store changes nothing any more, but it can still flush.
-                    model.unknown = Some(change);
+                    model.unknown.push(change);
                     has_failed = true;
                     counts.failed += 1;
                 }
@@ -189,7 +235,7 @@ fn session(
             7 | 8 => {
                 if let Ok(new) = log.begin(&branches(model.now), DATABASE, 1) {
                     file = new;
-                    model.unknown = None;
+                    model.unknown.clear();
                 }
             }
             9 => {
@@ -218,6 +264,10 @@ fn what_the_log_confirmed_survives_any_failure() {
         "{counts:?}"
     );
     assert!(counts.failed > 200 && counts.killed > 200, "{counts:?}");
+    assert!(
+        counts.together > 500 && counts.some_of_several > 10,
+        "{counts:?}"
+    );
     assert!(counts.power_failures > 1_000, "{counts:?}");
 }
 

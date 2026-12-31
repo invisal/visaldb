@@ -14,7 +14,7 @@ use crate::{
     interrupt,
     numbers::Numbers,
     relational::catalog::check_format,
-    store::{PageStore, Restore, RestoreTo, Root},
+    store::{PageStore, Restore, RestoreTo, Root, Written},
 };
 
 /// How long a write transaction can be open, unless set otherwise.
@@ -225,6 +225,9 @@ impl<S: PageStore> Database<S> {
     ) -> Result<Writer<'_, S>> {
         let turn = self.branches.join(branch);
         turn.wait().await;
+        // It begins with all commits before it, or it would conflict with one that is
+        // written and not safe yet.
+        self.store.sync_commit(Written::ALL).await?;
         let mut txn = match time_limit {
             Some(limit) => {
                 let deadline = Instant::now() + limit;
@@ -311,9 +314,10 @@ impl<S: PageStore> Writer<'_, S> {
         Ok(root)
     }
 
-    /// Only one transaction at a time is saved, which takes as long as the disk needs. All
-    /// that get ready meanwhile have to wait, and the first of them saves all of them
-    /// together.
+    /// Only one transaction at a time is written, and all that get ready meanwhile have to
+    /// wait, and the first of them writes all of them together. It then lets the next one
+    /// write, and waits until the disk has its own: so the processor works for the next
+    /// commit while the disk works for this one.
     async fn save(mut self) -> Result<Root> {
         let tracked = self.txn.finish_tracking()?.map(Arc::new);
         if !self.txn.is_changed() {
@@ -338,7 +342,8 @@ impl<S: PageStore> Writer<'_, S> {
             }
         };
 
-        let latest = self.database.store.root(&self.branch).await?;
+        // With the commits that are written and not safe yet: this one is written after them.
+        let latest = self.database.store.newest_root(&self.branch).await?;
         let version = *latest;
         check_conflict(turn, tracked.as_deref(), self.txn.base(), version, &[])?;
         let writes = tracked.and_then(|tracked| tracked.writes.clone());
@@ -385,30 +390,32 @@ impl<S: PageStore> Writer<'_, S> {
             turn,
             offers: saved,
         };
-        let result = txn.commit().await;
-        let saved = std::mem::take(&mut saving.offers);
-        let after = match result {
-            Ok(after) => after,
+        let (after, unsynced) = match txn.commit_unsynced().await {
+            Ok(written) => written,
             // The store does not know whether it saved them, so they must not try again.
-            Err(Error::CommitUnknown) => {
-                let unknown = saved
-                    .into_iter()
-                    .map(|offer| (offer, Err(Error::CommitUnknown)));
-                turn.finish(unknown);
-                return Err(Error::CommitUnknown);
-            }
+            // Dropping `saving` tells them.
+            Err(Error::CommitUnknown) => return Err(Error::CommitUnknown),
             // Certainly not saved: the others are still in the queue, and try it themselves.
-            Err(error) => return Err(error),
+            Err(error) => {
+                saving.offers.clear();
+                return Err(error);
+            }
         };
+        // Nothing waits between the write and these, so the next one always knows this commit.
         turn.committed(before, after, written);
+        turn.pass_on(&saving.offers);
+        self.database.store.sync_commit(unsynced).await?;
+        // After the store has it, so that whoever begins from now on reads a root with it.
+        turn.settled(after);
+        let saved = std::mem::take(&mut saving.offers);
         turn.finish(saved.into_iter().map(|offer| (offer, Ok(after))));
         Ok(after)
     }
 }
 
 /// Others whose changes are being saved. If this is dropped before the result is known, for
-/// example because a connection broke, the changes may be saved or not. So the others must not
-/// try again, as that could make their changes twice.
+/// example because a connection broke or the disk failed, the changes may be saved or not. So
+/// the others must not try again, as that could make their changes twice.
 struct Saving<'t, 'a> {
     turn: &'t Turn<'a>,
     offers: Vec<Arc<Offer>>,
@@ -470,7 +477,8 @@ impl<S> DerefMut for Writer<'_, S> {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::BTreeMap,
+        collections::{BTreeMap, HashSet},
+        future::poll_fn,
         pin::Pin,
         task::{Context, Poll, Waker},
         thread,
@@ -480,7 +488,8 @@ mod tests {
     use crate::{
         btree::{Order, collect_garbage},
         store::{
-            DirObjects, MAIN_BRANCH, MemoryStore, S3Store,
+            Commit, DirObjects, Durability, Gc, LocalLog, MAIN_BRANCH, MemoryObjects, MemoryStore,
+            Page, PageId, PinnedRoot, S3Options, S3Store,
             s3::sim::{Hold, SimObjects},
         },
         test_util::{CountingStore, Random, TemporaryDirectory, block_on, for_long, read_all, run},
@@ -1254,6 +1263,238 @@ mod tests {
         let records = run(read_all(&snapshot)).unwrap();
         assert_eq!(records.len(), 801);
         assert_eq!(records[&b"sum"[..]], 80_u32.to_be_bytes());
+    }
+
+    /// A store with a local log, whose disk can be held: commits are written, and their sync
+    /// waits until the test lets it go, or fails.
+    struct Held {
+        inner: S3Store<MemoryObjects>,
+        is_held: AtomicBool,
+        fails: AtomicBool,
+        _directory: TemporaryDirectory,
+    }
+
+    impl Held {
+        fn database() -> Database<Self> {
+            let directory = TemporaryDirectory::new("held");
+            let options = S3Options {
+                durability: Durability::Local(LocalLog::new(directory.path())),
+                ..S3Options::default()
+            };
+            let inner = run(S3Store::open_with(MemoryObjects::new(), options)).unwrap();
+            Database::new(Self {
+                inner,
+                is_held: AtomicBool::new(true),
+                fails: AtomicBool::new(false),
+                _directory: directory,
+            })
+        }
+
+        fn let_go(&self) {
+            self.is_held.store(false, Ordering::Relaxed);
+        }
+    }
+
+    impl PageStore for Held {
+        async fn branches(&self) -> Result<Vec<String>> {
+            self.inner.branches().await
+        }
+        async fn restore(&self, restore: Restore<'_>) -> Result<u64> {
+            self.inner.restore(restore).await
+        }
+        async fn root(&self, branch: &str) -> Result<PinnedRoot> {
+            self.inner.root(branch).await
+        }
+        async fn newest_root(&self, branch: &str) -> Result<PinnedRoot> {
+            self.inner.newest_root(branch).await
+        }
+        async fn create_branch(&self, name: &str, from: &str) -> Result<Root> {
+            self.inner.create_branch(name, from).await
+        }
+        async fn delete_branch(&self, name: &str) -> Result<()> {
+            self.inner.delete_branch(name).await
+        }
+        async fn allocate(&self, runs: &[u64]) -> Result<Vec<PageId>> {
+            self.inner.allocate(runs).await
+        }
+        async fn read(&self, ids: &[PageId]) -> Result<Vec<Page>> {
+            self.inner.read(ids).await
+        }
+        async fn commit(&self, branch: &str, commit: Commit) -> Result<Root> {
+            self.inner.commit(branch, commit).await
+        }
+        async fn write_commit(&self, branch: &str, commit: Commit) -> Result<(Root, Written)> {
+            self.inner.write_commit(branch, commit).await
+        }
+        async fn sync_commit(&self, written: Written) -> Result<()> {
+            // The test polls again, so nothing wakes this.
+            poll_fn(|_| match self.is_held.load(Ordering::Relaxed) {
+                true => Poll::Pending,
+                false => Poll::Ready(()),
+            })
+            .await;
+            if self.fails.load(Ordering::Relaxed) {
+                return Err(Error::CommitUnknown);
+            }
+            self.inner.sync_commit(written).await
+        }
+        async fn used_pages(&self) -> Result<u64> {
+            self.inner.used_pages().await
+        }
+        async fn begin_gc(&self) -> Result<Gc> {
+            self.inner.begin_gc().await
+        }
+        async fn finish_gc(&self, gc: Gc, live: &HashSet<PageId>) -> Result<u64> {
+            self.inner.finish_gc(gc, live).await
+        }
+    }
+
+    fn has(database: &Database<Held>, key: &[u8]) -> bool {
+        let snapshot = run(database.read(MAIN_BRANCH)).unwrap();
+        run(snapshot.get(key)).unwrap().is_some()
+    }
+
+    fn version(database: &Database<Held>) -> (u64, u64) {
+        let safe = run(database.store().root(MAIN_BRANCH)).unwrap();
+        let newest = run(database.store().newest_root(MAIN_BRANCH)).unwrap();
+        (safe.version.0, newest.version.0)
+    }
+
+    #[test]
+    fn the_next_commit_is_written_while_one_waits_for_the_disk() {
+        let database = Held::database();
+        let commit_of = |key: &'static [u8]| {
+            let mut txn = run(database.write(MAIN_BRANCH)).unwrap();
+            run(txn.put(key, b"")).unwrap();
+            Box::pin(txn.commit())
+        };
+        let (start, _) = version(&database);
+        let mut first = commit_of(b"a");
+        assert!(poll(&mut first).is_pending());
+        // It is written, and does not count.
+        assert_eq!(version(&database), (start, start + 1));
+        assert!(!has(&database, b"a"));
+
+        // The second one began without the first, and is written after it at once.
+        let mut second = commit_of(b"b");
+        assert!(poll(&mut second).is_pending());
+        assert_eq!(version(&database), (start, start + 2));
+
+        // One that began without the first and read what it changed must not be saved after it.
+        let mut reader = run(database.write(MAIN_BRANCH)).unwrap();
+        assert_eq!(run(reader.get(b"a")).unwrap(), None);
+        run(reader.put(b"c", b"")).unwrap();
+        assert!(matches!(run(reader.commit()), Err(Error::Conflict { .. })));
+        // Not even when no other transaction is open that needs to know the first.
+        drop(first);
+        drop(second);
+        let mut reader = run(database.write(MAIN_BRANCH)).unwrap();
+        assert_eq!(run(reader.get(b"b")).unwrap(), None);
+        run(reader.put(b"c", b"")).unwrap();
+        assert!(matches!(run(reader.commit()), Err(Error::Conflict { .. })));
+
+        // Those whose client left count with the next sync.
+        database.store().let_go();
+        let mut third = commit_of(b"d");
+        assert!(matches!(poll(&mut third), Poll::Ready(Ok(_))));
+        assert_eq!(version(&database), (start + 3, start + 3));
+        assert!(has(&database, b"a") && has(&database, b"b") && has(&database, b"d"));
+        assert!(!has(&database, b"c"));
+        drop(third);
+        assert!(database.branches.is_empty());
+    }
+
+    #[test]
+    fn those_that_were_written_together_wait_for_the_disk_together() {
+        let database = Held::database();
+        let commit_of = |key: &'static [u8]| {
+            let mut txn = run(database.write(MAIN_BRANCH)).unwrap();
+            run(txn.put(key, b"")).unwrap();
+            Box::pin(txn.commit())
+        };
+        let (start, _) = version(&database);
+        // The first has the turn, and two more wait behind it with their offers.
+        let turn = database.branches.join(MAIN_BRANCH);
+        let mut first = commit_of(b"a");
+        let mut second = commit_of(b"b");
+        let mut third = commit_of(b"c");
+        for commit in [&mut first, &mut second, &mut third] {
+            assert!(poll(commit).is_pending());
+        }
+        drop(turn);
+        // It writes all three, and waits for the disk.
+        assert!(poll(&mut first).is_pending());
+        assert_eq!(version(&database), (start, start + 1));
+        assert!(poll(&mut second).is_pending());
+
+        // The next one does not wait behind those two, and they do not take its turn.
+        let mut fourth = commit_of(b"d");
+        assert!(poll(&mut fourth).is_pending());
+        assert_eq!(version(&database), (start, start + 2));
+        assert!(poll(&mut second).is_pending() && poll(&mut third).is_pending());
+        assert_eq!(version(&database), (start, start + 2));
+
+        database.store().let_go();
+        // Only the one that wrote them can tell them.
+        assert!(poll(&mut second).is_pending());
+        let Poll::Ready(Ok(root)) = poll(&mut first) else {
+            panic!("the first is safe");
+        };
+        assert_eq!(root.version.0, start + 1);
+        for commit in [&mut second, &mut third] {
+            assert!(matches!(poll(commit), Poll::Ready(Ok(same)) if same == root));
+        }
+        assert!(matches!(poll(&mut fourth), Poll::Ready(Ok(_))));
+        for key in [b"a", b"b", b"c", b"d"] {
+            assert!(has(&database, key));
+        }
+        drop((first, second, third, fourth));
+        assert!(database.branches.is_empty());
+    }
+
+    #[test]
+    fn a_disk_that_fails_is_unknown_for_all_that_were_written_together() {
+        let database = Held::database();
+        let commit_of = |key: &'static [u8]| {
+            let mut txn = run(database.write(MAIN_BRANCH)).unwrap();
+            run(txn.put(key, b"")).unwrap();
+            Box::pin(txn.commit())
+        };
+        let turn = database.branches.join(MAIN_BRANCH);
+        let mut first = commit_of(b"a");
+        let mut second = commit_of(b"b");
+        assert!(poll(&mut first).is_pending() && poll(&mut second).is_pending());
+        drop(turn);
+        assert!(poll(&mut first).is_pending());
+        database.store().fails.store(true, Ordering::Relaxed);
+        database.store().let_go();
+        for commit in [&mut first, &mut second] {
+            assert!(matches!(
+                poll(commit),
+                Poll::Ready(Err(Error::CommitUnknown))
+            ));
+        }
+        drop((first, second));
+        // What they changed stays known, as nobody knows whether the next root has it.
+        assert_eq!(database.branches.queue_len(MAIN_BRANCH), 0);
+        assert_eq!(database.branches.log_len(MAIN_BRANCH), 1);
+    }
+
+    /// A transaction that makes the others wait begins with every commit before it.
+    #[test]
+    fn an_exclusive_transaction_begins_after_what_was_written() {
+        let database = Held::database();
+        let mut txn = run(database.write(MAIN_BRANCH)).unwrap();
+        run(txn.put(b"a", b"")).unwrap();
+        let mut first = Box::pin(txn.commit());
+        assert!(poll(&mut first).is_pending());
+        database.store().let_go();
+        let mut exclusive = run(database.write_exclusive(MAIN_BRANCH)).unwrap();
+        assert!(run(exclusive.get(b"a")).unwrap().is_some());
+        run(exclusive.put(b"b", b"")).unwrap();
+        run(exclusive.commit()).unwrap();
+        assert!(matches!(poll(&mut first), Poll::Ready(Ok(_))));
+        assert!(has(&database, b"a") && has(&database, b"b"));
     }
 
     #[test]

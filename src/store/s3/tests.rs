@@ -9,6 +9,7 @@ use std::{
 
 use super::{
     CHECKPOINT_EVERY, CLOCK, Durability, LocalLog, MIN_RETENTION, S3Options, S3Store,
+    disk::fake::{DiskFailure, FakeDisk},
     disk_cache::{DiskCache, PIECE},
     headers::AT_ONCE,
     now, segment_key,
@@ -21,7 +22,7 @@ use crate::{
     relational::Value,
     store::{
         DirObjects, Error, MAIN_BRANCH, MemoryObjects, ObjectStore, PAGE_SIZE, PageId, PageStore,
-        Put, Restore, RestoreTo, Root,
+        Put, Restore, RestoreTo, Root, Written,
     },
     test_util::{Random, TemporaryDirectory, block_on, for_long, read_all, run, with_seed},
 };
@@ -1038,6 +1039,185 @@ fn a_failed_write_to_the_log_is_unknown_and_stops_changes() {
     // Half a record is cut off.
     assert_eq!(get(&store, MAIN_BRANCH, b"b"), None);
     put(&store, MAIN_BRANCH, b"c", b"3").unwrap();
+}
+
+/// Writes a commit after the newest one, without the sync that makes it count.
+fn write<O: ObjectStore>(store: &S3Store<O>, key: &[u8]) -> (Root, Written) {
+    let mut txn = run(WriteTxn::begin_at_newest(store, MAIN_BRANCH)).unwrap();
+    run(txn.put(key, b"")).unwrap();
+    run(txn.commit_unsynced()).unwrap()
+}
+
+fn has<O: ObjectStore>(store: &S3Store<O>, key: &[u8]) -> bool {
+    get(store, MAIN_BRANCH, key).is_some()
+}
+
+#[test]
+fn a_commit_that_is_written_counts_after_a_sync() {
+    let directory = TemporaryDirectory::new("log-written");
+    let objects = MemoryObjects::new();
+    let store = run(S3Store::open_with(objects.clone(), local(&directory))).unwrap();
+    put(&store, MAIN_BRANCH, b"a", b"").unwrap();
+    let old = *run(store.root(MAIN_BRANCH)).unwrap();
+
+    // The second one is written after the first, which is not synced.
+    let (first_root, first) = write(&store, b"b");
+    let (second_root, second) = write(&store, b"c");
+    assert_eq!(second_root.version.0, old.version.0 + 2);
+    assert_eq!(*run(store.newest_root(MAIN_BRANCH)).unwrap(), second_root);
+    // Nobody else has them, and a commit after the old root is too late.
+    assert_eq!(*run(store.root(MAIN_BRANCH)).unwrap(), old);
+    assert!(!has(&store, b"b") && !has(&store, b"c"));
+    assert!(matches!(
+        put(&store, MAIN_BRANCH, b"d", b""),
+        Err(Error::Conflict { .. })
+    ));
+
+    // One sync is for both.
+    run(store.sync_commit(second)).unwrap();
+    assert_eq!(*run(store.root(MAIN_BRANCH)).unwrap(), second_root);
+    assert!(has(&store, b"b") && has(&store, b"c"));
+    run(store.sync_commit(first)).unwrap();
+    assert_ne!(first_root, second_root);
+    store.check();
+
+    // A flush does not leave out what is only written.
+    let (_, third) = write(&store, b"e");
+    assert!(run(store.flush()).unwrap());
+    assert!(has(&store, b"e"));
+    run(store.sync_commit(third)).unwrap();
+    // Neither does another change, which only knows what counts.
+    let (_, fourth) = write(&store, b"f");
+    run(store.create_branch("dev", MAIN_BRANCH)).unwrap();
+    assert!(get(&store, "dev", b"f").is_some());
+    run(store.sync_commit(fourth)).unwrap();
+    drop(store);
+
+    let store = run(S3Store::open_with(objects, local(&directory))).unwrap();
+    for key in [b"a", b"b", b"c", b"e", b"f"] {
+        assert!(has(&store, key), "{key:?}");
+    }
+    assert!(!has(&store, b"d"));
+}
+
+fn on_fake_disk(directory: &TemporaryDirectory, fake: &FakeDisk) -> S3Options {
+    let mut log = LocalLog::new(directory.path().join("log"));
+    log.fake_disk = Some(fake.clone());
+    S3Options {
+        durability: Durability::Local(log),
+        ..S3Options::default()
+    }
+}
+
+/// All commits that waited for a sync that failed are unknown, and none of them counts.
+#[test]
+fn a_failed_sync_loses_all_that_were_written_and_stops_changes() {
+    let directory = TemporaryDirectory::new("log-sync-fails");
+    let fake = FakeDisk::new(directory.path());
+    let objects = MemoryObjects::new();
+    {
+        let store = run(S3Store::open_with(
+            objects.clone(),
+            on_fake_disk(&directory, &fake),
+        ));
+        let store = store.unwrap();
+        put(&store, MAIN_BRANCH, b"a", b"").unwrap();
+        let (_, first) = write(&store, b"b");
+        let (_, second) = write(&store, b"c");
+        fake.plan(fake.operations().len(), DiskFailure::Error);
+        assert!(matches!(
+            run(store.sync_commit(first)),
+            Err(Error::CommitUnknown)
+        ));
+        assert!(fake.has_failed());
+        // Also the one that did not sync itself.
+        assert!(matches!(
+            run(store.sync_commit(second)),
+            Err(Error::CommitUnknown)
+        ));
+        assert!(!has(&store, b"b") && !has(&store, b"c"));
+        assert!(matches!(
+            put(&store, MAIN_BRANCH, b"d", b""),
+            Err(Error::Io(_))
+        ));
+        // What counted before can still be flushed, and the next file begins without the two.
+        run(store.flush()).unwrap();
+        store.check();
+    }
+    fake.restart();
+    let store = run(S3Store::open_with(objects, on_fake_disk(&directory, &fake))).unwrap();
+    assert!(has(&store, b"a"));
+    assert!(!has(&store, b"b") && !has(&store, b"c"));
+    put(&store, MAIN_BRANCH, b"d", b"").unwrap();
+}
+
+/// A commit that could not be written also ends those that were written before it and wait
+/// for their sync: the log is not synced any more after that.
+#[test]
+fn a_failed_write_loses_what_waited_for_a_sync() {
+    let directory = TemporaryDirectory::new("log-write-fails");
+    let objects = MemoryObjects::new();
+    let store = run(S3Store::open_with(objects, local(&directory))).unwrap();
+    let (_, first) = write(&store, b"a");
+    store.fail_next_log_write();
+    let mut txn = run(WriteTxn::begin_at_newest(&store, MAIN_BRANCH)).unwrap();
+    run(txn.put(b"b", b"")).unwrap();
+    assert!(matches!(
+        run(txn.commit_unsynced()),
+        Err(Error::CommitUnknown)
+    ));
+    assert!(matches!(
+        run(store.sync_commit(first)),
+        Err(Error::CommitUnknown)
+    ));
+    assert!(!has(&store, b"a") && !has(&store, b"b"));
+    run(store.flush()).unwrap();
+    store.check();
+}
+
+/// The power fails after two commits were written, and before their sync. Any number of the
+/// first ones can be there, and never the second without the first.
+#[test]
+fn a_power_failure_before_the_sync_never_keeps_a_commit_without_the_one_before() {
+    let mut found = [0; 3];
+    for seed in 0..200 {
+        with_seed(seed, || {
+            let mut random = Random::from_seed(seed);
+            let directory = TemporaryDirectory::new("log-power");
+            let fake = FakeDisk::new(directory.path());
+            let objects = MemoryObjects::new();
+            let open = || {
+                run(S3Store::open_with(
+                    objects.clone(),
+                    on_fake_disk(&directory, &fake),
+                ))
+            };
+            let store = open().unwrap();
+            put(&store, MAIN_BRANCH, b"a", &vec![1; random.below(20_000)]).unwrap();
+            let mut txn = run(WriteTxn::begin_at_newest(&store, MAIN_BRANCH)).unwrap();
+            run(txn.put(b"b", &vec![2; random.below(20_000)])).unwrap();
+            run(txn.commit_unsynced()).unwrap();
+            let mut txn = run(WriteTxn::begin_at_newest(&store, MAIN_BRANCH)).unwrap();
+            run(txn.put(b"c", &vec![3; random.below(20_000)])).unwrap();
+            run(txn.commit_unsynced()).unwrap();
+            drop(store);
+            fake.lose_power(&mut random);
+
+            let store = open().unwrap();
+            assert!(has(&store, b"a"));
+            let kept = [has(&store, b"b"), has(&store, b"c")];
+            assert!(kept != [false, true], "the second without the first");
+            found[kept.iter().filter(|kept| **kept).count()] += 1;
+            // And it stays like that.
+            put(&store, MAIN_BRANCH, b"d", b"").unwrap();
+            drop(store);
+            fake.lose_power(&mut random);
+            let store = open().unwrap();
+            assert_eq!([has(&store, b"b"), has(&store, b"c")], kept);
+            assert!(has(&store, b"d"));
+        });
+    }
+    assert!(found.iter().all(|count| *count > 10), "{found:?}");
 }
 
 const MINUTE: u64 = 60_000;

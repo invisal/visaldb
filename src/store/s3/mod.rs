@@ -37,7 +37,7 @@ mod tests;
 mod turn;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     hash::{BuildHasher, Hasher, RandomState},
     io,
     path::PathBuf,
@@ -58,7 +58,7 @@ use turn::Turns;
 
 use super::{
     Commit, Error, Gc, MAIN_BRANCH, ObjectStore, PAGE_SIZE, Page, PageId, PageStore, PinnedRoot,
-    Put, Restore, Result, Root, Version, space::Space,
+    Put, Restore, Result, Root, Version, Written, space::Space,
 };
 pub use disk_cache::{DiskCache, PIECE};
 
@@ -240,6 +240,10 @@ pub struct S3Store<O> {
     /// With a local log, taken by whoever writes to it. A flush takes it after `turns`, and
     /// only to begin a new file, so a slow PUT does not hold up changes.
     log_turns: Turns,
+    /// Taken by whoever syncs the local log, after `log_turns` if both. A commit syncs without
+    /// `log_turns`, so that the next one is written meanwhile.
+    sync_turns: Turns,
+    /// Locked before `state` if both.
     log: Option<Mutex<Log>>,
     /// The bytes of the logs in the objects, by the segment they belong to. `None` until
     /// `measure` has listed them.
@@ -362,6 +366,26 @@ struct Local {
     flushing_since: Option<Moment>,
     /// Writing to the log failed. What it has is unknown, so it is not written to any more.
     failed: bool,
+    /// The commits that are written to the log and not synced, oldest first. They do not count
+    /// yet: no transaction begins with them, and a crash can lose them. Only the next commit
+    /// builds on them, and it is synced after them.
+    unsynced: VecDeque<Unsynced>,
+    /// Where their pages are.
+    unsynced_pages: HashMap<PageId, LogPage>,
+    /// How many commits were written like that, and up to which one they are synced.
+    written: u64,
+    synced: u64,
+}
+
+/// A commit that is in the local log, before the sync that makes it count.
+struct Unsynced {
+    /// Counted from 1.
+    number: u64,
+    /// After it.
+    branches: BTreeMap<String, Root>,
+    pages: Vec<(PageId, LogPage)>,
+    /// See `Commit::replaced`.
+    replaced: Vec<PageId>,
 }
 
 impl Local {
@@ -378,7 +402,32 @@ impl Local {
             since: None,
             flushing_since: None,
             failed: false,
+            unsynced: VecDeque::new(),
+            unsynced_pages: HashMap::new(),
+            written: 0,
+            synced: 0,
         }
+    }
+
+    /// Takes the commits up to this one, which are synced now. Returns their pages.
+    fn take_synced(&mut self, through: u64) -> Vec<PageId> {
+        let mut ids = Vec::new();
+        while self
+            .unsynced
+            .front()
+            .is_some_and(|change| change.number <= through)
+        {
+            let change = self.unsynced.pop_front().expect("it has a first");
+            for (id, _) in &change.pages {
+                self.unsynced_pages.remove(id);
+                ids.push(*id);
+            }
+            self.branches = change.branches;
+            self.add(change.pages, Some(&change.replaced));
+            self.since.get_or_insert_with(Moment::now);
+        }
+        self.synced = self.synced.max(through);
+        ids
     }
 
     /// Also of the pages that the next flush leaves out, so that they do not make the flushes
@@ -390,7 +439,9 @@ impl Local {
     fn page(&self, id: PageId) -> Option<&LogPage> {
         let mut left_out = self.left_out.iter();
         let page = self.pages.get(&id);
-        page.or_else(|| left_out.find_map(|pages| pages.get(&id)))
+        let page = page.or_else(|| left_out.find_map(|pages| pages.get(&id)));
+        // The transaction that builds on a commit reads its pages before it is synced.
+        page.or_else(|| self.unsynced_pages.get(&id))
     }
 
     fn page_count(&self) -> usize {
@@ -466,6 +517,20 @@ impl State {
         self.local
             .as_ref()
             .map_or(&self.branches, |local| &local.branches)
+    }
+
+    /// With the commits that are written to the log and not synced: what the next commit
+    /// builds on.
+    fn newest(&self) -> &BTreeMap<String, Root> {
+        let unsynced = self.local.as_ref().and_then(|local| local.unsynced.back());
+        unsynced.map_or_else(|| self.current(), |change| &change.branches)
+    }
+
+    fn newest_root(&self, branch: &str) -> Result<Root> {
+        self.newest()
+            .get(branch)
+            .copied()
+            .ok_or_else(|| Error::BranchNotFound(branch.to_owned()))
     }
 
     fn has_page(&self, id: PageId) -> bool {
@@ -810,6 +875,7 @@ impl<O: ObjectStore> S3Store<O> {
                 state: RwLock::new(loaded.state),
                 turns: Turns::default(),
                 log_turns: Turns::default(),
+                sync_turns: Turns::default(),
                 log: log.map(Mutex::new),
                 logs: Mutex::new(None),
                 logs_since: AtomicU64::new(0),
@@ -924,19 +990,144 @@ impl<O: ObjectStore> S3Store<O> {
         }
     }
 
+    /// Fails if the local log cannot be written to.
+    fn check_log(&self) -> Result<()> {
+        let state = self.state();
+        if state.taken_over {
+            return Err(Error::TakenOver);
+        }
+        if state.local.as_ref().is_some_and(|local| local.failed) {
+            let reason = "the local log failed, so the database must be opened again";
+            return Err(Error::Io(io::Error::other(reason)));
+        }
+        Ok(())
+    }
+
+    /// Writes a commit to the local log without syncing it, and returns its number for
+    /// [`Self::sync_log`]. Until then it does not count, but the next commit can be written
+    /// after it. So a commit only has the turn while it uses the processor, and one sync
+    /// saves all commits that were written before it began.
+    async fn write_to_log(&self, branch: &str, commit: Commit) -> Result<(Root, u64)> {
+        let _turn = self.log_turns.take().await;
+        self.check_log()?;
+        let (mut change, root) = self.decide_commit(&self.state(), branch, commit)?;
+        change.pages.sort_by_key(|(id, _)| *id);
+        let next_page_id = self.space.next();
+        match self.write_unsynced(change, next_page_id) {
+            Ok(number) => Ok((root, number)),
+            Err(Error::Io(_)) => {
+                self.state_mut().local.as_mut().expect("a log").failed = true;
+                // After a sync that runs now, which can still save the commits before this one.
+                let _sync = self.sync_turns.take().await;
+                self.lose_unsynced();
+                Err(Error::CommitUnknown)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Writes a commit to the local log, and adds it to those that are not synced. Returns its
+    /// number. The caller has `log_turns`.
+    fn write_unsynced(&self, change: Change, next_page_id: u64) -> Result<u64> {
+        // Locked until the state has it, so that a sync never saves a record that the state
+        // lacks.
+        let mut log = self.log();
+        let logged = log.write(&Entry {
+            time: now(),
+            branches: &change.branches,
+            next_page_id,
+            pages: &change.pages,
+            made_from: &change.made_from,
+            replaced: change.replaced.as_deref(),
+        })?;
+        let mut state = self.state_mut();
+        let local = state.local.as_mut().expect("a log");
+        local.written += 1;
+        let number = local.written;
+        let places = logged.iter().map(|(id, page)| (*id, page.clone()));
+        local.unsynced_pages.extend(places);
+        local.unsynced.push_back(Unsynced {
+            number,
+            branches: change.branches,
+            pages: logged,
+            replaced: change.replaced.unwrap_or_default(),
+        });
+        Ok(number)
+    }
+
+    /// Syncs the local log, so that the commit with this number counts, and all before it.
+    /// Fails with [`Error::CommitUnknown`] if that cannot be known.
+    async fn sync_log(&self, number: u64) -> Result<()> {
+        let _turn = self.sync_turns.take().await;
+        let is_synced = |state: &State| state.local.as_ref().expect("a log").synced >= number;
+        // Another sync saved it while this one waited.
+        if is_synced(&self.state()) {
+            return Ok(());
+        }
+        self.sync_written();
+        match is_synced(&self.state()) {
+            true => Ok(()),
+            false => Err(Error::CommitUnknown),
+        }
+    }
+
+    /// Leaves nothing in the local log that is written and not synced: it counts after this,
+    /// or it is lost, and then the log has failed.
+    async fn settle_log(&self) {
+        let _turn = self.sync_turns.take().await;
+        self.sync_written();
+    }
+
+    /// Syncs what is written to the local log, and makes it count. If that fails, or the log
+    /// failed before, what was not synced is lost. The caller has `sync_turns`.
+    fn sync_written(&self) {
+        let unsynced = {
+            let log = self.log();
+            let state = self.state();
+            let local = state.local.as_ref().expect("a log");
+            let (file, end) = log.unsynced();
+            match (local.failed, local.unsynced.is_empty()) {
+                (true, _) => None,
+                (false, true) => return,
+                (false, false) => Some((file, end, local.written)),
+            }
+        };
+        let Some((file, end, through)) = unsynced else {
+            return self.lose_unsynced();
+        };
+        // Without the lock of the log: the next commit is written meanwhile.
+        if file.sync_data().is_err() {
+            self.state_mut().local.as_mut().expect("a log").failed = true;
+            return self.lose_unsynced();
+        }
+        self.log().synced_to(end);
+        let ids = {
+            let mut state = self.state_mut();
+            state.local.as_mut().expect("a log").take_synced(through)
+        };
+        // Only after the pages can be found, so that a GC that begins now keeps them.
+        self.space.committed(ids.into_iter());
+    }
+
+    /// Forgets the commits that were written to the local log and not synced, after it failed.
+    /// Whoever waits for one of them gets [`Error::CommitUnknown`]. The caller has `sync_turns`.
+    fn lose_unsynced(&self) {
+        let mut log = self.log();
+        let mut state = self.state_mut();
+        let local = state.local.as_mut().expect("a log");
+        if !local.unsynced.is_empty() || !log.is_synced() {
+            log.lose_unsynced();
+        }
+        local.unsynced.clear();
+        local.unsynced_pages.clear();
+    }
+
     /// Saves a change in the local log.
     async fn log_change<T>(&self, decide: impl FnOnce(&State) -> Result<(Change, T)>) -> Result<T> {
         let _turn = self.log_turns.take().await;
-        {
-            let state = self.state();
-            if state.taken_over {
-                return Err(Error::TakenOver);
-            }
-            if state.local.as_ref().is_some_and(|local| local.failed) {
-                let reason = "the local log failed, so the database must be opened again";
-                return Err(Error::Io(io::Error::other(reason)));
-            }
-        }
+        // `decide` only knows what counts.
+        self.settle_log().await;
+        self.check_log()?;
         let (mut change, value) = decide(&self.state())?;
         if change.nothing {
             return Ok(value);
@@ -1002,6 +1193,9 @@ impl<O: ObjectStore> S3Store<O> {
     /// Returns `None` if there is nothing to flush. The caller has the turn.
     async fn take_for_flush(&self) -> Result<Option<Taken>> {
         let _log_turn = self.log_turns.take().await;
+        // A commit that is written and not synced is not in the state yet, and it must not be
+        // in a file of the log before the one that begins here.
+        self.settle_log().await;
         // What is changed after this is not in it.
         let time = now();
         let has_history = self.log().has_history();
@@ -1083,6 +1277,12 @@ impl<O: ObjectStore> S3Store<O> {
         let Durability::Local(options) = &self.options.durability else {
             return Ok(false);
         };
+        // A commit whose client left after it was written, so that it does not wait for the
+        // next commit to count.
+        let has_unsynced = |local: &Local| !local.unsynced.is_empty();
+        if self.state().local.as_ref().is_some_and(has_unsynced) {
+            self.settle_log().await;
+        }
         let due = {
             let mut state = self.state_mut();
             let local = state.local.as_mut().expect("a log");
@@ -1942,6 +2142,41 @@ fn random_bytes<const N: usize>() -> [u8; N] {
     bytes
 }
 
+impl<O: ObjectStore> S3Store<O> {
+    /// What a commit changes, or why it cannot be made. It builds on the newest commit, which
+    /// can be one that is not synced yet.
+    fn decide_commit(&self, state: &State, branch: &str, commit: Commit) -> Result<(Change, Root)> {
+        // Check everything first, so that a failed commit changes nothing.
+        let ids = commit.pages.iter().map(|(id, _)| *id);
+        let current = state.newest_root(branch);
+        if !matches!(&current, Ok(root) if *root == commit.base) {
+            self.space.release(ids);
+            return Err(Error::Conflict {
+                expected: commit.base.version,
+                actual: current?.version,
+            });
+        }
+        self.space.validate(&commit)?;
+        let is_new = |id| commit.pages.iter().any(|(each, _)| *each == id);
+        if let Some(id) = commit.root
+            && !is_new(id)
+            && !state.has_page(id)
+        {
+            return Err(Error::InvalidCommit("root page does not exist"));
+        }
+        let root = Root {
+            version: Version(commit.base.version.0 + 1),
+            page: commit.root,
+        };
+        let mut change = Change::of(state.newest());
+        change.branches.insert(branch.to_owned(), root);
+        change.pages = commit.pages;
+        change.made_from = commit.made_from;
+        change.replaced = Some(commit.replaced);
+        Ok((change, root))
+    }
+}
+
 impl<O: ObjectStore> PageStore for S3Store<O> {
     async fn branches(&self) -> Result<Vec<String>> {
         Ok(self.state().current().keys().cloned().collect())
@@ -1991,37 +2226,37 @@ impl<O: ObjectStore> PageStore for S3Store<O> {
     }
 
     async fn commit(&self, branch: &str, commit: Commit) -> Result<Root> {
-        self.change(|state| {
-            // Check everything first, so that a failed commit changes nothing.
-            let ids = commit.pages.iter().map(|(id, _)| *id);
-            let current = state.root(branch);
-            if !matches!(&current, Ok(root) if *root == commit.base) {
-                self.space.release(ids);
-                return Err(Error::Conflict {
-                    expected: commit.base.version,
-                    actual: current?.version,
-                });
+        let (root, written) = self.write_commit(branch, commit).await?;
+        self.sync_commit(written).await?;
+        Ok(root)
+    }
+
+    async fn write_commit(&self, branch: &str, commit: Commit) -> Result<(Root, Written)> {
+        if self.log.is_some() {
+            let (root, number) = self.write_to_log(branch, commit).await?;
+            return Ok((root, Written(number)));
+        }
+        let decide = |state: &State| self.decide_commit(state, branch, commit);
+        let root = self.write_segment(decide).await?;
+        Ok((root, Written::SAVED))
+    }
+
+    async fn sync_commit(&self, written: Written) -> Result<()> {
+        match written {
+            Written::SAVED => Ok(()),
+            Written::ALL => {
+                if self.log.is_some() {
+                    self.settle_log().await;
+                }
+                Ok(())
             }
-            self.space.validate(&commit)?;
-            let is_new = |id| commit.pages.iter().any(|(each, _)| *each == id);
-            if let Some(id) = commit.root
-                && !is_new(id)
-                && !state.has_page(id)
-            {
-                return Err(Error::InvalidCommit("root page does not exist"));
-            }
-            let root = Root {
-                version: Version(commit.base.version.0 + 1),
-                page: commit.root,
-            };
-            let mut change = Change::of(state.current());
-            change.branches.insert(branch.to_owned(), root);
-            change.pages = commit.pages;
-            change.made_from = commit.made_from;
-            change.replaced = Some(commit.replaced);
-            Ok((change, root))
-        })
-        .await
+            Written(number) => self.sync_log(number).await,
+        }
+    }
+
+    async fn newest_root(&self, branch: &str) -> Result<PinnedRoot> {
+        let state = self.state();
+        Ok(self.space.pin(state.newest_root(branch)?))
     }
 
     async fn used_pages(&self) -> Result<u64> {

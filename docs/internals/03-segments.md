@@ -174,6 +174,9 @@ is uploaded as a segment every `flush_interval` (10 s), or once `flush_size` (16
 ### The local log
 
 Each change is one record in a log file of the database, synced before the change is visible.
+A commit is written first and synced in a second step, so that the next commit is written while
+the disk works, and one sync saves all records that were written before it began. Until its
+sync, a commit is not visible, and a crash can lose it with all that were written after it.
 Pages that no segment has yet are read from the log, so a long time without S3 costs disk, not
 memory.
 
