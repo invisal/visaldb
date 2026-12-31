@@ -5,6 +5,7 @@ const colors = {
   blue: "bg-blue-500/25",
   green: "bg-emerald-500/25",
   amber: "bg-amber-500/30",
+  purple: "bg-purple-500/25",
   red: "bg-red-500/25",
 };
 

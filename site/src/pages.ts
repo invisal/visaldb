@@ -121,9 +121,9 @@ const contents = [
       {
         label: "Time series",
         pages: [
-          ["time-series.mdx", "Rows, then columns"],
+          ["time-series.mdx", "Time series table"],
+          ["column-compression.mdx", "Column compression"],
           ["seal.mdx", "Seal"],
-          ["block.mdx", "Block"],
           ["reading-blocks.mdx", "Reading"],
           ["keep.mdx", "Keep"],
         ],

@@ -1,94 +1,77 @@
-import { RowEncoding } from "../src/illustrations/row-encoding";
-import { Tradeoff } from "../src/tradeoff";
+import { KeyValueTable } from "../src/doc-table";
+import { Call, Chips } from "../src/guide";
+import { Note } from "../src/note";
 
-{/* The same three readings, first as rows and then as columns. A column has the same color in both. */}
-export const reading = (device, time, temp) => [
-  { label: device, color: "blue" },
-  { label: time, color: "green" },
-  { label: temp, color: "amber" },
-];
-export const rows = [
-  { label: "Row", fields: reading("7", "10:00", "21.5") },
-  { label: "Row", fields: reading("7", "10:10", "21.6") },
-  { label: "Row", fields: reading("8", "10:00", "19.0") },
-];
-export const columns = [
-  { label: "device_id", fields: ["7", "7", "8"].map((label) => ({ label, color: "blue" })) },
-  { label: "time", fields: ["10:00", "10:10", "10:00"].map((label) => ({ label, color: "green" })) },
-  { label: "temp", fields: ["21.5", "21.6", "19.0"].map((label) => ({ label, color: "amber" })) },
-];
+{/* The colors of the values of a row: the host, the time, the CPU and the memory. */}
+export const row = ["blue", "green", "amber", "purple"];
 
-# Rows, then columns
+# Time series table
 
-A **time series** is a table of measurements: each row has a time, and belongs to a series,
-such as a device.
+Databases are often used to store analytics data, such as the metrics of servers or the
+events of an app. A [normal table](table.mdx) can hold it, but it was not designed for this
+workload. Analytics needs:
+
+- **A high write throughput.** New rows arrive all the time.
+- **Room for far more rows.** The table only grows, so its rows have to compress well.
+- **Very fast scans and aggregates.** A query reads many rows to return a summary of them.
+- **A way to drop old rows.** Most of this data is only needed for some time.
+
+So we introduce a table that is made for this workload: the **time series table**.
 
 ```sql
-CREATE TIMESERIES TABLE readings (
-  device_id  BIGINT,
-  time       TIMESTAMPTZ,
-  temp       REAL,
-  SERIES (device_id, time)
+CREATE TIMESERIES TABLE metrics (
+  host    TEXT,
+  time    TIMESTAMPTZ,
+  cpu     REAL,
+  memory  REAL,
+  SERIES (host, time)
 ) KEEP 30 DAYS;
 ```
 
-Such a table is written all the time, and read mostly as a whole: the average of each device
-for the last hour. A [normal table](table.mdx) is not made for either. So a time series stores
-its rows in two ways:
+`SERIES` ends with the time column. To keep it simple, it can have one column before the
+time, or none:
 
-| Rows        | Stored as                                              | How many         |
-| ----------- | ------------------------------------------------------ | ---------------- |
-| Recent rows | Rows, one key for each, in the order they arrive       | Up to 128,000    |
-| Older rows  | **Blocks** of 2,000 rows, with each column on its own  | All the others   |
+- **None:** `SERIES (time)`. The whole table is one series: the metrics of one server over
+  time.
+- **One:** `SERIES (host, time)`. The table has many series, one for each host.
 
-<figure>
-  <RowEncoding groups={rows} />
-  <figcaption>Three readings as rows: the values of one row are together.</figcaption>
-</figure>
-
-<figure>
-  <RowEncoding groups={columns} />
-  <figcaption>The same readings as columns: the values of one column are together, sorted by device and time.</figcaption>
-</figure>
+`KEEP` says how long rows are kept, see [keep](keep.mdx).
 
 ---
 
-## In the tree
+## Insert
 
-Both are keys and values in the same tree as everything else. A time series has two IDs: the
-one of its table, and a blocks ID.
+Like a [normal table](table.mdx), a time series table is built on top of our key-value store.
+Let's start with a simple case: three rows.
 
-| Key                                    | Value                                                   |
-| -------------------------------------- | ------------------------------------------------------- |
-| `[table ID][row number]`               | One recent row, as in any table [without a primary key](table.mdx#no-primary-key) |
-| `[blocks ID][0][seal]`                 | A [seal](seal.mdx): what each of its blocks has         |
-| `[blocks ID][1][seal][block][column]`  | The values of one column of one [block](block.mdx)      |
+```sql
+INSERT INTO metrics VALUES ('web-1', '2026-01-01 10:00+00', 42.5, 61.0);
+INSERT INTO metrics VALUES ('web-2', '2026-01-01 10:00+00', 17.0, 48.2);
+INSERT INTO metrics VALUES ('web-1', '2026-01-01 10:10+00', 43.1, 61.2);
+```
 
-So branches, going back in time, the log and garbage collection needed no change.
+Each row is still one key and one value. The key is a
+[row number](table.mdx#no-primary-key), as in a table without a primary key. It goes up with
+each row:
 
----
+<KeyValueTable
+  rows={[
+    [<Call>metric:1</Call>, <Chips parts={["web-1", "2026-01-01 10:00+00", "42.5", "61.0"]} colors={row} />],
+    [<Call>metric:2</Call>, <Chips parts={["web-2", "2026-01-01 10:00+00", "17.0", "48.2"]} colors={row} />],
+    [<Call>metric:3</Call>, <Chips parts={["web-1", "2026-01-01 10:10+00", "43.1", "61.2"]} colors={row} />],
+  ]}
+/>
 
-## What we measured
+<Note>
+  To keep the examples simple, we write a key as <Call>metric:1</Call>. In practice, it is
+  stored as <Chips parts={["Table ID", "Row number"]} />.
+</Note>
 
-10 million rows of 1,000 devices, one row from each device every 10 seconds:
+This does not scale. Every row stores its host and its time in full, although the rows of one
+host differ only a little from each other. So the values take far too much space on the disk,
+and in memory as well, which is a scarce resource. And a query for the average CPU has to read
+every whole row to get one column.
 
-|                                          | Normal table, key `(device, time)` | Time series |
-| ---------------------------------------- | ---------------------------------- | ----------- |
-| Rows added in a second                   | 61,000                             | 460,000     |
-| Bytes for each row                       | 30                                 | 1           |
-| All devices, one hour, average for each  | 1,400 ms                           | 10 ms       |
-| All devices, a day by hour               | 2,120 ms                           | 155 ms      |
-| One device, one day                      | 1.2 ms                             | 3.8 ms      |
-
-With real rows, a row takes 10 to 13 bytes.
-
-<Tradeoff>
-  Recent rows are in the order they arrive, and not under a key of series and time, though that
-  would make them fast to find. We measured both: under that key, a row costs 500 bytes of
-  [log](log.mdx), and 23 bytes in the order of arrival.
-
-  The price is in the last line of the table: reading one device is slower than in a normal
-  table.
-</Tradeoff>
-
-Next, from rows to blocks: [the seal](seal.mdx).
+For a small workload, this is just fine. We call the rows that are stored like this the
+**recent rows**. Next, how the same values get far smaller when they are stored by column:
+[column compression](column-compression.mdx).

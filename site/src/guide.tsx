@@ -148,6 +148,7 @@ const tints = {
   blue: "bg-blue-500/25",
   green: "bg-emerald-500/25",
   amber: "bg-amber-500/30",
+  purple: "bg-purple-500/25",
 };
 
 /** The color that something has in a drawing, before its name. The same tints as the drawings. */
@@ -170,4 +171,33 @@ export function Call({ children }: { children: ReactNode }) {
 /** In a table, the name of a row that is a part of the row above it: set in from the left. */
 export function Part({ children }: { children: ReactNode }) {
   return <span className="pl-5">{children}</span>;
+}
+
+/**
+ * Values as chips, one after the other, in a sentence or in a table: the values of a row, or
+ * the parts of a key as it is stored. A chip without a color is gray. A color is that of the
+ * same column in the drawings.
+ */
+export function Chips({
+  parts,
+  colors = [],
+  color,
+}: {
+  parts: string[];
+  colors?: (keyof typeof tints)[];
+  /** One color for every chip: the values of one column. */
+  color?: keyof typeof tints;
+}) {
+  return (
+    <span className="inline-flex gap-0.5 align-middle whitespace-nowrap">
+      {parts.map((part, i) => (
+        <span
+          key={i}
+          className={`rounded-sm border border-line-strong px-1.5 text-sm leading-6 ${(color ?? colors[i]) ? tints[(color ?? colors[i]) as keyof typeof tints] : "bg-neutral-500/15"}`}
+        >
+          {part}
+        </span>
+      ))}
+    </span>
+  );
 }

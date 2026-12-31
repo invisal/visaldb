@@ -91,3 +91,29 @@ export function GroupedTable({
     </DocTable>
   );
 }
+
+/**
+ * The records of the key-value store: a key and its value in each row. The column of the keys is
+ * as wide as its longest key, and the values take the rest. A Markdown table shares the room
+ * between its columns, which leaves a short key in a wide column.
+ */
+export function KeyValueTable({ rows }: { rows: [ReactNode, ReactNode][] }) {
+  return (
+    <DocTable>
+      <thead>
+        <tr>
+          <DocTableHead>Key</DocTableHead>
+          <DocTableHead>Value</DocTableHead>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map(([key, value], i) => (
+          <tr key={i}>
+            <DocTableCell className="whitespace-nowrap">{key}</DocTableCell>
+            <DocTableCell className="w-full">{value}</DocTableCell>
+          </tr>
+        ))}
+      </tbody>
+    </DocTable>
+  );
+}

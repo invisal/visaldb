@@ -10,11 +10,38 @@ crash: the rows are recent rows, or they are blocks.
 | --------- | ----------------------------------------------------------------------- |
 | Read      | The oldest 128,000 recent rows                                          |
 | Sort      | By series, then by time, then by the order they arrived                 |
-| Cut       | Every 2,000 rows are one [block](block.mdx), and each of its columns is encoded |
+| Cut       | Every 2,000 rows are one block, and each of its columns is [encoded](column-compression.mdx) |
 | Write     | The columns, and the entry of the seal                                  |
 | Read back | The blocks are read with the code that queries use, and compared with the rows. A difference is an error, and nothing is saved |
 | Delete    | Exactly the keys that were read                                         |
 | Commit    | All of it becomes visible at once                                       |
+
+---
+
+## The seal knows its blocks
+
+The entry of a seal, under `[blocks ID][0][seal]`, has for each of its blocks:
+
+| What                          | Used for                                              |
+| ----------------------------- | ----------------------------------------------------- |
+| The number of rows            | Counting without reading the block                    |
+| The least and greatest time   | Passing over a block that no row of a query can be in |
+| The first and last series     | The same, for a condition on the series               |
+
+So a query reads the entry of a seal, and knows which of its blocks it has to read.
+
+The entry also says how many columns the table had. A column that was added later is not in
+the blocks, and has its default.
+
+---
+
+## Why 2,000 rows
+
+With more rows in a block, a query for one series decodes more rows of other series. With
+fewer, reading everything is slower.
+
+The entry of a seal says how many rows each block has. So this number can change, and blocks
+of the old size are still read.
 
 ---
 
@@ -39,4 +66,4 @@ Nothing is wrong then, as no row is in two blocks. A query only has to read more
 
 Nobody can see where a row is. No result, error or rule depends on whether a row is sealed.
 
-Next, what a seal writes: [the block](block.mdx).
+Next, how a query reads blocks: [reading](reading-blocks.mdx).

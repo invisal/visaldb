@@ -1,0 +1,222 @@
+import { RowEncoding } from "../src/illustrations/row-encoding";
+import { Tradeoff } from "../src/tradeoff";
+
+{/* The same three rows, first as rows and then as columns. A column has the same color in both. */}
+export const metric = (host, time, cpu, memory) => [
+  { label: host, color: "blue" },
+  { label: time, color: "green" },
+  { label: cpu, color: "amber" },
+  { label: memory, color: "purple" },
+];
+export const rows = [
+  { label: "Row", fields: metric("web-1", "10:00", "42.5", "61.0") },
+  { label: "Row", fields: metric("web-1", "10:10", "43.1", "61.2") },
+  { label: "Row", fields: metric("web-2", "10:00", "17.0", "48.2") },
+];
+export const column = (label, color, values) => ({
+  label,
+  fields: values.map((label) => ({ label, color })),
+});
+export const columns = [
+  column("host", "blue", ["web-1", "web-1", "web-2"]),
+  column("time", "green", ["10:00", "10:10", "10:00"]),
+  column("cpu", "amber", ["42.5", "43.1", "17.0"]),
+  column("memory", "purple", ["61.0", "61.2", "48.2"]),
+];
+
+{/* Nine numbers in three ways. Under each cell is what it takes. Whole numbers are green, deltas amber, and what a frame stores once is blue. */}
+export const cell = (label, value, color) => ({ label, value, color });
+export const plain = [
+  {
+    fields: ["1000", "1010", "1020", "1031", "1039", "1049", "1058", "1069", "1079"].map((n) =>
+      cell(n, "8 bytes", "green"),
+    ),
+  },
+];
+export const deltas = [
+  {
+    fields: [
+      cell("1000", "8 bytes", "green"),
+      ...["+10", "+10", "+11", "+8", "+10", "+9", "+11", "+10"].map((n) =>
+        cell(n, "4 bits", "amber"),
+      ),
+    ],
+  },
+];
+export const packed = [
+  {
+    fields: [
+      cell("1000", "8 bytes", "green"),
+      cell("least +8", "1 byte", "blue"),
+      ...["0b10", "0b10", "0b11", "0b00", "0b10", "0b01", "0b11", "0b10"].map((n) =>
+        cell(n, "2 bits", "amber"),
+      ),
+    ],
+  },
+];
+
+{/* The same nine numbers: as deltas, and as differences of deltas. */}
+export const doubleDelta = [
+  column("Delta", "green", ["1000", "+10", "+10", "+11", "+8", "+10", "+9", "+11", "+10"]),
+  column("Double delta", "green", ["1000", "+10", "0", "+1", "−3", "+2", "−1", "+2", "−1"]),
+];
+
+{/* Four hosts: as they are, and as a dictionary with the number of an entry for each row. */}
+export const dictionary = [
+  column("As they are", "blue", ["web-1", "web-1", "web-2", "web-1"]),
+  column("Dictionary", "blue", ["web-1", "web-2"]),
+  column("A number for each row", "blue", ["0", "0", "1", "0"]),
+];
+
+{/* Three CPU values as numbers with a point, and as whole numbers. */}
+export const decimal = [
+  column("As they are", "amber", ["42.5", "43.1", "17.0"]),
+  column("Whole numbers", "amber", ["425", "431", "170"]),
+];
+
+# Column compression
+
+There is a limit to how far data can be compressed when it is stored as rows. The values of a
+row have no pattern and no relation to each other that we could make use of.
+
+<figure>
+  <RowEncoding groups={rows} />
+  <figcaption>Three rows as rows: a value is next to values of other columns.</figcaption>
+</figure>
+
+If we put all values of a column next to each other, they are alike, and we can use several
+techniques.
+
+<figure>
+  <RowEncoding groups={columns} />
+  <figcaption>The same rows as columns: a value is next to values of its own kind.</figcaption>
+</figure>
+
+This chapter is about some of these techniques.
+
+---
+
+## Delta encoding
+
+Let's say a column has nine numbers. Stored as they are, each takes 8 bytes:
+
+<figure>
+  <RowEncoding groups={plain} />
+  <figcaption>Nine numbers as they are.</figcaption>
+</figure>
+
+We can do better. We do not need 8 bytes for every number. We store only the first number
+whole, and of every other one just its difference to the number before: its **delta**.
+
+<figure>
+  <RowEncoding groups={deltas} />
+  <figcaption>The same numbers: the first one, and then deltas.</figcaption>
+</figure>
+
+A delta takes only 4 bits here, as the largest one is 11, and 11 fits in 4 bits. Using only as
+many bits as the largest value needs is called **bit packing**.
+
+But we can do even better. The least delta is 8, and the largest is 11. So we store the 8
+once, and each delta as what it is above 8. That is a number from 0 to 3, which fits in 2
+bits: `0b00` is +8, `0b01` is +9, `0b10` is +10 and `0b11` is +11. Storing the least value once is
+called **frame of reference**.
+
+<figure>
+  <RowEncoding groups={packed} />
+  <figcaption>The same numbers: the first one, the least delta, and what each delta is above it.</figcaption>
+</figure>
+
+The 8 deltas took 4 bytes, and now take 3 with their least delta. The more numbers there are,
+the more this saves, as the least delta is stored only once.
+
+With only a few numbers, we already save a lot: 11 bytes, and not 72. With 2,000, they take
+about 540 bytes, and not 16,000.
+
+We do this for up to 128 numbers at a time, which are a **frame**. Each frame has its own
+least delta and its own number of bits. When all deltas of a frame are the same, a number
+takes 0 bits.
+
+This works for every column of whole numbers:
+
+- Integers
+- Times, which are a number of microseconds, and dates
+- `DECIMAL`
+
+---
+
+## Double delta encoding
+
+We can also store the difference between a delta and the delta before it. When the deltas do
+not change, each of these is 0.
+
+<figure>
+  <RowEncoding groups={doubleDelta} />
+  <figcaption>The same nine numbers: as deltas, and as the difference between a delta and the one before.</figcaption>
+</figure>
+
+<Tradeoff>
+  [Gorilla](https://www.vldb.org/pvldb/vol8/p1816-teller.pdf), the time series store of
+  Facebook, stores its times like this.
+
+  visaldb does not. For deltas that do not change, a frame comes to the same: the least delta
+  is stored once, and each row takes 0 bits. The price is a late row. One large delta makes
+  all 128 values of its frame wider, where double delta pays only for the rows around it.
+</Tradeoff>
+
+---
+
+## Dictionary encoding
+
+A column of text often has few different values, which repeat: the name of a host, or a
+status. A **dictionary** stores each different value once, and for each row only the number of
+its entry.
+
+<figure>
+  <RowEncoding groups={dictionary} />
+  <figcaption>Four hosts: as they are, and as a dictionary of two entries with a number for each row.</figcaption>
+</figure>
+
+The numbers are small, and are stored in frames like the deltas. With two hosts, a row takes
+1 bit.
+
+---
+
+## Floating point encoding
+
+A number with a point, such as a `REAL`, takes 64 bits, and delta encoding does not help it:
+the difference between two of them is another number of 64 bits. There are two ways around
+this.
+
+**As whole numbers.** What is measured has few digits after the point. So 42.5 can be stored
+as the whole number 425, with a note that one digit comes after the point. Whole numbers then
+get the delta encoding and the frames from above.
+
+<figure>
+  <RowEncoding groups={decimal} />
+  <figcaption>Three CPU values: as they are, and as whole numbers with one digit after the point.</figcaption>
+</figure>
+
+This is only done if every value comes back with exactly the same bits, with up to 9 digits
+after the point.
+
+**XOR.** This is from the Gorilla paper too. A value is compared with the one before it, bit
+by bit, and only the bits that differ are stored:
+
+| The value is                              | Stored as                                             |
+| ----------------------------------------- | ----------------------------------------------------- |
+| The same as the one before                | 1 bit                                                 |
+| Different in the same bits as last time   | 2 bits, and the bits that differ                      |
+| Different in other bits                   | 2 bits, where the bits that differ are (11 bits), and those bits |
+
+It is good for values that change slowly and have few digits in binary. A value such as 42.5
+has few digits in decimal, but 43.1 has many in binary. So for what is measured, the whole
+numbers are usually much smaller.
+
+---
+
+## Which one is used
+
+For each column, the encoder tries every technique that its type can have, and keeps the
+smallest result. A byte at the start says which one it is.
+
+Next, how recent rows become columns: [the seal](seal.mdx).
