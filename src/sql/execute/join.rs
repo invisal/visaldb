@@ -50,11 +50,8 @@ pub async fn read_joined(
         stages.push(Stage::Join(join, table));
     }
     for apply in &plan.applies {
-        stages.push(Stage::Apply(ApplyStage::new(
-            apply,
-            inputs,
-            plan.rows_to_apply(),
-        )?));
+        let stage = ApplyStage::new(apply, inputs, plan.rows_to_apply())?;
+        stages.push(Stage::Apply(Box::new(stage)));
     }
     let mut batches = Batches {
         reader,
@@ -173,7 +170,7 @@ impl SelectPlan {
 enum Stage<'p> {
     /// There is no hash table if the matches are looked up.
     Join(&'p Join, Option<HashTable<'p>>),
-    Apply(ApplyStage<'p>),
+    Apply(Box<ApplyStage<'p>>),
 }
 
 /// Collects the rows of the first table.

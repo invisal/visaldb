@@ -375,7 +375,7 @@ async fn explain_subquery(
         values: Some(&values),
         ..inputs
     };
-    let plan = plan_subquery(reader, context.known, subquery, inputs).await?;
+    let plan = plan_subquery(reader, context.known, subquery, inputs, None).await?;
     let plan = plan.describe().into_iter();
     if outer.is_empty() {
         let lines = plan.map(|line| format!("subquery {number}: {line}"));

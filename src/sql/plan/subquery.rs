@@ -6,8 +6,8 @@
 use std::cell::{Cell, RefCell};
 
 use super::{
-    BoundParts, Joined, Relation, SelectPlan, Shape, Tables, all_of, bind, described, find_tables,
-    infer_types, plan_bound, read_tables, shape,
+    BoundParts, Joined, LastWay, Relation, SelectPlan, Shape, Tables, all_of, bind, described,
+    find_tables, infer_types, plan_bound, read_tables, shape,
 };
 use crate::{
     Error, Result,
@@ -294,6 +294,7 @@ pub async fn plan_subquery(
     known: &Known,
     subquery: &Subquery,
     inputs: Inputs<'_>,
+    last: Option<&LastWay>,
 ) -> Result<SelectPlan> {
     let select = &subquery.select;
     let outputs = |scope: &Scope<'_>| {
@@ -307,7 +308,7 @@ pub async fn plan_subquery(
         Ok(shape)
     };
     let filter = select.filter.as_ref();
-    super::plan(reader, known, &select.from, filter, inputs, outputs).await
+    super::plan_again(reader, known, &select.from, filter, inputs, outputs, last).await
 }
 
 /// How to find the results for all values of the outer columns at once. The plan returns
@@ -441,7 +442,7 @@ pub async fn plan_all_at_once(
         filter: all_of(others),
         on,
     };
-    let plan = plan_bound(reader, known, tables, bound, Vec::new()).await?;
+    let plan = plan_bound(reader, known, tables, bound, Vec::new(), None).await?;
     Ok(Some(AllAtOnce {
         plan,
         keys,
@@ -571,7 +572,7 @@ pub async fn plan_batch(
         filter: filter.map(place),
         on,
     };
-    let plan = plan_bound(reader, known, tables, bound, Vec::new()).await?;
+    let plan = plan_bound(reader, known, tables, bound, Vec::new(), None).await?;
     Ok(Some(Batch { plan, is_aggregate }))
 }
 

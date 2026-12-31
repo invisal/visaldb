@@ -26,7 +26,8 @@ use crate::{
         bind::{Context, Found, FoundResult, Inputs, OuterColumn, ResultColumn},
         expression::{Expression, List},
         plan::{
-            AllAtOnce, Apply, Relation, is_in_view, plan_all_at_once, plan_batch, plan_subquery,
+            AllAtOnce, Apply, LastWay, Relation, is_in_view, plan_all_at_once, plan_batch,
+            plan_subquery,
         },
         syntax::{Subquery, Wanted},
     },
@@ -87,7 +88,11 @@ fn run<'a, R: Reader>(
     position: usize,
     inputs: Inputs<'a>,
 ) -> Pin<Box<dyn Future<Output = Result<FoundResult>> + Send + 'a>> {
-    Box::pin(async move { Ok(run_with_cost(reader, context, position, inputs).await?.0) })
+    Box::pin(async move {
+        Ok(run_with_cost(reader, context, position, inputs, None)
+            .await?
+            .0)
+    })
 }
 
 async fn run_with_cost(
@@ -95,6 +100,7 @@ async fn run_with_cost(
     context: &Context<'_>,
     position: usize,
     inputs: Inputs<'_>,
+    last: Option<&LastWay>,
 ) -> Result<(FoundResult, u64)> {
     let is_in_view = is_in_view(context.subqueries, position);
     let inputs = Inputs {
@@ -129,7 +135,7 @@ async fn run_with_cost(
         let cost = RUN_COST + rows.len() as u64;
         return Ok((result_rows(subquery, columns, rows), cost));
     }
-    let plan = plan_subquery(reader, context.known, subquery, inputs).await?;
+    let plan = plan_subquery(reader, context.known, subquery, inputs, last).await?;
     let rows = run_select(reader, &plan, inputs).await?.rows;
     if subquery.wanted == Wanted::Rows {
         let rows = result_rows(subquery, &context.infos[position].columns, rows);
@@ -203,6 +209,8 @@ pub struct ApplyStage<'p> {
     /// About how many rows will come by, or 0 if nobody knows.
     rows: u64,
     state: Mutex<State>,
+    /// How the subquery found its rows for the row before.
+    last: LastWay,
 }
 
 #[derive(Default)]
@@ -252,6 +260,7 @@ impl<'p> ApplyStage<'p> {
             context,
             rows,
             state: Mutex::default(),
+            last: LastWay::default(),
         })
     }
 
@@ -380,7 +389,8 @@ impl<'p> ApplyStage<'p> {
             values: Some(arguments),
             ..self.inputs
         };
-        let running = run_with_cost(reader, self.context, self.apply.subquery, inputs);
+        let last = Some(&self.last);
+        let running = run_with_cost(reader, self.context, self.apply.subquery, inputs, last);
         let (result, cost) = running.await?;
         state.runs += 1;
         state.spent += cost;
@@ -617,6 +627,7 @@ mod tests {
     use crate::{
         Database,
         relational::Value,
+        sql::plan::tests::{AGAIN, EACH_TIME},
         store::{MAIN_BRANCH, MemoryStore},
         test_util::{Random, run},
     };
@@ -703,6 +714,13 @@ mod tests {
             let expected = find(&sql(" LIMIT 100000"));
             assert_eq!(ways, (BATCHES.get(), ALL.get()));
             assert_eq!(found, expected, "{}", sql(""));
+            // And planned for each row, without the way of the row before.
+            EACH_TIME.set(true);
+            let again = AGAIN.get();
+            let each_time = find(&sql(" LIMIT 100000"));
+            assert_eq!(again, AGAIN.get());
+            EACH_TIME.set(false);
+            assert_eq!(found, each_time, "{}", sql(""));
             match found {
                 Ok(rows) => {
                     let is_something = |row: &Vec<Value>| {
@@ -720,5 +738,6 @@ mod tests {
         assert!(errors > 20, "{errors}");
         assert!(BATCHES.get() > 100, "{}", BATCHES.get());
         assert!(ALL.get() > 50, "{}", ALL.get());
+        assert!(AGAIN.get() > 20_000, "{}", AGAIN.get());
     }
 }

@@ -14,7 +14,14 @@ mod implied;
 mod join;
 mod subquery;
 
-use std::{borrow::Cow, cell::RefCell, cmp::Ordering, collections::HashMap, ops::Bound, sync::Arc};
+use std::{
+    borrow::Cow,
+    cell::RefCell,
+    cmp::Ordering,
+    collections::HashMap,
+    ops::Bound,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use super::{
     bind::{
@@ -1071,11 +1078,26 @@ async fn plan(
     inputs: Inputs<'_>,
     shape: impl FnOnce(&Scope<'_>) -> Result<Shape>,
 ) -> Result<SelectPlan> {
+    plan_again(reader, known, from, filter, inputs, shape, None).await
+}
+
+/// Plans like [`plan`]. With `last`, the rows of a single table are found in the way that
+/// is remembered there, if that is still possible. Otherwise, the way that is chosen is
+/// remembered.
+async fn plan_again(
+    reader: &impl Reader,
+    known: &Known,
+    from: &[FromTable],
+    filter: Option<&syntax::Expression>,
+    inputs: Inputs<'_>,
+    shape: impl FnOnce(&Scope<'_>) -> Result<Shape>,
+    last: Option<&LastWay>,
+) -> Result<SelectPlan> {
     let tables = find_tables(reader, known, from, inputs).await?;
     let parameters = Parameters::Values(inputs);
     let applied = RefCell::default();
     let bound = bind(from, &tables, filter, parameters, &applied, shape)?;
-    plan_bound(reader, known, tables, bound, applied.into_inner()).await
+    plan_bound(reader, known, tables, bound, applied.into_inner(), last).await
 }
 
 async fn plan_bound(
@@ -1084,6 +1106,7 @@ async fn plan_bound(
     tables: Tables<'_>,
     bound: BoundParts,
     applied: Vec<Applied>,
+    last: Option<&LastWay>,
 ) -> Result<SelectPlan> {
     let BoundParts {
         mut shape,
@@ -1145,7 +1168,18 @@ async fn plan_bound(
     if let Some(table) = tables.pop().map(|joined| joined.relation) {
         plan.row_width = table.columns.len();
         let (needed, goal) = (plan.needed(&table), plan.goal(Some(&table)));
-        let choice = choose(reader, &table, plan.filter.as_ref(), &needed, &goal).await?;
+        let filter = plan.filter.as_ref();
+        let again = last.and_then(|last| last.choice(&table, filter, &needed, &goal));
+        let choice = match again {
+            Some(choice) => choice,
+            None => {
+                let choice = choose(reader, &table, filter, &needed, &goal).await?;
+                if let Some(last) = last {
+                    last.remember(&choice);
+                }
+                choice
+            }
+        };
         plan.apart = plan.read_apart(reader, &table, choice.cost).await?;
         let hops = plan.find_hops(reader, known, &table, &needed, &goal, choice.cost);
         if let Some(found) = hops.await? {
@@ -1604,6 +1638,91 @@ impl Choice {
             [part] => part.access.ranges.len() <= 1 && part.access.is_unique(table),
             _ => false,
         }
+    }
+}
+
+/// How a subquery found the rows of its table for one row of the query around it. For the
+/// next row it is planned again, as its ranges are made of other values. But the same index
+/// is the best one again, unless the table has far more rows for some values than for others.
+/// So it is taken without making the other ways, and without counting the rows of any.
+///
+/// It is only used again if the new values limit as many columns of the index, in as many
+/// ranges. A way that reads the whole table is never remembered: it can be the best one for
+/// a value that half of the rows have, and the worst one for the next value.
+#[derive(Default)]
+pub struct LastWay(Mutex<Option<Way>>);
+
+#[derive(Clone, Copy)]
+struct Way {
+    index: Option<usize>,
+    equal: usize,
+    has_limits: bool,
+    ranges: usize,
+    /// Of the row that it was chosen for. For the next one, this is the best guess.
+    rows: u64,
+    cost: u64,
+    matching: u64,
+}
+
+impl LastWay {
+    fn remember(&self, choice: &Choice) {
+        let way = match &choice.parts[..] {
+            [part] if part.condition.is_none() => Some(&part.access),
+            _ => None,
+        };
+        let is_plain = |way: &&Access| way.search.is_none() && way.each == 0;
+        let is_limited = |way: &&Access| way.equal > 0 || way.has_limits;
+        let way = way.filter(is_plain).filter(is_limited);
+        let way = way.filter(|way| !way.ranges.is_empty()).map(|way| Way {
+            index: way.index,
+            equal: way.equal,
+            has_limits: way.has_limits,
+            ranges: way.ranges.len(),
+            rows: way.rows,
+            cost: choice.cost,
+            matching: choice.matching,
+        });
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = way;
+    }
+
+    /// Returns the same way for another filter, if there is one.
+    fn choice(
+        &self,
+        table: &Relation,
+        filter: Option<&Expression>,
+        needed: &Needed,
+        goal: &Goal,
+    ) -> Option<Choice> {
+        let last = (*self.0.lock().unwrap_or_else(PoisonError::into_inner))?;
+        #[cfg(test)]
+        if tests::EACH_TIME.get() {
+            return None;
+        }
+        if table.rows.is_some() || last.index.is_some_and(|index| index >= table.indexes.len()) {
+            return None;
+        }
+        let mut limits = Limits::none(table);
+        limits.add(filter?);
+        let mut access = way(&limits, needed, last.index)?;
+        let is_same = (access.equal, access.has_limits, access.ranges.len())
+            == (last.equal, last.has_limits, last.ranges);
+        if !is_same {
+            return None;
+        }
+        access.rows = last.rows;
+        let order = goal.order_of(&access, &limits);
+        access.order = order.unwrap_or(Order::Ascending);
+        #[cfg(test)]
+        tests::AGAIN.set(tests::AGAIN.get() + 1);
+        Some(Choice {
+            parts: vec![Part {
+                access,
+                condition: None,
+            }],
+            cost: last.cost,
+            matching: last.matching,
+            is_sorted: order.is_some(),
+        })
     }
 }
 
@@ -2719,8 +2838,15 @@ impl Access {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    thread_local! {
+        /// How often a subquery found its rows in the way of the row before.
+        pub static AGAIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// With this, it never does.
+        pub static EACH_TIME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
     use crate::{
         Database,
         sql::{execute, parse, syntax::Statement},

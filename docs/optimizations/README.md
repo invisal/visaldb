@@ -22,6 +22,7 @@ to find that out again.
 | 014 | 2026-12-30 | [Each value of the first column](014-each-value-of-the-first-column.md) | An index on `(team, created_at)` finds a month without a team: one range for each team |
 | 015 | 2026-12-31 | [The first rows before the joins](015-first-rows-before-the-joins.md) | With `LEFT JOIN`, `ORDER BY` and `LIMIT 20`, only 20 rows need the join |
 | 016 | 2026-12-31 | [Rows go into the joins once](016-rows-into-joins-once.md) | Do not write NULL where a value is moved to next |
+| 017 | 2026-12-31 | [The way of the row before](017-the-way-of-the-row-before.md) | A subquery that runs for each row takes the index of the row before, and counts nothing |
 
 ## How to add one
 
@@ -42,7 +43,7 @@ the notes above were measured. In µs:
 |---|--:|--:|---|
 | `EXISTS`, for 10,000 rows | 2,929 | 1,414 | The results for all customers are found at once already, from all orders. 29% of the time decodes customers of 600 bytes for one number, 27% reads the orders into the table of results, 14% looks each customer up. See [016](016-rows-into-joins-once.md) |
 | The comments of 20 tickets, by a list | 126 | 58 | In the engine it is 68 µs. A third is planning: 8 of the 20 ranges are counted, with two ways down the tree each. The rest reads 40 rows through the index |
-| A count for each of 10 orders, in `SELECT` | 85 | 46 | The subquery is planned and run for each order, as a batch only pays from about 15 rows. 922 allocations |
+| A count for each of 10 orders, in `SELECT` | 85, before [017](017-the-way-of-the-row-before.md) | 46 | The subquery runs for each order, as a batch only pays from about 15 rows. In the engine it is 45 µs now, and was 60. Each run still finds its tables and binds its names again |
 | Page 6 of the team, with `OFFSET 100` | 107 | 61 | The 100 rows that are skipped are read from the table, as `deleted_at` is not in the index |
 | The newest 20 of a team, with their author | 81 | 47 | In the engine it is 44 µs, and 20 of them are planning: the tickets are counted once for each order of the two tables |
 | How many tickets a team has, not deleted | 334 | 213 | 500 rows through an index. Each one is looked up in the tree of the table. PostgreSQL has the place of the row in the index |
