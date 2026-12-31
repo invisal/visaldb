@@ -55,7 +55,7 @@ const contents = [
           ["leaf-page.mdx", "Leaf page"],
           ["internal-page.mdx", "Internal page"],
           ["copy-on-write.mdx", "Copy on write"],
-          ["split.mdx", "Split"],
+          ["split.mdx", "Page split"],
           ["transaction.mdx", "Transaction"],
           ["multiple-writers.mdx", "Multiple writers"],
         ],
