@@ -35,21 +35,41 @@ to find that out again.
 
 ## What is still slow
 
-Next to PostgreSQL 17.6, one client, 2026-12-28, with the profile `dist`:
+Next to PostgreSQL 17.6, one client, 2026-12-31, with the profile `dist`, on the computer where
+the notes above were measured. In µs:
 
 | Statement | visaldb | PostgreSQL | Why |
 |---|--:|--:|---|
-| 20 tickets with a count of comments | 307 µs in the engine | 322 µs | All 500 tickets of the team are read with their titles, to sort them by `id`. See [015](015-first-rows-before-the-joins.md) |
-| `EXISTS`, for 10,000 rows | 3,508 µs | 1,376 µs | We ask for each row. It could begin with the subquery, and look up its 2,000 customers |
-| The comments of 20 tickets, by a list | 130 µs | 55 µs | A third is planning, most of it the estimate of how many rows the keys have |
-| `GROUP BY`, 200,000 rows in 10 groups | 18,872 µs | 14,043 µs | Each row encodes its key, and looks it up. See [011](011-a-column-as-it-is.md) |
-| 1,000 rows by a range of the key | 454 µs | 332 µs | Only 190 µs of it is finding them. The rest is sending |
-| Rows by key, and most small statements | 30 to 36 µs | 21 to 24 µs | About 4 µs is the statement. A third is sending, a quarter is planning it again. See [009](009-a-row-by-its-key.md) |
+| `EXISTS`, for 10,000 rows | 2,929 | 1,414 | The results for all customers are found at once already, from all orders. 29% of the time decodes customers of 600 bytes for one number, 27% reads the orders into the table of results, 14% looks each customer up. See [016](016-rows-into-joins-once.md) |
+| The comments of 20 tickets, by a list | 126 | 58 | In the engine it is 68 µs. A third is planning: 8 of the 20 ranges are counted, with two ways down the tree each. The rest reads 40 rows through the index |
+| A count for each of 10 orders, in `SELECT` | 85 | 46 | The subquery is planned and run for each order, as a batch only pays from about 15 rows. 922 allocations |
+| Page 6 of the team, with `OFFSET 100` | 107 | 61 | The 100 rows that are skipped are read from the table, as `deleted_at` is not in the index |
+| The newest 20 of a team, with their author | 81 | 47 | In the engine it is 44 µs, and 20 of them are planning: the tickets are counted once for each order of the two tables |
+| How many tickets a team has, not deleted | 334 | 213 | 500 rows through an index. Each one is looked up in the tree of the table. PostgreSQL has the place of the row in the index |
+| `LIKE '%part%'`, 100,000 rows | 11,698 | 7,491 | Reading 60 MB of customers. See [012](012-a-whole-word-in-like.md) and [lesson 055](../lessons/055-a-time-that-waits-for-memory.md) |
+| The first 10 of 20,000, without an index | 1,461 | 1,115 | 65% of the time decodes all columns of each row, and only `total` and `id` say whether it is one of the 10 |
+| `GROUP BY`, 200,000 rows in 10 groups | 18,555 | 14,003 | Half is decoding the rows. A quarter finds the group: the key is encoded, hashed and compared for each row. See [011](011-a-column-as-it-is.md) |
+| 20 tickets with a count of comments | 414 | 318 | All 500 tickets of the team are read with their titles, to sort them by `id`. See [015](015-first-rows-before-the-joins.md) |
+| 1,000 rows by a range of the key | 455 | 328 | Only 190 µs of it is finding them. The rest is sending |
+| Rows by key, and most small statements | 29 to 34 | 21 to 25 | About 4 µs is the statement, and 3 of them plan it again. The server needs 3 system calls for a statement: wait, receive, send. See [009](009-a-row-by-its-key.md) |
 
-With 8 clients, small statements that read reach 0.5 to 0.7 times the speed of PostgreSQL, and
-most that write 0.4 to 0.8 times. For those that write, the limit is the turn of a commit, see
+## What would help most
+
+1. **A plan that is kept.** A prepared statement is planned again for each run, with counts in
+   the tree. That is 40 to 75% of the time in the engine of the statements of a page: 8 of 19 µs
+   for the newest 20 tickets of a team, 20 of 44 µs with their author, 34 of 45 µs for the next
+   page after a ticket. A plan depends on the values, so what can be kept is its shape: which
+   index, which order of the tables. The ranges are made from the values of each run.
+2. **The index first, the rows later.** With `ORDER BY ... LIMIT 20` that no index gives, read
+   what the order needs from the index, and the rows of the 20 only. 20 tickets with a count of
+   comments would go from 307 to about 50 µs in the engine.
+3. **Decode what decides first.** For the first 10 rows of 20,000 without an index, decode the
+   columns of `ORDER BY`, and the others only if the row is one of the first so far.
+
+With 8 clients, small statements that read reach 0.6 to 0.85 times the speed of PostgreSQL, and
+most that write 0.45 to 0.85 times. For those that write, the limit is the turn of a commit, see
 [010](010-pack-pages-on-several-threads.md).
 
-These numbers are from a run under a memory limit that held visaldb and not PostgreSQL, so
-visaldb is somewhat better than this: see [lesson 047](../lessons/047-a-limit-that-slows-one-side.md).
-The row for `LIKE` is measured without it.
+The whole report was made without a memory limit on the server, see
+[lesson 047](../lessons/047-a-limit-that-slows-one-side.md). Two runs of it differ by up to 10%
+for one statement, so a difference of that size between two reports says nothing.
