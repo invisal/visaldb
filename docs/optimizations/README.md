@@ -20,6 +20,7 @@ to find that out again.
 | 012 | 2026-12-30 | [A whole word in LIKE](012-a-whole-word-in-like.md) | After a `%`, look for all characters up to the next `%` at once |
 | 013 | 2026-12-30 | [DISTINCT without memory for each row](013-distinct-without-memory.md) | Ask whether a row was seen before making it |
 | 014 | 2026-12-30 | [Each value of the first column](014-each-value-of-the-first-column.md) | An index on `(team, created_at)` finds a month without a team: one range for each team |
+| 015 | 2026-12-31 | [The first rows before the joins](015-first-rows-before-the-joins.md) | With `LEFT JOIN`, `ORDER BY` and `LIMIT 20`, only 20 rows need the join |
 
 ## How to add one
 
@@ -37,7 +38,7 @@ Next to PostgreSQL 17.6, one client, 2026-12-28, with the profile `dist`:
 
 | Statement | visaldb | PostgreSQL | Why |
 |---|--:|--:|---|
-| 20 tickets with a count of comments | 1,187 µs | 322 µs | We join and group all 500 tickets of the team, and then keep 20. The index of the team is sorted by time, so the 20 with the highest key are only known after all are read. But they could be chosen before the join: each ticket is one group, whatever its comments are |
+| 20 tickets with a count of comments | 307 µs in the engine | 322 µs | All 500 tickets of the team are read with their titles, to sort them by `id`. See [015](015-first-rows-before-the-joins.md) |
 | `EXISTS`, for 10,000 rows | 3,508 µs | 1,376 µs | We ask for each row. It could begin with the subquery, and look up its 2,000 customers |
 | The comments of 20 tickets, by a list | 130 µs | 55 µs | A third is planning, most of it the estimate of how many rows the keys have |
 | `GROUP BY`, 200,000 rows in 10 groups | 18,872 µs | 14,043 µs | Each row encodes its key, and looks it up. See [011](011-a-column-as-it-is.md) |

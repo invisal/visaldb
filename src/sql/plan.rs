@@ -132,6 +132,21 @@ pub struct SelectPlan {
     pub join_cost: u64,
     /// Of the rows that the last join adds to a row, one is as good as all.
     pub only_exists: bool,
+    /// Only so many rows of the first table are needed, before the joins and subqueries.
+    pub first: Option<First>,
+}
+
+/// The rows of the first table that can be in the result: the first ones in this order.
+///
+/// `SELECT t.id, count(c.id) FROM tickets t LEFT JOIN comments c ON ... WHERE t.team = 7
+/// GROUP BY t.id ORDER BY t.id DESC LIMIT 20` has a row for each ticket of the team, in an
+/// order that only the ticket decides. So the 20 tickets are known before the join, and the
+/// comments of the others are not looked for.
+#[derive(Debug, PartialEq)]
+pub struct First {
+    /// What to sort by, where `output` is a column of the first table.
+    pub keys: Vec<SortKey>,
+    pub rows: usize,
 }
 
 /// Some of the aggregates, with their own way to read the rows. For `min(id), max(id)`, the first
@@ -1108,6 +1123,7 @@ async fn plan_bound(
         limit: shape.limit,
         join_cost: 0,
         only_exists: shape.only_exists,
+        first: None,
     };
     if tables.len() > 1 {
         let mut start = 0;
@@ -1123,6 +1139,7 @@ async fn plan_bound(
         });
         let mut plan = plan_joins(reader, known, inputs.collect(), plan).await?;
         plan.place_subqueries();
+        plan.first = plan.first_rows();
         return Ok(plan);
     }
     if let Some(table) = tables.pop().map(|joined| joined.relation) {
@@ -1142,6 +1159,7 @@ async fn plan_bound(
         }
     }
     plan.place_subqueries();
+    plan.first = plan.first_rows();
     Ok(plan)
 }
 
@@ -1171,6 +1189,63 @@ fn count_rows(aggregates: &mut [Aggregate], tables: &[Joined]) {
 }
 
 impl SelectPlan {
+    /// Returns which rows of the first table are enough, if not all are needed: with a
+    /// limit, an order that only this table decides, and joins and subqueries that add
+    /// something to each of its rows but never remove one.
+    fn first_rows(&self) -> Option<First> {
+        let source = self.source.as_ref()?;
+        let table = &source.table;
+        let rows = self.limit.needed()?;
+        let is_plain = !self.distinct
+            && self.distinct_on.is_empty()
+            && self.row_numbers.is_empty()
+            && self.hops.is_none()
+            && self.apart.is_empty()
+            && table.rows.is_none();
+        let keeps = |join: &Join| join.is_left && join.keep.is_none();
+        let keeps_all =
+            self.joins.iter().all(keeps) && self.applies.iter().all(|apply| apply.filter.is_none());
+        // Without joins and subqueries, the rows are sorted once anyway.
+        let adds = !self.joins.is_empty() || !self.applies.is_empty();
+        if !is_plain || !keeps_all || !adds || self.sort.is_empty() {
+            return None;
+        }
+        let own = self.start..self.start + table.columns.len();
+        if let Some(group) = &self.group {
+            // Each row of the table must have groups of its own, which is so if they are by
+            // its whole key. And all groups must be in the result.
+            let is_key = |column: &usize| {
+                let column = Expression::Column(self.start + column);
+                group.keys.contains(&column)
+            };
+            let key = &table.primary_key;
+            if group.having.is_some() || key.is_empty() || !key.iter().all(is_key) {
+                return None;
+            }
+        }
+        // The rows that are sorted are those of the groups, if there are any.
+        let column_of = |position: usize| match &self.group {
+            Some(group) => match group.keys.get(position)? {
+                Expression::Column(column) if own.contains(column) => Some(column - self.start),
+                _ => None,
+            },
+            None => own.contains(&position).then(|| position - self.start),
+        };
+        let keys = self.sort.iter().map(|key| {
+            let Expression::Column(position) = self.outputs[key.output].expression else {
+                return None;
+            };
+            Some(SortKey {
+                output: column_of(position)?,
+                direction: key.direction,
+            })
+        });
+        Some(First {
+            keys: keys.collect::<Option<_>>()?,
+            rows,
+        })
+    }
+
     /// Returns whether this asks for one row of each series of a time series, and takes the
     /// one with the greatest time: `DISTINCT ON (device) ... ORDER BY device, time DESC`, with
     /// anything after that. Then a row is never in the result if another one of its series
@@ -2534,6 +2609,12 @@ impl SelectPlan {
                 "hop from one group to the next, about {groups} of them"
             ));
         }
+        if let Some(first) = &self.first {
+            let rows = first.rows;
+            lines.push(format!(
+                "sort, and only keep the first {rows} rows, before the rest"
+            ));
+        }
         lines.extend(self.joins.iter().map(Join::describe));
         for apply in &self.applies {
             lines.push(format!("find subquery {} for each row", apply.subquery + 1));
@@ -3788,5 +3869,129 @@ mod tests {
         ] {
             assert_eq!(explain_select(&db, select), expected, "{select}");
         }
+    }
+
+    /// Random queries with a limit, whose order only the first table decides, run with all
+    /// of its rows and with only the first ones. Rows that are equal in the order are there
+    /// on purpose: which of them are in the result must not change either.
+    #[test]
+    fn the_first_rows_before_the_joins_give_the_same_rows() {
+        let db = Database::new(MemoryStore::new());
+        execute_all(
+            &db,
+            &[
+                "CREATE TABLE r (a INT, b INT, t TEXT, id INT, PRIMARY KEY (a, id))",
+                "CREATE INDEX by_b ON r (b)",
+                "CREATE TABLE c (id INT PRIMARY KEY, r_a INT, r_id INT, x INT)",
+                "CREATE INDEX c_by_r ON c (r_a, r_id)",
+            ],
+        );
+        let mut random = Random(11);
+        let rows = (0..1_500).map(|id| {
+            let b = match random.below(6) {
+                0 => "NULL".into(),
+                _ => random.below(8).to_string(),
+            };
+            format!("({}, {b}, {}, {id})", id % 8, text(&mut random))
+        });
+        let rows = rows.collect::<Vec<_>>().join(", ");
+        execute_all(&db, &[&format!("INSERT INTO r VALUES {rows}")]);
+        // Some rows of `r` have none of these, and some have several.
+        let rows = (0..2_500).map(|id| {
+            let of = random.below(1_800);
+            format!("({id}, {}, {of}, {})", of % 8, random.below(5))
+        });
+        let rows = rows.collect::<Vec<_>>().join(", ");
+        execute_all(&db, &[&format!("INSERT INTO c VALUES {rows}")]);
+        let snapshot = run(db.read(MAIN_BRANCH)).unwrap();
+
+        let (mut used, mut unused, mut read_less, mut with_rows) = (0, 0, 0, 0);
+        let mut subqueries = 0;
+        for _ in 0..1_500 {
+            let condition = match random.below(4) {
+                0 | 1 => "true".to_owned(),
+                2 => format!("r.a < {}", 1 + random.below(8)),
+                _ => format!("r.b IN ({}, {})", random.below(8), random.below(8)),
+            };
+            let mut terms: Vec<_> = (0..1 + random.below(3))
+                .map(|_| {
+                    let column = ["r.a", "r.b", "r.t", "r.id"][random.below(4)];
+                    let direction = ["", "", "ASC", "DESC", "NULLS LAST", "DESC NULLS LAST"];
+                    format!("{column} {}", direction[random.below(6)])
+                })
+                .collect();
+            let on = "c.r_a = r.a AND c.r_id = r.id";
+            let sql = match random.below(8) {
+                0..=2 => format!(
+                    "SELECT r.a, r.id, r.t, r.b, count(c.id), sum(c.x) FROM r \
+                    LEFT JOIN c ON {on} WHERE {condition} GROUP BY r.a, r.id, r.t, r.b"
+                ),
+                3 | 4 => {
+                    format!("SELECT r.id, r.t, c.x FROM r LEFT JOIN c ON {on} WHERE {condition}")
+                }
+                5 | 6 => format!(
+                    "SELECT r.id, r.t, (SELECT count(*) FROM c WHERE {on}) FROM r WHERE {condition}"
+                ),
+                // These cannot do it: a join that removes rows, and an order by what it adds.
+                _ if random.below(2) == 0 => {
+                    format!("SELECT r.id, r.t, c.x FROM r JOIN c ON {on} WHERE {condition}")
+                }
+                _ => {
+                    terms.insert(0, "count(c.id) DESC".into());
+                    format!(
+                        "SELECT r.a, r.id, count(c.id) FROM r LEFT JOIN c ON {on} \
+                        WHERE {condition} GROUP BY r.a, r.id, r.t, r.b"
+                    )
+                }
+            };
+            let (count, offset) = (random.below(700), random.below(3) * random.below(40));
+            if sql.contains("(SELECT") {
+                // Compared with another plan below, so only one result may be right.
+                terms.push("r.a, r.id".into());
+            }
+            let order = terms.join(", ");
+            let all = format!("{sql} ORDER BY {order}");
+            let sql = format!("{all} LIMIT {count} OFFSET {offset}");
+            if sql.contains("(SELECT") {
+                // A subquery only runs in a whole statement. Without a limit, all rows of
+                // the first table are needed, and sorted in the same way.
+                let rows = |sql: &str| run(db.execute(MAIN_BRANCH, sql, &[])).unwrap().rows;
+                let (first, all) = (rows(&sql), rows(&all));
+                let expected = all.into_iter().skip(offset).take(count);
+                assert_eq!(first, expected.collect::<Vec<_>>(), "{sql}");
+                let plan = rows(&format!("EXPLAIN {sql}"));
+                let is_first = |line: &Vec<Value>| matches!(&line[..], [Value::Text(line)] if line.contains("before the rest"));
+                // Not if an index has the order already.
+                subqueries += usize::from(plan.iter().any(is_first));
+                continue;
+            }
+            let mut plan = run(plan_select(
+                &snapshot,
+                &Known::default(),
+                &parsed(&sql),
+                Inputs::default(),
+            ))
+            .unwrap();
+            let read = |plan: &SelectPlan| {
+                let before = crate::rows_read();
+                let rows = run(execute::run_select(&snapshot, plan, Inputs::default()));
+                (rows.unwrap().rows, crate::rows_read() - before)
+            };
+            let (first, read_first) = read(&plan);
+            if plan.first.take().is_none() {
+                unused += 1;
+                continue;
+            }
+            let (all, read_all) = read(&plan);
+            assert_eq!(first, all, "{sql}");
+            used += 1;
+            read_less += usize::from(read_first < read_all);
+            with_rows += usize::from(!all.is_empty());
+        }
+        let counts = (used, unused, subqueries, read_less, with_rows);
+        assert!(used > 700 && unused > 200, "{counts:?}");
+        // With a hash table for the other table, as many rows are read as before.
+        assert!(subqueries > 250 && read_less > 100, "{counts:?}");
+        assert!(with_rows > 700, "{counts:?}");
     }
 }

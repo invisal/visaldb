@@ -6,7 +6,7 @@
 
 use std::{collections::HashMap, pin::Pin};
 
-use super::{Target, matches, read_source, subquery::ApplyStage};
+use super::{MIN_SORT, Target, compare_rows, matches, read_source, subquery::ApplyStage};
 use crate::{
     Result,
     btree::{Finder, Order, Reader},
@@ -18,7 +18,7 @@ use crate::{
     sql::{
         bind::Inputs,
         expression::Expression,
-        plan::{Join, Method, SelectPlan, Source},
+        plan::{First, Join, Method, SelectPlan, Source},
     },
 };
 
@@ -65,8 +65,87 @@ pub async fn read_joined(
         size: plan.first_batch().clamp(1, MAX_BATCH),
         output,
     };
-    read_source(reader, source, plan.filter.as_ref(), 0, &mut batches).await?;
+    let Some(first) = &plan.first else {
+        read_source(reader, source, plan.filter.as_ref(), 0, &mut batches).await?;
+        return batches.flush().await;
+    };
+    let mut rows = FirstRows::new(first);
+    read_source(reader, source, plan.filter.as_ref(), 0, &mut rows).await?;
+    for mut row in rows.finish() {
+        batches.add(&mut row)?;
+        if batches.is_full() {
+            batches.flush().await?;
+            if batches.is_done() {
+                return Ok(());
+            }
+        }
+    }
     batches.flush().await
+}
+
+/// Collects the rows of the first table that are the first ones in some order, see `First`.
+struct FirstRows<'p> {
+    first: &'p First,
+    /// Each row with its number, as their order is kept.
+    rows: Vec<(usize, Vec<Value>)>,
+    /// How many rows there were.
+    count: usize,
+    /// Rows from here on are not needed.
+    last: Option<Vec<Value>>,
+}
+
+impl<'p> FirstRows<'p> {
+    fn new(first: &'p First) -> Self {
+        Self {
+            first,
+            rows: Vec::new(),
+            count: 0,
+            last: None,
+        }
+    }
+
+    /// Only keeps the rows that are needed, sorted.
+    fn cut(&mut self) {
+        // Keeps the order of equal rows, so that earlier ones stay first, as they do when
+        // all rows are sorted at the end.
+        let keys = &self.first.keys;
+        self.rows
+            .sort_by(|(_, left), (_, right)| compare_rows(keys, left, right));
+        if self.rows.len() > self.first.rows {
+            self.rows.truncate(self.first.rows);
+            self.last = self.rows.last().map(|(_, row)| row.clone());
+        }
+    }
+
+    /// Returns the rows in the order in which they came.
+    fn finish(mut self) -> impl Iterator<Item = Vec<Value>> {
+        self.cut();
+        self.rows.sort_by_key(|(number, _)| *number);
+        self.rows.into_iter().map(|(_, row)| row)
+    }
+}
+
+impl Target for FirstRows<'_> {
+    fn add(&mut self, row: &mut [Value]) -> Result<()> {
+        self.count += 1;
+        // An equal row that comes later is after it too.
+        if let Some(last) = &self.last
+            && compare_rows(&self.first.keys, row, last).is_ge()
+        {
+            return Ok(());
+        }
+        let taken = row.iter_mut();
+        let taken = taken.map(|value| std::mem::replace(value, Value::Null));
+        self.rows.push((self.count, taken.collect()));
+        if self.rows.len() >= self.first.rows.max(MIN_SORT).saturating_mul(2) {
+            self.cut();
+        }
+        Ok(())
+    }
+
+    fn is_done(&self) -> bool {
+        false
+    }
 }
 
 impl SelectPlan {
