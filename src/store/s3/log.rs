@@ -6,9 +6,13 @@
 //! <directory>/<database id>/<number>.log
 //!   records: length of the content (u32), content, CRC-32 of the content
 //!   the first record of a file is its base: the time and the branches when the file began
-//!   then one record for each change: its time, what it replaced, the branches after it, the
-//!   next page ID, its pages, as `log_pages.rs` writes them
+//!   then one record for each change: its time, what it replaced, the branches that it moved,
+//!   made or deleted, the next page ID, its pages, as `log_pages.rs` writes them
 //! ```
+//!
+//! A change has only the branches that differ from the record before it, so that a database
+//! with many branches does not write them all with every commit. Reading a file puts them
+//! together again, from its base on.
 //!
 //! A file can be read without the ones before it: with what was flushed before it began, it
 //! has every state that the database went through after that, and when. So once its changes are
@@ -49,8 +53,10 @@ use super::log_pages::{LogPages, MOST_IN_MEMORY, Source};
 use crate::store::{Error, Page, PageId, Result, Root};
 
 const MAGIC: &[u8; 8] = b"vdblog\0\0";
-/// The only version that is read. Versions 1 and 2 were never in a release.
-const FORMAT_VERSION: u32 = 3;
+/// The version that is written. Versions 1 and 2 were never in a release.
+const FORMAT_VERSION: u32 = 4;
+/// Still read, and never written: each change has all branches after it.
+const ALL_BRANCHES_VERSION: u32 = 3;
 const BASE: u8 = 0;
 const CHANGE: u8 = 1;
 
@@ -129,6 +135,9 @@ pub(super) struct Log {
     zeros: u64,
     /// The pages of the last file.
     pages: Option<LogPages>,
+    /// The branches after the last record of the last file. The next change is written as the
+    /// difference to them.
+    branches: BTreeMap<String, Root>,
     /// Writing a record failed, so some of it can be after the records of the last file.
     is_torn: bool,
     /// A new file could not be made, and what there is of it could not be removed. It has an
@@ -182,6 +191,7 @@ impl Log {
             allocated: 0,
             zeros: FIRST_ZEROS,
             pages: None,
+            branches: BTreeMap::new(),
             is_torn: false,
             has_broken_file: false,
             most_in_memory: MOST_IN_MEMORY,
@@ -263,6 +273,7 @@ impl Log {
             }
         };
         self.has_broken_file = false;
+        self.branches.clone_from(branches);
         let source = Source::File(file.clone());
         self.pages = Some(LogPages::new(source, self.most_in_memory));
         if let Some(mut last) = self.files.last_entry() {
@@ -331,7 +342,7 @@ impl Log {
         writer.u8(CHANGE);
         writer.u64(entry.time);
         write_replaced(&mut writer, entry.replaced);
-        writer.branches(entry.branches)?;
+        write_branch_changes(&mut writer, &self.branches, entry.branches)?;
         writer.u64(entry.next_page_id);
         writer.u32(entry.pages.len() as u32);
         let log_pages = self.pages.as_mut().expect("a file to write to");
@@ -365,6 +376,7 @@ impl Log {
         self.is_torn = false;
         self.end += record.len() as u64;
         log_pages.saved();
+        self.branches.clone_from(entry.branches);
         Ok(logged)
     }
 
@@ -515,6 +527,50 @@ fn read_replaced(reader: &mut Reader) -> Result<Option<Vec<PageId>>> {
     ids.collect::<Result<Vec<_>>>().map(Some)
 }
 
+/// What differs in `after`: the branches that moved or are new, as [`Writer::branches`] writes
+/// them, then how many are gone, and the name of each.
+fn write_branch_changes(
+    writer: &mut Writer,
+    before: &BTreeMap<String, Root>,
+    after: &BTreeMap<String, Root>,
+) -> Result<()> {
+    let moved = after
+        .iter()
+        .filter(|(name, root)| before.get(*name) != Some(*root))
+        .map(|(name, root)| (name.clone(), *root))
+        .collect();
+    writer.branches(&moved)?;
+    let gone = before.keys().filter(|name| !after.contains_key(*name));
+    let gone: Vec<_> = gone.collect();
+    writer.u32(u32::try_from(gone.len()).map_err(|_| Error::BranchTableFull)?);
+    for name in gone {
+        // It was written before, so it is not too long.
+        writer.u16(name.len() as u16);
+        writer.bytes(name.as_bytes());
+    }
+    Ok(())
+}
+
+/// The branches after a change that [`write_branch_changes`] wrote, from those before it.
+fn read_branch_changes(
+    reader: &mut Reader,
+    before: &BTreeMap<String, Root>,
+) -> Result<BTreeMap<String, Root>> {
+    let mut branches = before.clone();
+    branches.extend(reader.branches()?);
+    for _ in 0..reader.u32()? {
+        let length = reader.u16()?.into();
+        let name = std::str::from_utf8(reader.bytes(length)?).ok();
+        // One that is gone was there before.
+        if name.and_then(|name| branches.remove(name)).is_none() {
+            return Err(Error::CorruptObject(
+                "a record of the local log is malformed",
+            ));
+        }
+    }
+    Ok(branches)
+}
+
 /// Reads what [`Log::history_before`] returned: every state, oldest first.
 pub(super) fn read_history(bytes: Vec<u8>, database: DatabaseId) -> Result<Vec<LoggedState>> {
     let bytes = Arc::new(bytes);
@@ -534,6 +590,8 @@ fn read_records(
 ) -> Result<(Vec<LoggedState>, u64)> {
     let mut states = Vec::new();
     let mut log_pages = LogPages::new(source.clone(), MOST_IN_MEMORY);
+    // Of the file that is read. Files of both can come after each other.
+    let mut has_all_branches = false;
     let mut at = 0;
     loop {
         let Some(content) = record_at(bytes, at) else {
@@ -548,10 +606,14 @@ fn read_records(
                 // Its pages need none of the file before.
                 log_pages = LogPages::new(source.clone(), MOST_IN_MEMORY);
                 let is_log = reader.bytes(MAGIC.len())? == MAGIC;
-                if !is_log || reader.u32()? != FORMAT_VERSION {
-                    let reason = "the local log is of another version of visaldb";
-                    return Err(Error::CorruptObject(reason));
-                }
+                has_all_branches = match (is_log, reader.u32()?) {
+                    (true, FORMAT_VERSION) => false,
+                    (true, ALL_BRANCHES_VERSION) => true,
+                    _ => {
+                        let reason = "the local log is of another version of visaldb";
+                        return Err(Error::CorruptObject(reason));
+                    }
+                };
                 if DatabaseId(reader.array()?) != database {
                     return Err(Error::CorruptObject("the local log is of another database"));
                 }
@@ -564,7 +626,11 @@ fn read_records(
             (CHANGE, false) => {
                 let time = reader.u64()?;
                 let replaced = read_replaced(&mut reader)?;
-                let branches = reader.branches()?;
+                let before = &states.last().expect("a base").branches;
+                let branches = match has_all_branches {
+                    true => reader.branches()?,
+                    false => read_branch_changes(&mut reader, before)?,
+                };
                 let next_page_id = reader.u64()?;
                 let count = reader.u32()? as usize;
                 let mut pages = Vec::with_capacity(count.min(content.len() / 8));
@@ -815,6 +881,92 @@ mod tests {
         assert!(changes(recovered) == expected);
     }
 
+    /// With many branches, a change takes no more than with one, and every state is whole again
+    /// after it is read: branches that moved, that are new, and that are gone.
+    #[test]
+    fn a_change_has_only_the_branches_that_differ() {
+        let directory = TemporaryDirectory::new("log-many-branches");
+        let (mut log, _) = Log::open(&Disk::default(), directory.path(), DATABASE).unwrap();
+        let root = |version| Root {
+            version: Version(version),
+            page: Some(PageId(version)),
+        };
+        let mut all: BTreeMap<_, _> = (0..1000)
+            .map(|n| (format!("branch-{n}"), root(0)))
+            .collect();
+        log.begin(&all, DATABASE, 1).unwrap();
+        let after_base = log.end;
+        let mut expected = Vec::new();
+        // One moves, one is new and has no tree, one is gone, and then nothing differs.
+        all.insert("branch-500".to_owned(), root(1));
+        expected.push(all.clone());
+        let empty = Root {
+            version: Version(0),
+            page: None,
+        };
+        all.insert("new".to_owned(), empty);
+        expected.push(all.clone());
+        all.remove("branch-7");
+        all.remove("new");
+        expected.push(all.clone());
+        expected.push(all.clone());
+        for branches in &expected {
+            log.append(&entry(branches, &[], &HashMap::new())).unwrap();
+        }
+        let for_each = (log.end - after_base) / expected.len() as u64;
+        assert!(for_each < 100, "{for_each} bytes for each change");
+        // The next file begins with all of them, and a change after it is the difference to that.
+        log.begin(&all, DATABASE, 2).unwrap();
+        all.insert("branch-1".to_owned(), root(9));
+        log.append(&entry(&all, &[], &HashMap::new())).unwrap();
+        expected.push(all);
+        drop(log);
+        let (_, recovered) = Log::open(&Disk::default(), directory.path(), DATABASE).unwrap();
+        let read: Vec<_> = changes(recovered)
+            .into_iter()
+            .map(|saved| saved.0)
+            .collect();
+        assert!(read == expected);
+    }
+
+    fn base_of(version: u32, branches: &BTreeMap<String, Root>) -> Vec<u8> {
+        let mut base = Writer::default();
+        base.u8(BASE);
+        base.bytes(MAGIC);
+        base.u32(version);
+        base.bytes(&DATABASE.0);
+        base.u64(7);
+        base.branches(branches).unwrap();
+        frame(base.0).unwrap()
+    }
+
+    /// A file of version 3 can have changes that are in no segment yet, and one that was
+    /// uploaded is needed for a restore. Its changes have all branches.
+    #[test]
+    fn a_log_of_the_version_before_is_read() {
+        let directory = TemporaryDirectory::new("log-version-before");
+        drop(Log::open(&Disk::default(), directory.path(), DATABASE).unwrap());
+        let mut bytes = base_of(ALL_BRANCHES_VERSION, &branches(0));
+        for version in 1..=2 {
+            let mut change = Writer::default();
+            change.u8(CHANGE);
+            change.u64(1_000);
+            write_replaced(&mut change, None);
+            change.branches(&branches(version)).unwrap();
+            change.u64(99);
+            change.u32(0);
+            bytes.extend(frame(change.0).unwrap());
+        }
+        bytes.extend([0; 5000]);
+        std::fs::write(path(&directory, 1), &bytes).unwrap();
+        let (_, recovered) = Log::open(&Disk::default(), directory.path(), DATABASE).unwrap();
+        let read: Vec<_> = changes(recovered)
+            .into_iter()
+            .map(|saved| saved.0)
+            .collect();
+        assert!(read == [branches(1), branches(2)]);
+    }
+
     /// Versions 1 and 2 were never in a release. A version that is not known is refused, and
     /// not taken for a torn end.
     #[test]
@@ -822,19 +974,13 @@ mod tests {
         let directory = TemporaryDirectory::new("log-other-version");
         drop(Log::open(&Disk::default(), directory.path(), DATABASE).unwrap());
         let file = |version: u32| {
-            let mut base = Writer::default();
-            base.u8(BASE);
-            base.bytes(MAGIC);
-            base.u32(version);
-            base.bytes(&DATABASE.0);
-            base.u64(7);
-            base.branches(&branches(0)).unwrap();
-            let mut bytes = frame(base.0).unwrap();
+            let mut bytes = base_of(version, &branches(0));
             bytes.extend([0; 5000]);
             std::fs::write(path(&directory, 1), &bytes).unwrap();
             Log::open(&Disk::default(), directory.path(), DATABASE).map(|_| ())
         };
         file(FORMAT_VERSION).unwrap();
+        file(ALL_BRANCHES_VERSION).unwrap();
         for version in [1, 2, FORMAT_VERSION + 1] {
             assert!(file(version).is_err(), "{version}");
         }

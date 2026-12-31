@@ -184,7 +184,7 @@ file is its **base**, and each one after it is a **change**:
 |---|---|---|
 | Kind | 1 | 0 |
 | Magic | 8 | `vdblog` and two zero bytes |
-| Format version | 4 | Always 3 |
+| Format version | 4 | 4. A file of version 3 is still read |
 | Database ID | 16 | |
 | Time | 8 | When the file began, in milliseconds since 1970 |
 | Branches | varies | As in a segment, when the file began |
@@ -194,7 +194,7 @@ file is its **base**, and each one after it is a **change**:
 | Kind | 1 | 1 |
 | Time | 8 | Of the change, in milliseconds since 1970 |
 | Replaced | varies | 0 if it was not a commit. Otherwise 1, a count, and the IDs of the pages it replaced, in increasing order, each as the difference to the one before (varints) |
-| Branches | varies | After the change |
+| Branches | varies | Only those that differ from the record before: the ones that moved or are new, as in a segment, then a count (4), and the length (2) and name of each one that is gone. In version 3, all branches after the change |
 | Next page ID | 8 | |
 | Page count | 4 | |
 | Pages | varies | The ID (8), the kind (1), and what the kind says |
@@ -223,8 +223,14 @@ Before a page is written, it is put together again and compared, and written who
 the same page. After a crash, the CRC of each page is checked too, before anything is uploaded.
 The CRC of the record finds damage, and this one a mistake of ours.
 
-A log of another version is refused, older or newer. Versions 1 and 2 are from before the first
-release.
+A change has only the branches that differ, so that a database with many branches does not
+write them all with every commit: with all of them, each branch took 19 bytes and its name in
+every record. Reading a file puts the branches together again, from its base on. So a record
+needs the ones before it in its file, and a file still needs no other file.
+
+A log of version 3 is still read, as it can have changes that no segment has, or be needed for a
+restore. Any other version is refused, older or newer. Versions 1 and 2 are from before the
+first release.
 
 A length of zero is where the records end, as a file is filled with zeros ahead of them.
 
