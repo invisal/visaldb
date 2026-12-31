@@ -51,7 +51,8 @@ the fault of the change. Those that end in `_with_new_seeds` run every night wit
 | [src/sql/tests/search.rs](../src/sql/tests/search.rs) | The same random documents in a table with a full-text index and in one without, and random queries on both | The index changes no result, and always fits its table |
 | [src/store/s3/tests.rs](../src/store/s3/tests.rs) | Random commits, crashes and GC, then a restore to a random time | A restore gives exactly what was there |
 | [src/store/s3/log.rs](../src/store/s3/log.rs) | Leaves out random parts of the last write, as a power failure can | The last commit is there completely or not at all |
-| [src/sql/plan.rs](../src/sql/plan.rs) | Runs random queries with every index that could be used | The rows are the same, whatever way the planner chooses |
+| [src/sql/plan.rs](../src/sql/plan.rs) | Runs random queries with every index that could be used, also for each value of its first column | The rows are the same, whatever way the planner chooses |
+| [src/sql/plan.rs](../src/sql/plan.rs) | Runs random queries with a `LEFT JOIN` or a subquery, an order and a limit, with all rows of the first table and with only the first ones | Keeping the first rows before the joins changes no row and no order, also where rows are equal in the order |
 | [src/sql/execute/subquery.rs](../src/sql/execute/subquery.rs) | Runs random subqueries in every way | The fast ways give what the slow one does |
 | [src/sql/like.rs](../src/sql/like.rs) | Random patterns, compared with a slow and simple version | `LIKE` finds what it should |
 
