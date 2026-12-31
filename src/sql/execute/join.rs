@@ -193,9 +193,15 @@ struct Batches<'a, R, T> {
 
 impl<R: Reader, T: Target + Send> Target for Batches<'_, R, T> {
     fn add(&mut self, row: &mut [Value]) -> Result<()> {
-        let start = self.rows.len() + self.start;
-        self.rows.resize(self.rows.len() + self.width, Value::Null);
-        self.rows[start..start + row.len()].swap_with_slice(row);
+        // Each value is written once: NULL before the columns of the first table, these
+        // themselves, and NULL for the tables and subqueries after them.
+        let end = self.rows.len() + self.width;
+        self.rows.reserve(self.width);
+        self.rows.resize(self.rows.len() + self.start, Value::Null);
+        let taken = row.iter_mut();
+        self.rows
+            .extend(taken.map(|value| std::mem::replace(value, Value::Null)));
+        self.rows.resize(end, Value::Null);
         Ok(())
     }
 

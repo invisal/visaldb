@@ -21,6 +21,7 @@ to find that out again.
 | 013 | 2026-12-30 | [DISTINCT without memory for each row](013-distinct-without-memory.md) | Ask whether a row was seen before making it |
 | 014 | 2026-12-30 | [Each value of the first column](014-each-value-of-the-first-column.md) | An index on `(team, created_at)` finds a month without a team: one range for each team |
 | 015 | 2026-12-31 | [The first rows before the joins](015-first-rows-before-the-joins.md) | With `LEFT JOIN`, `ORDER BY` and `LIMIT 20`, only 20 rows need the join |
+| 016 | 2026-12-31 | [Rows go into the joins once](016-rows-into-joins-once.md) | Do not write NULL where a value is moved to next |
 
 ## How to add one
 
