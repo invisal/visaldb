@@ -4,102 +4,379 @@ import { Tradeoff } from "../src/tradeoff";
 {/* One file of the log, from its first byte. Not to scale. */}
 export const file = [
   {
+    label: "Records",
     fields: [
       { label: "Base", subtle: true },
       { label: "Commit", color: "amber" },
       { label: "Commit", color: "amber" },
       { label: "Commit", color: "amber" },
-      { label: "Zeros", subtle: true },
+    ],
+  },
+  { label: "Unused", fields: [{ label: "Zeros", subtle: true }] },
+];
+
+{/* The first record of a file, from its first byte. The frame that every record has is gray, and the content is blue. */}
+export const base = [
+  {
+    fields: [
+      { label: "Length", bytes: 4, subtle: true },
+      { label: "Kind", value: "0", bytes: 1, color: "blue" },
+      { label: "Magic", value: "vdblog", bytes: 8, color: "blue" },
+      { label: "Version", value: "4", bytes: 4, color: "blue" },
+      { label: "Database ID", bytes: 16, color: "blue" },
+      { label: "Time", bytes: 8, color: "blue" },
+      { label: "Branches", color: "blue" },
+      { label: "CRC-32", bytes: 4, subtle: true },
+    ],
+  },
+];
+
+{/* The record of a commit, from its first byte. The frame is gray again, the content is amber, and its pages are green. */}
+export const commit = [
+  {
+    fields: [
+      { label: "Length", bytes: 4, subtle: true },
+      { label: "Kind", value: "1", bytes: 1, color: "amber" },
+      { label: "Time", bytes: 8, color: "amber" },
+      { label: "Replaced pages", color: "amber" },
+      { label: "Changed branches", color: "amber" },
+      { label: "Next page ID", bytes: 8, color: "amber" },
+      { label: "Number of pages", bytes: 4, color: "amber" },
+      { label: "Pages", color: "green" },
+      { label: "CRC-32", bytes: 4, subtle: true },
+    ],
+  },
+];
+
+{/* The branches of the base, from their first byte: a count, and then one entry for each branch. Only one entry is drawn. */}
+export const branches = [
+  { fields: [{ label: "Count", bytes: 4, color: "blue" }] },
+  {
+    label: "For each branch",
+    fields: [
+      { label: "Name length", bytes: 2, color: "blue" },
+      { label: "Name", color: "blue" },
+      { label: "Version", bytes: 8, color: "blue" },
+      { label: "Has a root", bytes: 1, color: "blue" },
+      { label: "Root", bytes: 8, color: "blue" },
+    ],
+  },
+];
+
+{/* The changed branches of a commit: the same list for those that moved or are new, and then the names of those that are gone. */}
+export const changed = [
+  {
+    label: "Moved or new",
+    fields: [
+      { label: "Count", bytes: 4, color: "amber" },
+      { label: "Name length", bytes: 2, color: "amber" },
+      { label: "Name", color: "amber" },
+      { label: "Version", bytes: 8, color: "amber" },
+      { label: "Has a root", bytes: 1, color: "amber" },
+      { label: "Root", bytes: 8, color: "amber" },
+    ],
+  },
+  {
+    label: "Deleted",
+    fields: [
+      { label: "Count", bytes: 4, color: "red" },
+      { label: "Name length", bytes: 2, color: "red" },
+      { label: "Name", color: "red" },
+    ],
+  },
+];
+
+{/* A commit to main, in a database with any number of branches: one branch moved, and none deleted. */}
+export const example = [
+  {
+    label: "Moved or new",
+    fields: [
+      { label: "Count", value: "1", bytes: 4, color: "amber" },
+      { label: "Name length", value: "4", bytes: 2, color: "amber" },
+      { label: "Name", value: "main", bytes: 4, color: "amber" },
+      { label: "Version", value: "58", bytes: 8, color: "amber" },
+      { label: "Has a root", value: "1", bytes: 1, color: "amber" },
+      { label: "Root", value: "9120", bytes: 8, color: "amber" },
+    ],
+  },
+  { label: "Deleted", fields: [{ label: "Count", value: "0", bytes: 4, color: "red" }] },
+];
+
+{/* One page in a record, in each of its three kinds. The ID and the kind are gray, as every kind has them. */}
+export const whole = [
+  {
+    fields: [
+      { label: "Page ID", bytes: 8, subtle: true },
+      { label: "Kind", value: "0", bytes: 1, subtle: true },
+      { label: "Page", bytes: 4096, color: "green" },
+    ],
+  },
+];
+
+export const compressed = [
+  {
+    fields: [
+      { label: "Page ID", bytes: 8, subtle: true },
+      { label: "Kind", value: "1", bytes: 1, subtle: true },
+      { label: "CRC-32", bytes: 4, color: "green" },
+      { label: "Length", bytes: 2, color: "green" },
+      { label: "LZ4", color: "green" },
+    ],
+  },
+];
+
+{/* The base number is blue, as it points to another page. */}
+export const difference = [
+  {
+    fields: [
+      { label: "Page ID", bytes: 8, subtle: true },
+      { label: "Kind", value: "2", bytes: 1, subtle: true },
+      { label: "Base number", bytes: 4, color: "blue" },
+      { label: "CRC-32", bytes: 4, color: "green" },
+      { label: "Length", bytes: 2, color: "green" },
+      { label: "LZ4", color: "green" },
     ],
   },
 ];
 
 # Log
 
-A commit [stores its new pages](copy-on-write.mdx#the-root). So far, we did not say where.
+Every write goes into the **log** first. It is a file on a local disk: a commit adds one record
+to its end, and syncs the file once. Then the commit is safe, after about 1 ms.
 
-A commit has to be safe before we say that it is done: after a crash, it must still be there.
-Every transaction waits for this, so it decides how fast we can write.
+On the disk, the log is a directory beside the database:
 
-Pages stay in [segments](segment.mdx), which are the next chapter. But a segment for every
-commit is slow: a new file and two syncs each time.
+```text
+data/.log/
+  id                            The ID of this log, made once
+  5f0c…a91e/                    One directory for each database, named by its ID
+    lock                        Held while a server uses the log
+    00000000000000000041.log    An older file, until its commits are in a segment
+    00000000000000000042.log    The newest file. Commits are added here
+```
 
-The **log** makes a write faster. It is a file on a local disk. A commit adds one record to its
-end, and syncs the file once. Then the commit is safe, after about 1 ms.
+A log file is named by its number, in 20 digits.
+
+The log has three purposes:
+
+- **Write less to the disk.** Copy on write writes every page from the leaf to the root again,
+  for each change. The log saves a page as the difference to an older copy in the same file,
+  when the difference is small.
+- **Write fast, and safely.** Writing every commit to object storage is slow. With the log, a
+  commit is safe on the local disk at once, and its pages wait there for the next flush.
+- **Go back to any commit.** Keeping the pages of every commit in segments takes a lot of
+  storage. So a segment has only the state at each flush, and the log has every commit between.
+
+A log file is a row of **records**. The first record is the base, and every record after it is one commit.
 
 <figure>
   <RowEncoding groups={file} />
-  <figcaption>One log file. The base is the state when the file began. Then comes one record for each commit, and zeros up to the end.</figcaption>
+  <figcaption>One log file: four records, and then zeros up to the end.</figcaption>
 </figure>
 
-| A record has                              | Why                                        |
-| ----------------------------------------- | ------------------------------------------ |
-| The time of the commit                    | To [go back](point-in-time-recovery.mdx) to this commit later |
-| The root of every branch after the commit | A commit moves a branch to its new root    |
-| The new pages                             | What the commit made                       |
-| Its length and a CRC-32                   | A record that a crash cut off is found     |
-
-<Tradeoff
-  effects={[
-    {
-      on: "Write",
-      change: "About 4 times as fast",
-      kind: "better",
-      note: "4,300 commits a second with the log, and 1,000 with a segment for each commit. Measured on a local disk, with commits of one row",
-    },
-    {
-      on: "Size",
-      change: "Written twice",
-      kind: "worse",
-      note: "A page goes to the log first, and then to a segment",
-    },
-  ]}
-/>
+| Part   | What it is                                    |
+| ------ | --------------------------------------------- |
+| Base   | The first record: the state when the file began |
+| Commit | One record for each commit                    |
+| Zeros  | No record: space for the next ones            |
 
 ---
 
-## Only what is new in a page
+## Base
+
+The first record of a file is its **base**: what the database was when the file began.
+
+Every number in a log file has its lowest byte first.
+
+<figure>
+  <RowEncoding groups={base} />
+  <figcaption>The base, from its first byte. Every record begins with its length and ends with a CRC-32.</figcaption>
+</figure>
+
+| Field       | Bytes | What it has                                                        |
+| ----------- | ----- | ------------------------------------------------------------------ |
+| Length      | 4     | How many bytes follow, up to the CRC-32. Never 0                   |
+| Kind        | 1     | 0, for a base                                                      |
+| Magic       | 8     | The text `vdblog`, and two zeros. It says that this is a log file  |
+| Version     | 4     | 4, the version of the format. Version 3 is still read, and any other is refused |
+| Database ID | 16    | A log file of another database is refused                          |
+| Time        | 8     | When the file began, in milliseconds since 1970                    |
+| Branches    | Varies | [The root of every branch](#branches) at that time                 |
+| CRC-32      | 4     | The checksum of the bytes between the length and itself            |
+
+A record always has bytes between its length and its CRC-32. So a length of 0 is where the
+records end, and [the zeros](#zeros-ahead) begin.
+
+### Branches
+
+The branches begin with how many there are. Then comes one entry for each branch, sorted by
+name:
+
+<figure>
+  <RowEncoding groups={branches} />
+  <figcaption>The branches of the base. The entry is there once for each branch.</figcaption>
+</figure>
+
+| Field       | Bytes       | What it has                                  |
+| ----------- | ----------- | -------------------------------------------- |
+| Count       | 4           | How many branches follow                     |
+| Name length | 2           | How many bytes the name takes                |
+| Name        | Name length | The name of the branch                       |
+| Version     | 8           | A number that goes up by one with every commit to the branch |
+| Has a root  | 1           | 0 if its tree is empty, else 1               |
+| Root        | 8           | The page ID of the root. Left out if the tree is empty |
+
+Only the base has all branches. A commit has [only those that it changed](#changed-branches).
+
+---
+
+## Commit
+
+Every record after the base is one commit.
+
+<figure>
+  <RowEncoding groups={commit} />
+  <figcaption>The record of a commit, from its first byte. It has the same length and CRC-32 around it.</figcaption>
+</figure>
+
+| Field             | Bytes | What it has                                                                     |
+| ----------------- | ----- | ------------------------------------------------------------------------------- |
+| Length            | 4     | As in [the base](#base) |
+| Kind              | 1     | 1, for a commit                                                                 |
+| Time              | 8     | When it was done, in milliseconds since 1970                                    |
+| Replaced pages    | 1 or more | The IDs of the older pages that the commit replaced. [A flush](#flush) leaves them out |
+| Changed branches  | Varies | [The branches that differ](#changed-branches) from the record before             |
+| Next page ID      | 8     | The ID that the next new page gets                                              |
+| Number of pages   | 4     | How many pages follow                                                           |
+| Pages             | Varies | [The new pages](#pages), one after the other                                   |
+| CRC-32            | 4     | As in the base |
+
+Making or deleting a branch writes such a record too: it has the branch, but no pages and no
+list of replaced pages.
+
+The replaced pages begin with one byte: 1 if a list follows, and 0 if there is none. The list
+is a count, and then the IDs in increasing order, each as the difference to the one before.
+Such numbers are small, so they are written with 7 bits in each byte, the lowest bits first.
+The top bit of a byte says that another byte follows. A number below 128 takes one byte.
+
+### Changed branches
+
+A commit has only the branches that differ from the record before it. Most of the time, that
+is one branch: the one that the commit moved to its new root.
+
+It has two lists, one after the other:
+
+<figure>
+  <RowEncoding groups={changed} />
+  <figcaption>The changed branches of a commit. The fields after each count are there once for each branch.</figcaption>
+</figure>
+
+| List         | Field       | Bytes       | What it has                                            |
+| ------------ | ----------- | ----------- | ------------------------------------------------------ |
+| Moved or new | Count       | 4           | How many branches moved or are new                     |
+|              | Name length | 2           | How many bytes the name takes                          |
+|              | Name        | Name length | The name of the branch                                 |
+|              | Version     | 8           | Its version after the commit                           |
+|              | Has a root  | 1           | 0 if its tree is empty, else 1                         |
+|              | Root        | 8           | The page ID of its new root. Left out if the tree is empty |
+| Deleted      | Count       | 4           | How many branches were deleted                         |
+|              | Name length | 2           | How many bytes the name takes                          |
+|              | Name        | Name length | The name of the branch that is gone                    |
+
+The first list is written exactly like [the branches](#branches) of the base. Both counts are
+always there, also when they are 0.
+
+A commit to `main` takes 31 bytes, however many branches the database has:
+
+<figure>
+  <RowEncoding groups={example} />
+  <figcaption>The changed branches of a commit to main: one branch moved, and none was deleted.</figcaption>
+</figure>
+
+To know every root after a commit, we begin at the base and apply the records up to it. A
+restore and a start after a crash read the file from its first byte anyway.
+
+### Pages
 
 A commit of one row writes every page from its leaf to the root again, and most of them differ
-from the older page in a few bytes. So the log saves less than a whole page when it can:
+from the older page in a few bytes. So the log saves less than a whole page when it can.
 
-| A page is saved as              | When                                                               |
-| ------------------------------- | ------------------------------------------------------------------ |
-| The difference to an older page | The log file has an older copy of the page, and the difference takes at most 1024 bytes |
-| The whole page, compressed      | In every other case                                                |
-| The whole page, as it is        | It does not get shorter when it is compressed                      |
+Every page begins with its ID and its kind. There are three kinds:
+
+| Kind | A page is saved as              | When                                                                                    |
+| ---- | ------------------------------- | --------------------------------------------------------------------------------------- |
+| 0    | [The whole page](#whole-page)   | It does not get shorter when it is compressed                                           |
+| 1    | [The whole page, compressed](#compressed-page) | In every other case                                                      |
+| 2    | [The difference](#difference) to an older page | The log file has an older copy of the page, and the difference takes at most 1024 bytes |
+
+#### Whole page
+
+<figure>
+  <RowEncoding groups={whole} />
+  <figcaption>A whole page, from its first byte.</figcaption>
+</figure>
+
+| Field   | Bytes | What it has        |
+| ------- | ----- | ------------------ |
+| Page ID | 8     | The ID of the page |
+| Kind    | 1     | 0                  |
+| Page    | 4096  | The page, as it is |
+
+Only a page that LZ4 cannot make shorter is saved like this.
+
+#### Compressed page
+
+<figure>
+  <RowEncoding groups={compressed} />
+  <figcaption>A compressed page, from its first byte.</figcaption>
+</figure>
+
+| Field   | Bytes  | What it has                                                |
+| ------- | ------ | ---------------------------------------------------------- |
+| Page ID | 8      | The ID of the page                                         |
+| Kind    | 1      | 1                                                          |
+| CRC-32  | 4      | The checksum of the page, as it is after it is decompressed |
+| Length  | 2      | How many bytes of LZ4 follow                               |
+| LZ4     | Length | The page, compressed with LZ4                              |
+
+The record has a checksum already. The one of the page finds something else: a mistake in how
+the page was put together again.
+
+#### Difference
+
+<figure>
+  <RowEncoding groups={difference} />
+  <figcaption>A difference, from its first byte.</figcaption>
+</figure>
+
+| Field       | Bytes  | What it has                                                         |
+| ----------- | ------ | ------------------------------------------------------------------- |
+| Page ID     | 8      | The ID of the new page                                              |
+| Kind        | 1      | 2                                                                   |
+| Base number | 4      | Which older page the difference is to                               |
+| CRC-32      | 4      | The checksum of the new page, as it is after it is put together     |
+| Length      | 2      | How many bytes of LZ4 follow                                        |
+| LZ4         | Length | The new page, compressed with LZ4, with the older page as the dictionary. What is the same in both takes almost nothing |
 
 Copy on write knows which page a new one is a copy of, and tells the log.
 
-A difference is always to a whole page, never to another difference. So reading a page from the
-log takes two reads at most.
+The older page is named by a number, and not by its page ID. The whole and the compressed pages
+of a file are numbered from 0, in the order in which they are in the file. The number begins
+again in each file, so a file can be read without the ones before it.
+
+A difference is always to a whole or a compressed page, never to another difference. So reading
+a page from the log takes two reads at most.
 
 ---
 
 ## Zeros ahead
 
-A new log file is filled with zeros: 64 KB at first, and then twice as much each time, up to
-4 MB. A record is written over zeros that the file already has.
+The zeros make a commit about twice as fast.
 
-Without this, every record would make the file longer, and each sync would have to save the new
-size of the file as well.
-
-<Tradeoff
-  effects={[
-    {
-      on: "Write",
-      change: "About twice as fast",
-      kind: "better",
-      note: "A sync saves only data, and not the new size of the file",
-    },
-    {
-      on: "Size",
-      change: "Up to 4 MB",
-      kind: "worse",
-      note: "Of zeros that are written ahead",
-    },
-  ]}
-/>
+If a record made the file longer, the sync after it would have to save two things: the record,
+and the new size of the file. So the file is made long before: it is filled with zeros, 64 KB
+at first, and then twice as much each time, up to 4 MB. A record is written over zeros, and the
+sync saves only the record.
 
 ---
 
