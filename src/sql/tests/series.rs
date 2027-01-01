@@ -283,21 +283,21 @@ fn what_a_time_series_cannot_be() {
         ("CREATE TIMESERIES TABLE t (SERIES (time))", ""),
         (
             "CREATE TIMESERIES TABLE t (time TIMESTAMPTZ, SERIES (time)",
-            "does not end",
+            "expected ), not the end of the statement",
         ),
         (
             "CREATE TIMESERIES t (time TIMESTAMPTZ, SERIES (time))",
-            "after CREATE TIMESERIES comes TABLE",
+            "expected TABLE, not",
         ),
         (
             "CREATE TIMESERIES VIEW t AS SELECT 1",
-            "after CREATE TIMESERIES comes TABLE",
+            "expected TABLE, not",
         ),
         (
             "CREATE TIMESERIES INDEX t ON devices (id)",
-            "after CREATE TIMESERIES comes TABLE",
+            "expected TABLE, not",
         ),
-        ("CREATE TIMESERIES", "after CREATE TIMESERIES comes TABLE"),
+        ("CREATE TIMESERIES", "expected TABLE, not"),
         (
             "CREATE TEMP TIMESERIES TABLE t (time TIMESTAMPTZ, SERIES (time))",
             "",

@@ -5736,7 +5736,7 @@ fn the_sql_that_catalog_queries_use_works() {
             "not from 0 to 1600",
         ),
         ("SELECT string_agg(name, name) FROM users", "text in quotes"),
-        ("VALUES (1), (2)", "this kind of query"),
+        ("VALUES (1), (2)", "VALUES as a query of its own"),
         ("SELECT 'a' ~ '('", "invalid regular expression"),
     ] {
         let found = error(&db, sql);
@@ -5851,11 +5851,13 @@ fn a_mistake_in_the_syntax_is_said_in_our_words() {
     for (sql, expected) in [
         (
             "SELEC 1",
-            "invalid SQL: expected an SQL statement, not SELEC, at line 1, column 1",
+            "invalid SQL: expected an SQL statement, not SELEC, at line 1, column 1. Did you mean \
+             SELECT?",
         ),
         (
             "SELECT *\n  FORM Users",
-            "invalid SQL: expected end of statement, not Users, at line 2, column 8",
+            "invalid SQL: expected end of statement, not FORM, at line 2, column 3. Did you mean \
+             FROM?",
         ),
         (
             "SELECT 1 +",
@@ -5867,7 +5869,7 @@ fn a_mistake_in_the_syntax_is_said_in_our_words() {
         ),
         (
             "SELECT 'abc",
-            "invalid SQL: unterminated string literal, at line 1, column 8",
+            "invalid SQL: the text that starts here has no closing quote, at line 1, column 8",
         ),
     ] {
         assert_eq!(error(&db, sql), expected, "{sql}");

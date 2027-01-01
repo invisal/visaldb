@@ -1180,7 +1180,7 @@ impl Snapshot {
                 }
             }
             "pg_get_keywords" => {
-                for word in sqlparser::keywords::ALL_KEYWORDS {
+                for word in crate::sql::parser::KEYWORDS {
                     rows.add(&[
                         ("word", text(word.to_ascii_lowercase())),
                         ("catcode", text("U")),

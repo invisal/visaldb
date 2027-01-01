@@ -7,7 +7,7 @@
 //! ALTER TABLE t DISABLE TRIGGER t_touch;
 //! ```
 
-use sqlparser::tokenizer::{Token, TokenWithSpan};
+use super::token::{Place, Symbol, Token};
 
 use super::{
     Expression, QueryResult,
@@ -15,7 +15,7 @@ use super::{
     plpgsql,
     prepared::Known,
     syntax::{Comparison, Drop},
-    words::{Words, expected},
+    words::Words,
 };
 use crate::{
     Error, Result,
@@ -68,12 +68,9 @@ const FUNCTION: &str = "the name of a function";
 const TRIGGER: &str = "the name of a trigger";
 const TABLE: &str = "the name of a table";
 
-/// Returns `None` if it is another statement. `condition` is the text after WHEN.
-pub fn parse(
-    tokens: &[TokenWithSpan],
-    condition: impl FnOnce() -> Option<String>,
-) -> Result<Option<TriggerStatement>> {
-    let after = |keywords: &[&str]| Words::after(tokens, keywords);
+/// Returns `None` if it is another statement.
+pub fn parse(sql: &str, tokens: &[Place<'_>]) -> Result<Option<TriggerStatement>> {
+    let after = |keywords: &[&str]| Words::after(sql, tokens, keywords);
     let created = |kind: &str| match after(&["CREATE", "OR", "REPLACE", kind]) {
         Some(words) => Some((words, true)),
         None => after(&["CREATE", kind]).map(|words| (words, false)),
@@ -84,7 +81,7 @@ pub fn parse(
         create_function(&mut words, or_replace)?
     } else if let Some((rest, or_replace)) = created("TRIGGER") {
         words = rest;
-        create_trigger(&mut words, or_replace, condition)?
+        create_trigger(&mut words, or_replace)?
     } else if created("CONSTRAINT").is_some() {
         return unsupported("CREATE CONSTRAINT TRIGGER");
     } else if let Some(rest) = after(&["DROP", "FUNCTION"]) {
@@ -93,10 +90,10 @@ pub fn parse(
         let mut names = Vec::new();
         loop {
             names.push(words.table_name(FUNCTION)?);
-            if words.take_token(&Token::LParen) {
+            if words.take_symbol(Symbol::LParen) {
                 no_arguments(&mut words)?;
             }
-            if !words.take_token(&Token::Comma) {
+            if !words.take_symbol(Symbol::Comma) {
                 break;
             }
         }
@@ -108,7 +105,7 @@ pub fn parse(
     } else if let Some(rest) = after(&["ALTER", "FUNCTION"]) {
         words = rest;
         let name = words.table_name(FUNCTION)?;
-        if words.take_token(&Token::LParen) {
+        if words.take_symbol(Symbol::LParen) {
             no_arguments(&mut words)?;
         }
         if !words.take_all(&["OWNER", "TO"]) {
@@ -175,7 +172,7 @@ fn cascade(words: &mut Words<'_>) -> bool {
 }
 
 fn no_arguments(words: &mut Words<'_>) -> Result<()> {
-    match words.take_token(&Token::RParen) {
+    match words.take_symbol(Symbol::RParen) {
         true => Ok(()),
         false => unsupported("functions with arguments"),
     }
@@ -183,7 +180,7 @@ fn no_arguments(words: &mut Words<'_>) -> Result<()> {
 
 fn create_function(words: &mut Words<'_>, or_replace: bool) -> Result<TriggerStatement> {
     let name = words.table_name(FUNCTION)?;
-    words.expect_token(&Token::LParen)?;
+    words.expect_symbol(Symbol::LParen)?;
     no_arguments(words)?;
     words.expect("RETURNS")?;
     if !matches!(&words.path("a type")?[..], [.., last] if last == "trigger") {
@@ -192,12 +189,10 @@ fn create_function(words: &mut Words<'_>, or_replace: bool) -> Result<TriggerSta
     let (mut body, mut language) = (None, None);
     loop {
         if words.take("AS") {
-            let text = match words.next() {
-                Some(Token::DollarQuotedString(text)) => &text.value,
-                Some(Token::SingleQuotedString(text)) => text,
-                other => return Err(expected("the body of the function", other)),
+            let Some(text) = words.text_or_none() else {
+                return Err(words.expected("the body of the function"));
             };
-            if body.replace(text.clone()).is_some() {
+            if body.replace(text.to_owned()).is_some() {
                 return Err(Error::Syntax("a function can have only one body".into()));
             }
         } else if words.take("LANGUAGE") {
@@ -236,11 +231,7 @@ fn create_function(words: &mut Words<'_>, or_replace: bool) -> Result<TriggerSta
     })
 }
 
-fn create_trigger(
-    words: &mut Words<'_>,
-    or_replace: bool,
-    condition: impl FnOnce() -> Option<String>,
-) -> Result<TriggerStatement> {
+fn create_trigger(words: &mut Words<'_>, or_replace: bool) -> Result<TriggerStatement> {
     let name = words.name(TRIGGER)?;
     let timing = if words.take("BEFORE") {
         Timing::Before
@@ -268,7 +259,7 @@ fn create_trigger(
         }
         if events.update && words.take("OF") {
             update_columns.push(words.name("a column")?);
-            while words.take_token(&Token::Comma) {
+            while words.take_symbol(Symbol::Comma) {
                 update_columns.push(words.name("a column")?);
             }
         }
@@ -291,17 +282,18 @@ fn create_trigger(
     }
     let mut when = None;
     if words.take("WHEN") {
-        words.expect_token(&Token::LParen)?;
+        words.expect_symbol(Symbol::LParen)?;
+        let start = words.position();
         let mut depth = 1;
         while depth > 0 {
             match words.next() {
-                Some(Token::LParen) => depth += 1,
-                Some(Token::RParen) => depth -= 1,
+                Some(Token::Symbol(Symbol::LParen)) => depth += 1,
+                Some(Token::Symbol(Symbol::RParen)) => depth -= 1,
                 Some(_) => {}
-                None => return Err(expected(")", None)),
+                None => return Err(words.expected(")")),
             }
         }
-        when = Some(condition().ok_or_else(|| expected("a condition", None))?);
+        when = Some(words.kept_text(start, words.position() - 1));
     }
     words.expect("EXECUTE")?;
     if !words.take("PROCEDURE") {
@@ -330,9 +322,9 @@ fn create_trigger(
 /// Reads what a trigger gives its function. These are constants, and all become texts, also
 /// names and numbers.
 fn arguments(words: &mut Words<'_>) -> Result<Vec<String>> {
-    words.expect_token(&Token::LParen)?;
+    words.expect_symbol(Symbol::LParen)?;
     let mut arguments = Vec::new();
-    if words.take_token(&Token::RParen) {
+    if words.take_symbol(Symbol::RParen) {
         return Ok(arguments);
     }
     loop {
@@ -346,8 +338,8 @@ fn arguments(words: &mut Words<'_>) -> Result<Vec<String>> {
         } else {
             words.name("a constant")?
         });
-        if !words.take_token(&Token::Comma) {
-            words.expect_token(&Token::RParen)?;
+        if !words.take_symbol(Symbol::Comma) {
+            words.expect_symbol(Symbol::RParen)?;
             return Ok(arguments);
         }
     }

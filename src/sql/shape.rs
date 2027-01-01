@@ -11,16 +11,11 @@
 //! Nothing that a user stored or looked for is left in it: every text, number and parameter is
 //! a `?`, and comments are gone, which some clients fill with the ID of a request.
 
-use std::fmt::Write as _;
-
-use sqlparser::{
-    dialect::PostgreSqlDialect,
-    tokenizer::{Token, Tokenizer},
-};
+use super::token::{Place, Symbol, Token, tokens};
 
 /// A part of a statement: a token, or `None` for a constant, which is a text, a number or a
 /// parameter. With whether there was a space before it.
-type Part<'a> = (Option<&'a Token>, bool);
+type Part<'a> = (Option<&'a Place<'a>>, bool);
 
 /// Returns the shape of one statement, or `None` if it cannot be read, such as with a text that
 /// does not end.
@@ -33,41 +28,29 @@ type Part<'a> = (Option<&'a Token>, bool);
 ///
 /// [`Connection::prepare_with_shape`]: super::Connection::prepare_with_shape
 pub fn shape(sql: &str) -> Option<String> {
-    let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize().ok()?;
-    Some(of(tokens.iter(), sql.len()))
+    let places = tokens(sql).ok()?;
+    Some(of(sql, &places))
 }
 
-/// The shape of a statement with these tokens, as the tokenizer made them. `length` is about
-/// how long it will be.
-pub(super) fn of<'a>(tokens: impl Iterator<Item = &'a Token>, length: usize) -> String {
+/// The shape of a statement with these tokens.
+pub(super) fn of(sql: &str, places: &[Place<'_>]) -> String {
     let mut parts: Vec<Part> = Vec::new();
+    // Where the token before ended. A comment is space too.
+    let mut end = 0;
     let mut is_spaced = false;
-    for token in tokens {
-        let part = match token {
-            // A comment is one too.
-            Token::Whitespace(_) => {
-                is_spaced = true;
-                continue;
-            }
-            Token::EOF | Token::SemiColon => continue,
-            Token::Number(..)
-            | Token::SingleQuotedString(_)
-            | Token::TripleSingleQuotedString(_)
-            | Token::DollarQuotedString(_)
-            | Token::SingleQuotedByteStringLiteral(_)
-            | Token::TripleSingleQuotedByteStringLiteral(_)
-            | Token::SingleQuotedRawStringLiteral(_)
-            | Token::TripleSingleQuotedRawStringLiteral(_)
-            | Token::NationalStringLiteral(_)
-            | Token::EscapedStringLiteral(_)
-            | Token::UnicodeStringLiteral(_)
-            | Token::HexStringLiteral(_)
-            | Token::Placeholder(_)
-            | Token::Question => None,
-            other => Some(other),
+    for place in places {
+        is_spaced |= place.start > end;
+        end = place.end;
+        let part = match place.token {
+            Token::Symbol(Symbol::SemiColon) => continue,
+            Token::Number(_) | Token::Text(_) | Token::Hex(_) | Token::Parameter(_) => None,
+            _ => Some(place),
         };
         let is_spaced = std::mem::take(&mut is_spaced);
-        if part.is_none() && matches!(parts[..], [.., (None, _), (Some(Token::Comma), _)]) {
+        if part.is_none()
+            && let [.., (None, _), (Some(comma), _)] = parts[..]
+            && comma.token.is_symbol(Symbol::Comma)
+        {
             // `?, ?` is `?`, so that a list is one shape, however long it is.
             parts.pop();
             continue;
@@ -78,36 +61,41 @@ pub(super) fn of<'a>(tokens: impl Iterator<Item = &'a Token>, length: usize) -> 
             parts.truncate(parts.len() - 4);
         }
     }
-    let mut shape = String::with_capacity(length);
+    let mut shape = String::with_capacity(sql.len());
     for (part, is_spaced) in &parts {
         if *is_spaced && !shape.is_empty() {
             shape.push(' ');
         }
         match part {
             None => shape.push('?'),
-            // The most common, without the detour of how it would be formatted.
-            Some(Token::Word(word)) if word.quote_style.is_none() => shape.push_str(&word.value),
-            // Writing to a text cannot fail.
-            Some(token) => drop(write!(shape, "{token}")),
+            // The two ways to write it are one shape.
+            Some(place) if place.token.is_symbol(Symbol::NotEq) => shape.push_str("<>"),
+            Some(place) => shape.push_str(&sql[place.start..place.end]),
         }
     }
     shape
 }
 
 fn ends_with_two_rows(parts: &[Part]) -> bool {
-    matches!(
-        parts,
-        [
-            ..,
-            (Some(Token::LParen), _),
-            (None, _),
-            (Some(Token::RParen), _),
-            (Some(Token::Comma), _),
-            (Some(Token::LParen), _),
-            (None, _),
-            (Some(Token::RParen), _)
-        ]
-    )
+    let [
+        ..,
+        open,
+        (None, _),
+        close,
+        comma,
+        next_open,
+        (None, _),
+        next_close,
+    ] = parts
+    else {
+        return false;
+    };
+    let is = |part: &Part, symbol| part.0.is_some_and(|place| place.token.is_symbol(symbol));
+    is(open, Symbol::LParen)
+        && is(close, Symbol::RParen)
+        && is(comma, Symbol::Comma)
+        && is(next_open, Symbol::LParen)
+        && is(next_close, Symbol::RParen)
 }
 
 #[cfg(test)]

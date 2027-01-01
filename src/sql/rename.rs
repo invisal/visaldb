@@ -2,11 +2,7 @@
 //! of its indexes. They can only use the columns of their table, so each name in them that is
 //! not a function is a column, or the table before a column.
 
-use sqlparser::{
-    dialect::PostgreSqlDialect,
-    tokenizer::{Token, Tokenizer, Word},
-};
-
+use super::token::{Place, Symbol, Token, tokens};
 use crate::Result;
 
 /// What gets another name.
@@ -16,38 +12,43 @@ pub(crate) enum Renamed<'a> {
     Table { old: &'a str, new: &'a str },
 }
 
-/// Returns the text with the new name in place of the old one.
+/// Returns the text with the new name in place of the old one. Everything else stays as it was
+/// written.
 pub(crate) fn rename(text: &str, renamed: Renamed<'_>) -> Result<String> {
-    let tokens = Tokenizer::new(&PostgreSqlDialect {}, text).tokenize();
-    let mut tokens = tokens.map_err(crate::sql::parse::syntax_error)?;
+    let places = tokens(text)?;
     let (old, new) = match renamed {
         Renamed::Column { old, new } | Renamed::Table { old, new } => (old, new),
     };
-    for position in 0..tokens.len() {
-        let Token::Word(word) = &tokens[position] else {
+    let is = |place: Option<&Place<'_>>, symbol| {
+        place.is_some_and(|place| place.token.is_symbol(symbol))
+    };
+    let mut result = String::with_capacity(text.len() + new.len());
+    // Up to where the text is in the result.
+    let mut copied = 0;
+    for (position, place) in places.iter().enumerate() {
+        let Token::Word { value, .. } = &place.token else {
             continue;
         };
-        if !word.value.eq_ignore_ascii_case(old) {
+        if !value.eq_ignore_ascii_case(old) {
             continue;
         }
-        let next = tokens[position + 1..].iter();
-        let mut next = next.filter(|token| !matches!(token, Token::Whitespace(_)));
-        let before_period = |token: Option<&Token>| matches!(token, Some(Token::Period));
-        let previous = tokens[..position].iter().rev();
-        let mut previous = previous.filter(|token| !matches!(token, Token::Whitespace(_)));
+        let after = places.get(position + 1);
+        let before = position
+            .checked_sub(1)
+            .and_then(|before| places.get(before));
         let is_wanted = match renamed {
             // Not a function, and not a table: `lower(name)`, `t.name`.
-            Renamed::Column { .. } => {
-                let after = next.next();
-                !matches!(after, Some(Token::LParen)) && !before_period(after)
-            }
-            Renamed::Table { .. } => before_period(next.next()) && !before_period(previous.next()),
+            Renamed::Column { .. } => !is(after, Symbol::LParen) && !is(after, Symbol::Period),
+            Renamed::Table { .. } => is(after, Symbol::Period) && !is(before, Symbol::Period),
         };
         if is_wanted {
-            tokens[position] = Token::Word(word_for(new));
+            result.push_str(&text[copied..place.start]);
+            result.push_str(&written(new));
+            copied = place.end;
         }
     }
-    Ok(tokens.iter().map(ToString::to_string).collect())
+    result.push_str(&text[copied..]);
+    Ok(result)
 }
 
 /// Words that PostgreSQL does not take as names without quotes.
@@ -145,16 +146,15 @@ const RESERVED: &[&str] = &[
 ];
 
 /// A name as SQL has it, in quotes unless it does not need them.
-fn word_for(name: &str) -> Word {
+fn written(name: &str) -> String {
     let is_plain = name.starts_with(|first: char| first.is_ascii_lowercase() || first == '_')
         && name
             .chars()
             .all(|each| each.is_ascii_lowercase() || each.is_ascii_digit() || each == '_')
         && !RESERVED.contains(&name.to_ascii_uppercase().as_str());
-    Word {
-        value: name.to_owned(),
-        quote_style: (!is_plain).then_some('"'),
-        keyword: sqlparser::keywords::Keyword::NoKeyword,
+    match is_plain {
+        true => name.to_owned(),
+        false => format!("\"{}\"", name.replace('"', "\"\"")),
     }
 }
 

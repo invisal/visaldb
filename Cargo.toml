@@ -9,7 +9,6 @@ crc32fast = "1.5.6"
 # Written in Rust, and without unsafe code with these features.
 lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 getrandom = { version = "0.4.4", features = ["std"] }
-sqlparser = { version = "0.64.0", features = ["visitor"] }
 # For `~` of PostgreSQL, which tools use to find names. Small, as it has no tables for Unicode.
 regex-lite = "0.1"
 # The words of a text for full-text search, by the rules of Unicode. Has no dependencies.

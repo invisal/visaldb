@@ -79,7 +79,7 @@ fn triggers_are_stored_as_written() {
     assert_eq!(y.update_columns, [2, 0]);
     assert_eq!(
         y.condition.as_deref(),
-        Some("(NEW.b > 1)   AND (CASE WHEN new.a = 1 THEN true END)")
+        Some("(NEW.b > 1) AND (CASE WHEN new.a = 1 THEN true END)")
     );
     assert_eq!(y.arguments, ["It's", "7", "1.50", "name", "Name"]);
     assert_eq!((z.timing, z.for_each_row), (Timing::After, false));

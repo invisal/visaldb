@@ -5,11 +5,6 @@
 
 use std::collections::HashSet;
 
-use sqlparser::{
-    dialect::PostgreSqlDialect,
-    tokenizer::{Token, Tokenizer},
-};
-
 use super::{
     Body, Calculation, Declaration, Into, Kind, Raise, RaiseOption, Returned, Step, Target,
     Targets, codes,
@@ -22,6 +17,7 @@ use crate::{
         parse::parse_type,
         prepared::{Known, Prepared},
         syntax::{Expression, MAX_DEPTH, Select, SelectItem, Statement},
+        token::{Place, Symbol, Token, error_at, tokens},
         words::expected,
     },
 };
@@ -51,7 +47,7 @@ pub fn parse(text: &str) -> Result<Body> {
             }
         }
     }
-    if parser.is_token(0, &Token::ShiftLeft) {
+    if parser.is_symbol(0, Symbol::ShiftLeft) {
         return unsupported("labels");
     }
     parser.expect("BEGIN")?;
@@ -60,14 +56,14 @@ pub fn parse(text: &str) -> Result<Body> {
         return unsupported("EXCEPTION");
     }
     parser.expect("END")?;
-    parser.take_token(&Token::SemiColon);
+    parser.take_symbol(Symbol::SemiColon);
     match parser.peek(0) {
         None => Ok(Body {
             declarations,
             steps,
             known: Known::default(),
         }),
-        other => Err(expected("the end of the function", other)),
+        Some(_) => Err(parser.expected("the end of the function")),
     }
 }
 
@@ -89,48 +85,6 @@ fn unsupported<T>(what: &str) -> Result<T> {
 
 fn syntax<T>(reason: impl std::convert::Into<String>) -> Result<T> {
     Err(Error::Syntax(reason.into()))
-}
-
-/// A token, and where it is in the text.
-struct Place {
-    token: Token,
-    start: usize,
-    end: usize,
-}
-
-/// Returns all but spaces and comments.
-fn tokens(text: &str) -> Result<Vec<Place>> {
-    let tokens = Tokenizer::new(&PostgreSqlDialect {}, text).tokenize_with_location();
-    let tokens = tokens.map_err(crate::sql::parse::syntax_error)?;
-    let mut characters = text.char_indices();
-    let (mut line, mut column) = (1, 1);
-    // A token only knows its line and its position in that.
-    let starts: Vec<_> = tokens
-        .iter()
-        .map(|token| {
-            let wanted = (token.span.start.line, token.span.start.column);
-            loop {
-                let here = characters.offset();
-                if (line, column) >= wanted {
-                    return here;
-                }
-                match characters.next() {
-                    Some((_, '\n')) => (line, column) = (line + 1, 1),
-                    Some(_) => column += 1,
-                    None => return here,
-                }
-            }
-        })
-        .collect();
-    let ends = starts.iter().copied().skip(1).chain([text.len()]);
-    let places = tokens.into_iter().zip(starts.iter().copied().zip(ends));
-    let places = places.map(|(token, (start, end))| Place {
-        token: token.token,
-        start,
-        end,
-    });
-    let is_word = |place: &Place| !matches!(place.token, Token::Whitespace(_) | Token::EOF);
-    Ok(places.filter(is_word).collect())
 }
 
 /// What is declared, in lower case.
@@ -158,28 +112,26 @@ impl Names {
 
 struct Parser<'a> {
     text: &'a str,
-    tokens: Vec<Place>,
+    tokens: Vec<Place<'a>>,
     position: usize,
     names: Names,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
     /// Returns the token that comes after `skip` others.
-    fn peek(&self, skip: usize) -> Option<&Token> {
+    fn peek(&self, skip: usize) -> Option<&Token<'a>> {
         let place = self.tokens.get(self.position + skip);
         place.map(|place| &place.token)
     }
 
-    fn is_token(&self, skip: usize, wanted: &Token) -> bool {
-        self.peek(skip) == Some(wanted)
+    fn is_symbol(&self, skip: usize, wanted: Symbol) -> bool {
+        self.peek(skip).is_some_and(|token| token.is_symbol(wanted))
     }
 
     fn is_keyword(&self, position: usize, keyword: &str) -> bool {
-        matches!(
-            self.tokens.get(position).map(|place| &place.token),
-            Some(Token::Word(word))
-                if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(keyword)
-        )
+        self.tokens
+            .get(position)
+            .is_some_and(|place| place.token.is(keyword))
     }
 
     fn is_at(&self, keyword: &str) -> bool {
@@ -192,47 +144,57 @@ impl Parser<'_> {
         is_keyword
     }
 
-    fn take_token(&mut self, wanted: &Token) -> bool {
-        let is_wanted = self.is_token(0, wanted);
+    fn take_symbol(&mut self, wanted: Symbol) -> bool {
+        let is_wanted = self.is_symbol(0, wanted);
         self.position += usize::from(is_wanted);
         is_wanted
+    }
+
+    /// The error that something else was expected than the next token.
+    fn expected(&self, what: &str) -> Error {
+        match self.tokens.get(self.position) {
+            Some(place) => {
+                let found = &self.text[place.start..place.end];
+                error_at(
+                    self.text,
+                    place.start,
+                    format!("expected {what}, not {found}"),
+                )
+            }
+            None => expected(what, None),
+        }
     }
 
     fn expect(&mut self, keyword: &str) -> Result<()> {
         match self.take(keyword) {
             true => Ok(()),
-            false => Err(expected(keyword, self.peek(0))),
+            false => Err(self.expected(keyword)),
         }
     }
 
-    fn expect_token(&mut self, wanted: &Token) -> Result<()> {
-        match self.take_token(wanted) {
+    fn expect_symbol(&mut self, wanted: Symbol) -> Result<()> {
+        match self.take_symbol(wanted) {
             true => Ok(()),
-            false => Err(expected(&wanted.to_string(), self.peek(0))),
+            false => Err(self.expected(wanted.text())),
         }
     }
 
     fn name(&mut self, what: &str) -> Result<String> {
-        match self.peek(0) {
-            Some(Token::Word(word)) => {
-                let name = match word.quote_style {
-                    Some(_) => word.value.clone(),
-                    None => word.value.to_ascii_lowercase(),
-                };
+        match self.peek(0).and_then(Token::name) {
+            Some(name) => {
                 self.position += 1;
                 Ok(name)
             }
-            other => Err(expected(what, other)),
+            None => Err(self.expected(what)),
         }
     }
 
     /// Returns a text in quotes, if there is one next.
     fn quoted(&mut self) -> Option<String> {
-        let text = match self.peek(0)? {
-            Token::SingleQuotedString(text) | Token::EscapedStringLiteral(text) => text.clone(),
-            Token::DollarQuotedString(text) => text.value.clone(),
-            _ => return None,
+        let Token::Text(text) = self.peek(0)? else {
+            return None;
         };
+        let text = text.clone().into_owned();
         self.position += 1;
         Some(text)
     }
@@ -243,12 +205,14 @@ impl Parser<'_> {
         let start = self.position;
         let mut depth = 0_usize;
         while let Some(token) = self.peek(0) {
-            if *token == Token::SemiColon || depth == 0 && is_end(self) {
+            if token.is_symbol(Symbol::SemiColon) || depth == 0 && is_end(self) {
                 break;
             }
             match token {
-                Token::LParen | Token::LBracket => depth += 1,
-                Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
+                Token::Symbol(Symbol::LParen | Symbol::LBracket) => depth += 1,
+                Token::Symbol(Symbol::RParen | Symbol::RBracket) => {
+                    depth = depth.saturating_sub(1);
+                }
                 _ if self.is_at("CASE") => depth += 1,
                 _ if self.is_at("END") => depth = depth.saturating_sub(1),
                 _ => {}
@@ -264,41 +228,43 @@ impl Parser<'_> {
         let mut sql = String::new();
         let mut position = start;
         let row = |at: usize| match self.tokens[..end].get(at).map(|place| &place.token) {
-            Some(Token::Word(word)) if self.names.is_row(&word.value) => Some(&word.value),
+            Some(Token::Word { value, .. }) if self.names.is_row(value) => Some(value.as_ref()),
             _ => None,
         };
-        let is_token = |at: usize, token: &Token| at < end && self.tokens[at].token == *token;
+        let is_symbol = |at: usize, symbol| at < end && self.tokens[at].token.is_symbol(symbol);
         // Where `name` or `name.*` ends.
-        let end_of_row = |at: usize| match is_token(at + 1, &Token::Period) {
+        let end_of_row = |at: usize| match is_symbol(at + 1, Symbol::Period) {
             false => Some(at + 1),
-            true => is_token(at + 2, &Token::Mul).then_some(at + 3),
+            true => is_symbol(at + 2, Symbol::Mul).then_some(at + 3),
         };
         while position < end {
             let place = &self.tokens[position];
-            let is_first = position == start || !is_token(position - 1, &Token::Period);
+            let is_first = position == start || !is_symbol(position - 1, Symbol::Period);
             let mut last = position;
             let mut replaced = None;
             if is_first
                 && self.is_keyword(position, "TG_ARGV")
-                && is_token(position + 1, &Token::LBracket)
+                && is_symbol(position + 1, Symbol::LBracket)
             {
                 let number = match self.tokens[..end].get(position + 2).map(|each| &each.token) {
-                    Some(Token::Number(digits, false)) => digits.parse().ok(),
+                    Some(Token::Number(digits)) => digits.parse().ok(),
                     _ => None,
                 };
-                let (Some(number), true) = (number, is_token(position + 3, &Token::RBracket))
+                let (Some(number), true) = (number, is_symbol(position + 3, Symbol::RBracket))
                 else {
                     return unsupported("TG_ARGV with anything but a number");
                 };
                 replaced = Some(format!("\"{}\"", argument_name(number)));
                 last = position + 3;
             } else if is_first
-                && let Token::Word(function) = &place.token
-                && is_token(position + 1, &Token::LParen)
+                && let Token::Word {
+                    value: function, ..
+                } = &place.token
+                && is_symbol(position + 1, Symbol::LParen)
                 && let Some(row) = row(position + 2)
                 && let Some(next) = end_of_row(position + 2)
-                && is_token(next, &Token::RParen)
-                && let Some(name) = json_name(&function.value, row)
+                && is_symbol(next, Symbol::RParen)
+                && let Some(name) = json_name(function, row)
             {
                 replaced = Some(format!("\"{name}\""));
                 last = next;
@@ -347,7 +313,7 @@ impl Parser<'_> {
     fn calculation(&mut self, is_end: impl Fn(&Self) -> bool) -> Result<Calculation> {
         let range = self.until(is_end);
         if range.0 == range.1 {
-            return Err(expected("an expression", self.peek(0)));
+            return Err(self.expected("an expression"));
         }
         let prepared = self.prepare(&format!("SELECT {}", self.sql(range)?))?;
         let parsed = &prepared.parsed;
@@ -371,12 +337,12 @@ impl Parser<'_> {
     /// Reads the rest of a statement that is an expression.
     fn last_calculation(&mut self) -> Result<Calculation> {
         let calculation = self.calculation(|_| false)?;
-        self.expect_token(&Token::SemiColon)?;
+        self.expect_symbol(Symbol::SemiColon)?;
         Ok(calculation)
     }
 
     fn declaration(&mut self) -> Result<Declaration> {
-        if self.is_token(0, &Token::ShiftLeft) {
+        if self.is_symbol(0, Symbol::ShiftLeft) {
             return unsupported("labels");
         }
         let name = self.name("a variable or BEGIN")?;
@@ -392,8 +358,8 @@ impl Parser<'_> {
             return unsupported("ALIAS and CURSOR");
         }
         let is_end = |parser: &Self| {
-            parser.is_token(0, &Token::Assignment)
-                || parser.is_token(0, &Token::Eq)
+            parser.is_symbol(0, Symbol::Assignment)
+                || parser.is_symbol(0, Symbol::Eq)
                 || ["DEFAULT", "NOT", "COLLATE"]
                     .iter()
                     .any(|word| parser.is_at(word))
@@ -407,8 +373,8 @@ impl Parser<'_> {
             self.expect("NULL")?;
         }
         let is_row = matches!(kind, Kind::LikeTable(_) | Kind::Record);
-        let has_default = self.take_token(&Token::Assignment)
-            || self.take_token(&Token::Eq)
+        let has_default = self.take_symbol(Symbol::Assignment)
+            || self.take_symbol(Symbol::Eq)
             || self.take("DEFAULT");
         if is_row && (has_default || not_null || is_constant) {
             return unsupported("a default, NOT NULL or CONSTANT for a row");
@@ -421,7 +387,7 @@ impl Parser<'_> {
                 "variable {name:?} is NOT NULL, so it needs a default"
             ));
         }
-        self.expect_token(&Token::SemiColon)?;
+        self.expect_symbol(Symbol::SemiColon)?;
         match &kind {
             Kind::Record => self.names.records.insert(key),
             Kind::LikeTable(_) => self.names.rows.insert(key),
@@ -444,12 +410,12 @@ impl Parser<'_> {
         if self.take("RECORD") {
             return Ok(Kind::Record);
         }
-        if matches!(self.peek(0), Some(Token::Word(_))) {
+        if matches!(self.peek(0), Some(Token::Word { .. })) {
             let mut path = vec![self.name("a type")?];
-            while self.take_token(&Token::Period) {
+            while self.take_symbol(Symbol::Period) {
                 path.push(self.name("a name")?);
             }
-            if self.take_token(&Token::Mod) {
+            if self.take_symbol(Symbol::Mod) {
                 if path.len() > 1 && path[0] == "public" {
                     path.remove(0);
                 }
@@ -467,7 +433,7 @@ impl Parser<'_> {
         }
         let (start, end) = self.until(is_end);
         if start == end {
-            return Err(expected("a type", self.peek(0)));
+            return Err(self.expected("a type"));
         }
         let text = &self.text[self.tokens[start].start..self.tokens[end - 1].end];
         let (value_type, size) = parse_type(text)?;
@@ -495,24 +461,25 @@ impl Parser<'_> {
 
     /// Returns whether `name :=` or `name.field :=` comes next. PostgreSQL also has `=`.
     fn is_assignment(&self) -> bool {
-        let is_word = |skip| matches!(self.peek(skip), Some(Token::Word(_)));
+        let is_word = |skip| matches!(self.peek(skip), Some(Token::Word { .. }));
         let mut skip = 1;
-        while self.is_token(skip, &Token::Period) && is_word(skip + 1) {
+        while self.is_symbol(skip, Symbol::Period) && is_word(skip + 1) {
             skip += 2;
         }
-        is_word(0) && (self.is_token(skip, &Token::Assignment) || self.is_token(skip, &Token::Eq))
+        is_word(0) && (self.is_symbol(skip, Symbol::Assignment) || self.is_symbol(skip, Symbol::Eq))
     }
 
     fn assignment(&mut self) -> Result<Step> {
         // A whole row.
-        if let (Some(Token::Word(name)), false) = (self.peek(0), self.is_token(1, &Token::Period))
-            && self.names.is_row(&name.value)
+        if let (Some(Token::Word { value, .. }), false) =
+            (self.peek(0), self.is_symbol(1, Symbol::Period))
+            && self.names.is_row(value)
         {
             let to = self.name("a variable")?;
             self.position += 1;
             let from = self.name("a row")?;
             let is_record = self.names.records.contains(&to.to_ascii_lowercase());
-            if !is_record || !self.names.is_row(&from) || !self.is_token(0, &Token::SemiColon) {
+            if !is_record || !self.names.is_row(&from) || !self.is_symbol(0, Symbol::SemiColon) {
                 return unsupported("assigning to a row, except a row to a RECORD");
             }
             self.position += 1;
@@ -525,7 +492,7 @@ impl Parser<'_> {
 
     fn target(&mut self) -> Result<Target> {
         let name = self.name("a variable")?;
-        if self.take_token(&Token::Period) {
+        if self.take_symbol(Symbol::Period) {
             if !self.names.is_row(&name) {
                 return syntax(format!("{name:?} is not a row"));
             }
@@ -543,7 +510,7 @@ impl Parser<'_> {
 
     fn step(&mut self, depth: usize) -> Result<Step> {
         if self.take("NULL") {
-            self.expect_token(&Token::SemiColon)?;
+            self.expect_symbol(Symbol::SemiColon)?;
             return Ok(Step::Nothing);
         }
         if self.take("IF") {
@@ -558,10 +525,10 @@ impl Parser<'_> {
         if self.take("PERFORM") {
             let range = self.until(|_| false);
             let prepared = self.prepare(&format!("SELECT {}", self.sql(range)?))?;
-            self.expect_token(&Token::SemiColon)?;
+            self.expect_symbol(Symbol::SemiColon)?;
             return Ok(Step::Run(Box::new(prepared), None));
         }
-        if self.is_token(0, &Token::ShiftLeft) {
+        if self.is_symbol(0, Symbol::ShiftLeft) {
             return unsupported("labels");
         }
         if let Some(word) = UNSUPPORTED.iter().find(|word| self.is_at(word)) {
@@ -570,12 +537,15 @@ impl Parser<'_> {
         let is_statement = ["SELECT", "INSERT", "UPDATE", "DELETE", "WITH"]
             .iter()
             .any(|word| self.is_at(word));
-        if is_statement || self.is_token(0, &Token::LParen) {
+        if is_statement || self.is_symbol(0, Symbol::LParen) {
             return self.statement();
         }
         match self.peek(0) {
-            Some(Token::Word(word)) if word.quote_style.is_none() => {
-                let word = word.value.clone();
+            Some(Token::Word {
+                value,
+                quoted: false,
+            }) => {
+                let word = value.to_string();
                 match [
                     "CREATE", "ALTER", "DROP", "COPY", "EXPLAIN", "SET", "VALUES",
                 ]
@@ -583,10 +553,10 @@ impl Parser<'_> {
                 .any(|each| word.eq_ignore_ascii_case(each))
                 {
                     true => unsupported(&word.to_ascii_uppercase()),
-                    false => Err(expected("a statement", self.peek(0))),
+                    false => Err(self.expected("a statement")),
                 }
             }
-            other => Err(expected("a statement or END", other)),
+            _ => Err(self.expected("a statement or END")),
         }
     }
 
@@ -606,7 +576,7 @@ impl Parser<'_> {
         };
         self.expect("END")?;
         self.expect("IF")?;
-        self.expect_token(&Token::SemiColon)?;
+        self.expect_symbol(Symbol::SemiColon)?;
         Ok(Step::If {
             branches,
             otherwise,
@@ -620,12 +590,12 @@ impl Parser<'_> {
             Returned::Old
         } else if self.take("NULL") {
             Returned::Null
-        } else if self.is_token(0, &Token::SemiColon) {
-            return Err(expected("NEW, OLD or NULL", self.peek(0)));
+        } else if self.is_symbol(0, Symbol::SemiColon) {
+            return Err(self.expected("NEW, OLD or NULL"));
         } else {
             return unsupported("RETURN of anything but NEW, OLD and NULL");
         };
-        self.expect_token(&Token::SemiColon)?;
+        self.expect_symbol(Symbol::SemiColon)?;
         Ok(Step::Return(returned))
     }
 
@@ -646,13 +616,13 @@ impl Parser<'_> {
             code: None,
             options: Vec::new(),
         };
-        if self.is_token(0, &Token::SemiColon) {
+        if self.is_symbol(0, Symbol::SemiColon) {
             return unsupported("RAISE without a message");
         }
-        let is_end = |parser: &Self| parser.is_token(0, &Token::Comma) || parser.is_at("USING");
+        let is_end = |parser: &Self| parser.is_symbol(0, Symbol::Comma) || parser.is_at("USING");
         if let Some(format) = self.quoted() {
             let parts = message_parts(&format);
-            while self.take_token(&Token::Comma) {
+            while self.take_symbol(Symbol::Comma) {
                 raise.values.push(self.calculation(is_end)?);
             }
             if parts.len() - 1 != raise.values.len() {
@@ -665,7 +635,7 @@ impl Parser<'_> {
             raise.message = Some(parts);
         } else if self.take("SQLSTATE") {
             let Some(code) = self.quoted() else {
-                return Err(expected("a code", self.peek(0)));
+                return Err(self.expected("a code"));
             };
             if !codes::is_code(&code) {
                 return syntax(format!("{code:?} is not a code of an error"));
@@ -691,10 +661,10 @@ impl Parser<'_> {
                 if is_message || is_code || raise.options.iter().any(|(each, _)| *each == option) {
                     return syntax(format!("RAISE has {} twice", name.to_uppercase()));
                 }
-                if !self.take_token(&Token::Assignment) {
-                    self.expect_token(&Token::Eq)?;
+                if !self.take_symbol(Symbol::Assignment) {
+                    self.expect_symbol(Symbol::Eq)?;
                 }
-                let value = self.calculation(|parser| parser.is_token(0, &Token::Comma))?;
+                let value = self.calculation(|parser| parser.is_symbol(0, Symbol::Comma))?;
                 if let (
                     RaiseOption::Code,
                     Calculation::Simple(Expression::Constant(Value::Text(code))),
@@ -703,12 +673,12 @@ impl Parser<'_> {
                     codes::find(code)?;
                 }
                 raise.options.push((option, value));
-                if !self.take_token(&Token::Comma) {
+                if !self.take_symbol(Symbol::Comma) {
                     break;
                 }
             }
         }
-        self.expect_token(&Token::SemiColon)?;
+        self.expect_symbol(Symbol::SemiColon)?;
         Ok(Step::Raise(raise))
     }
 
@@ -726,7 +696,7 @@ impl Parser<'_> {
             false => None,
         };
         let after = self.until(|parser| parser.is_at("INTO"));
-        self.expect_token(&Token::SemiColon)?;
+        self.expect_symbol(Symbol::SemiColon)?;
         let sql = format!("{} {}", self.sql(before)?, self.sql(after)?);
         let mut prepared = self.prepare(sql.trim())?;
         let returns = match &mut prepared.parsed.statement {
@@ -754,11 +724,11 @@ impl Parser<'_> {
 
     fn into(&mut self) -> Result<Into> {
         let is_strict = self.take("STRICT");
-        let is_row = matches!(self.peek(0), Some(Token::Word(word)) if self.names.is_row(&word.value))
-            && !self.is_token(1, &Token::Period);
+        let is_row = matches!(self.peek(0), Some(Token::Word { value, .. }) if self.names.is_row(value))
+            && !self.is_symbol(1, Symbol::Period);
         if is_row {
             let name = self.name("a row")?;
-            return match self.is_token(0, &Token::Comma) {
+            return match self.is_symbol(0, Symbol::Comma) {
                 true => syntax(format!("INTO can only have the row {name:?} alone")),
                 false => Ok(Into {
                     targets: Targets::Row(name),
@@ -767,7 +737,7 @@ impl Parser<'_> {
             };
         }
         let mut targets = vec![self.target()?];
-        while self.take_token(&Token::Comma) {
+        while self.take_symbol(Symbol::Comma) {
             targets.push(self.target()?);
         }
         Ok(Into {

@@ -1,40 +1,36 @@
-//! Reads statements that the parser does not know, one word at a time.
+//! Reads the statements that have no expressions, one word at a time.
 
-use std::iter::Peekable;
-
-use sqlparser::{
-    dialect::PostgreSqlDialect,
-    tokenizer::{Token, TokenWithSpan, Tokenizer},
-};
-
+use super::token::{Place, Symbol, Token, error_at, kept_text, tokens};
 use crate::{Error, Result};
 
-type Tokens<'a> = Box<dyn Iterator<Item = &'a Token> + 'a>;
-
 /// The words of a statement that were not read yet.
-pub struct Words<'a>(Peekable<Tokens<'a>>);
+pub struct Words<'a> {
+    sql: &'a str,
+    tokens: &'a [Place<'a>],
+    at: usize,
+}
 
 impl<'a> Words<'a> {
-    pub fn new(tokens: &'a [TokenWithSpan]) -> Self {
-        let tokens = tokens.iter().map(|token| &token.token);
-        let is_word = |token: &&Token| !matches!(token, Token::Whitespace(_) | Token::EOF);
-        let tokens: Tokens<'_> = Box::new(tokens.filter(is_word));
-        Self(tokens.peekable())
+    /// `tokens` are those of `sql`, or a part of them.
+    pub fn new(sql: &'a str, tokens: &'a [Place<'a>]) -> Self {
+        Self { sql, tokens, at: 0 }
     }
 
     /// Returns what comes after these keywords, or `None` if it starts with something else.
-    pub fn after(tokens: &'a [TokenWithSpan], keywords: &[&str]) -> Option<Self> {
-        let mut words = Self::new(tokens);
+    pub fn after(sql: &'a str, tokens: &'a [Place<'a>], keywords: &[&str]) -> Option<Self> {
+        let mut words = Self::new(sql, tokens);
         words.take_all(keywords).then_some(words)
+    }
+
+    pub fn peek(&self) -> Option<&'a Token<'a>> {
+        self.tokens.get(self.at).map(|place| &place.token)
     }
 
     /// Returns whether the next one is this keyword, and then goes on.
     pub fn take(&mut self, keyword: &str) -> bool {
-        let is_keyword = |token: &&Token| {
-            matches!(token, Token::Word(word)
-                if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(keyword))
-        };
-        self.0.next_if(is_keyword).is_some()
+        let found = self.peek().is_some_and(|token| token.is(keyword));
+        self.at += usize::from(found);
+        found
     }
 
     /// If the first one is there but not the others, it is gone anyway.
@@ -42,43 +38,84 @@ impl<'a> Words<'a> {
         keywords.iter().all(|keyword| self.take(keyword))
     }
 
-    pub fn take_token(&mut self, wanted: &Token) -> bool {
-        self.0.next_if(|token| *token == wanted).is_some()
+    pub fn take_symbol(&mut self, wanted: Symbol) -> bool {
+        let found = self.peek().is_some_and(|token| token.is_symbol(wanted));
+        self.at += usize::from(found);
+        found
     }
 
     pub fn expect(&mut self, keyword: &str) -> Result<()> {
         match self.take(keyword) {
             true => Ok(()),
-            false => Err(expected(keyword, self.0.peek().copied())),
+            false => Err(self.expected(keyword)),
         }
     }
 
-    pub fn expect_token(&mut self, wanted: &Token) -> Result<()> {
-        match self.take_token(wanted) {
+    pub fn expect_symbol(&mut self, wanted: Symbol) -> Result<()> {
+        match self.take_symbol(wanted) {
             true => Ok(()),
-            false => Err(expected(&wanted.to_string(), self.0.peek().copied())),
+            false => Err(self.expected(wanted.text())),
         }
     }
 
-    pub fn next(&mut self) -> Option<&'a Token> {
-        self.0.next()
+    pub fn next(&mut self) -> Option<&'a Token<'a>> {
+        let token = self.peek()?;
+        self.at += 1;
+        Some(token)
+    }
+
+    /// The position of the next token, for `kept_text`.
+    pub fn position(&self) -> usize {
+        self.at
+    }
+
+    /// See [`kept_text`], for the tokens from one position up to another one.
+    pub fn kept_text(&self, from: usize, to: usize) -> String {
+        kept_text(self.sql, &self.tokens[from..to])
+    }
+
+    /// Where the next token starts in the text.
+    pub fn offset(&self) -> usize {
+        self.tokens
+            .get(self.at)
+            .map_or(self.sql.len(), |place| place.start)
+    }
+
+    /// An error at a place in the text.
+    pub fn error_at(&self, offset: usize, reason: impl std::fmt::Display) -> Error {
+        error_at(self.sql, offset, reason)
+    }
+
+    /// The error that something else was expected than the next token.
+    pub fn expected(&self, what: &str) -> Error {
+        match self.tokens.get(self.at) {
+            Some(place) => {
+                let found = &self.sql[place.start..place.end];
+                error_at(
+                    self.sql,
+                    place.start,
+                    format!("expected {what}, not {found}"),
+                )
+            }
+            None => expected(what, None),
+        }
     }
 
     /// Without quotes, a name is in lower case, as in PostgreSQL. `what` is for the error.
     pub fn name(&mut self, what: &str) -> Result<String> {
-        match self.0.next() {
-            Some(Token::Word(word)) if !word.value.is_empty() => Ok(match word.quote_style {
-                Some(_) => word.value.clone(),
-                None => word.value.to_ascii_lowercase(),
-            }),
-            other => Err(expected(what, other)),
+        match self.peek().and_then(Token::name) {
+            Some(name) => {
+                self.at += 1;
+                Ok(name)
+            }
+            None => Err(self.expected(what)),
         }
     }
 
     /// A name with others before it, such as `public.users.id`.
     pub fn path(&mut self, what: &str) -> Result<Vec<String>> {
         let mut path = vec![self.name(what)?];
-        while self.take_token(&Token::Period) {
+        while self.take_symbol(Symbol::Period) {
             path.push(self.name(what)?);
         }
         Ok(path)
@@ -90,54 +127,54 @@ impl<'a> Words<'a> {
     }
 
     pub fn text(&mut self) -> Result<&'a str> {
-        match self.0.next() {
-            Some(Token::SingleQuotedString(text)) => Ok(text),
-            other => Err(expected("a text", other)),
-        }
+        self.text_or_none().ok_or_else(|| self.expected("a text"))
     }
 
     /// Returns the next one if it is a text, and then goes on.
     pub fn text_or_none(&mut self) -> Option<&'a str> {
-        let next = self
-            .0
-            .next_if(|token| matches!(token, Token::SingleQuotedString(_)));
-        match next {
-            Some(Token::SingleQuotedString(text)) => Some(text),
+        match self.peek() {
+            Some(Token::Text(text)) => {
+                self.at += 1;
+                Some(text)
+            }
             _ => None,
         }
     }
 
     /// Returns the next one if it is a number, as it is written, and then goes on.
     pub fn number_or_none(&mut self) -> Option<&'a str> {
-        match self.0.next_if(|token| matches!(token, Token::Number(..))) {
-            Some(Token::Number(digits, _)) => Some(digits),
+        match self.peek() {
+            Some(Token::Number(digits)) => {
+                self.at += 1;
+                Some(digits)
+            }
             _ => None,
         }
     }
 
     /// Returns whether nothing else comes, except semicolons.
     pub fn is_at_end(&mut self) -> bool {
-        matches!(self.0.peek(), None | Some(Token::SemiColon))
+        matches!(self.peek(), None | Some(Token::Symbol(Symbol::SemiColon)))
     }
 
     pub fn integer(&mut self) -> Result<i64> {
-        let is_negative = self.take_token(&Token::Minus);
-        match self.0.next() {
-            Some(Token::Number(digits, _)) => {
+        let is_negative = self.take_symbol(Symbol::Minus);
+        match self.number_or_none() {
+            Some(digits) => {
                 let sign = if is_negative { "-" } else { "" };
                 let number = format!("{sign}{digits}").parse();
                 number.map_err(|_| Error::Syntax(format!("{digits} is not a possible integer")))
             }
-            other => Err(expected("an integer", other)),
+            None => Err(self.expected("an integer")),
         }
     }
 
     /// Checks that nothing else comes.
     pub fn end(&mut self) -> Result<()> {
-        while self.take_token(&Token::SemiColon) {}
-        match self.0.next() {
+        while self.take_symbol(Symbol::SemiColon) {}
+        match self.peek() {
             None => Ok(()),
-            Some(token) => Err(expected("the end of the statement", Some(token))),
+            Some(_) => Err(self.expected("the end of the statement")),
         }
     }
 }
@@ -155,15 +192,17 @@ pub fn without_schema(mut path: Vec<String>, count: usize) -> Result<Vec<String>
 
 /// Reads a name that is in a text, such as `'public.users_id_seq'`.
 pub fn name_in(text: &str, what: &str) -> Result<String> {
-    let tokens = Tokenizer::new(&PostgreSqlDialect {}, text).tokenize_with_location();
-    let tokens = tokens.map_err(crate::sql::parse::syntax_error)?;
-    let mut words = Words::new(&tokens);
+    let tokens = tokens(text)?;
+    let mut words = Words::new(text, &tokens);
     let name = words.table_name(what)?;
     words.end()?;
     Ok(name)
 }
 
+/// The error that something else was expected than a token, where its place is not known.
 pub fn expected(what: &str, found: Option<&Token>) -> Error {
-    let found = found.map_or("the end".to_owned(), Token::to_string);
-    Error::Syntax(format!("expected {what}, not {found}"))
+    Error::Syntax(match found {
+        Some(found) => format!("expected {what}, not {found}"),
+        None => format!("expected {what}, not the end of the statement"),
+    })
 }

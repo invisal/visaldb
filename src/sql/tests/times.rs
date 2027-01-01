@@ -325,7 +325,7 @@ fn wrong_uses_of_times_are_refused() {
             "SELECT max(INTERVAL '1 day')",
             "an interval that is not added",
         ),
-        ("SELECT '1 day'::interval", "type INTERVAL"),
+        ("SELECT '1 day'::interval", "type interval"),
         ("SELECT now() + INTERVAL 'soon'", "soon is not an interval"),
         (
             "SELECT now() + INTERVAL '1.5 months'",

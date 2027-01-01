@@ -11,12 +11,7 @@
 //! They change which branches there are, and not what is in one, so they cannot be part of a
 //! transaction.
 
-use sqlparser::tokenizer::{Token, TokenWithSpan};
-
-use super::{
-    Description, QueryResult,
-    words::{Words, expected},
-};
+use super::{Description, QueryResult, token::Place, words::Words};
 use crate::{
     Database, Error, Result,
     relational::{Timestamp, Type, Value},
@@ -42,8 +37,8 @@ pub enum BranchStatement {
 }
 
 /// Returns `None` if it is another statement.
-pub fn parse(tokens: &[TokenWithSpan]) -> Result<Option<BranchStatement>> {
-    let after = |keywords: &[&str]| Words::after(tokens, keywords);
+pub fn parse(sql: &str, tokens: &[Place<'_>]) -> Result<Option<BranchStatement>> {
+    let after = |keywords: &[&str]| Words::after(sql, tokens, keywords);
     let mut words;
     let statement = if let Some(rest) = after(&["CREATE", "BRANCH"]) {
         words = rest;
@@ -84,10 +79,11 @@ const BRANCH: &str = "the name of a branch";
 
 fn time(words: &mut Words<'_>) -> Result<Timestamp> {
     let example = "a time in UTC such as '2026-12-20 14:03'";
-    match words.next() {
-        Some(Token::SingleQuotedString(text)) => Timestamp::parse_with_zone(text)
-            .ok_or_else(|| Error::Syntax(format!("expected {example}, not '{text}'"))),
-        other => Err(expected(example, other)),
+    let offset = words.offset();
+    match words.text_or_none() {
+        Some(text) => Timestamp::parse_with_zone(text)
+            .ok_or_else(|| words.error_at(offset, format!("expected {example}, not '{text}'"))),
+        None => Err(words.expected(example)),
     }
 }
 
@@ -243,11 +239,11 @@ mod tests {
             ("RESTORE main", "expected TO"),
             (
                 "RESTORE main TO '2026-12-20' FROM b",
-                "the end of the statement, not from",
+                "the end of the statement, not FROM",
             ),
             (
                 "SHOW BRANCHES; SELECT 1",
-                "the end of the statement, not select",
+                "the end of the statement, not SELECT",
             ),
         ] {
             let error = read(sql).unwrap_err().to_string();

@@ -67,6 +67,8 @@ still hold.
 | 054 | 2026-12-30 | [A setting in a file that belongs to someone else](054-a-setting-in-a-file-of-someone-else.md) | A program writes only where it writes anyway |
 | 055 | 2026-12-31 | [A time that waits for memory](055-a-time-that-waits-for-memory.md) | A statement that reads tens of MB is measured several times, and the note gives the range |
 | 056 | 2026-12-31 | [The side that always runs second](056-the-side-that-always-runs-second.md) | Swap the order of a comparison, and believe only what both orders show |
+| 057 | 2027-01-01 | [A limit taken over from the parser before](057-a-limit-from-the-parser-before.md) | A limit from other code protected that code: measure what it protects here |
+| 058 | 2027-01-01 | [A name cut out by its place](058-a-name-cut-out-by-its-place.md) | Do not find a part of a statement again by the words around it |
 
 ## Adding a note
 

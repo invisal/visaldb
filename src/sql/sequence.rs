@@ -11,12 +11,12 @@
 //! A sequence is only a name here for the numbers that a column gets, see
 //! [`Numbering`]. So it cannot be used for anything else, and always counts by one.
 
-use sqlparser::tokenizer::{Token, TokenWithSpan};
+use super::token::{Place, Symbol};
 
 use super::{
     QueryResult,
     syntax::Drop,
-    words::{Words, expected, name_in, without_schema},
+    words::{Words, name_in, without_schema},
 };
 use crate::{
     Error, Result,
@@ -67,8 +67,8 @@ pub enum SequenceStatement {
 const SEQUENCE: &str = "the name of a sequence";
 
 /// Returns `None` if it is another statement.
-pub fn parse(tokens: &[TokenWithSpan]) -> Result<Option<SequenceStatement>> {
-    let after = |keywords: &[&str]| Words::after(tokens, keywords);
+pub fn parse(sql: &str, tokens: &[Place<'_>]) -> Result<Option<SequenceStatement>> {
+    let after = |keywords: &[&str]| Words::after(sql, tokens, keywords);
     let mut words;
     let statement = if let Some(rest) = after(&["CREATE", "SEQUENCE"]) {
         words = rest;
@@ -113,7 +113,7 @@ pub fn parse(tokens: &[TokenWithSpan]) -> Result<Option<SequenceStatement>> {
         words = rest;
         let if_exists = if_exists(&mut words)?;
         let mut names = vec![words.table_name(SEQUENCE)?];
-        while words.take_token(&Token::Comma) {
+        while words.take_symbol(Symbol::Comma) {
             names.push(words.table_name(SEQUENCE)?);
         }
         words.take("RESTRICT");
@@ -135,17 +135,17 @@ pub fn parse(tokens: &[TokenWithSpan]) -> Result<Option<SequenceStatement>> {
         }
         let name = name_in(words.text()?, SEQUENCE)?;
         cast_to_regclass(&mut words)?;
-        words.expect_token(&Token::Comma)?;
+        words.expect_symbol(Symbol::Comma)?;
         let value = words.integer()?;
         if value < 1 {
             return Err(Error::Unsupported("a sequence with numbers below 1".into()));
         }
         let mut is_used = true;
-        if words.take_token(&Token::Comma) && !words.take("true") {
+        if words.take_symbol(Symbol::Comma) && !words.take("true") {
             words.expect("false")?;
             is_used = false;
         }
-        words.expect_token(&Token::RParen)?;
+        words.expect_symbol(Symbol::RParen)?;
         SequenceStatement::Set {
             name,
             last: value - i64::from(!is_used),
@@ -181,7 +181,7 @@ fn number(words: &mut Words<'_>) -> Result<Option<SequenceStatement>> {
         }
         let sequence = name_in(words.text()?, SEQUENCE)?;
         cast_to_regclass(words)?;
-        words.expect_token(&Token::RParen)?;
+        words.expect_symbol(Symbol::RParen)?;
         return Ok(Some(SequenceStatement::Number {
             table,
             if_exists,
@@ -207,9 +207,9 @@ fn number(words: &mut Words<'_>) -> Result<Option<SequenceStatement>> {
     words.expect("AS")?;
     words.expect("IDENTITY")?;
     let mut found = Options::default();
-    if words.take_token(&Token::LParen) {
+    if words.take_symbol(Symbol::LParen) {
         found = options(words)?;
-        words.expect_token(&Token::RParen)?;
+        words.expect_symbol(Symbol::RParen)?;
     }
     if found.owner.is_some() {
         return Err(Error::Syntax("OWNED BY for an identity column".into()));
@@ -271,8 +271,8 @@ impl Options {
 }
 
 /// Reads the options in the parentheses after `AS IDENTITY`, without the parentheses.
-pub fn identity_options(tokens: &[TokenWithSpan]) -> Result<Options> {
-    let mut words = Words::new(tokens);
+pub fn identity_options(sql: &str, tokens: &[Place<'_>]) -> Result<Options> {
+    let mut words = Words::new(sql, tokens);
     let found = options(&mut words)?;
     words.end()?;
     if found.owner.is_some() {
@@ -318,7 +318,7 @@ fn options(words: &mut Words<'_>) -> Result<Options> {
                 .iter()
                 .any(|keyword| words.take(keyword));
             if !is_known {
-                return Err(expected("MINVALUE, MAXVALUE or CYCLE", words.next()));
+                return Err(words.expected("MINVALUE, MAXVALUE or CYCLE"));
             }
         } else if words.take("MAXVALUE") {
             options.max = Some(words.integer()?);
@@ -354,14 +354,14 @@ fn if_exists(words: &mut Words<'_>) -> Result<bool> {
 
 /// Returns whether this function is called next, and then goes on inside of its parentheses.
 fn is_call(words: &mut Words<'_>, function: &str) -> bool {
-    if words.take("pg_catalog") && !words.take_token(&Token::Period) {
+    if words.take("pg_catalog") && !words.take_symbol(Symbol::Period) {
         return false;
     }
-    words.take(function) && words.take_token(&Token::LParen)
+    words.take(function) && words.take_symbol(Symbol::LParen)
 }
 
 fn cast_to_regclass(words: &mut Words<'_>) -> Result<()> {
-    if words.take_token(&Token::DoubleColon) {
+    if words.take_symbol(Symbol::DoubleColon) {
         words.expect("regclass")?;
     }
     Ok(())
@@ -478,8 +478,8 @@ async fn set_owner<S: PageStore>(
 /// influence on anything.
 /// Returns whether this is CREATE SCHEMA IF NOT EXISTS public, which changes nothing, as
 /// everything is in that schema. Tools that create their tables write it first.
-pub fn is_public_schema(tokens: &[TokenWithSpan]) -> Result<bool> {
-    let Some(mut words) = Words::after(tokens, &["CREATE", "SCHEMA"]) else {
+pub fn is_public_schema(sql: &str, tokens: &[Place<'_>]) -> Result<bool> {
+    let Some(mut words) = Words::after(sql, tokens, &["CREATE", "SCHEMA"]) else {
         return Ok(false);
     };
     let if_not_exists = words.take_all(&["IF", "NOT", "EXISTS"]);
@@ -491,13 +491,13 @@ pub fn is_public_schema(tokens: &[TokenWithSpan]) -> Result<bool> {
     Ok(true)
 }
 
-pub fn is_comment(tokens: &[TokenWithSpan]) -> Result<bool> {
-    let Some(mut words) = Words::after(tokens, &["COMMENT", "ON"]) else {
+pub fn is_comment(sql: &str, tokens: &[Place<'_>]) -> Result<bool> {
+    let Some(mut words) = Words::after(sql, tokens, &["COMMENT", "ON"]) else {
         return Ok(false);
     };
     while !words.take("IS") {
         if words.next().is_none() {
-            return Err(expected("IS", None));
+            return Err(words.expected("IS"));
         }
     }
     if !words.take("NULL") {

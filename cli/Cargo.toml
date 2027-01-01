@@ -78,9 +78,6 @@ opt-level = "s"
 [profile.dist.package.visaldb]
 opt-level = 3
 
-[profile.dist.package.sqlparser]
-opt-level = 3
-
 # The allocator.
 [profile.dist.package.libmimalloc-sys]
 opt-level = 3

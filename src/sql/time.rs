@@ -12,7 +12,7 @@
 //! All of them work for `TIMESTAMP`, `TIMESTAMPTZ` and `DATE`. A date becomes a timestamp,
 //! as it does in PostgreSQL. All times are UTC, so a day is always 24 hours.
 
-use sqlparser::ast::{self, Expr};
+use super::parser::tree::Expr;
 
 use crate::{
     Error, Result,
@@ -76,42 +76,28 @@ impl TimeFunction {
 /// `interval '1 day'`, `interval '1' day` or `'1 day'::interval`.
 pub fn interval(expr: &Expr) -> Result<Option<Interval>> {
     let text = |expr: &Expr| match expr {
-        Expr::Value(ast::ValueWithSpan {
-            value: ast::Value::SingleQuotedString(text),
-            ..
-        }) => Ok(text.clone()),
+        Expr::Text(text) => Ok(text.clone()),
         _ => Err(Error::Unsupported(
             "an interval that is not a text in quotes".into(),
         )),
     };
     let text = match expr {
         Expr::Nested(inner) => return interval(inner),
-        Expr::Interval(ast::Interval {
+        Expr::Interval {
             value,
-            leading_field,
-            leading_precision: None,
-            last_field: None,
-            fractional_seconds_precision: None,
-        }) => match leading_field {
+            unit,
+            has_more: false,
+        } => match unit {
             // `interval '1' day`.
             Some(unit) => format!("{} {unit}", text(value)?),
             None => text(value)?,
         },
-        Expr::Interval(_) => {
+        Expr::Interval { .. } => {
             return Err(Error::Unsupported(
                 "an interval with a precision or with TO".into(),
             ));
         }
-        Expr::Cast {
-            kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
-            expr,
-            data_type:
-                ast::DataType::Interval {
-                    fields: None,
-                    precision: None,
-                },
-            format: None,
-        } => text(expr)?,
+        Expr::Cast(expr, data_type) if data_type.is("interval") => text(expr)?,
         _ => return Ok(None),
     };
     parse_interval(&text).map(Some)
@@ -121,13 +107,7 @@ pub fn interval(expr: &Expr) -> Result<Option<Interval>> {
 pub fn width(expr: &Expr) -> Result<Interval> {
     let width = match (interval(expr)?, expr) {
         (Some(width), _) => width,
-        (
-            None,
-            Expr::Value(ast::ValueWithSpan {
-                value: ast::Value::SingleQuotedString(text),
-                ..
-            }),
-        ) => parse_interval(text)?,
+        (None, Expr::Text(text)) => parse_interval(text)?,
         _ => {
             let reason = "the width of time_bucket must be written in the statement, such as \
                           '1 hour'";
@@ -144,11 +124,7 @@ pub fn width(expr: &Expr) -> Result<Interval> {
 
 /// The unit of `date_trunc`.
 pub fn unit(expr: &Expr) -> Result<Unit> {
-    let Expr::Value(ast::ValueWithSpan {
-        value: ast::Value::SingleQuotedString(name),
-        ..
-    }) = expr
-    else {
+    let Expr::Text(name) = expr else {
         let reason = "the unit of date_trunc must be written in the statement, such as 'hour'";
         return Err(Error::Unsupported(reason.into()));
     };

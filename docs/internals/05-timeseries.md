@@ -82,10 +82,8 @@ Allowed after `CREATE`: `ADD COLUMN` without a check, `RENAME`, `SET DEFAULT`, `
 
 ### How it is parsed
 
-sqlparser cannot return a statement of our own. So `TIMESERIES`, `SERIES (...)` and `KEEP ...`
-are taken out of the tokens first, and the rest is parsed as `CREATE TABLE`.
-`ALTER TABLE ... KEEP` is read by us alone. See `take_series` and `keep_statement` in
-`src/sql/parse.rs`.
+Our own grammar reads `TIMESERIES`, `SERIES (...)` and `KEEP ...` as parts of `CREATE TABLE`
+and of `ALTER TABLE`. See `create_table` and `keep` in `src/sql/parser/statement.rs`.
 
 ## The layout
 
