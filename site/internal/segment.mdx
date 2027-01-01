@@ -182,7 +182,8 @@ The length says which of the two it is. A page has no checksum here, as it has
 ## Page map
 
 A page ID does not say where a page is. The **page map** does: for each page that is in use, it
-has the segment, where the page starts there, and its length. It is kept in memory.
+has the segment, where the page starts there, and its length. It is kept in memory, sorted by
+page ID, and takes about 50 bytes for each page.
 
 | Page ID | Segment | Starts at | Length |
 | ------- | ------- | --------- | ------ |
@@ -197,6 +198,10 @@ from the wrong place is found.
 
 A page ID is never used again. So an ID always means the same bytes, and the page map of an
 earlier time is still right today. This is what makes it safe to go back in time.
+
+Every read and every commit looks at the page map, so nobody may have its lock for long. What
+has to look at all of it, such as a checkpoint, does so in parts of 65,536 pages, and lets
+the others in between two parts.
 
 ---
 

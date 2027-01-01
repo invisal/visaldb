@@ -51,13 +51,6 @@ fn main() {
         durability: Durability::Local(LocalLog::new(path.with_extension("log"))),
         ..S3Options::default()
     };
-    let options = match std::env::var("NO_COMPACTION") {
-        Ok(_) => S3Options {
-            compaction_bytes: 0,
-            ..options
-        },
-        Err(_) => options,
-    };
     let store = block_on(S3Store::open_with(objects, options)).unwrap();
     let counting = Counting {
         store: Cache::new(store, CACHE_BYTES),

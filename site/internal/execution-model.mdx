@@ -131,6 +131,11 @@ class Limit(sink, limit):
   The price is that the source does not know when to stop, so the limit has to tell it. The loop
   also does not pause for the client: visaldb collects the whole result in memory before it sends
   the first row.
+
+  So a statement has a limit for the rows that it keeps: the result, a sort, the table of a join
+  and the groups. With more than `statement_memory`, which is 1 GB unless the config says, that
+  statement fails, and the server and the other statements go on. Nothing is written to a disk
+  to make room.
 </Tradeoff>
 
 ---
