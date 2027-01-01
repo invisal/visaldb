@@ -16,17 +16,64 @@ Garbage collection gives their space back, in four steps:
 
 | Step                | What it does                                                          |
 | ------------------- | --------------------------------------------------------------------- |
-| [Find](#find)       | Goes through every tree that is still needed. Its pages are the live pages |
-| [Forget](#forget)   | Removes every other page from the page map                            |
+| [Find](#find)       | Knows which pages are garbage                                         |
+| [Forget](#forget)   | Removes them from the page map                                        |
 | [Compact](#compact) | Copies the live pages out of segments that are mostly garbage         |
 | [Reclaim](#reclaim) | Deletes the segments that have no live pages left                     |
-
-It runs after a commit, once 25% more pages are in use than were live after the last run, and
-at least 256 pages more. So the page map has at most about 25% more pages than are needed.
 
 ---
 
 ## Find
+
+There are two ways to find garbage:
+
+| Way                                   | What it reads               | When it runs                          |
+| ------------------------------------- | --------------------------- | ------------------------------------- |
+| [From the commits](#from-the-commits) | Nothing                     | After every flush                     |
+| [From the roots](#from-the-roots)     | Every tree that is needed   | Rarely, for what the first way leaves |
+
+### From the commits
+
+A commit writes a copy of each page from a leaf to the root. So it knows the pages that it
+replaced, and their IDs are in its [record](log.mdx#commit). Nothing has to be read to find
+them.
+
+A replaced page is still in the tree of the root before the commit. So it is garbage only once
+nothing can read that root:
+
+| A replaced page waits until                | Why                                                                      |
+| ------------------------------------------ | ------------------------------------------------------------------------ |
+| A segment has the commit                   | If the local disk is lost, the newest segment is the database, and its root still has the page |
+| No transaction or read from before is open | It still reads the old root                                              |
+
+The work is as much as the commits changed. The size of the database does not matter.
+
+<Tradeoff>
+  A commit only knows its own branch. Another branch can have the same page, and nothing counts
+  how many trees have a page.
+
+  Page IDs only go up. So we remember the next page ID of the last time that a branch was made
+  or restored. A page from that ID on is in one tree only. An older page that is replaced is
+  left for the second way.
+</Tradeoff>
+
+This way leaves some garbage:
+
+| What it leaves                                            | Why                                             |
+| --------------------------------------------------------- | ----------------------------------------------- |
+| A replaced page from before a branch was made or restored | Another branch can have it                      |
+| The pages of a branch that was deleted                    | No commit replaced them                         |
+| The overflow pages of a [large value](leaf-page.mdx#large-values) that was replaced | A commit does not say them yet |
+| What was replaced before a restart                        | What waits is only in memory                    |
+
+After a restart with more than one branch, nothing says which pages they share. Then only the
+pages that are made from then on are in one tree for sure.
+
+### From the roots
+
+What the first way leaves is found by going through every tree. This runs after a commit, once
+25% more pages are in use than were live after the last run, and at least 256 pages more. The
+first way keeps the number of pages in use low, so that is rare.
 
 A tree is still needed when something has its root:
 
@@ -49,7 +96,7 @@ Reads and writes go on meanwhile. A page that is written after the start is kept
 
 ## Forget
 
-A page that is not live is removed from the [page map](segment.mdx#page-map). Only memory
+A page that is garbage is removed from the [page map](segment.mdx#page-map). Only memory
 changes. The page itself is still in its segment, as a segment never changes.
 
 ---
@@ -63,6 +110,9 @@ be deleted. So the live pages of some segments are copied into a new segment:
 | -------------- | -------------------------------------------------------------------------- |
 | Mostly garbage | Less than half of its pages are live. The emptiest first                   |
 | Small and old  | Less than 1 MB is live and it is older than an hour, once they have 1 MB together |
+
+It runs after the trees were gone through, and once 16 MB of replaced pages were forgotten
+since the last time.
 
 One run moves at most 16 MB. A page that is moved keeps its ID, so no tree changes. Only the
 page map points to the new place.

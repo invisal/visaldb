@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ops::Deref,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
@@ -33,6 +33,13 @@ struct State {
     pins: HashMap<PageId, usize>,
     /// Pages that each restore needs. No branch has them yet.
     protected: Vec<Arc<HashSet<PageId>>>,
+    /// How many times pages were retired. A pin knows the count of when it was made.
+    retirements: u64,
+    /// How many pins were made at each count.
+    pins_since: BTreeMap<u64, usize>,
+    /// Pages that commits replaced, with the count after each was retired. Only a pin from
+    /// before can still have a tree with them. Oldest first.
+    retired: VecDeque<(u64, Vec<PageId>)>,
 }
 
 /// A root whose pages GC does not free while this, or a clone of it, exists.
@@ -53,6 +60,8 @@ impl Deref for PinnedRoot {
 struct Pin {
     space: Space,
     page: PageId,
+    /// `State::retirements` when it was made.
+    since: u64,
 }
 
 impl Drop for Pin {
@@ -62,6 +71,12 @@ impl Drop for Pin {
             *count -= 1;
             if *count == 0 {
                 state.pins.remove(&self.page);
+            }
+        }
+        if let Some(count) = state.pins_since.get_mut(&self.since) {
+            *count -= 1;
+            if *count == 0 {
+                state.pins_since.remove(&self.since);
             }
         }
     }
@@ -121,6 +136,9 @@ impl Space {
             committed_during_gc: None,
             pins: HashMap::new(),
             protected: Vec::new(),
+            retirements: 0,
+            pins_since: BTreeMap::new(),
+            retired: VecDeque::new(),
         })))
     }
 
@@ -189,9 +207,12 @@ impl Space {
     /// The caller must prevent `root` from changing until this returns.
     pub fn pin(&self, root: Root) -> PinnedRoot {
         let pin = root.page.map(|page| {
-            *self.lock().pins.entry(page).or_default() += 1;
+            let mut state = self.lock();
+            *state.pins.entry(page).or_default() += 1;
+            let since = state.retirements;
+            *state.pins_since.entry(since).or_default() += 1;
             let space = self.clone();
-            Arc::new(Pin { space, page })
+            Arc::new(Pin { space, page, since })
         });
         PinnedRoot { root, _pin: pin }
     }
@@ -202,6 +223,46 @@ impl Space {
         self.lock().protected.push(pages.clone());
         let space = self.clone();
         Protected { space, pages }
+    }
+
+    /// Takes pages that commits replaced, and that no root has any more which can still be
+    /// pinned: not that of any branch, and none that a crash or a lost disk can bring back. So
+    /// only a root that is pinned now can have them, and [`Self::take_retired`] gives them back
+    /// once those pins are gone.
+    ///
+    /// The caller must prevent a pin of an older root from this call on, as for [`Self::pin`].
+    pub fn retire(&self, pages: Vec<PageId>) {
+        if pages.is_empty() {
+            return;
+        }
+        let mut state = self.lock();
+        state.retirements += 1;
+        let count = state.retirements;
+        state.retired.push_back((count, pages));
+    }
+
+    /// Returns the retired pages that no pin can need any more, and forgets them. None while
+    /// a GC runs, which may still read a root whose pin is gone by now.
+    pub fn take_retired(&self) -> Vec<PageId> {
+        let mut state = self.lock();
+        if state.committed_during_gc.is_some() {
+            return Vec::new();
+        }
+        let oldest_pin = state.pins_since.keys().next().copied();
+        let mut pages = Vec::new();
+        while let Some((count, _)) = state.retired.front()
+            && oldest_pin.is_none_or(|since| since >= *count)
+        {
+            let (_, retired) = state.retired.pop_front().expect("it has a first");
+            pages.extend(retired);
+        }
+        pages
+    }
+
+    /// Forgets the retired pages without giving them back, as a tree can have them again:
+    /// a restore brings back old roots. Only a GC finds them then.
+    pub fn keep_retired(&self) {
+        self.lock().retired.clear();
     }
 
     /// Begins a GC that keeps pinned roots. The caller must add the roots of
@@ -367,6 +428,46 @@ mod tests {
         let dead = space.dead(gc, &HashSet::new(), ids(&[1, 5, 6]).into_iter());
         assert_eq!(dead, ids(&[1, 5]));
         assert_eq!(space.allocate(&[1, 1]), ids(&[8, 9]));
+    }
+
+    fn root(page: u64) -> Root {
+        Root {
+            version: crate::store::Version(0),
+            page: Some(PageId(page)),
+        }
+    }
+
+    #[test]
+    fn retired_pages_wait_for_the_pins_from_before() {
+        let space = Space::without_reuse(10);
+        let before = space.pin(root(1));
+        let same = before.clone();
+        space.retire(ids(&[2, 3]));
+        // It can only have pinned a root without them.
+        let after = space.pin(root(4));
+        space.retire(ids(&[5]));
+        assert_eq!(space.take_retired(), ids(&[]));
+        drop(before);
+        assert_eq!(space.take_retired(), ids(&[]));
+        drop(same);
+        // Those of the second wait for the pin between the two.
+        assert_eq!(space.take_retired(), ids(&[2, 3]));
+        drop(after);
+        assert_eq!(space.take_retired(), ids(&[5]));
+        assert_eq!(space.take_retired(), ids(&[]));
+    }
+
+    #[test]
+    fn retired_pages_wait_for_a_gc_and_can_be_kept() {
+        let space = Space::without_reuse(10);
+        space.retire(ids(&[2]));
+        let gc = space.begin_gc().unwrap();
+        assert_eq!(space.take_retired(), ids(&[]));
+        drop(gc);
+        assert_eq!(space.take_retired(), ids(&[2]));
+        space.retire(ids(&[3]));
+        space.keep_retired();
+        assert_eq!(space.take_retired(), ids(&[]));
     }
 
     #[test]

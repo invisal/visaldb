@@ -74,6 +74,7 @@ still hold.
 | 061 | 2027-01-01 | [A wait for someone who left](061-a-wait-for-someone-who-left.md) | A statement that waits must know when nobody waits for it anymore |
 | 062 | 2027-01-01 | [A fix that was not measured](062-a-fix-that-was-not-measured.md) | A fix is done when the number that showed the mistake has changed |
 | 063 | 2027-01-01 | [A simulation that read the real clock](063-a-simulation-that-read-the-real-clock.md) | In a simulation, every clock is the clock of the simulation |
+| 064 | 2027-01-01 | [A segment that is not there yet](064-a-segment-that-is-not-there-yet.md) | "Not there" has two meanings: gone, and not yet |
 
 ## Adding a note
 

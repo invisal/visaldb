@@ -325,7 +325,7 @@ impl<O: ObjectStore> S3Store<O> {
 
     /// Adds the pages that GC has forgotten since to the page map, and returns them. No GC
     /// forgets any of `pages` or `logged` until what this returns is dropped.
-    fn bring_back(
+    pub(super) fn bring_back(
         &self,
         logged: impl Iterator<Item = PageId>,
         pages: HashMap<PageId, Location>,
@@ -334,6 +334,9 @@ impl<O: ObjectStore> S3Store<O> {
         let ids = pages.keys().copied().chain(logged).collect();
         let protected = self.space.protect(ids);
         let mut state = self.state_mut();
+        // The old root can have pages that a commit replaced since, and that wait to be
+        // forgotten. From here on they wait for a GC, which knows what is protected.
+        state.retired.share(self.space.next());
         let missing: Vec<_> = pages
             .iter()
             .filter(|(id, _)| !state.has_page(**id))

@@ -303,9 +303,78 @@ struct State {
     last_flush: Option<u64>,
     /// What the local log has that no segment has yet.
     local: Option<Local>,
+    retired: Retired,
     /// How many pages compaction moved, for tests.
     #[cfg(test)]
     moved: usize,
+}
+
+/// The pages that commits replaced, on their way to being forgotten without a GC that reads
+/// every tree.
+///
+/// A commit says which pages of the tree before it the new tree no longer has. Such a page is
+/// garbage once no root has it that can still be read:
+///
+/// 1. No other branch has it. A page that was made after the branches last shared pages is in
+///    the tree of one branch only, and IDs only go up, so `own_from` says which those are.
+/// 2. The newest segment has a root from after the commit: if the disk is lost, that is the
+///    database (see docs/lessons/010-gc-for-the-copy-that-survives.md). So with a local log,
+///    the pages wait for the flush that has the commit.
+/// 3. No snapshot or transaction from before still reads an older root. [`Space::retire`]
+///    waits for those.
+///
+/// A page that this misses stays until a GC finds it, so every rule here may leave pages out,
+/// and none may take one too many. Nothing of this is saved: after opening, it starts again.
+struct Retired {
+    /// Pages from this ID on are in the tree of one branch only. Older ones can be in several,
+    /// so a commit that replaces one says nothing about the other branches.
+    own_from: u64,
+    /// Replaced by commits that the next flush takes.
+    waiting: Vec<PageId>,
+    /// Replaced by commits of the flush that is on its way, and of those before it that failed.
+    flushing: Vec<PageId>,
+    /// Replaced by commits that the newest segment has.
+    ready: Vec<PageId>,
+    /// The branches share pages in a new way since `S3Store::forget_retired` last ran. Then
+    /// a tree can have the pages again that wait in the space.
+    is_shared: bool,
+    /// How many pages were forgotten since the last compaction that this asked for.
+    forgotten: u64,
+}
+
+impl Retired {
+    /// Nothing is retired until `own_from` is set.
+    fn new() -> Self {
+        Self {
+            own_from: u64::MAX,
+            waiting: Vec::new(),
+            flushing: Vec::new(),
+            ready: Vec::new(),
+            is_shared: false,
+            forgotten: 0,
+        }
+    }
+
+    /// Takes what a commit replaced. `is_saved` if the newest segment has the commit.
+    fn take(&mut self, replaced: impl IntoIterator<Item = PageId>, is_saved: bool) {
+        let own_from = self.own_from;
+        let replaced = replaced.into_iter().filter(|id| id.0 >= own_from);
+        match is_saved {
+            true => self.ready.extend(replaced),
+            false => self.waiting.extend(replaced),
+        }
+    }
+
+    /// Something else than a commit gave a branch a root: a new branch, or a restore. Every
+    /// page that exists can be in several trees now, also those that a commit replaced. No
+    /// page of such a root has this ID or a higher one.
+    fn share(&mut self, next_page_id: u64) {
+        self.own_from = next_page_id;
+        self.waiting.clear();
+        self.flushing.clear();
+        self.ready.clear();
+        self.is_shared = true;
+    }
 }
 
 /// A segment that is still in the objects.
@@ -326,6 +395,8 @@ struct Unsure {
 enum Kind {
     /// Changes branches, or writes new pages.
     Change,
+    /// A commit without a local log, with what it replaced (see `Commit::replaced`).
+    Commit(Vec<PageId>),
     /// Moves pages. One that GC forgets meanwhile stays forgotten.
     Moved,
     /// Brings pages back that a restore needs. They are in the page map already, unless GC
@@ -419,9 +490,10 @@ impl Local {
         }
     }
 
-    /// Takes the commits up to this one, which are synced now. Returns their pages.
-    fn take_synced(&mut self, through: u64) -> Vec<PageId> {
-        let mut ids = Vec::new();
+    /// Takes the commits up to this one, which are synced now. Returns their pages, and what
+    /// they replaced that is not left out of the next flush.
+    fn take_synced(&mut self, through: u64) -> (Vec<PageId>, Vec<PageId>) {
+        let (mut ids, mut replaced) = (Vec::new(), Vec::new());
         while self
             .unsynced
             .front()
@@ -433,11 +505,11 @@ impl Local {
                 ids.push(*id);
             }
             self.branches = change.branches;
-            self.add(change.pages, Some(&change.replaced));
+            replaced.extend(self.add(change.pages, Some(&change.replaced)));
             self.since.get_or_insert_with(Moment::now);
         }
         self.synced = self.synced.max(through);
-        ids
+        (ids, replaced)
     }
 
     /// Also of the pages that the next flush leaves out, so that they do not make the flushes
@@ -463,8 +535,11 @@ impl Local {
         self.pages.keys().chain(left_out)
     }
 
-    /// Takes the pages of a change. `replaced` is `None` if it was not a commit.
-    fn add(&mut self, pages: Vec<(PageId, LogPage)>, replaced: Option<&[PageId]>) {
+    /// Takes the pages of a change. `replaced` is `None` if it was not a commit. Returns those
+    /// of `replaced` that a flush has taken before, or a segment has: the next flush cannot
+    /// leave them out.
+    fn add(&mut self, pages: Vec<(PageId, LogPage)>, replaced: Option<&[PageId]>) -> Vec<PageId> {
+        let mut others = Vec::new();
         let Some(replaced) = replaced else {
             // A new branch can have any page of an older one from now on.
             self.fresh.clear();
@@ -477,22 +552,25 @@ impl Local {
                 self.replaced.remove(&id);
                 self.pages.insert(id, page);
             }
-            return;
+            return others;
         };
         for id in replaced {
-            if self.fresh.remove(id) {
-                self.replaced.insert(*id);
+            match self.fresh.remove(id) {
+                true => drop(self.replaced.insert(*id)),
+                false => others.push(*id),
             }
         }
         self.fresh.extend(pages.iter().map(|(id, _)| *id));
         self.pages.extend(pages);
+        others
     }
 
     /// Takes the next state that a log has.
     fn replay(&mut self, logged: LoggedState) {
         self.branches = logged.branches;
         match logged.change {
-            Some(change) => self.add(change.pages, change.replaced.as_deref()),
+            // What it replaced is left to a GC: `Retired` starts again after opening.
+            Some(change) => drop(self.add(change.pages, change.replaced.as_deref())),
             // A flush began here.
             None => self.fresh.clear(),
         }
@@ -566,10 +644,23 @@ impl State {
     /// stays forgotten, if the segment moved it or flushed it.
     fn apply(&mut self, header: &SegmentHeader, header_length: usize, kind: &Kind) {
         let sequence = header.sequence;
+        match kind {
+            // A root that another branch had, or that a restore brought back. A restore has
+            // said so before, when it brought back the pages.
+            Kind::Change if self.branches != header.branches => {
+                self.retired.share(header.next_page_id);
+            }
+            Kind::Commit(replaced) => self.retired.take(replaced.iter().copied(), true),
+            Kind::Flush { .. } => {
+                let flushed = std::mem::take(&mut self.retired.flushing);
+                self.retired.ready.extend(flushed);
+            }
+            Kind::Change | Kind::Moved | Kind::Restored => {}
+        }
         let mut live = 0;
         for (id, location) in header.places() {
             let known = match kind {
-                Kind::Change | Kind::Restored => true,
+                Kind::Change | Kind::Commit(_) | Kind::Restored => true,
                 Kind::Moved => self.pages.contains_key(&id),
                 Kind::Flush { .. } => {
                     let local = self.local.as_mut().expect("a log to flush");
@@ -876,6 +967,15 @@ impl<O: ObjectStore> S3Store<O> {
                 Durability::Local(local) => Some(recover(local, &mut loaded)?),
                 Durability::S3 => None,
             };
+            // With one branch, every page is in its tree only. With more, nothing says which
+            // pages they share, so only those that are made from now on are known to be in one.
+            let state = &mut loaded.state;
+            let local = state.local.as_ref().map(|local| &local.branches);
+            let is_alone = state.branches.len() == 1 && local.is_none_or(|local| local.len() == 1);
+            state.retired.own_from = match is_alone {
+                true => FIRST_PAGE_ID,
+                false => loaded.next_page_id,
+            };
             let store = Self {
                 objects,
                 options: options.clone(),
@@ -1113,7 +1213,10 @@ impl<O: ObjectStore> S3Store<O> {
         self.log().synced_to(end);
         let ids = {
             let mut state = self.state_mut();
-            state.local.as_mut().expect("a log").take_synced(through)
+            let local = state.local.as_mut().expect("a log");
+            let (ids, replaced) = local.take_synced(through);
+            state.retired.take(replaced, false);
+            ids
         };
         // Only after the pages can be found, so that a GC that begins now keeps them.
         self.space.committed(ids.into_iter());
@@ -1167,8 +1270,12 @@ impl<O: ObjectStore> S3Store<O> {
             let mut state = self.state_mut();
             let local = state.local.as_mut().expect("a log");
             local.branches = change.branches;
-            local.add(logged, change.replaced.as_deref());
+            let replaced = local.add(logged, change.replaced.as_deref());
             local.since.get_or_insert_with(Moment::now);
+            match change.replaced {
+                Some(_) => state.retired.take(replaced, false),
+                None => state.retired.share(self.space.next()),
+            }
         }
         // Only after the pages can be found, so that a GC that begins now keeps them.
         self.space.committed(change.pages.iter().map(|(id, _)| *id));
@@ -1229,6 +1336,9 @@ impl<O: ObjectStore> S3Store<O> {
         let database = self.state().database;
         let through = self.log().begin(&branches, database, time)?;
         let mut state = self.state_mut();
+        let state = &mut *state;
+        // The commits that replaced them are in this flush.
+        state.retired.flushing.append(&mut state.retired.waiting);
         let local = state.local.as_mut().expect("a log");
         local.leave_out_replaced();
         local.is_flushing_other_changes |= std::mem::take(&mut local.has_other_changes);
@@ -1283,7 +1393,46 @@ impl<O: ObjectStore> S3Store<O> {
     /// Flushes if the oldest change that is not in a segment is older than `flush_interval`,
     /// or `flush_size` bytes of pages wait, or a flush may not have arrived. The server calls
     /// this often, such as every second.
+    ///
+    /// It also forgets the pages that commits replaced, once nothing reads them any more, and
+    /// compacts when enough of them are forgotten: a GC, which did both before, is rare now.
     pub async fn flush_if_due(&self) -> Result<bool> {
+        let flushed = self.flush_if_waited().await?;
+        self.forget_retired();
+        self.compact_if_due().await;
+        Ok(flushed)
+    }
+
+    /// Forgets the pages that commits replaced and that nothing can read any more. See
+    /// [`Retired`].
+    fn forget_retired(&self) {
+        let mut state = self.state_mut();
+        if std::mem::take(&mut state.retired.is_shared) {
+            self.space.keep_retired();
+        }
+        // Under the lock, so that nobody pins an older root from here on: every root that
+        // can be pinned is from after these commits.
+        self.space.retire(std::mem::take(&mut state.retired.ready));
+        let dead = self.space.take_retired();
+        state.forget(&dead);
+        state.retired.forgotten += dead.len() as u64;
+    }
+
+    /// Compacts once as many pages were forgotten without a GC as one compaction moves. It
+    /// only saves space, so if it fails, nothing is wrong.
+    async fn compact_if_due(&self) {
+        let enough = (self.options.compaction_bytes / PAGE_SIZE).max(1) as u64;
+        {
+            let mut state = self.state_mut();
+            if state.retired.forgotten < enough {
+                return;
+            }
+            state.retired.forgotten = 0;
+        }
+        let _ = self.compact().await;
+    }
+
+    async fn flush_if_waited(&self) -> Result<bool> {
         let Durability::Local(options) = &self.options.durability else {
             return Ok(false);
         };
@@ -1408,6 +1557,7 @@ impl<O: ObjectStore> S3Store<O> {
             state.contact = sent;
             (unsure.header, state.database, unsure.kind)
         };
+        self.forget_retired();
         if let Some(cache) = &self.options.disk_cache {
             // The name may have been used before, by a segment that reclaim deleted.
             cache.forget(database, header.sequence);
@@ -1617,7 +1767,17 @@ impl<O: ObjectStore> S3Store<O> {
                     .is_some_and(|died_at| died_at > state.checkpoint)
             };
             let mut segments = state.segments.values().filter(uncovered);
-            segments.any(|segment| state.died_before(segment, before))
+            segments.any(|segment| {
+                // Pages are forgotten after every flush now, and then a segment dies at the
+                // next one, which does not exist yet. That is not a segment that was deleted
+                // long ago: it died just now, so without this, every reclaim would write a
+                // checkpoint.
+                let died_at = segment.info.died_at;
+                match died_at.is_some_and(|died_at| died_at > state.sequence) {
+                    true => retention == 0,
+                    false => state.died_before(segment, before),
+                }
+            })
         };
         if needs_checkpoint {
             self.write_checkpoint().await?;
@@ -1958,6 +2118,7 @@ async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
                 flushed_at: 0,
                 last_flush: None,
                 local: None,
+                retired: Retired::new(),
                 #[cfg(test)]
                 moved: 0,
             };
@@ -1989,6 +2150,7 @@ async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
                 flushed_at: 0,
                 last_flush: None,
                 local: None,
+                retired: Retired::new(),
                 #[cfg(test)]
                 moved: 0,
             };
@@ -2074,6 +2236,7 @@ async fn create(objects: &impl ObjectStore, writer: u64, log: u64) -> Result<Opt
         flushed_at: 0,
         last_flush: None,
         local: None,
+        retired: Retired::new(),
         #[cfg(test)]
         moved: 0,
     };
@@ -2246,7 +2409,11 @@ impl<O: ObjectStore> PageStore for S3Store<O> {
             let (root, number) = self.write_to_log(branch, commit).await?;
             return Ok((root, Written(number)));
         }
-        let decide = |state: &State| self.decide_commit(state, branch, commit);
+        let decide = |state: &State| {
+            let (mut change, root) = self.decide_commit(state, branch, commit)?;
+            change.kind = Kind::Commit(change.replaced.clone().unwrap_or_default());
+            Ok((change, root))
+        };
         let root = self.write_segment(decide).await?;
         Ok((root, Written::SAVED))
     }

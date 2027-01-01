@@ -224,6 +224,75 @@ fn gc_forgets_dead_pages_and_never_hands_out_their_ids_again() {
     assert!(ids.iter().all(|id| *id > highest), "{ids:?}");
 }
 
+/// How many pages the page map has.
+fn mapped<O: ObjectStore>(store: &S3Store<O>) -> usize {
+    store.state().pages.len()
+}
+
+#[test]
+fn what_a_commit_replaced_is_forgotten_without_a_gc() {
+    let store = run(S3Store::open(MemoryObjects::new())).unwrap();
+    for i in 0..20u8 {
+        put(&store, MAIN_BRANCH, b"key", &[i]).unwrap();
+    }
+    // The last commit still had the root before it when its segment arrived.
+    run(store.flush_if_due()).unwrap();
+    store.check();
+    assert_eq!(mapped(&store), 1);
+    assert_eq!(run(collect_garbage(&store)).unwrap(), 0);
+    assert_eq!(get(&store, MAIN_BRANCH, b"key"), Some(vec![19]));
+}
+
+#[test]
+fn what_a_commit_replaced_stays_while_a_snapshot_from_before_reads() {
+    let store = run(S3Store::open(MemoryObjects::new())).unwrap();
+    put(&store, MAIN_BRANCH, b"key", b"old").unwrap();
+    let snapshot = run(Snapshot::open(&store, MAIN_BRANCH)).unwrap();
+    put(&store, MAIN_BRANCH, b"key", b"new").unwrap();
+    put(&store, MAIN_BRANCH, b"key", b"newer").unwrap();
+    run(store.flush_if_due()).unwrap();
+    // Also the page of the second commit: the snapshot could have pinned its root.
+    assert_eq!(mapped(&store), 3);
+    assert_eq!(run(snapshot.get(b"key")).unwrap(), Some(b"old".to_vec()));
+    drop(snapshot);
+    run(store.flush_if_due()).unwrap();
+    assert_eq!(mapped(&store), 1);
+    assert_eq!(get(&store, MAIN_BRANCH, b"key"), Some(b"newer".to_vec()));
+}
+
+#[test]
+fn what_a_commit_replaced_stays_if_another_branch_can_have_it() {
+    let objects = MemoryObjects::new();
+    let store = run(S3Store::open(objects.clone())).unwrap();
+    put(&store, MAIN_BRANCH, b"key", b"shared").unwrap();
+    run(store.create_branch("dev", MAIN_BRANCH)).unwrap();
+    put(&store, MAIN_BRANCH, b"key", b"main").unwrap();
+    put(&store, MAIN_BRANCH, b"key", b"main again").unwrap();
+    run(store.flush_if_due()).unwrap();
+    // The page of the second commit was made after the branch, so only main had it.
+    assert_eq!(mapped(&store), 2);
+    assert_eq!(get(&store, "dev", b"key"), Some(b"shared".to_vec()));
+    drop(store);
+    // After opening, nothing says which pages two branches share.
+    let store = run(S3Store::open(objects)).unwrap();
+    put(&store, "dev", b"key", b"dev").unwrap();
+    // Opening found the page again that was forgotten before. With the two of the branches
+    // and the first of dev, these are four.
+    assert_eq!(mapped(&store), 4);
+    put(&store, "dev", b"key", b"dev again").unwrap();
+    run(store.flush_if_due()).unwrap();
+    // Only the page that was made since opening is forgotten: not the one that both branches
+    // had, which dev replaced first.
+    assert_eq!(mapped(&store), 4);
+    // A GC still finds that one, and the one that opening found again.
+    assert_eq!(run(collect_garbage(&store)).unwrap(), 2);
+    assert_eq!(
+        get(&store, MAIN_BRANCH, b"key"),
+        Some(b"main again".to_vec())
+    );
+    assert_eq!(get(&store, "dev", b"key"), Some(b"dev again".to_vec()));
+}
+
 #[test]
 fn a_new_database_has_an_empty_main_branch() {
     let store = run(S3Store::open(MemoryObjects::new())).unwrap();
@@ -932,6 +1001,44 @@ fn gc_keeps_what_the_objects_need_if_the_disk_is_lost() {
     );
 }
 
+/// The same as the test before, without a GC: what a commit replaced is forgotten only when a
+/// segment has the commit.
+#[test]
+fn what_a_commit_replaced_waits_for_the_flush_that_has_the_commit() {
+    let directory = TemporaryDirectory::new("log-retired");
+    let objects = MemoryObjects::new();
+    let mut options = local(&directory);
+    options.retention = Duration::ZERO;
+    {
+        let store = run(S3Store::open_with(objects.clone(), options)).unwrap();
+        put(&store, MAIN_BRANCH, b"key", b"flushed").unwrap();
+        run(store.flush()).unwrap();
+        assert_eq!(mapped(&store), 1);
+        let flushed = store.sequence();
+        // Only in the log: replaces the page of what was flushed.
+        put(&store, MAIN_BRANCH, b"key", b"logged").unwrap();
+        assert!(!run(store.flush_if_due()).unwrap());
+        assert_eq!(mapped(&store), 1);
+        run(store.reclaim()).unwrap();
+        run(store.write_checkpoint()).unwrap();
+        run(store.reclaim()).unwrap();
+        assert!(exists(&objects, &segment_key(flushed)));
+    }
+    // The disk is lost.
+    drop(directory);
+    let elsewhere = TemporaryDirectory::new("log-retired-elsewhere");
+    let mut options = local(&elsewhere);
+    options.retention = Duration::ZERO;
+    let store = run(S3Store::open_with(objects, options)).unwrap();
+    assert_eq!(get(&store, MAIN_BRANCH, b"key"), Some(b"flushed".to_vec()));
+    put(&store, MAIN_BRANCH, b"key", b"logged").unwrap();
+    run(store.flush()).unwrap();
+    // The new page is in the map, and the old one is not.
+    assert_eq!(mapped(&store), 1);
+    store.check();
+    assert_eq!(get(&store, MAIN_BRANCH, b"key"), Some(b"logged".to_vec()));
+}
+
 #[test]
 fn a_flush_that_may_not_have_arrived_is_sent_again() {
     let directory = TemporaryDirectory::new("log-unsure");
@@ -1251,7 +1358,9 @@ fn changed_at_ten<O: ObjectStore>(objects: O, options: S3Options) -> S3Store<O> 
     put(&store, MAIN_BRANCH, b"a", b"2").unwrap();
     run(store.flush()).unwrap();
     set_minute(20);
-    assert_eq!(run(collect_garbage(&store)).unwrap(), 1);
+    // With a local log, the flush has forgotten the page of the first state already.
+    run(collect_garbage(&store)).unwrap();
+    assert_eq!(store.state().pages.len(), 1);
     store
 }
 
@@ -1521,6 +1630,50 @@ fn gc_keeps_what_a_restore_that_may_not_have_arrived_needs() {
     run(collect_garbage(&store)).unwrap();
     put(&store, MAIN_BRANCH, b"b", b"3").unwrap();
     assert_eq!(get(&store, "fix", b"a"), Some(b"1".to_vec()));
+}
+
+/// A page that a commit replaced waits for a snapshot, and a restore gives a branch the root
+/// that has it. When the snapshot is gone, it must stay.
+#[test]
+fn a_restore_keeps_what_a_commit_replaced_and_nothing_had_forgotten_yet() {
+    set_minute(0);
+    let store = run(S3Store::open(MemoryObjects::new())).unwrap();
+    put(&store, MAIN_BRANCH, b"a", b"1").unwrap();
+    set_minute(10);
+    let snapshot = run(Snapshot::open(&store, MAIN_BRANCH)).unwrap();
+    put(&store, MAIN_BRANCH, b"a", b"2").unwrap();
+    run(store.flush_if_due()).unwrap();
+    set_minute(20);
+    run(store.restore(to_new("fix", 5))).unwrap();
+    drop(snapshot);
+    run(store.flush_if_due()).unwrap();
+    store.check();
+    assert_eq!(get(&store, "fix", b"a"), Some(b"1".to_vec()));
+    // Neither what a commit replaces in a tree that two branches have now.
+    put(&store, "fix", b"a", b"3").unwrap();
+    run(store.flush_if_due()).unwrap();
+    assert_eq!(get(&store, MAIN_BRANCH, b"a"), Some(b"2".to_vec()));
+    put(&store, MAIN_BRANCH, b"b", b"4").unwrap();
+    run(store.restore(to_new("again", 5))).unwrap();
+    assert_eq!(get(&store, "again", b"a"), Some(b"1".to_vec()));
+}
+
+/// The same, in the middle of a restore: it has looked which pages are there, and no branch
+/// has its root yet.
+#[test]
+fn what_a_restore_has_found_is_not_forgotten_before_a_branch_has_it() {
+    let store = run(S3Store::open(MemoryObjects::new())).unwrap();
+    put(&store, MAIN_BRANCH, b"a", b"1").unwrap();
+    let old = store.state().pages.clone();
+    let snapshot = run(Snapshot::open(&store, MAIN_BRANCH)).unwrap();
+    put(&store, MAIN_BRANCH, b"a", b"2").unwrap();
+    run(store.flush_if_due()).unwrap();
+    assert_eq!(mapped(&store), 2);
+    let (_protected, missing) = store.bring_back([].into_iter(), old.clone()).unwrap();
+    assert!(missing.is_empty());
+    drop(snapshot);
+    run(store.flush_if_due()).unwrap();
+    assert!(old.keys().all(|id| store.state().has_page(*id)));
 }
 
 #[test]

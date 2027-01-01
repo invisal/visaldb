@@ -19,6 +19,7 @@ back in time too, see [In a directory](#in-a-directory). The code is in `src/sto
 | **Page map** | In memory: where each live page is, as a segment, where it starts there, and its length |
 | **Checkpoint** | An object with the whole page map at one segment, so that opening is fast |
 | **Page GC** | Finds the pages that nothing needs any more, and removes them from the page map. Only memory changes |
+| **Retired page** | A page that a commit replaced, which is forgotten without a GC once nothing can read the root before that commit |
 | **Compaction** | Copies the live pages of sparse or small segments into a new one |
 | **Reclaim** | Deletes segments that have no live pages any more, once the retention allows it |
 
@@ -295,6 +296,40 @@ new file, so 4 MB at once would be 4 MB for each flush of a database that change
 each record made the file longer, the sync also had to save the new size, and a commit was half
 as fast: 1,900 a second (see `docs/lessons/024-a-sync-that-saves-the-size.md`).
 
+## Pages that a commit replaced
+
+A GC reads every tree, so its work grows with the database. Most garbage needs none of that: a
+commit says which pages it replaced (`Commit::replaced`), and those are forgotten by themselves
+(`Retired` in `src/store/s3/mod.rs`). A replaced page is garbage once no root that can still be
+read has it:
+
+| Rule | How it is known |
+|---|---|
+| No other branch has it | Its ID is at least `own_from`: the next page ID when something else than a commit last gave a branch a root, which is a new branch or a restore. IDs only go up and are never used again, so a later page is in one tree only |
+| The newest segment has a root from after the commit | With a local log, the page waits for the flush that has the commit: `waiting`, then `flushing`, then `ready`. Without a log, the commit is a segment (`Kind::Commit`) |
+| No snapshot or transaction reads an older root | `Space::retire` counts retirements, and a pin knows the count of when it was made. A page is given back when no pin is older than its retirement. Not while a GC runs, which reads roots without a pin |
+
+This is the same as what GC keeps, so a checkpoint never lacks a page that a restore or another
+machine needs: a page is only forgotten once the newest segment is from after its commit, and a
+checkpoint is always of the newest segment.
+
+A new branch or a restore sets `own_from` to the next page ID, and drops everything that waits:
+a restore brings back old roots, which can have those pages again. It does so when it brings the
+pages back, before any branch has the root.
+
+Every rule may leave pages out, and none takes one too many. What is left waits for GC: a
+replaced page older than `own_from`, the pages of a deleted branch, old overflow pages, which a
+commit does not say, and what was replaced before a restart, as nothing of this is saved. On
+opening, `own_from` is the first page ID if there is one branch, and the next page ID if there
+are more.
+
+The pages of the log that a commit replaces before they were ever flushed are not retired: the
+flush leaves them out, see above.
+
+Forgetting runs after every segment that arrives, and in `flush_if_due`, which the server calls
+every second, for pages that waited for a pin. Once it forgot as many pages as one compaction
+moves (16 MB), `flush_if_due` compacts.
+
 ## Compaction
 
 Every page has one place, so the store knows how many pages of each segment are live. These
@@ -309,7 +344,8 @@ restore to that time would not find them. Commits cannot do this: their trees co
 branches of the newest segment, whose pages GC keeps. See
 [GC forgot what only the history needs](../lessons/030-history-between-segments.md).
 
-Compaction runs after GC, as that is when pages die. It copies the live pages of:
+Compaction runs after GC, and once 16 MB of retired pages were forgotten, as that is when
+pages die. It copies the live pages of:
 
 - segments with less than half of their pages live, the emptiest first;
 - segments with less than 1 MB live that are older than an hour, but only once together they
@@ -319,7 +355,7 @@ Compaction runs after GC, as that is when pages die. It copies the live pages of
 The newest segment is left alone. One compaction moves at most 16 MB, into a segment of its own:
 one PUT, which waits for its turn like a commit. It does not go with a commit, as that would make
 a client wait for 16 MB. GC only runs when the used pages grew by a quarter, and by at least 256
-pages, so this is a few PUTs among thousands. Moved pages keep their IDs, so no tree changes. If
+pages, and retired pages only ask for it every 16 MB, so this is a few PUTs among thousands. Moved pages keep their IDs, so no tree changes. If
 GC forgets a page while compaction moves it, it stays forgotten.
 
 When compaction fails, GC does not: it only saves space. If its segment may have arrived, the
@@ -341,8 +377,10 @@ Checkpoints are deleted before segments, so that none is left whose pages are go
 
 It reads no roots. The retention is counted from when a segment died, not from when it was
 written: a segment that held a live page until yesterday was needed by every state up to
-yesterday. A page that GC forgets dies at the segment after the newest, as a checkpoint of the
-newest can already be on its way without it.
+yesterday. A page that is forgotten dies at the segment after the newest, as a checkpoint of the
+newest can already be on its way without it. Until that segment exists, the page died just now:
+reclaim must not take a segment that is not there yet for one that was deleted long ago (see
+`docs/lessons/064-a-segment-that-is-not-there-yet.md`).
 
 Reclaim also deletes checkpoints, except the newest one written at or before the retention and
 all after it, so that a restore within the retention finds one before its time. It never deletes
