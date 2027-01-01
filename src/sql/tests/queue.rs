@@ -808,7 +808,9 @@ fn a_new_message_ends_the_wait() {
             run(&db, add).unwrap();
             let (bodies, _, time) = waiter.join().unwrap();
             assert_eq!(bodies.len(), 1, "{add}");
-            assert!(time >= SOON && time < QUICKLY, "{add}: {time:?}");
+            // Not that it took `SOON`: the waiter counts from when its thread began, which can
+            // be after this one went to sleep. The one message says that it did wait.
+            assert!(time < QUICKLY, "{add}: {time:?}");
         });
     }
     assert_eq!(

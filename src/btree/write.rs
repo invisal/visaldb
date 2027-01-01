@@ -165,7 +165,7 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
             series: Vec::new(),
             holding: None,
             messages: Vec::new(),
-            started: SystemTime::now(),
+            started: crate::store::s3::time_now(),
         }
     }
 

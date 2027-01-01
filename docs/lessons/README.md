@@ -73,6 +73,7 @@ still hold.
 | 060 | 2027-01-01 | [A number that is stored for later is not the number that was used](060-a-number-that-is-stored-for-later.md) | Say for each stored number whether it is a bound or a value |
 | 061 | 2027-01-01 | [A wait for someone who left](061-a-wait-for-someone-who-left.md) | A statement that waits must know when nobody waits for it anymore |
 | 062 | 2027-01-01 | [A fix that was not measured](062-a-fix-that-was-not-measured.md) | A fix is done when the number that showed the mistake has changed |
+| 063 | 2027-01-01 | [A simulation that read the real clock](063-a-simulation-that-read-the-real-clock.md) | In a simulation, every clock is the clock of the simulation |
 
 ## Adding a note
 

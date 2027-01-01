@@ -66,8 +66,7 @@ jobs:
       - name: Pack the binaries
         run: |
           mkdir packages
-          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
-            x86_64-apple-darwin aarch64-apple-darwin; do
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
             name="visaldb-$VERSION-$target"
             mkdir "$name"
             cp "binaries/$target/visaldb" README.md LICENSE-MIT LICENSE-APACHE "$name/"

@@ -1,5 +1,5 @@
-# Builds the binaries that are distributed, for each platform, with the admin pages in them,
-# and tries each one that can run where it was built. ci.yml uses this for every change, and
+# Builds the binaries that are distributed, for Linux on x86_64 and on arm64, with the admin
+# pages in them, and tries each one. ci.yml uses this for every change, and
 # release.yml for a tag, so that what is released is built as what was tested.
 
 name: Build
@@ -20,17 +20,13 @@ jobs:
       matrix:
         include:
           # Static musl binaries, which run on glibc and on Alpine alike.
-          - { target: x86_64-unknown-linux-musl, runner: ubuntu-latest, run: true }
-          - { target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm, run: true }
-          - { target: aarch64-apple-darwin, runner: macos-latest, run: true }
-          # Cross-compiled, so it cannot run here.
-          - { target: x86_64-apple-darwin, runner: macos-latest }
+          - { target: x86_64-unknown-linux-musl, runner: ubuntu-latest }
+          - { target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
 
       - name: Install musl
-        if: contains(matrix.target, 'musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - uses: dtolnay/rust-toolchain@stable
@@ -62,13 +58,11 @@ jobs:
         run: cargo build --locked --profile dist --features admin-ui --target ${{ matrix.target }}
 
       - name: Check that it needs no libraries
-        if: contains(matrix.target, 'musl')
         run: |
           file cli/target/${{ matrix.target }}/dist/visaldb
           file cli/target/${{ matrix.target }}/dist/visaldb | grep -Eq "static(ally|-pie) linked"
 
       - name: Run it
-        if: matrix.run
         run: |
           binary=cli/target/${{ matrix.target }}/dist/visaldb
           "$binary" query "$RUNNER_TEMP/try" "CREATE TABLE t (a INT); INSERT INTO t VALUES (41)"

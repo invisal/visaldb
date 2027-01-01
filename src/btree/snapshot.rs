@@ -17,7 +17,7 @@ impl<'a, S: PageStore> Snapshot<'a, S> {
         Ok(Self {
             store,
             root,
-            started: SystemTime::now(),
+            started: crate::store::s3::time_now(),
         })
     }
 

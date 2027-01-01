@@ -96,9 +96,19 @@ fn now() -> u64 {
     time.map_or(0, |time| time.as_millis() as u64)
 }
 
+/// What time it is. In a simulation, that is the time of its clock, so that what depends on time,
+/// such as the lease of a message, is the same each time a seed runs.
+pub fn time_now() -> SystemTime {
+    #[cfg(test)]
+    if let Some(now) = CLOCK.get() {
+        return UNIX_EPOCH + Duration::from_millis(now);
+    }
+    SystemTime::now()
+}
+
 #[cfg(test)]
 thread_local! {
-    /// What `now` returns on this thread, for tests.
+    /// What `now` and `time_now` return on this thread, for tests.
     static CLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
