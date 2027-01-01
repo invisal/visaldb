@@ -1,74 +1,106 @@
-import { Call, tree, write } from "../src/guide";
+import { Call, Swatch, tree, twoWrites } from "../src/guide";
 import { BTree } from "../src/illustrations/b-tree";
-import { Tradeoff } from "../src/tradeoff";
+import { TwoTransactions } from "../src/two-transactions";
 
 # Transaction
 
-A **transaction** is a group of reads and writes that count as one. Either all of its writes
-happen, or none of them. And nobody else sees a part of them.
+A **transaction** is a group of reads and writes that count as one. It promises two things:
 
-| Step                    | What it does                                                    |
-| ----------------------- | --------------------------------------------------------------- |
-| <Call>Begin()</Call>    | Takes the newest root of the branch                             |
-| Reads and writes        | Read from that root. A write changes copies of pages, in memory |
-| <Call>Commit()</Call>   | Stores the new pages, and moves the branch to the new root      |
-| <Call>Rollback()</Call> | Drops the copies                                                |
+- It is **all or nothing**. Either all of its writes happen, or none of them.
+- It is **isolated**. It reads the data as it was when it began, and its own writes. It does
+  not see what others commit after that, and others do not see its writes until it commits.
 
-Most of this is what [copy on write](copy-on-write.mdx) already gives us.
+For this, our [key-value store](key-value-store.mdx) gets three more operations:
 
----
+| Operation               | What it does                                               |
+| ----------------------- | ---------------------------------------------------------- |
+| <Call>Begin()</Call>    | Starts a transaction, at the newest root of the branch     |
+| <Call>Commit()</Call>   | Stores the new pages, and moves the branch to the new root |
+| <Call>Rollback()</Call> | Gives the transaction up, and drops its writes             |
 
-## Writes stay in memory
+Every read and write after <Call>Begin()</Call> is isolated, until <Call>Commit()</Call> or
+<Call>Rollback()</Call> ends the transaction.
 
-A write copies the pages from its leaf up to the root. In a transaction, these copies stay in
-memory, and they have no page ID yet.
+Let's take two transactions, A and B, and a balance of 10:
 
-The next write changes the same copies. So a page that is changed many times in one transaction
-is stored once.
+<TwoTransactions
+  steps={[
+    { by: "A", call: "Begin()" },
+    { by: "A", call: 'balance = Get("balance")', gives: "10" },
+    { by: "B", call: "Begin()" },
+    { by: "A", call: 'Put("balance", balance + 10)' },
+    { by: "A", call: 'Get("balance")', gives: "20" },
+    { by: "B", call: 'Get("balance")', gives: "10" },
+    { by: "A", call: "Commit()" },
+    { by: "B", call: 'Get("balance")', gives: "still 10" },
+  ]}
+/>
 
-At commit, the new pages get their IDs, children before their parents, as a parent has the IDs
-of its children. Then the pages are stored and the branch moves to the new root, as one step.
-
-Before that step, nothing was stored. So to give up a transaction, we only drop its copies.
-Nothing has to be undone.
-
-<Tradeoff>
-  MySQL changes pages while a transaction runs, and keeps an
-  [undo log](https://dev.mysql.com/doc/refman/8.4/en/innodb-undo-logs.html) to take the changes
-  back.
-
-  We need no undo. The price is memory: every page that a transaction changes is in memory until
-  it commits.
-</Tradeoff>
+A sees its own write at once. B does not see the 20 before the commit of A, and not after it
+either, as B began before it. A transaction that begins after the commit reads 20.
 
 ---
 
-## What a transaction sees
+## Read from a snapshot
 
-A transaction keeps the root that it started with. Other transactions commit, and the branch
-moves to new roots. But the old root still reads the tree as it was. So everything that a
-transaction reads is from one moment: the moment it began.
+**Copy on write** gives us isolation almost for free. There, a root is a snapshot. From it, we
+read the tree as it was when the root was written, and no later write changes a page under it.
+
+So <Call>Begin()</Call> only takes the page ID of the newest root. Everything that the
+transaction reads, it reads from this root.
+
+---
+
+## Write and MVCC
+
+A write makes a copy of each page from its leaf up to the root, so the transaction gets a new
+root of its own. These copies stay in memory, and they have no page ID yet.
 
 <figure>
-  <BTree label="The old root and the new one, which share four nodes" root={write(tree, 95)} />
-  <figcaption>A transaction that began before the write of 95 has the gray root. It does not see 95.</figcaption>
+  <BTree
+    label="The root that two transactions began with, and the root of each after its write"
+    root={twoWrites(tree, 15, 95)}
+  />
+  <figcaption>
+    Two transactions began at the gray root. <Swatch color="amber" />One wrote 15,
+    and <Swatch color="purple" />the other wrote 95. Each has its own root and its own copies.
+  </figcaption>
 </figure>
 
-It also sees its own writes, as a read looks at its copies in memory first.
+Two roots are two trees. So neither transaction sees the write of the other, and a transaction
+that still has the gray root sees neither.
 
-This is **MVCC**, multiversion concurrency control: several versions of the data are there at
-the same time, and each transaction reads one of them. A reader takes no lock. It waits for
-nobody, and nobody waits for it.
+Several roots are in use at the same time, and each transaction reads from one of them. This is
+multiversion concurrency control, or **MVCC**. A reader takes no lock. It waits for nobody, and
+nobody waits for it.
 
-<Tradeoff>
-  In PostgreSQL and MySQL, the versions are versions of rows. PostgreSQL keeps the
-  [old version of a row](https://www.postgresql.org/docs/current/routine-vacuuming.html#VACUUM-FOR-SPACE-RECOVERY)
-  in the table until `VACUUM` removes it. MySQL keeps
-  [old versions](https://dev.mysql.com/doc/refman/8.4/en/innodb-multi-versioning.html) in its
-  undo log.
+A page that is already a copy is not copied again. The next write changes the copy. So a page
+that is changed many times in one transaction is stored once.
 
-  Our versions are whole trees, and a tree is only its root. Nothing is added to a row or to a
-  page for it. The price is that old pages stay as long as a transaction has their root.
-</Tradeoff>
+A read of the transaction starts at its own root. So it sees its own writes.
+
+---
+
+## Commit is all or nothing
+
+Only at <Call>Commit()</Call>, the new pages get their page IDs. Children get theirs before their
+parents, as a parent has the IDs of its children. Then the pages are stored and the branch moves
+to the new root, as one step.
+
+The new root has every write of the transaction, and the old root has none of them. There is
+no root in between, so nobody can see a part of the writes.
+
+From then on, every transaction that begins takes the new root, and sees the writes.
+
+This is the commit of a transaction that is alone. If another one committed since
+<Call>Begin()</Call>, the branch is no longer at the root that this one began with, and there
+is more to do.
+
+---
+
+## Rollback
+
+Before the commit, nothing was stored. So <Call>Rollback()</Call> only drops the copies in
+memory. Nothing has to be undone, and it costs almost nothing.
 
 Next, several transactions at once: [multiple writers](multiple-writers.mdx).

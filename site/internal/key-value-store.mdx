@@ -35,8 +35,8 @@ There are two types of nodes:
 
 | Node | What it does |
 |---|---|
-| <Swatch color="blue" /> Internal node | Says which node below has a key. It has no values |
-| <Swatch color="green" /> Leaf node | Has the keys and their values, in sorted order |
+| <span className="whitespace-nowrap"><Swatch color="blue" /> Internal node</span> | A shortcut to the right leaf. Without it, we would read the leaves one by one to find a key. It stores no values |
+| <span className="whitespace-nowrap"><Swatch color="green" /> Leaf node</span> | Stores the keys and their values, sorted by key |
 
 ## Look up
 

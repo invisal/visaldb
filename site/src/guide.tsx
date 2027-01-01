@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { TreeNode } from "./illustrations/b-tree";
+import type { TreeColor, TreeNode } from "./illustrations/b-tree";
 
 /* What the pages of the guide in ../internal share: one tree, and the ways to color it. */
 
@@ -83,22 +83,33 @@ export const read = (node: TreeNode, first: number, last: number): TreeNode => {
 /**
  * A write of a key that is not in the tree, as two roots for one drawing: the tree as it was, and
  * the tree after the write. The nodes on the way to the key are gray under the old root, and
- * their copies have the color of their kind. Every other node is the same object under both
- * roots, so it is drawn once.
+ * their copies have the color of their kind, or the color that is given. Every other node is
+ * the same object under both roots, so it is drawn once.
  */
-export const write = (node: TreeNode, key: number): [TreeNode, TreeNode] => {
+export const write = (node: TreeNode, key: number, color?: TreeColor): [TreeNode, TreeNode] => {
   const at = node.keys.filter((other) => Number(other) <= key).length;
-  const below = node.children && write(node.children[at], key);
+  const below = node.children && write(node.children[at], key, color);
   const children = (copy: 0 | 1) =>
     node.children?.map((child, i) => (below && i === at ? below[copy] : child));
   return [
     { ...node, subtle: true, children: children(0) },
     {
       keys: node.children ? node.keys : [...node.keys, key].sort((a, b) => Number(a) - Number(b)),
-      color: kind(node),
+      color: color ?? kind(node),
       children: children(1),
     },
   ];
+};
+
+/**
+ * Two transactions that began at the same root, and each wrote one key: the root that they began
+ * with, and the root of each. Every page that one of them made a copy of is gray. The copies of
+ * the first are amber, and those of the second are purple.
+ */
+export const twoWrites = (node: TreeNode, first: number, second: number): TreeNode[] => {
+  // Gray on both ways down. The second write is only made for that: its root is not used.
+  const [began] = write(write(node, first)[0], second);
+  return [began, write(began, first, "amber")[1], write(began, second, "purple")[1]];
 };
 
 /** In the drawings of a split, a leaf has room for three keys, and its empty cells are drawn. */

@@ -8,6 +8,7 @@ const colors = {
   green: "bg-emerald-500/25",
   amber: "bg-amber-500/30",
   red: "bg-red-500/25",
+  purple: "bg-purple-500/25",
 };
 
 export type TreeColor = keyof typeof colors;
