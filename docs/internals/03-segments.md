@@ -585,6 +585,14 @@ restore.
 Instead of `"s3"`, `"files": "/var/lib/visaldb"` keeps the databases in a directory on this
 computer, the same way: see [In a directory](#in-a-directory).
 
+- **`"statement_memory": "1GB"`** is how much one statement can keep in memory for its rows: a
+  result, a sort, the table of a join by hash, and groups. One that needs more fails with
+  SQLSTATE 53200, and the others go on. Nothing of a statement goes to a disk, so without it
+  one statement could take all the memory, and the system would end the server. It is an
+  estimate of the values (`src/memory.rs`), and is for each statement, so 10 clients can keep
+  10 times as much. Not counted: the rows of set operations and of subqueries that are kept,
+  and the pages of a transaction that is not committed.
+
 - **The server keeps three settings in a file of its own** when the admin pages change one
   (`PUT /api/settings/memory_cache`, `disk_cache` or `flush_interval`), so that the next start
   has it too. They are of this server and not of the databases.

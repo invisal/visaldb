@@ -12,6 +12,7 @@ use super::{
 };
 use crate::{
     Error, Result,
+    memory::{Kept, size_of_row, size_of_value},
     relational::{DecimalSum, Table, Timestamp, Type, Value, encode_equal},
 };
 
@@ -200,6 +201,8 @@ pub struct Groups<'p> {
     keys: Vec<Value>,
     /// The aggregates of all groups, one after the other.
     states: Vec<State>,
+    /// What the groups take, without the results of their aggregates.
+    kept: Kept,
 }
 
 struct State {
@@ -221,6 +224,7 @@ impl<'p> Groups<'p> {
             count: 0,
             keys: Vec::new(),
             states: Vec::new(),
+            kept: Kept::default(),
         };
         if grouping.keys.is_empty() {
             groups.start_group();
@@ -254,13 +258,16 @@ impl<'p> Groups<'p> {
                 if seen.contains(&self.value) {
                     continue;
                 }
+                self.kept.add(self.value.len())?;
                 seen.insert(self.value.clone());
             }
             match &mut state.sorted {
                 Some(sorted) => {
                     let keys = aggregate.order.iter().map(|(key, _)| key.evaluate(row));
                     let keys = keys.map(|key| key.map(std::borrow::Cow::into_owned));
-                    sorted.push((keys.collect::<Result<_>>()?, value.into_owned()));
+                    let keys: Vec<Value> = keys.collect::<Result<_>>()?;
+                    self.kept.add(size_of_row(&keys) + size_of_value(&value))?;
+                    sorted.push((keys, value.into_owned()));
                 }
                 None => state.result.add(&value),
             }
@@ -299,7 +306,9 @@ impl<'p> Groups<'p> {
                 Some(seen) => {
                     let mut encoded = Vec::new();
                     encode_equal(&mut encoded, &value);
-                    if seen.insert(encoded) {
+                    if !seen.contains(&encoded) {
+                        self.kept.add(encoded.len())?;
+                        seen.insert(encoded);
                         state.result.add(&value);
                     }
                 }
@@ -544,6 +553,10 @@ impl<'p> Groups<'p> {
         let number = match known {
             Some(number) => *number,
             None => {
+                // The keys twice, as values and encoded, and the aggregates.
+                let keys = self.grouping.keys.len() * size_of::<Value>();
+                let states = self.grouping.aggregates.len() * size_of::<State>();
+                self.kept.add(keys + 2 * self.encoded.len() + states)?;
                 for key in &self.grouping.keys {
                     self.keys.push(key.evaluate(row)?.into_owned());
                 }

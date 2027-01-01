@@ -11,6 +11,7 @@ use crate::{
     Result,
     btree::{Finder, Order, Reader},
     interrupt::{self, Sometimes},
+    memory::{Kept, size_of_row, size_of_value},
     relational::{
         Decimal, Value, encode_equal,
         rows::{self, find_match},
@@ -85,6 +86,8 @@ struct FirstRows<'p> {
     first: &'p First,
     /// Each row with its number, as their order is kept.
     rows: Vec<(usize, Vec<Value>)>,
+    /// What `rows` takes.
+    kept: Kept,
     /// How many rows there were.
     count: usize,
     /// Rows from here on are not needed.
@@ -96,6 +99,7 @@ impl<'p> FirstRows<'p> {
         Self {
             first,
             rows: Vec::new(),
+            kept: Kept::default(),
             count: 0,
             last: None,
         }
@@ -109,6 +113,9 @@ impl<'p> FirstRows<'p> {
         self.rows
             .sort_by(|(_, left), (_, right)| compare_rows(keys, left, right));
         if self.rows.len() > self.first.rows {
+            let dropped = self.rows[self.first.rows..].iter();
+            self.kept
+                .give_back(dropped.map(|(_, row)| size_of_row(row)).sum());
             self.rows.truncate(self.first.rows);
             self.last = self.rows.last().map(|(_, row)| row.clone());
         }
@@ -131,6 +138,7 @@ impl Target for FirstRows<'_> {
         {
             return Ok(());
         }
+        self.kept.add_row(row)?;
         let taken = row.iter_mut();
         let taken = taken.map(|value| std::mem::replace(value, Value::Null));
         self.rows.push((self.count, taken.collect()));
@@ -445,6 +453,8 @@ struct HashTable<'p> {
     /// For each row, the next one with the same key.
     next: Vec<Option<usize>>,
     key: Vec<u8>,
+    /// What all of it takes.
+    kept: Kept,
 }
 
 impl<'p> HashTable<'p> {
@@ -457,6 +467,7 @@ impl<'p> HashTable<'p> {
             ends: HashMap::new(),
             next: Vec::new(),
             key: Vec::new(),
+            kept: Kept::default(),
         }
     }
 
@@ -488,6 +499,13 @@ impl Target for HashTable<'_> {
         if !encode_keys(self.keys, row, &mut self.key)? {
             return Ok(());
         }
+        let values = self
+            .columns
+            .iter()
+            .map(|column| size_of_value(&row[*column]));
+        // With its place in `next`, and its key if it is the first with it.
+        self.kept
+            .add(values.sum::<usize>() + size_of::<Option<usize>>() + self.key.len())?;
         match self.ends.get_mut(&self.key) {
             Some((_, last)) => {
                 self.next[*last] = Some(self.count);

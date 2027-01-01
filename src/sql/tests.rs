@@ -16,6 +16,7 @@ mod guides;
 mod interrupt;
 mod keep;
 mod like_postgres;
+mod memory;
 mod names;
 mod plpgsql;
 mod queue;

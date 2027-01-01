@@ -223,6 +223,7 @@ impl Server {
         // What was changed while a server ran counts over the config.
         let local = Local::load(&mut config)?;
         let pool = Arc::new(Pool::new(config.memory_cache));
+        visaldb::set_statement_memory(config.statement_memory);
         let home = Home::connect(config.place)?;
         let roles = Roles::open(home.objects.within(roles::KEYS), config.users)?;
         if !roles.has_users() {

@@ -1479,6 +1479,7 @@ fn error_code(error: &Error) -> &str {
         Error::TransactionFailed => "25P02",
         Error::TransactionExpired => "25P03",
         Error::TransactionTooLarge => "54000",
+        Error::StatementMemory(_) => "53200",
         Error::TransactionOpen => "25001",
         Error::NoTransaction => "25P01",
         Error::DuplicateKey(_) | Error::DuplicateValue(_) => "23505",

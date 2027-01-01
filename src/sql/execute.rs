@@ -42,6 +42,7 @@ use crate::{
     Error, Result,
     btree::{Order, Reader, WriteTxn},
     interrupt,
+    memory::{Kept, size_of_row},
     relational::{
         self, Column, DefaultValue, Defaults, Event, KeyPart, NewForeignKey, Queue, Timestamp,
         Type, Value, blocks, encode_equal, queue,
@@ -983,6 +984,8 @@ struct Output<'p> {
     /// moved instead of copied, because nothing after it needs it.
     moved: Vec<Option<usize>>,
     rows: Vec<Vec<Value>>,
+    /// What `rows` and `seen` take.
+    kept: Kept,
     /// How many rows are needed, with those that are skipped here and not before.
     needed: Option<usize>,
     /// What it is sorted by can be calculated twice, with the same result.
@@ -1020,6 +1023,7 @@ impl<'p> Output<'p> {
             plan,
             moved,
             rows: Vec::new(),
+            kept: Kept::default(),
             needed: match plan.is_direct() {
                 true => plan.limit.count,
                 // Which rows are left is only known after sorting all of them.
@@ -1060,13 +1064,17 @@ impl<'p> Output<'p> {
             if !self.seen.insert(self.encoded.clone()) {
                 return Ok(());
             }
+            self.kept.add(self.encoded.len())?;
         }
+        self.kept.add_row(&values)?;
         self.rows.push(values);
         if let Some(needed) = self.needed
             && !self.plan.sort.is_empty()
             && self.rows.len() >= needed.max(MIN_SORT).saturating_mul(2)
         {
             self.sort();
+            let dropped = self.rows[needed..].iter().map(|row| size_of_row(row));
+            self.kept.give_back(dropped.sum());
             self.rows.truncate(needed);
             self.last = self.rows.last().cloned();
         }

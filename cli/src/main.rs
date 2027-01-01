@@ -88,6 +88,7 @@ A config says more, and can have the databases in S3. It is JSON, and
   {
     "listen": "127.0.0.1:5432",
     "memory_cache": "256MB",
+    "statement_memory": "1GB",
     "files": "/var/lib/visaldb",
     "users": [{ "user": "...", "password": "..." }]
   }

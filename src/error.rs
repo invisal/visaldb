@@ -23,6 +23,8 @@ pub enum Error {
     TransactionExpired,
     /// COPY changed more in one transaction than should be in memory.
     TransactionTooLarge,
+    /// A statement kept more rows in memory than this many bytes, see `crate::memory`.
+    StatementMemory(u64),
     /// An earlier statement of the transaction failed, so it can only be rolled back.
     TransactionFailed,
     /// BEGIN inside a transaction.
@@ -346,6 +348,12 @@ impl fmt::Display for Error {
             Error::TransactionTooLarge => {
                 f.write_str("this changes too much for one transaction, so copy fewer rows at once")
             }
+            Error::StatementMemory(limit) => write!(
+                f,
+                "this statement needs more than {} MB of memory for its rows, which is the most \
+                 that \"statement_memory\" allows, so ask for fewer rows at once",
+                limit >> 20
+            ),
             Error::TransactionExpired => f.write_str("the transaction was open for too long"),
             Error::GcRunning => f.write_str("GC is already running"),
             Error::BranchTableFull => f.write_str("no space for another branch"),

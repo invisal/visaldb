@@ -45,6 +45,8 @@ pub struct Config {
     /// Other computers may connect without TLS.
     pub allow_no_tls: bool,
     pub memory_cache: usize,
+    /// How many bytes of rows one statement can keep in memory before it fails.
+    pub statement_memory: u64,
     pub place: Place,
     /// Other computers can connect, and nothing says that they may without TLS. So without
     /// `tls`, the server makes a certificate itself.
@@ -163,6 +165,7 @@ pub fn of_directory(path: &Path, options: Options) -> Result<Config, Failure> {
         allow_no_tls: options.allow_no_tls,
         needs_certificate: is_exposed && !options.allow_no_tls,
         memory_cache: MEMORY_CACHE as usize,
+        statement_memory: visaldb::STATEMENT_MEMORY,
         place: Place::Files(Files {
             path: path.to_owned(),
             flush: Flush {
@@ -552,6 +555,7 @@ fn read_config(json: &Value, directory: &Path, errors: &Errors) -> Option<Config
     let allow_no_tls = object.flag("dangerous_allow_no_tls");
     let needs_certificate = exposed.is_some() && !object.has("tls") && !allow_no_tls;
     let memory_cache = object.parsed("memory_cache", "\"256MB\"", size);
+    let statement_memory = object.parsed("statement_memory", "\"1GB\"", size);
     let place = match (object.has("files"), object.object("s3")) {
         (true, None) => read_files(&object, directory).map(Place::Files),
         (false, Some(s3)) => read_s3(&s3, directory).map(Place::S3),
@@ -582,6 +586,7 @@ fn read_config(json: &Value, directory: &Path, errors: &Errors) -> Option<Config
         allow_no_tls,
         needs_certificate,
         memory_cache: memory_cache.unwrap_or(MEMORY_CACHE) as usize,
+        statement_memory: statement_memory.unwrap_or(visaldb::STATEMENT_MEMORY),
         place: place?,
         users,
         needs_user,
@@ -808,6 +813,7 @@ mod tests {
             "listen": "0.0.0.0:6000",
             "tls": { "cert": "tls/server.crt", "key": "/keys/server.key" },
             "memory_cache": "1GB",
+            "statement_memory": "64MB",
             "s3": { "bucket": "b", "prefix": "p", "region": "r", "local_path": "data",
                     "local_disk_cache": "512MB", "retention": "7d", "flush_interval": "1m" },
             "users": [{ "user": "app", "password": "secret" }]
@@ -820,6 +826,7 @@ mod tests {
         };
         assert_eq!((config.tls, config.allow_no_tls), (Some(tls), false));
         assert_eq!(config.memory_cache, 1 << 30);
+        assert_eq!(config.statement_memory, 64 << 20);
         let Place::S3(s3) = config.place else {
             panic!("{:?}", config.place);
         };
