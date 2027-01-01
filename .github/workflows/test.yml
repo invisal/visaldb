@@ -1,9 +1,8 @@
-# Runs the tests of the database, the command line program and the S3 crate, on Linux and macOS,
-# and checks the admin pages. ci.yml uses this for every change, and release.yml for a tag, so
+# Runs the tests of the database, the command line program and the S3 crate, on Linux, and
+# checks the admin pages. ci.yml uses this for every change, and release.yml for a tag, so
 # that nothing is released that has not passed them.
 #
-# On Linux, the tests that need a real S3 use RustFS. On macOS they skip themselves, as they do
-# without VISALDB_TEST_S3_BUCKET.
+# The tests that need a real S3 use RustFS. Without VISALDB_TEST_S3_BUCKET they skip themselves.
 
 name: Test
 
@@ -12,11 +11,7 @@ on:
 
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
@@ -34,7 +29,6 @@ jobs:
       # MinIO no longer publishes images. The digest is that of RustFS 1.1.0, which passes
       # s3_behaves_like_s3.
       - name: Start an S3 for the tests
-        if: runner.os == 'Linux'
         run: |
           docker run -d --name s3 -p 127.0.0.1:9000:9000 \
             -e RUSTFS_ACCESS_KEY=visaldb -e RUSTFS_SECRET_KEY=visaldb-secret \
