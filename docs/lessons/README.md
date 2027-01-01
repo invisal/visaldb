@@ -69,6 +69,9 @@ still hold.
 | 056 | 2026-12-31 | [The side that always runs second](056-the-side-that-always-runs-second.md) | Swap the order of a comparison, and believe only what both orders show |
 | 057 | 2027-01-01 | [A limit taken over from the parser before](057-a-limit-from-the-parser-before.md) | A limit from other code protected that code: measure what it protects here |
 | 058 | 2027-01-01 | [A name cut out by its place](058-a-name-cut-out-by-its-place.md) | Do not find a part of a statement again by the words around it |
+| 059 | 2027-01-01 | [A delete that is made again does not say whether it deleted](059-a-delete-that-is-made-again.md) | A write that depends on what was there needs a read that counts |
+| 060 | 2027-01-01 | [A number that is stored for later is not the number that was used](060-a-number-that-is-stored-for-later.md) | Say for each stored number whether it is a bound or a value |
+| 061 | 2027-01-01 | [A wait for someone who left](061-a-wait-for-someone-who-left.md) | A statement that waits must know when nobody waits for it anymore |
 | 062 | 2027-01-01 | [A fix that was not measured](062-a-fix-that-was-not-measured.md) | A fix is done when the number that showed the mistake has changed |
 
 ## Adding a note

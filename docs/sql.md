@@ -410,6 +410,81 @@ CREATE TIMESERIES TABLE readings (
 - `ALTER TABLE readings KEEP 90 DAYS` and `KEEP FOREVER` change it. Rows that were too old do
   not come back when rows are kept for longer.
 
+### Queues
+
+A queue is a table for messages that workers take, one after the other: jobs to run, emails to
+send. Every two workers get different messages, and a message whose worker has crashed comes
+back by itself. See [how it works, and what was measured](internals/07-queue.md).
+
+```sql
+CREATE QUEUE TABLE jobs (kind TEXT, body TEXT) [LEASE 30 SECONDS] [RETRY 5];
+
+INSERT INTO jobs (kind, body) VALUES ('email', '...');
+INSERT INTO jobs (kind, body, visible_at) VALUES ('email', '...', now() + interval '1 hour');
+
+TAKE [10] FROM jobs [FOR 5 MINUTES] [WAIT 20 SECONDS];
+
+DELETE FROM jobs WHERE receipt = $1;
+UPDATE jobs SET visible_at = now() + interval '5 minutes' WHERE receipt = $1 RETURNING receipt;
+
+ALTER TABLE jobs LEASE 2 MINUTES;
+ALTER TABLE jobs RETRY 10;  -- or RETRY FOREVER
+```
+
+- **`TAKE`** returns up to so many messages that can be taken now, the one that waits longest
+  first, and hides them from every other `TAKE` for the time of the lease. Without a number it
+  is one. It returns all columns and `receipt`.
+- **`WAIT`** is for a queue that is empty: instead of no rows at once, the answer comes when
+  a message is there, or with no rows when the time is over. A whole number of `SECONDS`,
+  `MINUTES` or `HOURS`, from 1 second to 1 hour. So a worker needs no sleep between two `TAKE`.
+  - It returns with the first messages that it gets, also if they are fewer than asked for.
+  - Not in a transaction or a function: they see the queue as it was when they began. It is
+    refused there.
+  - A `statement_timeout` that is shorter ends it with an error. Set the wait below the time
+    limits of the client and of what is between it and the server.
+  - If the client closes the connection while it waits, nothing is taken.
+- **A message that was taken and not deleted comes back** when its lease is over. So a worker
+  deletes a message when it is done with it, and does nothing if it fails.
+- **In a transaction**, the messages that it took are held until it ends, also if the lease is
+  shorter. `TAKE`, the work and `DELETE` commit together, or none of them.
+- **`LEASE`** is how long a message is held: a whole number of `SECONDS`, `MINUTES`, `HOURS` or
+  `DAYS`, from 1 second to 30 days. Without it, 30 seconds. `FOR` says it for one `TAKE`.
+- **`RETRY 5`** is how many times a message can be taken. One that was taken 5 times and is
+  still there is dead: the next `TAKE` that finds it moves its `visible_at` to the end of the
+  year 9999 and does not return it. Without `RETRY`, or with `FOREVER`, none dies.
+
+A queue has three columns of its own before yours, and one that is not stored:
+
+| Column | Type | What it is | Who sets it |
+|---|---|---|---|
+| `id` | `BIGINT` | A number that no other message of the queue ever had | The queue |
+| `visible_at` | `TIMESTAMPTZ` | From when the message can be taken. The current time for a new one, and the end of the lease for one that is held | The queue, `INSERT` and `UPDATE` |
+| `attempts` | `INTEGER` | How many times it was taken | The queue and `UPDATE` |
+| `receipt` | `TEXT` | `id` and `visible_at` as one text, which finds the message without reading others. Not in `*` | Nobody |
+
+- The receipt changes whenever `visible_at` does. So a worker that is too late, whose message
+  someone else took meanwhile, deletes nothing with its old receipt, and sees that from the
+  count of 0.
+- `receipt = $1`, `receipt IN (...)` and `receipt = ANY($1)` find messages directly. `id = $1`
+  reads the whole queue, as it is sorted by the time.
+- `SELECT` reads all messages, also those that are held, and takes nothing. `DELETE` with any
+  condition works, such as for the dead ones: `DELETE FROM jobs WHERE attempts >= 5`.
+- `UPDATE` can set `visible_at` and `attempts`, and nothing else. To try dead messages again:
+  `UPDATE jobs SET attempts = 0, visible_at = now() WHERE attempts >= 5`.
+- `INSERT` without names of columns fills yours: `INSERT INTO jobs VALUES ('email', '...')`.
+  `COPY` too.
+- A trigger of another table can add messages. Then a change and its message are in one commit.
+- Messages are taken in the order of `visible_at`, and then of `id`. With several workers that
+  is not the order in which they are done.
+- `TAKE` does not conflict with another `TAKE` or with a new message. A `SELECT` of a queue
+  in a transaction that writes is a read like any other, see [Transactions](#transactions).
+- No indexes, primary key, unique constraints, foreign keys, triggers or `ON CONFLICT`.
+- `ALTER TABLE` can add a column, rename one of yours, set its default, and add or drop a
+  check. It cannot drop a column, or change a type or `NOT NULL`. The three columns of the
+  queue stay as they are, and none of yours can have one of the four names.
+- The count after `TAKE` is a number, not a parameter. So are the times after `FOR` and `WAIT`.
+- A branch has its own copy of the queue. Workers on two branches take the same messages.
+
 ### Indexes
 
 ```sql

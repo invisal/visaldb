@@ -9,6 +9,7 @@ mod decimal;
 mod fields;
 mod json;
 mod key;
+pub mod queue;
 mod row;
 pub mod rows;
 mod search;
@@ -29,7 +30,7 @@ pub use catalog::{
     create_partial_index, create_search_index, create_table, create_unique_constraint, create_view,
     drop_index, drop_table, drop_tables, drop_view, find_table, find_view, list_tables, list_views,
 };
-pub use catalog::{create_series_table, set_keep};
+pub use catalog::{create_queue_table, create_series_table, set_keep, set_queue};
 pub use check::check_integrity;
 pub use condition::{Computed, Condition};
 pub use decimal::Decimal;
@@ -38,6 +39,7 @@ pub use fields::UnknownFields;
 pub use json::{Json, Jsonb, json_as_text};
 pub(crate) use key::encode_equal;
 pub use key::{decode_key, encode_key, prefix_range};
+pub use queue::Queue;
 pub use row::{Row, decode_row, encode_row};
 pub use search::{Keys, Search};
 pub use sequence::{

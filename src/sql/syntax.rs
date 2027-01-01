@@ -27,6 +27,7 @@ pub enum Statement {
     Copy(Copy),
     Update(Update),
     Delete(Delete),
+    Take(Take),
     Select(Select),
     /// Describe how the rows for a statement would be found.
     Explain(Box<Statement>),
@@ -107,6 +108,7 @@ impl Statement {
             | Statement::Copy(_)
             | Statement::Update(_)
             | Statement::Delete(_)
+            | Statement::Take(_)
             | Statement::Sequence(_)
             | Statement::Trigger(_)
             | Statement::Comment => Level::Editor,
@@ -132,6 +134,8 @@ impl Statement {
                     | TableChange::SetNotNull { .. }
                     | TableChange::SetDefault { .. }
                     | TableChange::Keep(_)
+                    | TableChange::Lease(_)
+                    | TableChange::Retry(_)
                     | TableChange::RenameConstraint { .. } => false,
                 })
             }
@@ -193,6 +197,30 @@ pub struct CreateTable {
     pub checks: Vec<CheckDefinition>,
     /// For `CREATE TIMESERIES TABLE`.
     pub series: Option<SeriesDefinition>,
+    /// For `CREATE QUEUE TABLE`.
+    pub queue: Option<QueueDefinition>,
+}
+
+/// `LEASE 30 SECONDS RETRY 5` in `CREATE QUEUE TABLE`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct QueueDefinition {
+    /// How long a message that was taken is held, in microseconds. Without it, 30 seconds.
+    pub lease: Option<i64>,
+    /// How many times a message can be taken, or `Some(None)` for `FOREVER`. Without it, any
+    /// number of times.
+    pub retry: Option<Option<i64>>,
+}
+
+/// `TAKE 10 FROM jobs FOR 5 MINUTES`: takes messages from a queue.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Take {
+    pub table: String,
+    pub count: u64,
+    /// For how long they are held, in microseconds. Without it, as long as the queue says.
+    pub lease: Option<i64>,
+    /// For how long it waits for a message if there is none, in microseconds. Only a
+    /// connection with a timer can do that: see `Connection::run_with_timer`.
+    pub wait: Option<i64>,
 }
 
 /// `SERIES (device_id, time)` in `CREATE TIMESERIES TABLE`.
@@ -218,6 +246,10 @@ pub struct AlterTable {
 pub enum TableChange {
     /// `KEEP 90 DAYS` or `KEEP FOREVER`, for a time series.
     Keep(Option<Keep>),
+    /// `LEASE 2 MINUTES`, for a queue, in microseconds.
+    Lease(i64),
+    /// `RETRY 5` or `RETRY FOREVER`, for a queue.
+    Retry(Option<i64>),
     AddColumn {
         column: ColumnDefinition,
         if_not_exists: bool,

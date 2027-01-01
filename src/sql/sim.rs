@@ -42,7 +42,8 @@
 //!
 //! # Where the details are
 //!
-//! - `workload`: what a workload must say. `bank` and `queue` are workloads.
+//! - `workload`: what a workload must say. `bank`, `queue`, `meter` and `inbox` are
+//!   workloads. `inbox` is a queue table, and `queue` a normal table that is used as one.
 //! - `client`: how a client makes a change, and what it knows after a failure.
 //! - `model`: what the database must have.
 //! - `scheduler`: who continues next.
@@ -52,6 +53,7 @@
 
 mod bank;
 mod client;
+mod inbox;
 mod meter;
 mod model;
 mod queue;
@@ -67,6 +69,7 @@ use std::{
 };
 
 use bank::Bank;
+use inbox::Inbox;
 use meter::Meter;
 use model::{Counts, Model};
 use queue::Queue;
@@ -313,6 +316,7 @@ fn a_seed_always_gives_the_same_run() {
         assert_eq!(simulate::<Bank>(seed), simulate::<Bank>(seed));
         assert_eq!(simulate::<Queue>(seed), simulate::<Queue>(seed));
         assert_eq!(simulate::<Meter>(seed), simulate::<Meter>(seed));
+        assert_eq!(simulate::<Inbox>(seed), simulate::<Inbox>(seed));
     }
 }
 
@@ -349,6 +353,24 @@ fn simulate_queue() {
 fn simulate_queue_for_long() {
     for_long(|seed| {
         simulate::<Queue>(seed);
+    });
+}
+
+#[test]
+fn simulate_inbox() {
+    let all = simulate_seeds::<Inbox>(0..40);
+    assert!(all.commits > 5_000 && all.unknown > 100, "{all:?}");
+    // The same clients on a normal table have more conflicts than commits, see
+    // `simulate_queue`. Here only a changed message and a server that took over are one.
+    assert!(all.conflicts * 20 < all.commits, "{all:?}");
+    assert_store_was_busy(&all);
+}
+
+#[test]
+#[ignore = "runs for as long as VISALDB_SIM_MINUTES says"]
+fn simulate_inbox_for_long() {
+    for_long(|seed| {
+        simulate::<Inbox>(seed);
     });
 }
 

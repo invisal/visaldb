@@ -3,6 +3,7 @@ use std::{borrow::Cow, fmt};
 use super::{
     Computed, Condition, Search, Trigger, UnknownFields, Value,
     fields::{DAMAGED, Fields, Writer, blob},
+    queue::{self, Queue},
     series,
 };
 use crate::{Error, Result, btree::Order, sql::Expression};
@@ -192,6 +193,8 @@ pub struct Table {
     pub triggers: Vec<Trigger>,
     /// What makes it a time series, see [`Series`].
     pub series: Option<Series>,
+    /// What makes it a queue, see [`Queue`].
+    pub queue: Option<Queue>,
     /// What a newer version has stored about it, see `fields`.
     pub unknown: UnknownFields,
 }
@@ -475,6 +478,7 @@ impl Type {
 ///           | 7 list of checks | 8 list of triggers, each if there are any
 ///           | 9 what makes it a time series, if it is one
 ///           | 10 list of full-text indexes, if any, see `Search::encode`
+///           | 11 what makes it a queue, if it is one, see `Queue::encode`
 /// Column:   0 name | 1 type | 2 true if not null | 3 default if it is a constant but not NULL
 ///           | 4 size, see `Size::code`, if limited | 5 numbering, if it has numbers
 ///           | 6 kind of default if it is not a constant: 1 time, 2 random UUID
@@ -665,6 +669,9 @@ impl Table {
         }
         // An older version cannot keep these indexes right, so it must not know the table.
         fields.add_list(10, self.searches.iter().map(|search| search.encode(self)));
+        if let Some(queue) = &self.queue {
+            fields.add(11, queue.encode());
+        }
         fields.finish()
     }
 
@@ -679,6 +686,7 @@ impl Table {
         let triggers = fields.list(8)?;
         let series = fields.take(9);
         let search_list = fields.list(10)?;
+        let queue = fields.take(11);
         // Before the parts, as they can have what only makes sense with an unknown field.
         let unknown = fields.finish(&name)?;
         if primary_key.is_empty() {
@@ -711,6 +719,12 @@ impl Table {
         if series.is_some() && !(primary_key.len() == 1 && columns[primary_key[0]].is_hidden()) {
             return Err(DAMAGED);
         }
+        let queue = queue.map(|queue| Queue::decode(&blob(queue)?, &name));
+        let queue = queue.transpose()?;
+        // The messages of a queue are found by these columns, at these places.
+        if queue.is_some() && !queue::is_valid(&columns, &primary_key) {
+            return Err(DAMAGED);
+        }
         let mut table = Self {
             id: u32::try_from(id).map_err(|_| DAMAGED)?,
             name,
@@ -724,6 +738,7 @@ impl Table {
             checks,
             triggers,
             series,
+            queue,
             unknown,
         };
         for (position, texts) in texts.into_iter().enumerate() {

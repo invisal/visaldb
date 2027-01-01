@@ -2,6 +2,7 @@ mod branches;
 pub mod btree;
 mod database;
 mod error;
+mod held;
 pub mod interrupt;
 mod numbers;
 pub mod relational;
@@ -10,6 +11,7 @@ pub mod search;
 pub mod series;
 pub mod sql;
 pub mod store;
+mod waiting;
 
 pub use database::{Database, Writer};
 pub use error::{Error, Raised, Result, Severity};

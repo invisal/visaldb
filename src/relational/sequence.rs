@@ -106,6 +106,7 @@ pub async fn own_sequence<S: PageStore>(
     let mut sequence = find_sequence(txn, name).await?;
     let table = find_table(txn, table).await?;
     table.refuse_series("give numbers to its rows")?;
+    table.refuse_queue("give numbers to a column of yours")?;
     let column = &table.columns[position(&table, column)?];
     let owner = (table.name.clone(), column.name.clone());
     if sequence.owner.as_ref().is_some_and(|old| *old != owner)
@@ -189,6 +190,7 @@ pub async fn number_column<S: PageStore>(
 ) -> Result<()> {
     let mut table = find_table(txn, table).await?;
     table.refuse_series("give numbers to its rows")?;
+    table.refuse_queue("give numbers to a column of yours")?;
     let position = position(&table, column)?;
     let mut others = table.visible_columns().iter();
     if others.any(|other| other.numbering != Numbering::None) {

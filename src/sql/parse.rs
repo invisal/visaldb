@@ -21,7 +21,7 @@ use super::syntax::{
     ConflictTarget, ConflictUpdate, Constraint, CreateIndex, CreateTable, CreateView, Delete,
     Direction, Drop, Expression, ForeignKeyDefinition, FromTable, Function, Insert, InsertSource,
     MAX_DEPTH, OnConflict, Operation, OrderTerm, Parsed, Select, SelectItem, SizeFunction,
-    Statement, Subquery, TableChange, TableReference, Unique, Update, Wanted,
+    Statement, Subquery, TableChange, TableReference, Take, Unique, Update, Wanted,
 };
 use super::text::{Side, TextFunction};
 use super::time::{self, TimeFunction};
@@ -294,6 +294,12 @@ impl Converter {
                 columns: names(copy.columns),
                 format: copy_format(copy.options)?,
             }),
+            ast::Statement::Take(take) => Statement::Take(Take {
+                table: table_name(take.table)?,
+                count: take.count.unwrap_or(1),
+                lease: take.lease,
+                wait: take.wait,
+            }),
             ast::Statement::Update(update) => Statement::Update(self.update(*update)?),
             ast::Statement::Delete(delete) => Statement::Delete(self.delete(*delete)?),
             ast::Statement::Query(query) => Statement::Select(self.query(*query)?),
@@ -323,6 +329,7 @@ impl Converter {
             foreign_keys: Vec::new(),
             checks: Vec::new(),
             series: create.series,
+            queue: create.queue,
         };
         let mut has_primary_key = false;
         let mut set_primary_key = |table: &mut CreateTable, columns| {
@@ -352,6 +359,17 @@ impl Converter {
                 Constraint::Unique(unique) => table.unique.push(unique),
                 Constraint::ForeignKey(key) => table.foreign_keys.push(key),
                 Constraint::Check(check) => table.checks.push(check),
+            }
+        }
+        if table.queue.is_some() {
+            let reason = match () {
+                () if has_primary_key => "a primary key: its key is its own",
+                () if !table.unique.is_empty() => "anything unique",
+                () if !table.foreign_keys.is_empty() => "a foreign key",
+                () => "",
+            };
+            if !reason.is_empty() {
+                return Err(Error::InvalidTable(format!("a queue cannot have {reason}")));
             }
         }
         if table.series.is_some() {
@@ -610,6 +628,8 @@ impl Converter {
                     }
                 }
                 Operation::Keep(keep) => TableChange::Keep(keep),
+                Operation::Lease(lease) => TableChange::Lease(lease),
+                Operation::Retry(retry) => TableChange::Retry(retry),
                 Operation::Nothing => continue,
             });
         }

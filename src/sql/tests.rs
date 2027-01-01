@@ -18,6 +18,7 @@ mod keep;
 mod like_postgres;
 mod names;
 mod plpgsql;
+mod queue;
 mod rows_read;
 mod search;
 mod series;

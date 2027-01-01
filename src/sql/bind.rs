@@ -21,7 +21,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    relational::{Column, Date, Decimal, Size, Table, Timestamp, Type, Uuid, Value},
+    relational::{Column, Date, Decimal, Size, Table, Timestamp, Type, Uuid, Value, queue},
 };
 
 /// What an expression can refer to.
@@ -1340,6 +1340,7 @@ impl Scope<'_> {
                 Type::Text
             }
             F::Greatest | F::Least => unreachable!("bound above"),
+            F::Receipt => unreachable!("has no name"),
         };
         if !needs_time {
             let expected = match result {
@@ -1672,7 +1673,10 @@ impl Scope<'_> {
     fn column(&self, table: Option<&str>, name: &str) -> Result<Typed> {
         let found = match find_column(self.tables, table, name)? {
             Some((table, column)) => Some(self.tables[table].column(column)),
-            None => self.outer_column(table, name)?,
+            None => match self.receipt(table, name)? {
+                Some(receipt) => Some(receipt),
+                None => self.outer_column(table, name)?,
+            },
         };
         let variable = self.parameters.variables();
         let variable = variable.map(|all| all.find(table, name)).transpose()?;
@@ -1691,6 +1695,24 @@ impl Scope<'_> {
             (Some(found), None) => Ok(found),
             (None, Some((value, value_type))) => Ok((Expression::Constant(value), value_type)),
             (None, None) => Err(Error::ColumnNotFound(full_name())),
+        }
+    }
+
+    /// Returns what `receipt` stands for, if a table of this query is a queue: the key of a
+    /// message as one text. It is no column, so `*` does not have it.
+    fn receipt(&self, table: Option<&str>, name: &str) -> Result<Option<Typed>> {
+        if !name.eq_ignore_ascii_case(queue::RECEIPT) {
+            return Ok(None);
+        }
+        let is_meant = |each: &&ScopeTable<'_>| {
+            let is_queue = each.table().is_some_and(|found| found.queue.is_some());
+            is_queue && table.is_none_or(|table| table.eq_ignore_ascii_case(each.name))
+        };
+        let mut queues = self.tables.iter().filter(is_meant);
+        let first = queues.next();
+        match queues.next() {
+            Some(_) => invalid(&format!("column {name} is in more than one table")),
+            None => Ok(first.map(|queue| (Expression::receipt(queue.start), Some(Type::Text)))),
         }
     }
 

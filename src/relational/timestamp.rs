@@ -28,6 +28,11 @@ impl Timestamp {
         (1..=9999).contains(&year).then_some(Self(micros))
     }
 
+    /// The last time that there is: the end of the year 9999.
+    pub fn last() -> Self {
+        Self(days_until(10_000, 1, 1) * DAY - 1)
+    }
+
     /// For one that was checked before.
     pub(super) fn stored(micros: i64) -> Self {
         Self(micros)

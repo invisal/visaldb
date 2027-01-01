@@ -136,6 +136,25 @@ impl Branches {
         }
     }
 
+    /// Returns the keys changed by all commits since `base`, also by those that are written
+    /// and not safe yet, or `None` if they are not known. Only for a transaction that is
+    /// open, as the commits since it began are only remembered for those.
+    pub fn changes_since(&self, branch: &str, base: Root) -> Option<Vec<Arc<Keys>>> {
+        let state = self.lock();
+        let Some(log) = state.branches.get(branch).map(|branch| &branch.log) else {
+            return Some(Vec::new());
+        };
+        let Some(first) = log.iter().rposition(|logged| logged.before == base) else {
+            // Nothing is remembered from before a root that nobody needs anymore, so this
+            // only says that there was no commit if `base` is the last one.
+            let is_latest = log.back().is_none_or(|last| last.after == base);
+            return is_latest.then(Vec::new);
+        };
+        let commits = log.iter().skip(first);
+        let commits: Option<Vec<_>> = commits.map(|logged| logged.writes.as_deref()).collect();
+        Some(commits?.concat())
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }

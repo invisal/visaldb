@@ -11,10 +11,12 @@ use crate::{
     Error, Result,
     branches::{Branches, Offer, Registration, Turn},
     btree::{Keys, Snapshot, Tracked, WriteTxn, collect_and_count_live},
+    held::{Held, Holding},
     interrupt,
     numbers::Numbers,
     relational::catalog::check_format,
     store::{PageStore, Restore, RestoreTo, Root, Written},
+    waiting::Waiting,
 };
 
 /// How long a write transaction can be open, unless set otherwise.
@@ -46,6 +48,10 @@ pub struct Database<S> {
     store: S,
     branches: Branches,
     numbers: Numbers,
+    /// The messages of queues that open transactions have taken.
+    pub(crate) held: Held,
+    /// Who waits for a message of a queue.
+    pub(crate) waiting: Waiting,
     write_time_limit: Duration,
     /// Collect garbage once more pages than this are in use.
     gc_above: AtomicU64,
@@ -70,6 +76,8 @@ impl<S: PageStore> Database<S> {
             store,
             branches: Branches::default(),
             numbers: Numbers::default(),
+            held: Held::default(),
+            waiting: Waiting::default(),
             write_time_limit: WRITE_TIME_LIMIT,
             gc_above: AtomicU64::new(MIN_GC_PAGES),
             gc_running: AtomicBool::new(false),
@@ -94,6 +102,12 @@ impl<S: PageStore> Database<S> {
     pub fn with_write_time_limit(mut self, limit: Duration) -> Self {
         self.write_time_limit = limit;
         self
+    }
+
+    /// Must be called when a branch with this name is created or deleted, so that it does
+    /// not go on with the row numbers of the one before.
+    pub(crate) fn forget_numbers_of(&self, branch: &str) {
+        self.numbers.forget(branch);
     }
 
     /// Does what opening the store again would do to the row numbers.
@@ -143,6 +157,12 @@ impl<S: PageStore> Database<S> {
         let mut txn = WriteTxn::begin_tracked(&self.store, branch, deadline).await?;
         check_format(&txn, true).await?;
         txn.share_numbers(&self.numbers);
+        txn.share_held(Holding::new(
+            &self.held,
+            &self.branches,
+            &self.waiting,
+            branch,
+        ));
         Ok(Writer {
             database: self,
             branch: branch.to_owned(),
@@ -237,6 +257,12 @@ impl<S: PageStore> Database<S> {
         };
         check_format(&txn, true).await?;
         txn.share_numbers(&self.numbers);
+        txn.share_held(Holding::new(
+            &self.held,
+            &self.branches,
+            &self.waiting,
+            branch,
+        ));
         Ok(Writer {
             database: self,
             branch: branch.to_owned(),
@@ -305,9 +331,25 @@ impl<S: PageStore> Writer<'_, S> {
         interrupt::shield(self.commit_now()).await
     }
 
-    async fn commit_now(self) -> Result<Root> {
+    async fn commit_now(mut self) -> Result<Root> {
         let database = self.database;
-        let root = self.save().await?;
+        // Others leave the messages that this one took until its commit is among those that
+        // they know, or until it has failed.
+        let holding = self.txn.take_holding();
+        let messages = self.txn.take_added_messages();
+        let branch = match messages.is_empty() {
+            true => String::new(),
+            false => self.branch.clone(),
+        };
+        let result = self.save().await;
+        // Also if nobody knows whether it is saved: who is woken for nothing takes nothing.
+        if matches!(result, Ok(_) | Err(Error::CommitUnknown)) {
+            for (table, count) in messages {
+                database.waiting.wake(&branch, table, count);
+            }
+        }
+        drop(holding);
+        let root = result?;
         // The changes are saved, so an error here must not look like a failed
         // commit. A damaged page also fails when someone reads it.
         let _ = database.collect_garbage_if_needed().await;

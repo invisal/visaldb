@@ -12,7 +12,7 @@ This page is about the simulation of SQL, in `src/sql/sim.rs`, and how to
 
 | Word | Meaning |
 |---|---|
-| **Workload** | What the clients do, and what must be true whatever happens. `bank` and `queue` are workloads |
+| **Workload** | What the clients do, and what must be true whatever happens. `bank`, `queue`, `meter` and `inbox` are workloads |
 | **Item** | Something that one client added, such as a job. Only that client changes it, so it knows what must have become of it |
 | **Key** | The name of an item: its kind, the client, and a number |
 | **Version** | A number for the content of an item. `None` means that it does not exist |

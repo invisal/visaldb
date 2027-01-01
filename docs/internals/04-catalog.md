@@ -88,6 +88,16 @@ For example, `CREATE TABLE t (a TEXT)`, which has a hidden key, is:
 | 8 | List of triggers | none |
 | 9 | Time series, see below | a normal table |
 | 10 | List of full-text indexes, see below | none |
+| 11 | Queue, see below | a normal table |
+
+**Queue**, in a table. Its first columns are `id`, `visible_at` and `attempts`, its primary key
+is `(visible_at, id)`, and it has no indexes, foreign keys or triggers. A definition that is
+otherwise is refused as damaged. See [queue tables](07-queue.md).
+
+| Number | Content | If missing |
+|---|---|---|
+| 0 | How long a message is held, in microseconds | always there |
+| 1 | How many times a message can be taken | any number |
 
 **Time series**, in a table. Its primary key is always the hidden key, and it has no indexes,
 foreign keys or triggers. See [time series tables](05-timeseries.md).

@@ -25,6 +25,7 @@ One number, the seed, decides everything, so a failure can be repeated. See
 |---|---|---|
 | [src/sql/sim.rs](../src/sql/sim.rs), bank | Clients move money, write notes and change the schema, while servers crash, lose their disk or are replaced, and others restore | No confirmed change is lost, except with the disk since the last flush, restores are exact, none is half done, the sum of the money stays the same, and indexes fit their tables |
 | [src/sql/sim.rs](../src/sql/sim.rs), queue | Clients add jobs and take them | No job is lost or done twice |
+| [src/sql/sim.rs](../src/sql/sim.rs), inbox | Clients add messages to a queue table, and take them with `TAKE`, in one transaction with the delete or in two | No message is lost, done twice or in the queue twice, none is taken more often than `RETRY`, and no `id` is given twice |
 | [src/sql/sim.rs](../src/sql/sim.rs), meter | Clients add readings to a time series that seals every 30 rows | No reading is lost or there twice, in the tree or in a block, also after a crash and in a restore |
 | [src/store/s3/sim.rs](../src/store/s3/sim.rs) | Random commits, branches, restores and GC, while other servers take over | The store always has what it should, and a server that was replaced can never write again |
 | [src/store/s3/sim/every_step.rs](../src/store/s3/sim/every_step.rs) | No seed: fixed stories with flushes, GC, reclaim and restores, where each request to S3 and each operation of the local disk fails once, or the server crashes there, and then the power may fail | After any single failure, the same machine has every confirmed change, another one has at least the last flush, and restores are right |
@@ -108,7 +109,7 @@ Each runs a few statements, and compares them with a result that is written in t
 
 | Files | What they cover |
 |---|---|
-| [src/sql/tests.rs](../src/sql/tests.rs), [src/sql/tests/](../src/sql/tests) | SQL: queries, types, keys, times, time series, full-text search, `ALTER TABLE`, triggers, PL/pgSQL |
+| [src/sql/tests.rs](../src/sql/tests.rs), [src/sql/tests/](../src/sql/tests) | SQL: queries, types, keys, times, time series, full-text search, queue tables, `ALTER TABLE`, triggers, PL/pgSQL |
 | [src/sql/tests/guides.rs](../src/sql/tests/guides.rs) | Every statement in the examples of [the guide for time series](guide/timeseries/README.md) runs, and those that it says are refused are refused |
 | [src/sql/parse.rs](../src/sql/parse.rs) | SQL that is not supported is refused, and never ignored |
 | [src/store/s3/tests.rs](../src/store/s3/tests.rs) | Opening, takeovers, GC, the local log and restore, one case at a time |

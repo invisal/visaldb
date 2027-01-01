@@ -340,7 +340,7 @@ impl<'a> Parser<'a> {
 
 /// The words that mean something in our SQL, for `pg_get_keywords`. Most of them can still be
 /// names.
-pub const KEYWORDS: [&str; 179] = [
+pub const KEYWORDS: [&str; 184] = [
     "ADD",
     "ALL",
     "ALTER",
@@ -436,6 +436,7 @@ pub const KEYWORDS: [&str; 179] = [
     "LAST",
     "LATERAL",
     "LEADING",
+    "LEASE",
     "LEFT",
     "LEVEL",
     "LIKE",
@@ -465,6 +466,7 @@ pub const KEYWORDS: [&str; 179] = [
     "PRIMARY",
     "PROCEDURE",
     "QUERY",
+    "QUEUE",
     "QUOTE",
     "READ",
     "RECURSIVE",
@@ -475,6 +477,7 @@ pub const KEYWORDS: [&str; 179] = [
     "REPLACE",
     "RESTORE",
     "RESTRICT",
+    "RETRY",
     "RETURNING",
     "RETURNS",
     "RIGHT",
@@ -495,6 +498,7 @@ pub const KEYWORDS: [&str; 179] = [
     "STDIN",
     "SUBSTRING",
     "TABLE",
+    "TAKE",
     "THEN",
     "TIME",
     "TIMESERIES",
@@ -513,6 +517,7 @@ pub const KEYWORDS: [&str; 179] = [
     "USING",
     "VALUES",
     "VIEW",
+    "WAIT",
     "WHEN",
     "WHERE",
     "WITH",

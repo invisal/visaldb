@@ -492,6 +492,7 @@ pub enum Statement {
         cascade: bool,
     },
     Copy(Copy),
+    Take(Take),
     Explain(Box<Statement>),
     Begin,
     Commit,
@@ -499,6 +500,18 @@ pub enum Statement {
     RollbackTo(Name),
     Savepoint(Name),
     Release(Name),
+}
+
+/// `TAKE 10 FROM jobs FOR 5 MINUTES WAIT 20 SECONDS`.
+#[derive(Debug)]
+pub struct Take {
+    pub table: Path,
+    /// Without it, one.
+    pub count: Option<u64>,
+    /// In microseconds. Without it, as long as the queue says.
+    pub lease: Option<i64>,
+    /// For how long it waits for a message if there is none, in microseconds.
+    pub wait: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -569,6 +582,8 @@ pub struct CreateTable {
     pub constraints: Vec<TableConstraint>,
     /// For CREATE TIMESERIES TABLE, what `SERIES (...)` and `KEEP` say.
     pub series: Option<crate::sql::syntax::SeriesDefinition>,
+    /// For CREATE QUEUE TABLE, what `LEASE` and `RETRY` say.
+    pub queue: Option<crate::sql::syntax::QueueDefinition>,
 }
 
 #[derive(Debug)]
@@ -716,6 +731,10 @@ pub enum AlterOperation {
     },
     /// `KEEP 90 DAYS` of a time series. `None` for FOREVER.
     Keep(Option<crate::relational::series::Keep>),
+    /// `LEASE 2 MINUTES` of a queue, in microseconds.
+    Lease(i64),
+    /// `RETRY 5` of a queue. `None` for FOREVER.
+    Retry(Option<i64>),
     /// `OWNER TO`, which changes nothing, as tables have no owner.
     Nothing,
 }

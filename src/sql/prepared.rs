@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
 
 use super::{
@@ -59,6 +60,31 @@ impl Prepared {
         Ok((prepared, shape))
     }
 
+    /// Returns whether it is a `TAKE ... WAIT`, which can take as long as it says without
+    /// doing anything.
+    pub fn waits(&self) -> bool {
+        matches!(&self.parsed.statement, Statement::Take(take) if take.wait.is_some())
+    }
+
+    /// For `TAKE ... WAIT`: the same statement without the wait, the name of the queue, and
+    /// for how long to wait.
+    pub(super) fn waiting(&self) -> Option<(Self, &str, Duration)> {
+        let Statement::Take(take) = &self.parsed.statement else {
+            return None;
+        };
+        let wait = Duration::from_micros(u64::try_from(take.wait?).ok()?);
+        let mut parsed = self.parsed.clone();
+        if let Statement::Take(take) = &mut parsed.statement {
+            take.wait = None;
+        }
+        let once = Self {
+            parsed,
+            known: Known::default(),
+            expanded: Mutex::default(),
+        };
+        Some((once, &take.table, wait))
+    }
+
     /// Returns the statement with the views of an earlier run, if they are still the same.
     pub(super) async fn views(&self, reader: &impl Reader) -> Result<Option<Arc<Expanded>>> {
         let expanded = lock(&self.expanded).clone();
@@ -94,6 +120,7 @@ impl Prepared {
             Statement::Copy(_) => "COPY",
             Statement::Update(_) => "UPDATE",
             Statement::Delete(_) => "DELETE",
+            Statement::Take(_) => "TAKE",
             Statement::CreateTable(_) => "CREATE TABLE",
             Statement::AlterTable(_) => "ALTER TABLE",
             Statement::CreateIndex(_) => "CREATE INDEX",

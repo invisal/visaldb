@@ -25,7 +25,7 @@ use super::{
         decode_value as decode_key_value, encode_ordered, encode_value as encode_key_value,
         skip_value, split_key,
     },
-    prefix_range,
+    prefix_range, queue,
     row::decode_some,
     sequence::check_missing,
     series,
@@ -135,6 +135,9 @@ pub(crate) async fn set_number<S: PageStore>(
     table: &Table,
     row: &mut [Value],
 ) -> Result<()> {
+    if table.queue.is_some() {
+        return queue::set_id(txn, table, row).await;
+    }
     if table.numbered_column().is_some()
         && let Some(value) = row.get_mut(table.primary_key[0])
     {

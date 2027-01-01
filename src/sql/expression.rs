@@ -127,6 +127,15 @@ pub struct Case {
 }
 
 impl Expression {
+    /// Returns the receipt of a message, for a queue whose columns start at this position of
+    /// the row: what the column `receipt` of a queue stands for.
+    pub fn receipt(start: usize) -> Self {
+        use crate::relational::queue::{ID, VISIBLE_AT};
+
+        let columns = [VISIBLE_AT, ID].map(|column| Expression::Column(start + column));
+        Expression::Scalar(ScalarFunction::Receipt, columns.to_vec())
+    }
+
     /// Returns the value if nothing has to be calculated for it: a column, or a constant.
     /// Most of what is evaluated for each row is one of these, and this way it needs nothing
     /// that can fail, or that has to be dropped.

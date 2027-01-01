@@ -1449,3 +1449,92 @@ fn statements_have_a_time_limit() {
         .unwrap();
     assert_eq!(query(&mut client, "SHOW statement_timeout"), "0 (1)");
 }
+
+#[test]
+fn a_take_waits_for_a_message() {
+    let server = Server::start("take_wait");
+    let mut client = server.connect();
+    query(&mut client, "CREATE QUEUE TABLE jobs (body TEXT)");
+    // Nothing comes: it ends with no rows when the time is over.
+    let start = Instant::now();
+    assert_eq!(query(&mut client, "TAKE 1 FROM jobs WAIT 1 SECONDS"), "(0)");
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    // A message of another client ends the wait, also for a prepared statement.
+    thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            let mut client = server.connect();
+            let start = Instant::now();
+            let taken = client
+                .query("TAKE 1 FROM jobs WAIT 60 SECONDS", &[])
+                .unwrap();
+            let body: String = taken[0].get("body");
+            let receipt: String = taken[0].get("receipt");
+            let delete = "DELETE FROM jobs WHERE receipt = $1";
+            assert_eq!(client.execute(delete, &[&receipt]).unwrap(), 1);
+            (body, start.elapsed())
+        });
+        thread::sleep(Duration::from_millis(300));
+        query(&mut client, "INSERT INTO jobs (body) VALUES ('hello')");
+        let (body, time) = waiter.join().unwrap();
+        assert_eq!(body, "hello");
+        assert!(time < Duration::from_secs(20), "{time:?}");
+    });
+    assert_eq!(query(&mut client, "SELECT count(*) FROM jobs"), "0 (1)");
+    // Not in a transaction, which sees the queue as it was when it began.
+    query(&mut client, "BEGIN");
+    let code = error(&mut client, "TAKE 1 FROM jobs WAIT 5 SECONDS");
+    assert_eq!(code, SqlState::SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION);
+    query(&mut client, "ROLLBACK");
+    // A time limit that is shorter than the wait ends it with an error.
+    client
+        .batch_execute("SET statement_timeout = '300ms'")
+        .unwrap();
+    let start = Instant::now();
+    let code = error(&mut client, "TAKE 1 FROM jobs WAIT 30 SECONDS");
+    assert_eq!(code, SqlState::QUERY_CANCELED);
+    assert!(start.elapsed() < Duration::from_secs(20));
+    client
+        .batch_execute("SET statement_timeout = DEFAULT")
+        .unwrap();
+    // The connection works as before.
+    query(&mut client, "INSERT INTO jobs (body) VALUES ('next')");
+    let taken = query(&mut client, "TAKE 1 FROM jobs WAIT 5 SECONDS");
+    assert!(
+        taken.contains("|next|") && taken.ends_with("(1)"),
+        "{taken}"
+    );
+}
+
+#[test]
+fn a_client_that_stops_waiting_takes_nothing() {
+    let server = Server::start("take_leave");
+    let mut client = server.connect();
+    query(&mut client, "CREATE QUEUE TABLE jobs (body TEXT)");
+    // One cancels its statement, and one closes its connection.
+    let mut canceled = server.connect();
+    let token = canceled.cancel_token();
+    let mut socket = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    exchange(
+        &mut socket,
+        &message(b"", b"\0\x03\0\0user\0me\0database\0postgres\0\0"),
+    );
+    thread::scope(|scope| {
+        let waiter = scope.spawn(|| error(&mut canceled, "TAKE 1 FROM jobs WAIT 60 SECONDS"));
+        let take = message(b"Q", b"TAKE 1 FROM jobs WAIT 60 SECONDS\0");
+        socket.write_all(&take).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        token.cancel_query(NoTls).unwrap();
+        assert_eq!(waiter.join().unwrap(), SqlState::QUERY_CANCELED);
+        drop(socket);
+    });
+    thread::sleep(Duration::from_millis(300));
+    query(
+        &mut client,
+        "INSERT INTO jobs (body) VALUES ('for someone who is there')",
+    );
+    thread::sleep(Duration::from_millis(500));
+    // Nobody took it.
+    assert_eq!(query(&mut client, "SELECT attempts FROM jobs"), "0 (1)");
+    let taken = query(&mut client, "TAKE 1 FROM jobs WAIT 5 SECONDS");
+    assert!(taken.ends_with("(1)"), "{taken}");
+}

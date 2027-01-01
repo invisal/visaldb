@@ -27,6 +27,18 @@ impl Numbers {
         self.update(branch, table, |highest| *highest = (*highest).max(number));
     }
 
+    /// Returns the highest number so far, if any was taken or skipped since the program
+    /// started.
+    pub fn highest(&self, branch: &str, table: u32) -> Option<i64> {
+        self.lock().get(branch)?.get(&table).copied()
+    }
+
+    /// Forgets the numbers of a branch that is new or gone. One with the same name can be
+    /// made from another one later, and its numbers have nothing to do with these.
+    pub fn forget(&self, branch: &str) {
+        self.lock().remove(branch);
+    }
+
     /// Starts from the beginning, for a new table.
     pub fn reset(&self, branch: &str, table: u32) {
         if let Some(tables) = self.lock().get_mut(branch) {

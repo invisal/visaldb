@@ -20,7 +20,7 @@ use super::{
     plan::{
         Part, RowNumber, SelectPlan, SortKey, Source, analyze, assigned_columns, check_inserted,
         from_of, insert_positions, plan_all_at_once, plan_delete, plan_select, plan_subquery,
-        plan_update, returning,
+        plan_update, returning, taken_outputs,
     },
     plpgsql::Variables,
     prepared::{Known, Prepared},
@@ -29,7 +29,7 @@ use super::{
     syntax::{
         self, AlterTable, ColumnDefinition, Constraint, CreateIndex, CreateTable, CreateView,
         Delete, Direction, ForeignKeyDefinition, Insert, InsertSource, Parsed, Select, Statement,
-        TableChange, Unique, Update,
+        TableChange, Take, Unique, Update,
     },
     trigger,
     upsert::{Progress, Upsert},
@@ -43,8 +43,8 @@ use crate::{
     btree::{Order, Reader, WriteTxn},
     interrupt,
     relational::{
-        self, Column, DefaultValue, Defaults, Event, KeyPart, NewForeignKey, Timestamp, Type,
-        Value, blocks, encode_equal,
+        self, Column, DefaultValue, Defaults, Event, KeyPart, NewForeignKey, Queue, Timestamp,
+        Type, Value, blocks, encode_equal, queue,
         rows::{self, Change, Columns},
     },
     store::PageStore,
@@ -142,6 +142,7 @@ async fn run_parsed<S: PageStore>(
             firing.finish(txn).await?;
             Ok(result)
         }
+        Statement::Take(statement) => take(txn, statement).await,
         Statement::Sequence(statement) => sequence::run(txn, statement).await,
         Statement::Trigger(statement) => trigger::run(txn, statement).await,
         Statement::Comment => Ok(QueryResult::default()),
@@ -1217,6 +1218,9 @@ async fn insert<S: PageStore>(
     let outputs = returning(&table, &insert.returning, inputs)?;
     let checks = Checks::new(txn, &table, known)?;
     let on_conflict = insert.on_conflict.as_ref();
+    if on_conflict.is_some() {
+        table.refuse_queue("have ON CONFLICT: every message is a new one")?;
+    }
     if table.series.is_some() && on_conflict.is_some() {
         return Err(Error::InvalidTable(
             relational::series::NO_DUPLICATES.into(),
@@ -1335,6 +1339,11 @@ async fn update<S: PageStore>(
     foreign::check_parents(txn, known, table, Some(&changed.columns), &changed.rows).await?;
     firing.end(triggers);
     foreign::after_update(txn, firing, changed.updated).await?;
+    if table.queue.is_some() {
+        // They may be there to take earlier than before.
+        let count = usize::try_from(changed.count).unwrap_or(usize::MAX);
+        txn.added_messages(table.id, count);
+    }
     Ok(QueryResult {
         columns: outputs.iter().map(|output| output.name.clone()).collect(),
         types: outputs.iter().map(|output| output.value_type).collect(),
@@ -1380,6 +1389,32 @@ async fn delete<S: PageStore>(
     firing.end(triggers);
     foreign::after_delete(txn, firing, &table.table, deleted).await?;
     Ok(result)
+}
+
+const WAIT_ALONE: &str = "TAKE ... WAIT is only for a statement of its own on a connection. Not \
+                          in a transaction or a function: they see the queue as it was when \
+                          they began, so no message would ever come. Take without WAIT there";
+
+/// Takes messages from a queue. Returns them with all their columns, and the receipt that
+/// finds each one again.
+async fn take<S: PageStore>(txn: &mut WriteTxn<'_, S>, take: &Take) -> Result<QueryResult> {
+    if take.wait.is_some() {
+        return Err(Error::InvalidQuery(WAIT_ALONE.into()));
+    }
+    let table = relational::find_table(txn, &take.table).await?;
+    let count = usize::try_from(take.count).unwrap_or(usize::MAX);
+    let mut rows = relational::queue::take(txn, &table, count, take.lease).await?;
+    for row in &mut rows {
+        let receipt = queue::receipt(&row[queue::VISIBLE_AT], &row[queue::ID]);
+        row.push(receipt);
+    }
+    let outputs = taken_outputs(&table);
+    Ok(QueryResult {
+        columns: outputs.iter().map(|each| each.name.clone()).collect(),
+        types: outputs.iter().map(|each| each.value_type).collect(),
+        changes: rows.len() as u64,
+        rows,
+    })
 }
 
 async fn create_view<S: PageStore>(
@@ -1434,8 +1469,12 @@ async fn create_table<S: PageStore>(
     let columns = create.columns.iter();
     let columns = columns.map(|column| new_column(column, inputs));
     let columns = columns.collect::<Result<_>>()?;
-    let created = match &create.series {
-        Some(series) => {
+    let created = match (&create.series, &create.queue) {
+        (_, Some(definition)) => {
+            let queue = Queue::new(definition.lease, definition.retry.flatten());
+            relational::create_queue_table(txn, &create.name, columns, queue).await
+        }
+        (Some(series), _) => {
             let (name, time) = (&create.name, &series.time);
             let series_columns = names(&series.columns);
             let created = relational::create_series_table(
@@ -1448,7 +1487,7 @@ async fn create_table<S: PageStore>(
             );
             created.await
         }
-        None => {
+        (None, None) => {
             relational::create_table(txn, &create.name, columns, &names(&create.primary_key)).await
         }
     };
@@ -1533,6 +1572,7 @@ async fn alter_table<S: PageStore>(
             let table = result?;
             for change in &alter.changes {
                 check_series_change(&table, change)?;
+                check_queue_change(&table, change)?;
             }
         }
     }
@@ -1582,6 +1622,12 @@ async fn alter_table<S: PageStore>(
                 relational::rename_column(txn, name, old, new).await?;
             }
             TableChange::Keep(keep) => relational::set_keep(txn, name, *keep).await?,
+            TableChange::Lease(lease) => {
+                relational::set_queue(txn, name, Some(*lease), None).await?;
+            }
+            TableChange::Retry(retry) => {
+                relational::set_queue(txn, name, None, Some(*retry)).await?;
+            }
             TableChange::RenameTable(new) => {
                 relational::rename_table(txn, name, new).await?;
                 name.clone_from(new);
@@ -1646,6 +1692,8 @@ fn check_series_change(table: &relational::Table, change: &TableChange) -> Resul
         TableChange::AddColumn { .. } => table.refuse_series(later),
         TableChange::RenameColumn { .. }
         | TableChange::Keep(_)
+        | TableChange::Lease(_)
+        | TableChange::Retry(_)
         | TableChange::RenameTable(_)
         | TableChange::SetDefault { .. }
         | TableChange::DropConstraint { .. }
@@ -1662,6 +1710,17 @@ fn check_series_change(table: &relational::Table, change: &TableChange) -> Resul
             table.refuse_series("change whether a column can be NULL")
         }
         TableChange::SetType { .. } => table.refuse_series("change the type of a column"),
+    }
+}
+
+/// Fails for a change that a queue cannot have. What it needs to find its messages stays
+/// as it is: its own columns and its key. See `relational::queue` for what is checked below.
+fn check_queue_change(table: &relational::Table, change: &TableChange) -> Result<()> {
+    match change {
+        TableChange::AddConstraint(Constraint::Unique(_)) => {
+            table.refuse_queue("have anything unique")
+        }
+        _ => Ok(()),
     }
 }
 

@@ -68,6 +68,8 @@ pub struct Client {
     now: Mutex<Now>,
     /// Once it has logged in.
     access: OnceLock<Access>,
+    /// The connection once more, only to see whether the client is still there.
+    socket: OnceLock<tokio::net::TcpStream>,
 }
 
 #[derive(Debug)]
@@ -113,6 +115,7 @@ impl Clients {
             ending: watch::Sender::new(false),
             is_running: AtomicBool::new(false),
             interrupt: Arc::default(),
+            socket: OnceLock::new(),
             now: Mutex::new(Now {
                 database: String::new(),
                 user: String::new(),
@@ -262,6 +265,40 @@ impl Client {
         work: impl Future<Output = Result<T>>,
     ) -> Result<T> {
         run(&self.interrupt, limit, work).await
+    }
+
+    /// Gives it its connection once more, to look at with `run_while_connected`.
+    pub fn watch(&self, socket: tokio::net::TcpStream) {
+        let _ = self.socket.set(socket);
+    }
+
+    /// Like `run`, for a statement that waits for long, as `TAKE ... WAIT` does: it is also
+    /// stopped when the client closes the connection. Otherwise it would go on for a client
+    /// that is gone, and take a message that nobody gets.
+    ///
+    /// It is only noticed while the client has sent nothing after the statement. What it
+    /// sent cannot be read here, so nothing says whether the end comes after it.
+    pub async fn run_while_connected<T>(
+        &self,
+        limit: Option<Duration>,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let gone = async {
+            let closed = match self.socket.get() {
+                Some(socket) => matches!(socket.peek(&mut [0]).await, Ok(0) | Err(_)),
+                None => false,
+            };
+            if closed {
+                // Not dropped: a commit that has begun must end.
+                self.interrupt.ask(Cause::Request);
+            }
+            pending().await
+        };
+        tokio::select! {
+            biased;
+            result = self.run(limit, work) => result,
+            result = gone => result,
+        }
     }
 
     /// Only the first key counts, as there is one login.

@@ -15,6 +15,7 @@ use super::{
     track::{Keys, Tracked, Tracker},
 };
 use crate::{
+    held::Holding,
     interrupt,
     numbers::Numbers,
     store::{Commit, Error, PAGE_SIZE, Page, PageId, PageStore, PinnedRoot, Result, Root, Written},
@@ -50,6 +51,10 @@ pub struct WriteTxn<'a, S> {
     own_numbers: HashMap<u32, i64>,
     /// The names of the time series that got rows, see `added_to_series`.
     series: Vec<String>,
+    /// The messages of queues that this transaction took, if there can be others.
+    holding: Option<Holding<'a>>,
+    /// How many messages this transaction added to each queue, by the ID of the table.
+    messages: Vec<(u32, usize)>,
     started: SystemTime,
 }
 
@@ -158,6 +163,8 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
             shared_numbers: None,
             own_numbers: HashMap::new(),
             series: Vec::new(),
+            holding: None,
+            messages: Vec::new(),
             started: SystemTime::now(),
         }
     }
@@ -423,10 +430,68 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
 
     /// Starts with the last record.
     async fn open_untracked(&self, range: KeyRange) -> Result<Cursor<'_, S>> {
+        self.untracked(range, Order::Descending).await
+    }
+
+    /// Like `scan`, but does not count as reading the range. Only for who makes sure in
+    /// another way that what it does with these records is still right when it commits, as
+    /// `TAKE` does: see `crate::relational::queue`.
+    pub(crate) async fn scan_untracked(&self, range: KeyRange) -> Result<Cursor<'_, S>> {
+        self.untracked(range, Order::Ascending).await
+    }
+
+    async fn untracked(&self, range: KeyRange, order: Order) -> Result<Cursor<'_, S>> {
         self.check_time()?;
         let (root, changes) = (self.base.clone(), Some(&self.changes));
-        let order = Order::Descending;
         Cursor::open(self.store, root, self.root, changes, None, range, order).await
+    }
+
+    /// Lets this transaction say which messages of queues it takes, so that others that are
+    /// open leave them.
+    pub(crate) fn share_held(&mut self, holding: Holding<'a>) {
+        self.holding = Some(holding);
+    }
+
+    /// Returns false if another open transaction has taken the message with this key.
+    /// Otherwise no other one takes it until this transaction ends.
+    pub(crate) fn hold(&mut self, table: u32, key: &[u8]) -> bool {
+        self.holding
+            .as_mut()
+            .is_none_or(|holding| holding.hold(table, key))
+    }
+
+    /// Gives back a message that `hold` returned true for.
+    pub(crate) fn let_go(&mut self, key: &[u8]) {
+        if let Some(holding) = &mut self.holding {
+            holding.let_go(key);
+        }
+    }
+
+    /// Returns which of the keys were changed by commits since this transaction began, or
+    /// `None` if that is not known. See `Holding::changed_by_others`.
+    pub(crate) fn changed_by_others(&self, keys: &[Vec<u8>]) -> Option<Vec<bool>> {
+        let holding = self.holding.as_ref()?;
+        holding.changed_by_others(self.base(), keys)
+    }
+
+    /// Returns what this transaction holds, for who commits it, to keep until that is over.
+    pub(crate) fn take_holding(&mut self) -> Option<Holding<'a>> {
+        self.holding.take()
+    }
+
+    /// Remembers that messages were added to a queue, or can be taken earlier than before.
+    /// Who commits wakes that many of those that wait for one. More than there are, such as
+    /// after going back to a savepoint, only wakes someone for nothing.
+    pub(crate) fn added_messages(&mut self, table: u32, count: usize) {
+        match self.messages.iter_mut().find(|(id, _)| *id == table) {
+            Some((_, known)) => *known = known.saturating_add(count),
+            None => self.messages.push((table, count)),
+        }
+    }
+
+    /// Returns what `added_messages` was told.
+    pub(crate) fn take_added_messages(&mut self) -> Vec<(u32, usize)> {
+        std::mem::take(&mut self.messages)
     }
 
     /// Remembers that rows were added to a time series with this name. Who commits looks
@@ -452,6 +517,28 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
     pub(crate) fn take_number(&mut self, table: u32) -> Option<i64> {
         let own = self.own_numbers.entry(table).or_default();
         *own = match self.shared_numbers {
+            Some(numbers) => numbers.take(&self.branch, table, *own)?,
+            None => own.checked_add(1)?,
+        };
+        Some(*own)
+    }
+
+    /// Like `take_number`, for a table where no stored row says which numbers were used, as
+    /// the messages of a queue go away. What is stored is `saved`: a number that is not below
+    /// any that a row ever had, and less than `step` above the last one that was taken when
+    /// it was stored.
+    ///
+    /// So as long as the program runs, the highest number that it knows is close to `saved`,
+    /// and the next one follows it. After a restart it knows none, and the next one is after
+    /// `saved`.
+    pub(crate) fn take_number_above(&mut self, table: u32, saved: i64, step: i64) -> Option<i64> {
+        let shared = self.shared_numbers;
+        let known = shared.and_then(|numbers| numbers.highest(&self.branch, table));
+        let own = self.own_numbers.entry(table).or_default();
+        if (*own).max(known.unwrap_or(0)) <= saved.saturating_sub(step) {
+            *own = saved;
+        }
+        *own = match shared {
             Some(numbers) => numbers.take(&self.branch, table, *own)?,
             None => own.checked_add(1)?,
         };

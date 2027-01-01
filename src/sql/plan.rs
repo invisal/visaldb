@@ -57,6 +57,7 @@ use crate::{
         Column, Date, Decimal, Event, Index, MAX_SMALL_DIGITS, Numbering, Rounding, Size, Table,
         Type, Value,
         blocks::Block,
+        queue,
         rows::{self, Columns},
     },
     search::{Lookup, Query},
@@ -757,6 +758,7 @@ pub fn assigned_columns(
     let names = assignments.iter().map(|(name, _)| name);
     let positions = table.positions(&names.collect::<Vec<_>>())?;
     check_numbers(table, &positions)?;
+    queue::check_updated(table, &positions)?;
     Ok(positions)
 }
 
@@ -799,6 +801,18 @@ pub fn returning(
         )),
         false => Ok(outputs),
     }
+}
+
+/// Returns what TAKE returns for each message: all columns, and its receipt.
+pub fn taken_outputs(table: &Table) -> Vec<Output> {
+    let columns = (0..table.columns.len()).map(|column| column_output(table, column));
+    let receipt = Output {
+        name: queue::RECEIPT.to_owned(),
+        is_alias: false,
+        expression: Expression::receipt(0),
+        value_type: Some(Type::Text),
+    };
+    columns.chain([receipt]).collect()
 }
 
 /// Returns all columns, with NULL for those that are not needed. Returns nothing if
@@ -902,6 +916,17 @@ pub async fn describe(
                 alias: None,
             };
             (Cow::Owned(vec![only(&table)]), None)
+        }
+        Statement::Take(take) => {
+            let table = known.table(reader, &take.table).await?;
+            if table.queue.is_none() {
+                let reason = format!(
+                    "{} is no queue, so nothing can be taken from it",
+                    table.name
+                );
+                return Err(Error::InvalidQuery(reason));
+            }
+            return Ok(taken_outputs(&table));
         }
         Statement::Sequence(statement) => {
             let output = statement.output().map(|(name, value_type)| Output {
@@ -1035,8 +1060,9 @@ fn infer_types(
 pub fn insert_positions(table: &Table, insert: &Insert) -> Result<Vec<usize>> {
     let mut positions = match &insert.columns {
         Some(names) => table.positions(names)?,
-        None => (0..table.visible_columns().len()).collect(),
+        None => table.given_columns().collect(),
     };
+    queue::check_inserted(table, &positions)?;
     let InsertSource::Values(rows) = &insert.source else {
         check_numbers(table, &positions)?;
         return Ok(positions); // `check_inserted` checks this.
@@ -2280,6 +2306,23 @@ impl<'t> Limits<'t> {
                 self.set_values(column, vec![Value::Boolean(false)]);
             }
             E::Constant(value) => self.is_impossible |= *value != Value::Boolean(true),
+            E::Compare(Comparison::Equal, left, right)
+                if let Some(receipts) = self
+                    .receipts(left, std::slice::from_ref(&**right))
+                    .or_else(|| self.receipts(right, std::slice::from_ref(&**left))) =>
+            {
+                self.add_receipts(&receipts);
+            }
+            E::In(value, list) if let Some(receipts) = self.receipts(value, list) => {
+                self.add_receipts(&receipts);
+            }
+            E::InList(value, list) if self.is_receipt(value) => {
+                let texts = list.values.iter().map(|value| match value {
+                    Value::Text(text) => Some(text.as_str()),
+                    _ => None,
+                });
+                self.add_receipts(&texts.collect::<Vec<_>>());
+            }
             E::Compare(comparison, left, right) => match (&**left, &**right) {
                 (value, E::Constant(constant)) if let Some(column) = position(value) => {
                     self.compare(column, *comparison, constant);
@@ -2353,6 +2396,45 @@ impl<'t> Limits<'t> {
                 self.add_search(sides, condition);
             }
             _ => self.is_exact &= whole.is_some(),
+        }
+    }
+
+    /// Returns the texts that the receipt of a message of this queue is compared with, if
+    /// `value` is that receipt and all of them are known. `None` stands for one that is NULL.
+    fn receipts<'e>(
+        &self,
+        value: &Expression,
+        texts: &'e [Expression],
+    ) -> Option<Vec<Option<&'e str>>> {
+        if !self.is_receipt(value) {
+            return None;
+        }
+        let texts = texts.iter().map(|text| match text {
+            Expression::Constant(Value::Text(text)) => Some(Some(text.as_str())),
+            Expression::Constant(Value::Null) => Some(None),
+            _ => None,
+        });
+        texts.collect()
+    }
+
+    /// Returns whether this is the receipt of a message of this table, which is a queue.
+    fn is_receipt(&self, value: &Expression) -> bool {
+        self.table.queue.is_some() && *value == Expression::receipt(0)
+    }
+
+    /// Adds what follows from the receipt of a message being one of these: the key of the
+    /// message is one of theirs. The condition is still checked for each row, so with
+    /// several receipts only their times are used, which are as good as the keys.
+    fn add_receipts(&mut self, receipts: &[Option<&str>]) {
+        self.is_exact = false;
+        let keys = receipts.iter().flatten();
+        let keys: Vec<_> = keys.filter_map(|text| queue::read_receipt(text)).collect();
+        self.one_of(
+            queue::VISIBLE_AT,
+            keys.iter().map(|(time, _)| time).collect(),
+        );
+        if let [(_, id)] = &keys[..] {
+            self.one_of(queue::ID, vec![id]);
         }
     }
 

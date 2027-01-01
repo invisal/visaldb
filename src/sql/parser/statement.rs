@@ -3,11 +3,11 @@
 use super::tree::{
     Action, AlterOperation, AlterTable, Assignment, Check, ColumnDef, ColumnOption, ConflictTarget,
     ConflictUpdate, Copy, CopyOption, CreateIndex, CreateTable, CreateView, Delete, DropKind, Expr,
-    ForeignKey, IndexColumn, Insert, Name, OnConflict, Statement, TableConstraint, Update,
+    ForeignKey, IndexColumn, Insert, Name, OnConflict, Statement, TableConstraint, Take, Update,
 };
 use super::{Parser, unsupported};
-use crate::relational::{KeyPart, series::Keep};
-use crate::sql::syntax::SeriesDefinition;
+use crate::relational::{KeyPart, queue, series::Keep};
+use crate::sql::syntax::{QueueDefinition, SeriesDefinition};
 use crate::sql::token::{Symbol, Token};
 use crate::{Error, Result};
 
@@ -55,6 +55,13 @@ const OTHER_STATEMENTS: [&str; 36] = [
 const SERIES_EXAMPLE: &str = "a time series needs SERIES with its time column once, after the \
                               columns, such as SERIES (device_id, time)";
 
+const RETRY_EXAMPLE: &str = "RETRY takes how many times a message can be taken, such as RETRY 5, \
+                             or FOREVER";
+
+const TAKE_EXAMPLE: &str = "TAKE takes a number of messages and a queue, and for how long if \
+                            not as the queue says, such as TAKE 10 FROM jobs FOR 5 MINUTES. \
+                            After that, WAIT 20 SECONDS waits for a message if there is none";
+
 const KEEP_EXAMPLE: &str = "KEEP takes a whole number and HOURS, DAYS, WEEKS, MONTHS or YEARS, \
                             such as KEEP 30 DAYS, or FOREVER. It is 1000 years at most";
 
@@ -97,6 +104,9 @@ impl Parser<'_> {
         }
         if self.take("COPY") {
             return Ok(Statement::Copy(self.copy()?));
+        }
+        if self.take("TAKE") {
+            return Ok(Statement::Take(self.take_messages()?));
         }
         if self.take("EXPLAIN") {
             self.take_all(&["QUERY", "PLAN"]);
@@ -228,12 +238,15 @@ impl Parser<'_> {
             )));
         }
         let is_series = self.is_nth(1, "TIMESERIES");
-        if is_series || self.is_nth(1, "TABLE") {
-            self.at += 1 + usize::from(is_series);
+        let is_queue = self.is_nth(1, "QUEUE");
+        if is_series || is_queue || self.is_nth(1, "TABLE") {
+            self.at += 1 + usize::from(is_series || is_queue);
             self.expect("TABLE")?;
-            return Ok(Statement::CreateTable(Box::new(
-                self.create_table(is_series)?,
-            )));
+            let mut table = self.create_table(is_series)?;
+            if is_queue {
+                table.queue = Some(self.queue()?);
+            }
+            return Ok(Statement::CreateTable(Box::new(table)));
         }
         self.other_statement()
     }
@@ -267,6 +280,7 @@ impl Parser<'_> {
             columns: Vec::new(),
             constraints: Vec::new(),
             series: None,
+            queue: None,
         };
         let invalid_series = || Error::InvalidTable(SERIES_EXAMPLE.into());
         if is_series && !self.is_symbol(Symbol::LParen) {
@@ -308,6 +322,98 @@ impl Parser<'_> {
             }
         }
         Ok(table)
+    }
+
+    /// Reads what comes after the columns of a queue: `LEASE` and `RETRY`, each once at most.
+    fn queue(&mut self) -> Result<QueueDefinition> {
+        let mut queue = QueueDefinition::default();
+        let twice = |word: &str| Error::InvalidTable(format!("{word} is there twice"));
+        loop {
+            if self.take("LEASE") {
+                let lease = self.lease()?;
+                if queue.lease.replace(lease).is_some() {
+                    return Err(twice("LEASE"));
+                }
+            } else if self.take("RETRY") {
+                let retry = self.retry()?;
+                if queue.retry.replace(retry).is_some() {
+                    return Err(twice("RETRY"));
+                }
+            } else {
+                return Ok(queue);
+            }
+        }
+    }
+
+    /// Reads what comes after `LEASE` or `FOR`: a number and a unit. Returns microseconds.
+    fn lease(&mut self) -> Result<i64> {
+        let invalid = || Error::InvalidTable(queue::LEASE_EXAMPLE.into());
+        let (Some(Token::Number(count)), Some(Token::Word { value: unit, .. })) =
+            (self.peek(), self.peek_nth(1))
+        else {
+            return Err(invalid());
+        };
+        self.at += 2;
+        let count = count.parse().map_err(|_| invalid())?;
+        queue::lease(count, unit).ok_or_else(invalid)
+    }
+
+    /// Reads what comes after `WAIT`: a number and a unit.
+    fn wait(&mut self) -> Result<i64> {
+        let invalid = || Error::InvalidQuery(queue::WAIT_EXAMPLE.into());
+        let (Some(Token::Number(count)), Some(Token::Word { value: unit, .. })) =
+            (self.peek(), self.peek_nth(1))
+        else {
+            return Err(invalid());
+        };
+        self.at += 2;
+        let count = count.parse().map_err(|_| invalid())?;
+        queue::wait(count, unit).ok_or_else(invalid)
+    }
+
+    /// Reads what comes after `RETRY`: a number, or `FOREVER`, which is nothing.
+    fn retry(&mut self) -> Result<Option<i64>> {
+        if self.take("FOREVER") {
+            return Ok(None);
+        }
+        let invalid = || Error::InvalidTable(RETRY_EXAMPLE.into());
+        let Some(Token::Number(count)) = self.peek() else {
+            return Err(invalid());
+        };
+        self.at += 1;
+        let count: i64 = count.parse().map_err(|_| invalid())?;
+        match count >= 1 && count <= i64::from(i32::MAX) {
+            true => Ok(Some(count)),
+            false => Err(invalid()),
+        }
+    }
+
+    /// After TAKE.
+    fn take_messages(&mut self) -> Result<Take> {
+        let invalid = || Error::InvalidQuery(TAKE_EXAMPLE.into());
+        let mut count = None;
+        if let Some(Token::Number(number)) = self.peek() {
+            self.at += 1;
+            count = Some(number.parse().map_err(|_| invalid())?);
+        }
+        if !self.take("FROM") {
+            return Err(invalid());
+        }
+        let table = self.path("the name of a queue")?;
+        let lease = match self.take("FOR") {
+            true => Some(self.lease().map_err(|_| invalid())?),
+            false => None,
+        };
+        let wait = match self.take("WAIT") {
+            true => Some(self.wait()?),
+            false => None,
+        };
+        Ok(Take {
+            table,
+            count,
+            lease,
+            wait,
+        })
     }
 
     /// Reads what comes after `KEEP`: a number and a unit, or `FOREVER`, which is nothing.
@@ -721,6 +827,12 @@ impl Parser<'_> {
         }
         if self.take("KEEP") {
             return self.keep().map(AlterOperation::Keep);
+        }
+        if self.take("LEASE") {
+            return self.lease().map(AlterOperation::Lease);
+        }
+        if self.take("RETRY") {
+            return self.retry().map(AlterOperation::Retry);
         }
         if self.take_all(&["OWNER", "TO"]) {
             self.name("a role")?;

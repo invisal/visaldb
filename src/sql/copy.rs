@@ -43,7 +43,7 @@ pub struct Format {
 impl Copy {
     pub fn positions(&self, table: &Table) -> Result<Vec<usize>> {
         match self.columns.is_empty() {
-            true => Ok((0..table.visible_columns().len()).collect()),
+            true => Ok(table.given_columns().collect()),
             false => table.positions(&self.columns),
         }
     }

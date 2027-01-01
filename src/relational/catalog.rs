@@ -15,10 +15,10 @@ use std::sync::Arc;
 use std::{borrow::Cow, collections::HashSet, ops::Bound};
 
 use super::{
-    Check, Column, Condition, DefaultValue, ForeignKey, Index, KeyPart, Numbering, OnDelete, Row,
-    Search, Series, Size, Table, Type, UnknownFields, Value, encode_key, encode_row,
+    Check, Column, Condition, DefaultValue, ForeignKey, Index, KeyPart, Numbering, OnDelete, Queue,
+    Row, Search, Series, Size, Table, Type, UnknownFields, Value, encode_key, encode_row,
     fields::{DAMAGED, Fields, Writer},
-    prefix_range, rows,
+    prefix_range, queue, rows,
     sequence::{drop_sequences_of, sequence_key},
     series,
 };
@@ -115,7 +115,38 @@ pub async fn create_table<S: PageStore>(
     columns: Vec<Column>,
     primary_key: &[&str],
 ) -> Result<Table> {
-    create(txn, name, columns, primary_key, None).await
+    create(txn, name, columns, primary_key, None, None).await
+}
+
+/// Creates an empty queue, see [`Queue`]. `columns` are those of the user, and the queue
+/// adds its own before them.
+pub async fn create_queue_table<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    name: &str,
+    columns: Vec<Column>,
+    queue: Queue,
+) -> Result<Table> {
+    let columns = queue::define(columns)?;
+    create(txn, name, columns, &queue::KEY, None, Some(queue)).await
+}
+
+/// Changes how long a queue holds a message that was taken, in microseconds, and how many
+/// times one can be taken. `None` leaves it as it is, and `Some(None)` takes the limit
+/// away. Messages that are held now stay held for as long as they were.
+pub async fn set_queue<S: PageStore>(
+    txn: &mut WriteTxn<'_, S>,
+    name: &str,
+    lease: Option<i64>,
+    retry: Option<Option<i64>>,
+) -> Result<()> {
+    let mut table = find_table(txn, name).await?;
+    let Some(queue) = &mut table.queue else {
+        let reason = format!("{name} is no queue, so it has no lease and no limit of retries");
+        return Err(Error::InvalidTable(reason));
+    };
+    queue.lease = lease.unwrap_or(queue.lease);
+    queue.retry = retry.unwrap_or(queue.retry);
+    store(txn, &table).await
 }
 
 /// Creates an empty time series, see [`Series`]. `series` has the names of the columns that
@@ -129,7 +160,7 @@ pub async fn create_series_table<S: PageStore>(
     keep: Option<series::Keep>,
 ) -> Result<Table> {
     let (series, time) = series::define(&mut columns, series, time)?;
-    create(txn, name, columns, &[], Some((series, time, keep))).await
+    create(txn, name, columns, &[], Some((series, time, keep)), None).await
 }
 
 /// Changes how long a time series keeps its rows. `None` is forever. Rows that are too old
@@ -155,6 +186,7 @@ async fn create<S: PageStore>(
     mut columns: Vec<Column>,
     primary_key: &[&str],
     series: Option<(Vec<usize>, usize, Option<series::Keep>)>,
+    queue: Option<Queue>,
 ) -> Result<Table> {
     let primary_key = check_definition(name, &mut columns, primary_key)?;
     let key = table_key(name);
@@ -184,6 +216,7 @@ async fn create<S: PageStore>(
         checks: Vec::new(),
         triggers: Vec::new(),
         series,
+        queue,
         unknown: UnknownFields::default(),
     };
     txn.reset_numbers(table.id);
@@ -364,12 +397,14 @@ pub async fn add_foreign_key<S: PageStore>(
     };
     let mut table = find_table(txn, table_name).await?;
     table.refuse_series("have a foreign key")?;
+    table.refuse_queue("have a foreign key")?;
     if new.name.is_empty() || table.has_constraint(new.name) {
         return invalid("needs a name that the table does not have yet");
     }
 
     let parent = find_table(txn, new.parent).await?;
     parent.refuse_series("be the parent of a foreign key")?;
+    parent.refuse_queue("be the parent of a foreign key")?;
     let columns = find_key_columns(&table.columns, new.columns)?;
     let parent_columns = match new.parent_columns {
         [] if parent.visible_columns().len() < parent.columns.len() => {
@@ -551,6 +586,7 @@ async fn new_index<S: PageStore>(
         return Err(Error::InvalidTable(series::NO_DUPLICATES.into()));
     }
     table.refuse_series("have an index")?;
+    table.refuse_queue("have an index. Its messages are found by their receipt")?;
     if name.is_empty() {
         return Err(Error::InvalidTable("the index name is empty".into()));
     }
@@ -615,6 +651,7 @@ pub async fn create_search_index<S: PageStore>(
 ) -> Result<Table> {
     let mut table = find_table(txn, table_name).await?;
     table.refuse_series("have an index")?;
+    table.refuse_queue("have an index. Its messages are found by their receipt")?;
     if name.is_empty() {
         return Err(Error::InvalidTable("the index name is empty".into()));
     }
@@ -990,6 +1027,7 @@ pub async fn add_column<S: PageStore>(
         return Err(Error::Unsupported("numbers in a new column".into()));
     }
     check_column(&mut column)?;
+    queue::check_name(&table, &column.name)?;
     if table.series.is_some() {
         series::check_column(&column)?;
         series::check_count(table.visible_columns().len() + 1)?;
@@ -1066,6 +1104,7 @@ pub async fn add_primary_key<S: PageStore>(
     if old.series.is_some() {
         return invalid(series::NO_DUPLICATES);
     }
+    old.refuse_queue("have a primary key: its key is its own")?;
     if !old.columns.last().is_some_and(Column::is_hidden) {
         return invalid("there is more than one primary key");
     }

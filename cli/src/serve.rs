@@ -291,6 +291,7 @@ fn serve(server: &'static Server, socket: TcpStream) -> std::io::Result<()> {
         state: Arc::new(Mutex::new(None)),
     });
     let serve = async {
+        client.watch(tokio::net::TcpStream::from_std(socket.try_clone()?)?);
         let socket = tokio::net::TcpStream::from_std(socket)?;
         // In this order, so that the answer to a statement is on its way before the end.
         tokio::select! {
@@ -1303,9 +1304,15 @@ async fn run_command(
     let limit = state.settings.statement_timeout();
     // Pinned here, as it is large, and each function that it is passed to would copy it to its
     // own part of the stack.
-    let work = state.connection.run(prepared, parameters);
+    // With a timer, for TAKE ... WAIT.
+    let work = state
+        .connection
+        .run_with_timer(prepared, parameters, tokio::time::sleep);
     let (started, rows_before) = (Instant::now(), rows_read());
-    let result = state.client.run(limit, pin!(work)).await;
+    let result = match prepared.waits() {
+        true => state.client.run_while_connected(limit, pin!(work)).await,
+        false => state.client.run(limit, pin!(work)).await,
+    };
     let run = Run {
         time: started.elapsed(),
         rows_read: rows_read() - rows_before,

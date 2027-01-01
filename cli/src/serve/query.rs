@@ -229,7 +229,7 @@ async fn run_all(server: &'static Server, query: Query) -> Result<Json, Refused>
             match connection.prepare_with_shape(statement) {
                 Ok((prepared, shape)) => {
                     let limit = TIME_LIMIT.saturating_sub(started.elapsed());
-                    let work = connection.run(&prepared, &[]);
+                    let work = connection.run_with_timer(&prepared, &[], tokio::time::sleep);
                     let (began, rows_before) = (Instant::now(), rows_read());
                     let result = clients::run(&interrupt, Some(limit), pin!(work)).await;
                     if query.counts {

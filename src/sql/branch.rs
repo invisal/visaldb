@@ -126,6 +126,7 @@ pub async fn run<S: PageStore>(
     match statement {
         BranchStatement::Create { name, from, at } => {
             let from = from.as_deref().unwrap_or(current);
+            database.forget_numbers_of(name);
             match at {
                 None => drop(store.create_branch(name, from).await?),
                 Some(at) => {
@@ -134,7 +135,10 @@ pub async fn run<S: PageStore>(
                 }
             }
         }
-        BranchStatement::Drop(name) => store.delete_branch(name).await?,
+        BranchStatement::Drop(name) => {
+            store.delete_branch(name).await?;
+            database.forget_numbers_of(name);
+        }
         BranchStatement::Restore {
             branch,
             to,

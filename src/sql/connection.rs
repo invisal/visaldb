@@ -1,3 +1,10 @@
+use std::{
+    future::poll_fn,
+    pin::pin,
+    task::Poll,
+    time::{Duration, Instant},
+};
+
 use super::branch::BranchStatement;
 use super::{
     Description, Prepared, QueryResult,
@@ -9,9 +16,29 @@ use super::{
 use crate::{
     Database, Error, Raised, Result, Writer,
     btree::Saved,
-    relational::{Function, Table, Type, Value, View, list_functions, list_tables, list_views},
+    relational::{
+        Function, Table, Timestamp, Type, Value, View, find_table, list_functions, list_tables,
+        list_views, queue,
+    },
     store::PageStore,
 };
+
+/// The shortest time that `TAKE ... WAIT` sleeps before it takes again.
+const SHORTEST_PAUSE: Duration = Duration::from_millis(1);
+
+/// Waits until one of the two has ended.
+async fn first_of(one: impl Future<Output = ()>, other: impl Future<Output = ()>) {
+    let (mut one, mut other) = (pin!(one), pin!(other));
+    poll_fn(|context| {
+        let is_over =
+            one.as_mut().poll(context).is_ready() || other.as_mut().poll(context).is_ready();
+        match is_over {
+            true => Poll::Ready(()),
+            false => Poll::Pending,
+        }
+    })
+    .await;
+}
 
 /// Runs SQL statements one after another, with transactions over several of them.
 /// Any number of connections can be open at the same time.
@@ -82,8 +109,64 @@ impl<'a, S: PageStore> Connection<'a, S> {
         Prepared::with_shape(sql)
     }
 
+    /// Like `run`, for whoever has a timer: `sleep` returns what ends after a time. Only
+    /// with it, `TAKE ... WAIT` can wait for a message. Every other statement runs as in `run`.
+    ///
+    /// It takes, and if there was nothing, it waits until a message was added or let go, or
+    /// until the first one that waits can be taken, and takes again. It returns with the
+    /// first messages that it gets, or with none when the time is over.
+    pub async fn run_with_timer<F: Future<Output = ()>>(
+        &mut self,
+        prepared: &Prepared,
+        parameters: &[Value],
+        sleep: impl Fn(Duration) -> F,
+    ) -> Result<QueryResult> {
+        let Some((once, name, wait)) = prepared.waiting() else {
+            return self.run(prepared, parameters).await;
+        };
+        if self.in_transaction() {
+            // Fails there, and says why.
+            return self.run(prepared, parameters).await;
+        }
+        let table = {
+            let snapshot = self.database.read(&self.branch).await?;
+            find_table(&snapshot, name).await?
+        };
+        // Before the first try, so that nothing that is added after it is missed.
+        let listener = self.database.waiting.listen(&self.branch, table.id);
+        let end = Instant::now() + wait;
+        loop {
+            let result = self.run(&once, parameters).await?;
+            let left = end.saturating_duration_since(Instant::now());
+            if !result.rows.is_empty() || left.is_zero() || table.queue.is_none() {
+                return Ok(result);
+            }
+            let next = self.next_message(&table).await?;
+            // Not less than a moment, so that a mistake here cannot keep a processor busy.
+            let pause = next.map_or(left, |next| next.max(SHORTEST_PAUSE).min(left));
+            first_of(listener.woken(), sleep(pause)).await;
+        }
+    }
+
+    /// Returns how long it is until the first message of a queue can be taken that nobody
+    /// holds, or `None` if there is none.
+    async fn next_message(&self, table: &Table) -> Result<Option<Duration>> {
+        let snapshot = self.database.read(&self.branch).await?;
+        let is_held = |key: &[u8]| self.database.held.is_held(&self.branch, key);
+        let next = queue::next_visible(&snapshot, table, is_held).await?;
+        let now = Timestamp::from(snapshot.started());
+        Ok(next.map(|next| {
+            let micros = next.micros().saturating_sub(now.micros());
+            Duration::from_micros(u64::try_from(micros).unwrap_or(0))
+        }))
+    }
+
     /// Like `execute`, for a statement from [`Database::prepare`].
     pub async fn run(&mut self, prepared: &Prepared, parameters: &[Value]) -> Result<QueryResult> {
+        if prepared.waiting().is_some() && !self.in_transaction() {
+            let reason = "TAKE ... WAIT needs a timer, which only run_with_timer has";
+            return Err(Error::Unsupported(reason.to_owned()));
+        }
         self.messages.take();
         if let Err(error) = self.check_level(prepared) {
             self.fail();

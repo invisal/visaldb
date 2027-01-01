@@ -14,7 +14,7 @@ use std::borrow::Cow;
 
 use crate::{
     Error, Result,
-    relational::{Decimal, MAX_DIGITS, Timestamp, Value},
+    relational::{Decimal, MAX_DIGITS, Timestamp, Value, queue},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,6 +38,9 @@ pub enum ScalarFunction {
     ToChar,
     /// The time that is so many seconds after the start of 1970.
     ToTimestamp,
+    /// The receipt of a message of a queue, from its `visible_at` and its `id`. Nobody can
+    /// call it by a name: it is what the column `receipt` of a queue stands for.
+    Receipt,
 }
 
 /// Whether the result is a decimal, and not a real.
@@ -270,7 +273,7 @@ impl ScalarFunction {
     pub fn takes(self, count: usize) -> bool {
         match self {
             ScalarFunction::Round | ScalarFunction::Truncate => (1..=2).contains(&count),
-            ScalarFunction::Power | ScalarFunction::ToChar => count == 2,
+            ScalarFunction::Power | ScalarFunction::ToChar | ScalarFunction::Receipt => count == 2,
             ScalarFunction::Greatest | ScalarFunction::Least => count >= 1,
             ScalarFunction::Random => count == 0,
             _ => count == 1,
@@ -391,6 +394,7 @@ impl ScalarFunction {
                     None => Value::Null,
                 }
             }
+            (ScalarFunction::Receipt, [visible_at, id]) => queue::receipt(visible_at, id),
             (ScalarFunction::ToTimestamp, [value]) => {
                 let Some(seconds) = decimal(value)? else {
                     return Ok(Value::Null);

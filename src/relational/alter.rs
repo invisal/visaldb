@@ -13,7 +13,7 @@ use super::{
         adjust_indexes, check_column, check_name_is_free, delete_all, drop_index, find_table,
         next_rows, rebuild, store, table_key,
     },
-    rows, sequence,
+    queue, rows, sequence,
     trigger::still_needed as needed_by_trigger,
 };
 use crate::{
@@ -78,6 +78,7 @@ pub async fn rename_column<S: PageStore>(
 ) -> Result<Table> {
     let mut table = find_table(txn, table_name).await?;
     let position = visible_position(&table, name)?;
+    queue::check_column_change(&table, position, Some(new_name))?;
     if new_name.is_empty() {
         return Err(Error::InvalidTable("a column name is empty".into()));
     }
@@ -115,6 +116,7 @@ pub async fn drop_column<S: PageStore>(
 ) -> Result<Table> {
     let old = find_table(txn, table_name).await?;
     old.refuse_series("drop a column")?;
+    old.refuse_queue("drop a column")?;
     let position = visible_position(&old, name)?;
     let column_name = old.columns[position].name.clone();
     if old.primary_key.contains(&position) {
@@ -268,6 +270,7 @@ pub async fn set_not_null<S: PageStore>(
 ) -> Result<Table> {
     let mut table = find_table(txn, table_name).await?;
     table.refuse_series("change whether a column can be NULL")?;
+    table.refuse_queue("change whether a column can be NULL")?;
     let position = visible_position(&table, name)?;
     let column_name = table.columns[position].name.clone();
     if !not_null && table.primary_key.contains(&position) {
@@ -305,6 +308,7 @@ pub async fn set_default<S: PageStore>(
 ) -> Result<Table> {
     let mut table = find_table(txn, table_name).await?;
     let position = visible_position(&table, name)?;
+    queue::check_column_change(&table, position, None)?;
     let column = &mut table.columns[position];
     match column.numbering {
         Numbering::None => {}
@@ -340,6 +344,7 @@ pub async fn change_column<S: PageStore>(
 ) -> Result<Table> {
     let old = find_table(txn, table_name).await?;
     old.refuse_series("change the type of a column")?;
+    old.refuse_queue("change the type of a column")?;
     let position = visible_position(&old, name)?;
     let before = &old.columns[position];
     column.name.clone_from(&before.name);

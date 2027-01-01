@@ -32,6 +32,11 @@ const SERIES_TABLE: &str = "\
     0a03040325039c01031a033400c8000172656164696e677302042c3a363204031d03030074656d7001030803\
     1d0303030203030074696d65010a020601060321030303020064657669636501020208031503030302030300\
     010202050203010303090603040303031a00c900010102010302";
+/// A queue, with one column of the user.
+const QUEUE_TABLE: &str = "\
+    0a0304031d03b001031e032c002c01016a6f627302042e46422c060319030303020069640102020803290303\
+    030203030076697369626c655f6174010a02060108032503030302030300617474656d707473010b02030004\
+    031d030300626f647901040302030301000b040306030300008793030105";
 const VIEW: &str =
     "06031f033f0320004e616d65730153454c45435420746578742046524f4d2066756c6c02011d6e616d65";
 const SEQUENCE: &str = "08032b031d031903030046756c6c5f69645f7365710146756c6c0269640305";
@@ -162,6 +167,7 @@ fn full_table() -> Table {
         }],
         triggers: Vec::new(),
         series: None,
+        queue: None,
         unknown: UnknownFields::default(),
     };
     let lower = table.add_computed("lower(text)".into()).unwrap();
@@ -209,6 +215,7 @@ fn small_table() -> Table {
         checks: Vec::new(),
         triggers: Vec::new(),
         series: None,
+        queue: None,
         unknown: UnknownFields::default(),
     }
 }
@@ -230,6 +237,32 @@ fn added_column_table() -> Table {
 
 fn series(table: &mut Table) -> &mut Series {
     table.series.as_mut().unwrap()
+}
+
+/// A queue of jobs, which holds a message for a minute and lets it be taken 5 times.
+fn queue_table() -> Table {
+    let own = |name, column_type, default| Column {
+        not_null: true,
+        default,
+        ..column(name, column_type)
+    };
+    Table {
+        id: 300,
+        name: "jobs".into(),
+        columns: vec![
+            own("id", Type::Integer, DefaultValue::default()),
+            own("visible_at", Type::Instant, DefaultValue::Now),
+            own("attempts", Type::Int32, Value::Integer(0).into()),
+            column("body", Type::Text),
+        ],
+        primary_key: vec![1, 0],
+        queue: Some(Queue {
+            lease: 60_000_000,
+            retry: Some(5),
+            unknown: UnknownFields::default(),
+        }),
+        ..small_table()
+    }
 }
 
 /// A time series of the readings of devices.
@@ -348,6 +381,7 @@ fn saved_definitions_can_be_read() {
     assert_eq!(read(ADDED_COLUMN), added_column_table());
     assert_eq!(read(TRIGGERS), trigger_table());
     assert_eq!(read(SERIES_TABLE), series_table());
+    assert_eq!(read(QUEUE_TABLE), queue_table());
     assert_eq!(Function::decode(&from_hex(FUNCTION)).unwrap(), function());
     assert_eq!(View::decode(&from_hex(VIEW)).unwrap(), view());
     assert_eq!(Sequence::decode(&from_hex(SEQUENCE)).unwrap(), sequence());
@@ -362,6 +396,7 @@ fn definitions_are_stored_as_before() {
     assert_eq!(hex(&added_column_table().encode()), ADDED_COLUMN);
     assert_eq!(hex(&trigger_table().encode()), TRIGGERS);
     assert_eq!(hex(&series_table().encode()), SERIES_TABLE);
+    assert_eq!(hex(&queue_table().encode()), QUEUE_TABLE);
     assert_eq!(hex(&function().encode()), FUNCTION);
     assert_eq!(hex(&view().encode()), VIEW);
     assert_eq!(hex(&sequence().encode()), SEQUENCE);
@@ -445,6 +480,74 @@ fn a_time_series_is_a_field_that_older_versions_refuse() {
         assert_eq!(fields.take(number), others.take(number), "{number}");
     }
     assert!(fields.finish("").unwrap() == UnknownFields::default());
+}
+
+/// A version that does not know queues must not use such a table as a normal one: it would
+/// give it indexes and triggers, and change the columns that find its messages.
+#[test]
+fn a_queue_is_a_field_that_older_versions_refuse() {
+    let table = queue_table();
+    let mut fields = Fields::open(&table.encode()).unwrap();
+    assert!(fields.take(11).is_some());
+    let normal = Table {
+        queue: None,
+        ..table
+    };
+    let mut others = Fields::open(&normal.encode()).unwrap();
+    assert!(others.take(11).is_none());
+    for number in 0..11 {
+        assert_eq!(fields.take(number), others.take(number), "{number}");
+    }
+    assert!(fields.finish("").unwrap() == UnknownFields::default());
+}
+
+#[test]
+fn a_queue_that_makes_no_sense_is_refused() {
+    let is_damaged = |table: &Table| {
+        let error = Table::decode(&table.encode()).unwrap_err();
+        assert!(matches!(error, Error::CorruptRow(_)), "{error}");
+    };
+    // Its messages are found by the time and the number, in this order.
+    for key in [vec![0], vec![1], vec![0, 1], vec![1, 0, 3]] {
+        let mut table = queue_table();
+        table.primary_key = key;
+        is_damaged(&table);
+    }
+    // Its own columns are where they are, with their names and types.
+    for position in 0..3 {
+        let mut table = queue_table();
+        table.columns[position].name.push('x');
+        is_damaged(&table);
+        let mut table = queue_table();
+        table.columns[position].column_type = Type::Text;
+        is_damaged(&table);
+    }
+    let mut table = queue_table();
+    table.columns.swap(0, 2);
+    is_damaged(&table);
+    let mut table = queue_table();
+    table.columns.truncate(2);
+    table.primary_key = vec![1, 0];
+    is_damaged(&table);
+    for (lease, retry) in [
+        (0, None),
+        (999_999, None),
+        (i64::MAX, None),
+        (1_000_000, Some(0)),
+    ] {
+        let mut table = queue_table();
+        table.queue = Some(Queue {
+            lease,
+            retry,
+            unknown: UnknownFields::default(),
+        });
+        is_damaged(&table);
+    }
+    // A normal table can have columns with these names.
+    let mut table = queue_table();
+    table.queue = None;
+    table.columns[0].name.push('x');
+    Table::decode(&table.encode()).unwrap();
 }
 
 #[test]
