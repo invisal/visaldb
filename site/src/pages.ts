@@ -83,6 +83,25 @@ const contents = [
         ],
       },
       {
+        label: "Full text search",
+        pages: [
+          ["text-to-terms.mdx", "From a text to terms"],
+          ["search-index.mdx", "What the index stores"],
+          ["search-query.mdx", "How a query uses it"],
+          ["ranking.mdx", "Ranking"],
+        ],
+      },
+      {
+        label: "Time series",
+        pages: [
+          ["time-series.mdx", "Time series table"],
+          ["column-compression.mdx", "Column compression"],
+          ["seal.mdx", "Seal"],
+          ["reading-blocks.mdx", "Reading"],
+          ["keep.mdx", "Keep"],
+        ],
+      },
+      {
         label: "Query execution",
         pages: [
           ["execution-model.mdx", "Execution model"],
@@ -107,25 +126,6 @@ const contents = [
           ["ranges.mdx", "Index selection"],
           ["order.mdx", "Sort elimination"],
           ["join-order.mdx", "Join order"],
-        ],
-      },
-      {
-        label: "Full text search",
-        pages: [
-          ["text-to-terms.mdx", "From a text to terms"],
-          ["search-index.mdx", "What the index stores"],
-          ["search-query.mdx", "How a query uses it"],
-          ["ranking.mdx", "Ranking"],
-        ],
-      },
-      {
-        label: "Time series",
-        pages: [
-          ["time-series.mdx", "Time series table"],
-          ["column-compression.mdx", "Column compression"],
-          ["seal.mdx", "Seal"],
-          ["reading-blocks.mdx", "Reading"],
-          ["keep.mdx", "Keep"],
         ],
       },
     ],
