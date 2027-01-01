@@ -26,6 +26,7 @@ to find that out again.
 | 018 | 2026-12-31 | [One sync for several commits](018-one-sync-for-several-commits.md) | The next commit is written while the disk works for this one |
 | 019 | 2026-12-31 | [What packing a page costs](019-what-packing-a-page-costs.md) | Not kept: a faster way to pack a changed page does not show with 8 clients |
 | 020 | 2026-12-31 | [Where an UPDATE spends its time](020-where-an-update-spends-its-time.md) | Nothing to change: it is the commit, the answer and the plan, not the row |
+| 021 | 2027-01-01 | [Garbage without reading the trees](021-garbage-without-reading-the-trees.md) | 9 of 10 GCs are gone, and commits are as fast as before |
 
 ## How to add one
 

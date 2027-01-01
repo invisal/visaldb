@@ -262,7 +262,8 @@ page, but a segment only needs the last of them, as the log has the others. In `
 two thirds of the pages are such old copies. A page is left out only if it was made and replaced
 by commits since the last flush began, and nothing but commits came in between: a new branch, a
 restore or a deleted branch in between keeps every page that was there. A commit says which pages
-it replaced (`Commit::replaced`). Old overflow pages of large values are not left out yet.
+it replaced (`Commit::replaced`), also the overflow pages of a large value that it replaced or
+deleted.
 
 A snapshot or a transaction can still need such a page, so it can be read from the log until
 none does, although the file is deleted by then. Whatever needs one has pinned a root that the
@@ -318,8 +319,8 @@ a restore brings back old roots, which can have those pages again. It does so wh
 pages back, before any branch has the root.
 
 Every rule may leave pages out, and none takes one too many. What is left waits for GC: a
-replaced page older than `own_from`, the pages of a deleted branch, old overflow pages, which a
-commit does not say, and what was replaced before a restart, as nothing of this is saved. On
+replaced page older than `own_from`, the pages of a deleted branch, and what was replaced before
+a restart, as nothing of this is saved. On
 opening, `own_from` is the first page ID if there is one branch, and the next page ID if there
 are more.
 
@@ -327,8 +328,31 @@ The pages of the log that a commit replaces before they were ever flushed are no
 flush leaves them out, see above.
 
 Forgetting runs after every segment that arrives, and in `flush_if_due`, which the server calls
-every second, for pages that waited for a pin. Once it forgot as many pages as one compaction
-moves (16 MB), `flush_if_due` compacts.
+every second, for pages that waited for a pin. Once it forgot 4 times as many pages as one
+compaction moves (64 MB), `flush_if_due` compacts. With less, it would move a page for every
+page that is forgotten. The segments that wait are emptier when their turn comes.
+
+GC runs once a quarter more pages are in use than were live after the last one. After opening,
+nobody knows how many were live, so the pages in use at the first commit count as live: that
+commit must not wait for every tree to be read. What was garbage then stays until the store has
+grown by a quarter. That includes the pages that opening found again: those that were forgotten
+after the newest checkpoint.
+
+## Nobody has the lock for long
+
+The page map is sorted by page ID (`State::pages`), so that what has to look at all of it does
+so in parts of 65,536 entries, and gives up the lock between them (`S3Store::scan_pages`). While
+someone waits to change the state, nobody else can read it either, so one long look at the map
+would stop every read and every commit.
+
+| Who looks at all of it | What it does with a map that changes meanwhile |
+|---|---|
+| GC, at its end | Takes the pages that no tree has, in parts. Then, with the lock, asks the space which of these few were committed, reserved or protected since the GC began, and forgets the others. A page that came in after its part was looked at stays |
+| A checkpoint | Gives up if a new segment arrived, as that can move pages to a segment that the checkpoint does not know. The next segment is due for one too. A page that was forgotten meanwhile can be in it, and is garbage that opening finds again. A page that a restore brought back meanwhile is also in the segment of that restore |
+| Compaction | Takes the pages of the segments that it chose. One that moved or was forgotten meanwhile is left out when the segment is written |
+
+A page is only looked up in the map when no cache has it, and then it is read from a disk or
+from the objects. So the slower lookup of a sorted map does not count.
 
 ## Compaction
 
@@ -344,7 +368,7 @@ restore to that time would not find them. Commits cannot do this: their trees co
 branches of the newest segment, whose pages GC keeps. See
 [GC forgot what only the history needs](../lessons/030-history-between-segments.md).
 
-Compaction runs after GC, and once 16 MB of retired pages were forgotten, as that is when
+Compaction runs after GC, and once 64 MB of retired pages were forgotten, as that is when
 pages die. It copies the live pages of:
 
 - segments with less than half of their pages live, the emptiest first;
@@ -355,7 +379,7 @@ pages die. It copies the live pages of:
 The newest segment is left alone. One compaction moves at most 16 MB, into a segment of its own:
 one PUT, which waits for its turn like a commit. It does not go with a commit, as that would make
 a client wait for 16 MB. GC only runs when the used pages grew by a quarter, and by at least 256
-pages, and retired pages only ask for it every 16 MB, so this is a few PUTs among thousands. Moved pages keep their IDs, so no tree changes. If
+pages, and retired pages only ask for it every 64 MB, so this is a few PUTs among thousands. Moved pages keep their IDs, so no tree changes. If
 GC forgets a page while compaction moves it, it stays forgotten.
 
 When compaction fails, GC does not: it only saves space. If its segment may have arrived, the

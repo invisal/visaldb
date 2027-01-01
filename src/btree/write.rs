@@ -85,6 +85,8 @@ pub(super) struct Changes {
     large_values: Vec<Vec<u8>>,
     /// The stored page that a node was made from, by its index in `nodes`.
     made_from: HashMap<usize, PageId>,
+    /// The stored pages of large values that were replaced or deleted.
+    old_values: Vec<PageId>,
 }
 
 const CHANGED: u64 = 1 << 63;
@@ -122,13 +124,20 @@ impl Changes {
         self.add_node(copy)
     }
 
-    /// Frees the memory of the value at `index`, if it is a large one that is
-    /// not stored yet.
+    /// The value at `index` is replaced or deleted right after this. If it is a large one,
+    /// this frees its memory, or remembers its pages if it is stored: only this record of the
+    /// tree pointed to them.
     fn forget_value(&mut self, leaf: usize, index: usize) {
-        if let Some(overflow) = self.nodes[leaf].leaf().overflow(index)
-            && let Some(value) = changed_index(overflow.first)
-        {
-            self.large_values[value] = Vec::new();
+        let Some(overflow) = self.nodes[leaf].leaf().overflow(index) else {
+            return;
+        };
+        match changed_index(overflow.first) {
+            Some(value) => self.large_values[value] = Vec::new(),
+            None => {
+                let first = overflow.first.0;
+                let pages = first..first + overflow.page_count();
+                self.old_values.extend(pages.map(PageId));
+            }
         }
     }
 }
@@ -660,7 +669,10 @@ impl<'a, S: PageStore> WriteTxn<'a, S> {
             root = Some(stored.page);
         }
         // The only place in the tree where each of these was has its copy now, or nothing.
-        let replaced = self.changes.made_from.values().copied().collect();
+        let nodes = self.changes.made_from.values().copied();
+        let replaced = nodes
+            .chain(self.changes.old_values.iter().copied())
+            .collect();
         let commit = Commit {
             base: *self.base,
             root,

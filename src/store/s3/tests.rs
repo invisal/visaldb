@@ -12,7 +12,7 @@ use super::{
     disk::fake::{DiskFailure, FakeDisk},
     disk_cache::{DiskCache, PIECE},
     headers::AT_ONCE,
-    now, segment_key,
+    segment_key,
     sim::{Failure, Hold, SimObjects, When, is_simulated, read_branches},
     unchanged,
 };
@@ -244,6 +244,29 @@ fn what_a_commit_replaced_is_forgotten_without_a_gc() {
 }
 
 #[test]
+fn the_pages_of_a_large_value_that_a_commit_replaced_are_forgotten_without_a_gc() {
+    let store = run(S3Store::open(MemoryObjects::new())).unwrap();
+    put(&store, MAIN_BRANCH, b"other", &vec![9; 3 * PAGE_SIZE]).unwrap();
+    for i in 0..5u8 {
+        put(&store, MAIN_BRANCH, b"key", &vec![i; 10 * PAGE_SIZE]).unwrap();
+    }
+    run(store.flush_if_due()).unwrap();
+    let with_large = mapped(&store);
+    assert_eq!(run(collect_garbage(&store)).unwrap(), 0);
+    // Also of one that is deleted, or replaced by a small one.
+    put(&store, MAIN_BRANCH, b"key", b"small").unwrap();
+    let mut txn = run(WriteTxn::begin(&store, MAIN_BRANCH)).unwrap();
+    assert!(run(txn.delete(b"other")).unwrap());
+    run(txn.commit()).unwrap();
+    run(store.flush_if_due()).unwrap();
+    store.check();
+    assert_eq!(mapped(&store), 1, "of {with_large}");
+    assert_eq!(run(collect_garbage(&store)).unwrap(), 0);
+    assert_eq!(get(&store, MAIN_BRANCH, b"key"), Some(b"small".to_vec()));
+    assert_eq!(get(&store, MAIN_BRANCH, b"other"), None);
+}
+
+#[test]
 fn what_a_commit_replaced_stays_while_a_snapshot_from_before_reads() {
     let store = run(S3Store::open(MemoryObjects::new())).unwrap();
     put(&store, MAIN_BRANCH, b"key", b"old").unwrap();
@@ -397,7 +420,7 @@ fn compaction_does_not_bring_back_what_gc_forgot_before_it_had_the_turn() {
     .unwrap();
     sparse_segment(&store);
     run(collect_garbage(&store)).unwrap();
-    let chosen = store.state().to_compact(now(), &S3Options::default());
+    let chosen = store.pages_to_compact(&S3Options::default());
     assert!(chosen.len() >= 30);
     let turn = run(store.turns.take());
     let mut moving = pin!(store.move_pages(chosen.clone()));
@@ -417,7 +440,7 @@ fn compaction_does_not_bring_back_what_gc_forgot_while_it_was_sent() {
     let store = run(S3Store::open_with(objects.clone(), without_compaction())).unwrap();
     sparse_segment(&store);
     run(collect_garbage(&store)).unwrap();
-    let chosen = store.state().to_compact(now(), &S3Options::default());
+    let chosen = store.pages_to_compact(&S3Options::default());
     objects.hold_next_put(Hold::BeforeArriving);
     let mut moving = pin!(store.move_pages(chosen.clone()));
     assert!(poll_once(moving.as_mut()).is_pending());
@@ -1664,7 +1687,7 @@ fn a_restore_keeps_what_a_commit_replaced_and_nothing_had_forgotten_yet() {
 fn what_a_restore_has_found_is_not_forgotten_before_a_branch_has_it() {
     let store = run(S3Store::open(MemoryObjects::new())).unwrap();
     put(&store, MAIN_BRANCH, b"a", b"1").unwrap();
-    let old = store.state().pages.clone();
+    let old: std::collections::HashMap<_, _> = store.state().pages.clone().into_iter().collect();
     let snapshot = run(Snapshot::open(&store, MAIN_BRANCH)).unwrap();
     put(&store, MAIN_BRANCH, b"a", b"2").unwrap();
     run(store.flush_if_due()).unwrap();

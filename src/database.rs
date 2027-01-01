@@ -29,6 +29,9 @@ const SHARED_ATTEMPTS: usize = 3;
 /// the time in a small database.
 const MIN_GC_PAGES: u64 = 256;
 
+/// `Database::gc_above` before the first commit: how many pages the store has is not known yet.
+const GC_ABOVE_UNKNOWN: u64 = u64::MAX;
+
 /// A transaction with larger changes than this is saved alone. They would have to be copied,
 /// and others would wait longer.
 const MAX_OFFER_BYTES: usize = 1 << 20;
@@ -53,7 +56,7 @@ pub struct Database<S> {
     /// Who waits for a message of a queue.
     pub(crate) waiting: Waiting,
     write_time_limit: Duration,
-    /// Collect garbage once more pages than this are in use.
+    /// Collect garbage once more pages than this are in use, or [`GC_ABOVE_UNKNOWN`].
     gc_above: AtomicU64,
     gc_running: AtomicBool,
     /// For the tables that are time series, see `crate::relational::blocks`.
@@ -79,7 +82,7 @@ impl<S: PageStore> Database<S> {
             held: Held::default(),
             waiting: Waiting::default(),
             write_time_limit: WRITE_TIME_LIMIT,
-            gc_above: AtomicU64::new(MIN_GC_PAGES),
+            gc_above: AtomicU64::new(GC_ABOVE_UNKNOWN),
             gc_running: AtomicBool::new(false),
             sealing: Sealing {
                 rows: crate::relational::blocks::SEAL_ROWS,
@@ -275,13 +278,19 @@ impl<S: PageStore> Database<S> {
     /// after the last GC. This way the cost is small compared to the writes since
     /// then, and the store stays at most about a quarter larger than it must be.
     ///
-    /// Free pages are not remembered when the store is closed, so the first commit
-    /// to a large store that was opened again also does this.
+    /// How many pages were live is not remembered when the store is closed. So after it was
+    /// opened, the pages that are in use at the first commit count as live: a GC reads every
+    /// tree, and the first commit to a large store must not wait for that. What was garbage
+    /// then, such as pages that opening found again, stays until the store has grown by a
+    /// quarter.
     async fn collect_garbage_if_needed(&self) -> Result<()> {
         let used = self.store.used_pages().await?;
-        if used <= self.gc_above.load(Ordering::Relaxed)
-            || self.gc_running.swap(true, Ordering::Acquire)
-        {
+        let mut above = self.gc_above.load(Ordering::Relaxed);
+        if above == GC_ABOVE_UNKNOWN {
+            above = used + (used / 4).max(MIN_GC_PAGES);
+            self.gc_above.store(above, Ordering::Relaxed);
+        }
+        if used <= above || self.gc_running.swap(true, Ordering::Acquire) {
             return Ok(());
         }
         let _running = ResetOnDrop(&self.gc_running);
@@ -1613,12 +1622,17 @@ mod tests {
         assert!(run(snapshot.get(b"key")).unwrap().unwrap() == value);
         drop(snapshot);
 
-        // Opening it again can bring back pages that GC had freed, and GC finds them again.
+        // Opening it again can bring back pages that GC had freed. The first commit does not
+        // wait for a GC that finds them again: that one comes once a quarter more are in use.
         drop(database);
         let database = Database::new(run(S3Store::open(objects)).unwrap());
+        let opened = write(&database, 1);
         let size = write(&database, 1_000);
-        assert!(write(&database, 1_000) <= limit);
-        assert!(size < limit, "{size} pages");
+        assert!(
+            size <= opened + opened / 4 + MIN_GC_PAGES + 5 * 6,
+            "{size} pages"
+        );
+        assert!(write(&database, 10_000) <= limit, "the GC never came");
     }
 
     #[test]

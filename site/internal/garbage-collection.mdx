@@ -35,8 +35,9 @@ There are two ways to find garbage:
 ### From the commits
 
 A commit writes a copy of each page from a leaf to the root. So it knows the pages that it
-replaced, and their IDs are in its [record](log.mdx#commit). Nothing has to be read to find
-them.
+replaced, and their IDs are in its [record](log.mdx#commit). The overflow pages of a
+[large value](leaf-page.mdx#large-values) that it replaced or deleted are among them. Nothing
+has to be read to find them.
 
 A replaced page is still in the tree of the root before the commit. So it is garbage only once
 nothing can read that root:
@@ -63,7 +64,6 @@ This way leaves some garbage:
 | --------------------------------------------------------- | ----------------------------------------------- |
 | A replaced page from before a branch was made or restored | Another branch can have it                      |
 | The pages of a branch that was deleted                    | No commit replaced them                         |
-| The overflow pages of a [large value](leaf-page.mdx#large-values) that was replaced | A commit does not say them yet |
 | What was replaced before a restart                        | What waits is only in memory                    |
 
 After a restart with more than one branch, nothing says which pages they share. Then only the
@@ -74,6 +74,9 @@ pages that are made from then on are in one tree for sure.
 What the first way leaves is found by going through every tree. This runs after a commit, once
 25% more pages are in use than were live after the last run, and at least 256 pages more. The
 first way keeps the number of pages in use low, so that is rare.
+
+After a restart, nobody knows how many pages were live. Then the pages that are in use at the
+first commit count as live, so that this commit does not wait for every tree to be read.
 
 A tree is still needed when something has its root:
 
@@ -111,7 +114,7 @@ be deleted. So the live pages of some segments are copied into a new segment:
 | Mostly garbage | Less than half of its pages are live. The emptiest first                   |
 | Small and old  | Less than 1 MB is live and it is older than an hour, once they have 1 MB together |
 
-It runs after the trees were gone through, and once 16 MB of replaced pages were forgotten
+It runs after the trees were gone through, and once 64 MB of replaced pages were forgotten
 since the last time.
 
 One run moves at most 16 MB. A page that is moved keeps its ID, so no tree changes. Only the

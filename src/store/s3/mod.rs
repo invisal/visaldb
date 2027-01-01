@@ -68,6 +68,21 @@ const FIRST_PAGE_ID: u64 = 1;
 /// Opening reads the segments after the newest checkpoint, so it reads at most this many.
 const CHECKPOINT_EVERY: u64 = 100;
 
+/// Without a GC, a compaction runs once this many times as many pages were forgotten as it
+/// moves. With 1, it would move a page for every page that is forgotten, in a segment of its
+/// own each time. The segments that wait longer are emptier when their turn comes, so each page
+/// that is moved frees more. In `bench/src/bin/gc.rs`, this is about as often as a GC compacted
+/// before it became rare.
+const FORGOTTEN_FOR_A_COMPACTION: u64 = 4;
+
+/// How many entries of the page map are looked at before the lock is given up for a moment.
+#[cfg(not(test))]
+const SCAN_PAGES: usize = 1 << 16;
+
+/// Few, so that every test and simulation looks at the map in several parts.
+#[cfg(test)]
+const SCAN_PAGES: usize = 3;
+
 fn segment_key(sequence: u64) -> String {
     format!("segment/{sequence:020}")
 }
@@ -280,8 +295,11 @@ struct State {
     branches: BTreeMap<String, Root>,
     /// The time of the segment that last changed `branches`.
     changed: u64,
-    /// Where each page is. The newest record of an ID wins.
-    pages: HashMap<PageId, Location>,
+    /// Where each page is. The newest record of an ID wins. Sorted, so that whoever has to
+    /// look at all of it can do so in parts, and never has the lock for long (see
+    /// `S3Store::scan_pages`). A page is only looked up here when no cache has it, and then it
+    /// is read from a disk or from the objects, so a slower lookup than by hash does not count.
+    pages: BTreeMap<PageId, Location>,
     segments: BTreeMap<u64, Segment>,
     /// The sequence of the newest checkpoint, or 0.
     checkpoint: u64,
@@ -783,9 +801,9 @@ impl State {
         }
     }
 
-    /// The pages to compact, with where they are now: those of segments with less than half
-    /// of their pages live, and of small ones once there are enough of them.
-    fn to_compact(&self, now: u64, options: &S3Options) -> Vec<(PageId, Location)> {
+    /// The segments to compact: those with less than half of their pages live, and small ones
+    /// once there are enough of them.
+    fn to_compact(&self, now: u64, options: &S3Options) -> BTreeSet<u64> {
         let budget = (options.compaction_bytes / PAGE_SIZE) as u64;
         let small_pages = (options.small_segment_bytes / PAGE_SIZE) as u64;
         let age = options.small_segment_age.as_millis() as u64;
@@ -825,17 +843,7 @@ impl State {
                 }
             }
         }
-        if chosen.is_empty() {
-            return Vec::new();
-        }
-        let pages = self
-            .pages
-            .iter()
-            .filter(|(_, at)| chosen.contains(&at.segment));
-        let mut pages: Vec<_> = pages.map(|(id, at)| (*id, *at)).collect();
-        // So that pages next to each other are read together.
-        pages.sort_unstable_by_key(|(_, at)| (at.segment, at.start));
-        pages
+        chosen
     }
 
     /// Checks that the counts of live pages and `died_at` agree with the page map.
@@ -1418,10 +1426,11 @@ impl<O: ObjectStore> S3Store<O> {
         state.retired.forgotten += dead.len() as u64;
     }
 
-    /// Compacts once as many pages were forgotten without a GC as one compaction moves. It
-    /// only saves space, so if it fails, nothing is wrong.
+    /// Compacts once [`FORGOTTEN_FOR_A_COMPACTION`] times as many pages were forgotten without
+    /// a GC as one compaction moves. It only saves space, so if it fails, nothing is wrong.
     async fn compact_if_due(&self) {
-        let enough = (self.options.compaction_bytes / PAGE_SIZE).max(1) as u64;
+        let moved = (self.options.compaction_bytes / PAGE_SIZE).max(1) as u64;
+        let enough = moved * FORGOTTEN_FOR_A_COMPACTION;
         {
             let mut state = self.state_mut();
             if state.retired.forgotten < enough {
@@ -1700,13 +1709,11 @@ impl<O: ObjectStore> S3Store<O> {
 
     /// Saves the page map of the newest segment, unless there is a checkpoint of it already.
     async fn write_checkpoint(&self) -> Result<()> {
-        let checkpoint = {
+        let mut checkpoint = {
             let state = self.state();
             if state.sequence == state.checkpoint {
                 return Ok(());
             }
-            let mut pages: Vec<_> = state.pages.iter().map(|(id, at)| (*id, *at)).collect();
-            pages.sort_unstable_by_key(|(id, _)| *id);
             Checkpoint {
                 database: state.database,
                 sequence: state.sequence,
@@ -1720,9 +1727,23 @@ impl<O: ObjectStore> S3Store<O> {
                     .values()
                     .map(|segment| segment.info)
                     .collect(),
-                pages,
+                pages: Vec::new(),
             }
         };
+        // In parts, so the map can change meanwhile. A page that is forgotten or brought back
+        // can be in it or not: forgotten, it is garbage that opening finds again, and a page
+        // that is brought back is also in the segment of its restore, which is a later one.
+        // But a new segment can move pages to where this checkpoint knows no segment.
+        let mut is_same = true;
+        self.scan_pages(|state, found| {
+            is_same = state.sequence == checkpoint.sequence;
+            checkpoint.pages.extend_from_slice(found);
+            is_same
+        });
+        if !is_same {
+            // The next segment is due for one too.
+            return Ok(());
+        }
         let bytes = checkpoint.encode()?;
         let size = bytes.len() as u64;
         let key = checkpoint_key(checkpoint.sequence);
@@ -2036,11 +2057,55 @@ impl<O: ObjectStore> S3Store<O> {
     /// Moves the live pages of sparse and small segments into a new one, so that reclaim can
     /// delete them. Returns how many pages it moved.
     async fn compact(&self) -> Result<usize> {
-        let chosen = self.state().to_compact(now(), &self.options);
-        if chosen.is_empty() {
+        let pages = self.pages_to_compact(&self.options);
+        if pages.is_empty() {
             return Ok(0);
         }
-        self.move_pages(chosen).await
+        self.move_pages(pages).await
+    }
+
+    /// The pages of the segments to compact, with where they are now. One that moves or is
+    /// forgotten after this is left out when they are moved.
+    fn pages_to_compact(&self, options: &S3Options) -> Vec<(PageId, Location)> {
+        let chosen = self.state().to_compact(now(), options);
+        let mut pages = Vec::new();
+        if chosen.is_empty() {
+            return pages;
+        }
+        self.scan_pages(|_, found| {
+            let of_chosen = found.iter().filter(|(_, at)| chosen.contains(&at.segment));
+            pages.extend(of_chosen.copied());
+            true
+        });
+        // So that pages next to each other are read together.
+        pages.sort_unstable_by_key(|(_, at)| (at.segment, at.start));
+        pages
+    }
+
+    /// Goes through the page map in increasing order of page ID, and gives `each` one part
+    /// after the other, with the state as it is then. Between two parts the lock is free, so
+    /// that a map of any size holds nobody up for long: while one waits to change the state,
+    /// nobody else can read it either.
+    ///
+    /// So this is not the map of one moment. A page that is added or forgotten meanwhile can
+    /// be in it or not. It stops early if `each` returns false.
+    fn scan_pages(&self, mut each: impl FnMut(&State, &[(PageId, Location)]) -> bool) {
+        let mut after = None;
+        let mut part = Vec::with_capacity(SCAN_PAGES);
+        loop {
+            let state = self.state();
+            let from = match after {
+                Some(id) => std::ops::Bound::Excluded(id),
+                None => std::ops::Bound::Unbounded,
+            };
+            let pages = state.pages.range((from, std::ops::Bound::Unbounded));
+            part.clear();
+            part.extend(pages.take(SCAN_PAGES).map(|(id, at)| (*id, *at)));
+            if !each(&state, &part) || part.len() < SCAN_PAGES {
+                return;
+            }
+            after = part.last().map(|(id, _)| *id);
+        }
     }
 
     /// Writes these pages into a new segment, unless they moved or GC forgot them meanwhile.
@@ -2087,7 +2152,7 @@ async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
             if *key != checkpoint_key(checkpoint.sequence) {
                 return Err(Error::CorruptObject("a checkpoint has the wrong name"));
             }
-            let pages: HashMap<_, _> = checkpoint.pages.into_iter().collect();
+            let pages: BTreeMap<_, _> = checkpoint.pages.into_iter().collect();
             let mut live: HashMap<u64, u32> = HashMap::new();
             for location in pages.values() {
                 *live.entry(location.segment).or_default() += 1;
@@ -2139,7 +2204,7 @@ async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
                 newest_log: 0,
                 branches: BTreeMap::new(),
                 changed: 0,
-                pages: HashMap::new(),
+                pages: BTreeMap::new(),
                 segments: BTreeMap::new(),
                 checkpoint: 0,
                 checkpoints: BTreeSet::new(),
@@ -2225,7 +2290,7 @@ async fn create(objects: &impl ObjectStore, writer: u64, log: u64) -> Result<Opt
         newest_log: 0,
         branches: BTreeMap::new(),
         changed: 0,
-        pages: HashMap::new(),
+        pages: BTreeMap::new(),
         segments: BTreeMap::new(),
         checkpoint: 0,
         checkpoints: BTreeSet::new(),
@@ -2470,16 +2535,23 @@ impl<O: ObjectStore> PageStore for S3Store<O> {
     }
 
     async fn finish_gc(&self, gc: Gc, live: &HashSet<PageId>) -> Result<u64> {
+        // Without the lock for long: first the pages that no tree has, in parts. There are few
+        // of them, and only those are looked at again, with the lock that keeps others out.
+        let mut unreached = Vec::new();
+        self.scan_pages(|_, found| {
+            let ids = found.iter().map(|(id, _)| *id);
+            unreached.extend(ids.filter(|id| !live.contains(id)));
+            true
+        });
         let dead = {
             let mut state = self.state_mut();
             let local = state.local.as_ref().map(|local| local.page_ids().copied());
-            let stored = state
-                .pages
-                .keys()
-                .copied()
-                .chain(local.into_iter().flatten());
-            let stored: Vec<_> = stored.collect();
-            let dead = self.space.dead(gc, live, stored.into_iter());
+            let local = local.into_iter().flatten().collect::<Vec<_>>();
+            // One that came into the map after its part was looked at is not among them, so it
+            // stays. The space knows which of them were committed, reserved or protected since
+            // the GC began, and no restore can protect one between this and forgetting it.
+            let stored = unreached.into_iter().chain(local);
+            let dead = self.space.dead(gc, live, stored);
             state.forget(&dead);
             dead.len() as u64
         };
