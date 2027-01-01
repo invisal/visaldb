@@ -111,7 +111,8 @@ class Sqlite(Inside):
     how = (
         "Both run in the process of the client, without a server and a network, and both wait "
         f"for the disk at each commit. visaldb has {CACHE} for pages. SQLite has a WAL and "
-        f"synchronous = FULL, and {CACHE} for each connection, as they cannot share them. Only "
+        f"synchronous = FULL, and {CACHE} for each connection, as they cannot share them. It "
+        "does not count its memory, as that makes many clients that read slower than one. Only "
         "one of its clients can write at a time."
     )
 
@@ -145,7 +146,9 @@ class Turso(Sqlite):
     name = "Turso"
     database = "turso"
     build = "turso"
-    how = Sqlite.how.replace("SQLite has a WAL and synchronous = FULL, and", "Turso has")
+    how = Sqlite.how.replace("SQLite has a WAL and synchronous = FULL, and", "Turso has").replace(
+        " It does not count its memory, as that makes many clients that read slower than one.", ""
+    )
 
     def version(self):
         lock = (BENCH / "Cargo.lock").read_text()

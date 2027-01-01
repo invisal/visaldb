@@ -411,6 +411,21 @@ impl Client for MySqlClient {
 
 struct Sqlite(String);
 
+impl Sqlite {
+    fn open(path: &str) -> Result<Self, Fail> {
+        // SQLite counts the memory that it uses, with one lock for all connections. With it,
+        // 8 clients that read are slower than one. Its documentation says to turn it off.
+        // SAFETY: Nothing has used SQLite yet, and no other thread runs.
+        let code = unsafe {
+            rusqlite::ffi::sqlite3_config(rusqlite::ffi::SQLITE_CONFIG_MEMSTATUS, 0)
+        };
+        match code {
+            rusqlite::ffi::SQLITE_OK => Ok(Self(path.to_owned())),
+            code => Err(Fail::new(format!("SQLite cannot be set up: {code}"))),
+        }
+    }
+}
+
 struct SqliteClient {
     connection: rusqlite::Connection,
     /// SQLite keeps what it prepared by the text.
@@ -552,7 +567,7 @@ fn open(database: &str, place: &str) -> Result<Box<dyn Database>, Fail> {
         "visaldb" => Box::new(Ours::open(place)?),
         "wire" => Box::new(Wire(place.to_owned())),
         "mysql" => Box::new(MySql(mysql::Opts::from_url(place).map_err(Fail::new)?)),
-        "sqlite" => Box::new(Sqlite(place.to_owned())),
+        "sqlite" => Box::new(Sqlite::open(place)?),
         #[cfg(feature = "turso")]
         "turso" => Box::new(turso_database::Turso::open(place)?),
         _ => return Err(Fail::new(format!("no database {database:?} in this program"))),
