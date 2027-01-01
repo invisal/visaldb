@@ -7,6 +7,9 @@ benchbase.py says how fast whole transactions are. This says which statements ar
 run on this computer and its disk, one after the other, with prepared statements and pgbench as
 the client. timeseries.py compares time series tables with TimescaleDB.
 
+With --against mysql, sqlite or turso, the same statements run on that database in place of
+PostgreSQL, and the report is one of its own. others.py says how.
+
 With --memory, it shows instead how much memory each statement of visaldb needs, and how many rows
 it reads. That needs no Docker, and takes a few seconds. Add --plans to see why.
 
@@ -14,7 +17,7 @@ PostgreSQL has its default isolation level, read committed, as most people use i
 always serializable, which promises more.
 
 It needs Docker, for PostgreSQL and pgbench, and Rust, to build visaldb. The report goes to
-bench/target/statements.
+bench/target/statements, and with --against to bench/target/statements-mysql and so on.
 """
 
 import argparse
@@ -38,6 +41,8 @@ DOCUMENTS = 2_000
 TEAMS = 200
 USERS = 10_000
 TICKETS = 100_000
+# `:name` in a statement is one of these.
+NAMES = CUSTOMERS // 5
 
 # When the ticket `t` was created: later for a higher number. Without functions for dates, as
 # visaldb has none.
@@ -70,11 +75,11 @@ CREATE TABLE documents (
 CREATE TABLE history (id BIGINT PRIMARY KEY, customer integer NOT NULL, info varchar(24) NOT NULL);
 CREATE TABLE events (id BIGINT PRIMARY KEY, customer integer NOT NULL, kind varchar(24) NOT NULL);
 CREATE TABLE visits (customer integer PRIMARY KEY, visits integer NOT NULL);
-INSERT INTO customers SELECT id % 10, id, 'name' || (id % ({CUSTOMERS} / 5)),
+INSERT INTO customers SELECT id % 10, id, 'name' || (id % {CUSTOMERS // 5}),
     'user' || id || '@example.com', 'A street, number ' || id, 'City ' || (id % 100), 10, 0,
     TIMESTAMP '2026-01-01 00:00:00', '{"some data " * 30}'
     FROM generate_series(1, {CUSTOMERS}) AS sid (id);
-INSERT INTO orders SELECT o, 1 + o % ({ORDERS} / 10), (o * 37) % 365, 'status' || (o % 4), o % 1000
+INSERT INTO orders SELECT o, 1 + o % {ORDERS // 10}, (o * 37) % 365, 'status' || (o % 4), o % 1000
     FROM generate_series(1, {ORDERS}) AS so (o);
 INSERT INTO lines SELECT o, n, (o * 7 + n * 13) % 1000, n, n * 1.5, 'information of a line'
     FROM generate_series(1, {ORDERS}) AS so (o), generate_series(1, {LINES}) AS sn (n);
@@ -148,11 +153,11 @@ INSERT_MANY = (
 TICKET_COLUMNS = "t.id, t.title, t.status, t.created_at"
 COMMENTS_OF_20 = ", ".join(f":id + {n * 11}" for n in range(20))
 
-# The title of each group, how often its statements run in a transaction, and the statements: the
-# name, the ID, and the SQL, with each statement in a line. `:area` and `:name` are those of the
-# customer `:id`.
+# The groups are by how a statement gets its rows, as that says what is slow. The title of each
+# group, how often its statements run in a transaction, and the statements: the name, the ID, and
+# the SQL, with each statement in a line. `:area` and `:name` are those of the customer `:id`.
 GROUPS = [
-    ("Find a few rows", REPEAT, [
+    ("Lookup", REPEAT, [
         ("SELECT 1, without a table", NONE, "SELECT 1;"),
         ("A row by key, 2 columns", ANY_CUSTOMER,
          "SELECT name, balance FROM customers WHERE area = :area AND id = :id;"),
@@ -160,84 +165,34 @@ GROUPS = [
          "SELECT * FROM customers WHERE area = :area AND id = :id;"),
         ("A key that is not there", ANY_CUSTOMER,
          "SELECT name, balance FROM customers WHERE area = 10 AND id = :id;"),
-        ("A row by a unique index", ANY_CUSTOMER,
-         "SELECT id, name, balance FROM customers WHERE email = 'user' || :id || '@example.com';"),
-        ("5 rows by an index, sorted", ANY_CUSTOMER,
-         "SELECT * FROM customers WHERE area = :area AND name = 'name' || :name ORDER BY id;"),
-        ("10 rows by part of the key", ANY_ORDER,
-         "SELECT item, quantity, amount FROM lines WHERE order_id = :id;"),
-        ("5 rows by a list of keys", ORDERS - 100,
-         "SELECT * FROM orders WHERE id IN (:id, :id + 9, :id + 27, :id + 55, :id + 81);"),
-        ("The last 10 rows", NONE, "SELECT * FROM orders ORDER BY id DESC LIMIT 10;"),
-        ("The next page: 20 rows after a key", ORDERS - 100,
-         "SELECT * FROM orders WHERE id > :id ORDER BY id LIMIT 20;"),
         ("A value in JSON", ANY_DOCUMENT,
          "SELECT data ->> 'kind' FROM documents WHERE id = :id;"),
         ("A text of 9 KB", ANY_DOCUMENT, "SELECT body FROM documents WHERE id = :id;"),
-    ]),
-    # visaldb knows how many rows are in each part of a tree, so it does not read what it only
-    # counts or skips.
-    ("Count and skip", 1, [
-        ("COUNT(*), all 200,000 rows", NONE, "SELECT count(*) FROM lines;"),
-        ("COUNT(*), 50,000 rows by a range of the key", ORDERS - 5000,
-         "SELECT count(*) FROM lines WHERE order_id >= :id AND order_id < :id + 5000;"),
-        ("COUNT(*), 10,000 rows by an index", ANY_CUSTOMER,
-         "SELECT count(*) FROM customers WHERE area = :area AND name >= 'name';"),
-        ("COUNT(*), a condition without an index", NONE,
-         "SELECT count(*) FROM lines WHERE quantity = 3;"),
-        ("COUNT(DISTINCT), 200,000 rows", NONE, "SELECT count(DISTINCT item) FROM lines;"),
-        ("10 rows after OFFSET 100,000", NONE,
-         "SELECT * FROM lines ORDER BY order_id, number LIMIT 10 OFFSET 100000;"),
-    ]),
-    ("Read many rows", 1, [
-        ("1,000 rows by a range of the key", ORDERS - 100,
-         "SELECT * FROM lines WHERE order_id >= :id AND order_id < :id + 100;"),
-        ("Sum of 10 rows", ANY_ORDER, "SELECT sum(amount) FROM lines WHERE order_id = :id;"),
-        ("Sum of 200,000 rows", NONE, "SELECT sum(amount) FROM lines;"),
-        ("MIN and MAX of a key", NONE, "SELECT min(id), max(id) FROM orders;"),
-        ("GROUP BY, 200,000 rows in 10 groups", NONE,
-         "SELECT number, sum(quantity), avg(amount) FROM lines GROUP BY number ORDER BY number;"),
-        ("GROUP BY, 20,000 rows in 2,000 groups", NONE,
-         "SELECT customer, sum(total) FROM orders GROUP BY customer HAVING sum(total) > 9000;"),
-        ("DISTINCT, 20,000 rows", NONE, "SELECT DISTINCT status FROM orders;"),
-        ("The first 10 of 20,000, without an index", NONE,
-         "SELECT * FROM orders ORDER BY total DESC, id LIMIT 10;"),
-        ("Sort 20,000 rows, without an index", NONE,
-         "SELECT id, total FROM orders ORDER BY total, id;"),
-        ("LIKE 'start%', 100,000 rows with an index", NONE,
-         "SELECT id FROM customers WHERE email LIKE 'user5000%';"),
-        ("LIKE '%part%', 100,000 rows", NONE,
-         "SELECT id FROM customers WHERE street LIKE '%number 5000%';"),
-        ("row_number(), 20,000 rows", NONE,
-         "SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY customer ORDER BY day, id) "
-         "AS n FROM orders) AS numbered WHERE n = 1;"),
-    ]),
-    ("Join", 1, [
-        ("An order and its 10 lines", ANY_ORDER,
-         "SELECT o.day, o.status, l.item, l.amount FROM orders o JOIN lines l "
-         "ON l.order_id = o.id WHERE o.id = :id;"),
-        ("LEFT JOIN, 10 orders of a customer", ORDERS // 10,
-         "SELECT c.name, o.id, o.total FROM customers c LEFT JOIN orders o ON o.customer = c.id "
-         "WHERE c.area = :area AND c.id = :id ORDER BY o.day, o.id;"),
-        ("A count for each of 10 orders, in SELECT", ORDERS // 10,
-         "SELECT o.id, (SELECT count(*) FROM lines l WHERE l.order_id = o.id) FROM orders o "
-         "WHERE o.customer = :id;"),
-        ("200 rows with 200", ORDERS - 20,
-         "SELECT count(DISTINCT l.item) FROM lines l JOIN customers c "
-         "ON c.area = l.item % 10 AND c.id = l.item "
-         "WHERE l.order_id >= :id AND l.order_id < :id + 20 AND c.payments >= 0;"),
-        ("EXISTS, for 10,000 rows", ANY_CUSTOMER,
-         "SELECT count(*) FROM customers c WHERE c.area = :area AND EXISTS "
-         "(SELECT 1 FROM orders o WHERE o.customer = c.id AND o.day < 100);"),
-        ("IN (SELECT), 20,000 rows", NONE,
-         "SELECT count(*) FROM orders WHERE id IN (SELECT order_id FROM lines WHERE item = 7);"),
-        ("20,000 rows with 200,000, GROUP BY", NONE,
-         "SELECT o.status, sum(l.amount) FROM orders o JOIN lines l ON l.order_id = o.id "
-         "GROUP BY o.status ORDER BY o.status;"),
-    ]),
-    ("Pages of an app", REPEAT, [
+        ("5 rows by a list of keys", ORDERS - 100,
+         "SELECT * FROM orders WHERE id IN (:id, :id + 9, :id + 27, :id + 55, :id + 81);"),
+        ("A row by a unique index", ANY_CUSTOMER,
+         "SELECT id, name, balance FROM customers WHERE email = 'user' || :id || '@example.com';"),
         ("Log in: a user by lower(email)", ANY_USER,
          "SELECT id, team, name FROM users WHERE lower(email) = 'user' || :id || '@example.com';"),
+    ]),
+    ("Scan with the key: a few rows", REPEAT, [
+        ("10 rows by part of the key", ANY_ORDER,
+         "SELECT item, quantity, amount FROM lines WHERE order_id = :id;"),
+        ("Sum of 10 rows", ANY_ORDER, "SELECT sum(amount) FROM lines WHERE order_id = :id;"),
+        ("The last 10 rows", NONE, "SELECT * FROM orders ORDER BY id DESC LIMIT 10;"),
+        ("The next page: 20 rows after a key", ORDERS - 100,
+         "SELECT * FROM orders WHERE id > :id ORDER BY id LIMIT 20;"),
+        ("MIN and MAX of a key", NONE, "SELECT min(id), max(id) FROM orders;"),
+    ]),
+    ("Scan with the key: many rows", 1, [
+        ("1,000 rows by a range of the key", ORDERS - 100,
+         "SELECT * FROM lines WHERE order_id >= :id AND order_id < :id + 100;"),
+        ("COUNT(*), 50,000 rows by a range of the key", ORDERS - 5000,
+         "SELECT count(*) FROM lines WHERE order_id >= :id AND order_id < :id + 5000;"),
+    ]),
+    ("Scan with an index: a few rows", REPEAT, [
+        ("5 rows by an index, sorted", ANY_CUSTOMER,
+         "SELECT * FROM customers WHERE area = :area AND name = 'name' || :name ORDER BY id;"),
         ("The newest 20 tickets of a team", ANY_TEAM,
          f"SELECT {TICKET_COLUMNS} FROM tickets t WHERE t.team = :id AND t.deleted_at IS NULL "
          "ORDER BY t.created_at DESC, t.id DESC LIMIT 20;"),
@@ -249,13 +204,6 @@ GROUPS = [
         ("Page 6 of the team, with OFFSET 100", ANY_TEAM,
          f"SELECT {TICKET_COLUMNS} FROM tickets t WHERE t.team = :id AND t.deleted_at IS NULL "
          "ORDER BY t.created_at DESC, t.id DESC LIMIT 20 OFFSET 100;"),
-        ("The newest 20 open tickets, with 2 users each", NONE,
-         f"SELECT {TICKET_COLUMNS}, a.name, b.name FROM tickets t JOIN users a ON a.id = t.author "
-         "LEFT JOIN users b ON b.id = t.assignee WHERE t.status = 'open' "
-         "ORDER BY t.id DESC LIMIT 20;"),
-        ("The newest 20 of a team, with their author", ANY_TEAM,
-         f"SELECT {TICKET_COLUMNS}, a.name FROM tickets t JOIN users a ON a.id = t.author "
-         "WHERE t.team = :id ORDER BY t.created_at DESC LIMIT 20;"),
         ("The comments of 20 tickets, by a list", TICKETS - 300,
          f"SELECT * FROM comments WHERE ticket IN ({COMMENTS_OF_20}) ORDER BY ticket, created_at;"),
         ("How many tickets a team has, not deleted", ANY_TEAM,
@@ -265,47 +213,108 @@ GROUPS = [
         ("Search the titles of a team, ILIKE", ANY_TEAM,
          "SELECT id, title FROM tickets WHERE team = :id AND title ILIKE '%problem 12%' "
          "ORDER BY created_at DESC LIMIT 20;"),
-        ("20 tickets with a count of comments", ANY_TEAM,
-         "SELECT t.id, t.title, count(c.id) FROM tickets t LEFT JOIN comments c "
-         "ON c.ticket = t.id WHERE t.team = :id GROUP BY t.id ORDER BY t.id DESC LIMIT 20;"),
+        ("LIKE 'start%', 100,000 rows with an index", NONE,
+         "SELECT id FROM customers WHERE email LIKE 'user5000%';"),
     ]),
-    ("Numbers for a dashboard", 1, [
-        ("How many tickets are open", NONE,
+    ("Scan with an index: many rows", 1, [
+        ("COUNT(*), 10,000 rows by an index", ANY_CUSTOMER,
+         "SELECT count(*) FROM customers WHERE area = :area AND name >= 'name';"),
+        ("How many tickets are open, 6,000 rows", NONE,
          "SELECT count(*) FROM tickets WHERE status = 'open';"),
+    ]),
+    # visaldb knows how many rows are in each part of a tree, so it does not read what it only
+    # counts or skips.
+    ("Full scan", 1, [
+        ("COUNT(*), all 200,000 rows", NONE, "SELECT count(*) FROM lines;"),
+        ("10 rows after OFFSET 100,000", NONE,
+         "SELECT * FROM lines ORDER BY order_id, number LIMIT 10 OFFSET 100000;"),
+        ("COUNT(*), a condition without an index", NONE,
+         "SELECT count(*) FROM lines WHERE quantity = 3;"),
+        ("Sum of 200,000 rows", NONE, "SELECT sum(amount) FROM lines;"),
+        ("COUNT(DISTINCT), 200,000 rows", NONE, "SELECT count(DISTINCT item) FROM lines;"),
+        ("LIKE '%part%', 100,000 rows", NONE,
+         "SELECT id FROM customers WHERE street LIKE '%number 5000%';"),
+    ]),
+    ("Sort", 1, [
+        ("The first 10 of 20,000, without an index", NONE,
+         "SELECT * FROM orders ORDER BY total DESC, id LIMIT 10;"),
+        ("Sort 20,000 rows, without an index", NONE,
+         "SELECT id, total FROM orders ORDER BY total, id;"),
+        ("row_number(), 20,000 rows", NONE,
+         "SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY customer ORDER BY day, id) "
+         "AS n FROM orders) AS numbered WHERE n = 1;"),
+    ]),
+    # The last five have an index in the order of their groups.
+    ("Group by", 1, [
+        ("DISTINCT, 20,000 rows", NONE, "SELECT DISTINCT status FROM orders;"),
+        ("GROUP BY, 200,000 rows in 10 groups", NONE,
+         "SELECT number, sum(quantity), avg(amount) FROM lines GROUP BY number ORDER BY number;"),
+        ("GROUP BY, 20,000 rows in 2,000 groups", NONE,
+         "SELECT customer, sum(total) FROM orders GROUP BY customer HAVING sum(total) > 9000;"),
+        ("Which statuses there are, 100,000 rows", NONE, "SELECT DISTINCT status FROM tickets;"),
         ("How many in each status, 100,000 rows", NONE,
          "SELECT status, count(*) FROM tickets GROUP BY status;"),
-        ("Which statuses there are", NONE, "SELECT DISTINCT status FROM tickets;"),
         ("The last ticket of each of 200 teams", NONE,
          "SELECT team, max(created_at) FROM tickets GROUP BY team;"),
         ("How many of each team, the 10 with the most", NONE,
          "SELECT team, count(*) FROM tickets GROUP BY team ORDER BY count(*) DESC, team LIMIT 10;"),
-        ("The 10 authors with the most tickets", NONE,
-         "SELECT u.name, count(*) FROM tickets t JOIN users u ON u.id = t.author "
-         "GROUP BY u.id, u.name ORDER BY count(*) DESC, u.id LIMIT 10;"),
         ("Tickets for each day of a month", NONE,
          "SELECT CAST(created_at AS date), count(*) FROM tickets WHERE created_at >= '2026-05-01' "
          "AND created_at < '2026-06-01' GROUP BY CAST(created_at AS date) ORDER BY 1;"),
+    ]),
+    ("Join: a few rows", REPEAT, [
+        ("An order and its 10 lines", ANY_ORDER,
+         "SELECT o.day, o.status, l.item, l.amount FROM orders o JOIN lines l "
+         "ON l.order_id = o.id WHERE o.id = :id;"),
+        ("LEFT JOIN, 10 orders of a customer", ORDERS // 10,
+         "SELECT c.name, o.id, o.total FROM customers c LEFT JOIN orders o ON o.customer = c.id "
+         "WHERE c.area = :area AND c.id = :id ORDER BY o.day, o.id;"),
+        ("A count for each of 10 orders, in SELECT", ORDERS // 10,
+         "SELECT o.id, (SELECT count(*) FROM lines l WHERE l.order_id = o.id) FROM orders o "
+         "WHERE o.customer = :id;"),
+        ("The newest 20 open tickets, with 2 users each", NONE,
+         f"SELECT {TICKET_COLUMNS}, a.name, b.name FROM tickets t JOIN users a ON a.id = t.author "
+         "LEFT JOIN users b ON b.id = t.assignee WHERE t.status = 'open' "
+         "ORDER BY t.id DESC LIMIT 20;"),
+        ("The newest 20 of a team, with their author", ANY_TEAM,
+         f"SELECT {TICKET_COLUMNS}, a.name FROM tickets t JOIN users a ON a.id = t.author "
+         "WHERE t.team = :id ORDER BY t.created_at DESC LIMIT 20;"),
+        ("20 tickets with a count of comments", ANY_TEAM,
+         "SELECT t.id, t.title, count(c.id) FROM tickets t LEFT JOIN comments c "
+         "ON c.ticket = t.id WHERE t.team = :id GROUP BY t.id ORDER BY t.id DESC LIMIT 20;"),
+    ]),
+    ("Join: many rows", 1, [
+        ("200 rows with 200", ORDERS - 20,
+         "SELECT count(DISTINCT l.item) FROM lines l JOIN customers c "
+         "ON c.area = l.item % 10 AND c.id = l.item "
+         "WHERE l.order_id >= :id AND l.order_id < :id + 20 AND c.payments >= 0;"),
         ("Tickets of a team without a comment", ANY_TEAM,
          "SELECT count(*) FROM tickets t WHERE t.team = :id "
          "AND NOT EXISTS (SELECT 1 FROM comments c WHERE c.ticket = t.id);"),
+        ("EXISTS, for 10,000 rows", ANY_CUSTOMER,
+         "SELECT count(*) FROM customers c WHERE c.area = :area AND EXISTS "
+         "(SELECT 1 FROM orders o WHERE o.customer = c.id AND o.day < 100);"),
+        ("IN (SELECT), 20,000 rows", NONE,
+         "SELECT count(*) FROM orders WHERE id IN (SELECT order_id FROM lines WHERE item = 7);"),
+        ("20,000 rows with 200,000, GROUP BY", NONE,
+         "SELECT o.status, sum(l.amount) FROM orders o JOIN lines l ON l.order_id = o.id "
+         "GROUP BY o.status ORDER BY o.status;"),
+        ("The 10 authors with the most tickets", NONE,
+         "SELECT u.name, count(*) FROM tickets t JOIN users u ON u.id = t.author "
+         "GROUP BY u.id, u.name ORDER BY count(*) DESC, u.id LIMIT 10;"),
     ]),
-    # What these change is read by nothing above, as more runs of the faster database would then
-    # leave it with other rows to read.
-    ("Changes of an app, without their commit", REPEAT, [
+    # The drafts, and the body of a ticket, are read by nothing above, as more runs of the faster
+    # database would then leave it with other rows to read.
+    ("Write a row, without its commit", REPEAT, [
+        ("INSERT", NEW, INSERT),
+        ("INSERT, with 2 indexes", NEW,
+         "INSERT INTO events VALUES (:id, CAST(:id AS bigint) % 1000, 'kind of an event');"),
         ("INSERT, with RETURNING id", ANY_TICKET,
          "INSERT INTO drafts (ticket, author, body, created_at) "
          "VALUES (:id, 5, 'Now it works', now()) RETURNING id;"),
         ("INSERT of 10 rows", ANY_TICKET,
          "INSERT INTO drafts (ticket, author, body, created_at) VALUES "
          + ", ".join(["(:id, 5, 'Now it works', now())"] * 10) + ";"),
-        ("UPDATE of 2 columns of a ticket, RETURNING", ANY_TICKET,
-         "UPDATE tickets SET body = 'It prints now', updated_at = now() WHERE id = :id "
-         "RETURNING id, status, updated_at;"),
-    ]),
-    ("Write a row, without its commit", REPEAT, [
-        ("INSERT", NEW, INSERT),
-        ("INSERT, with 2 indexes", NEW,
-         "INSERT INTO events VALUES (:id, CAST(:id AS bigint) % 1000, 'kind of an event');"),
         ("INSERT ON CONFLICT DO UPDATE", ANY_CUSTOMER,
          "INSERT INTO visits VALUES (:id, 1) "
          "ON CONFLICT (customer) DO UPDATE SET visits = visits.visits + 1;"),
@@ -314,6 +323,9 @@ GROUPS = [
          "UPDATE orders SET day = (day + 1) % 365 WHERE id = :id;"),
         ("UPDATE next to a text of 9 KB", ANY_DOCUMENT,
          "UPDATE documents SET version = version + 1 WHERE id = :id;"),
+        ("UPDATE of 2 columns of a ticket, RETURNING", ANY_TICKET,
+         "UPDATE tickets SET body = 'It prints now', updated_at = now() WHERE id = :id "
+         "RETURNING id, status, updated_at;"),
         ("SELECT FOR UPDATE, then UPDATE", ANY_CUSTOMER,
          "SELECT balance FROM customers WHERE area = :area AND id = :id FOR UPDATE;\n" + UPDATE),
         # Not a row that is there, as two clients could take the same. PostgreSQL then inserts it
@@ -333,6 +345,17 @@ GROUPS = [
          "AND id <= CAST(:id AS bigint) * 1000 + 1000;\nCOMMIT;"),
     ]),
 ]
+
+
+# How both ran, for the report.
+HOW = (
+    f"Both wait for the disk at each commit, and have {CACHE} for pages. PostgreSQL has its "
+    f"default isolation level."
+)
+
+
+class Missing(Failed):
+    """The database has no such statement. The text says what it has not."""
 
 
 class Visaldb(benchbase.Visaldb):
@@ -399,7 +422,7 @@ def pgbench(server, kind, clients, seconds, number):
     else:
         variables = (
             f"\\set id random(1, {highest})\n\\set area :id % 10\n"
-            f"\\set name :id % ({CUSTOMERS} / 5)\n"
+            f"\\set name :id % {NAMES}\n"
         )
     script = f"{variables}{statements}\n"
     if repeat > 1:
@@ -472,7 +495,7 @@ def run(database, options):
 def example(sql, highest):
     """The statements with values in place of the variables, in the middle of what is there."""
     number = 1_000_000_007 if highest == NEW else (highest or 2) // 2 + 1
-    values = {"id": number, "area": number % 10, "name": number % (CUSTOMERS // 5)}
+    values = {"id": number, "area": number % 10, "name": number % NAMES}
     return re.sub(r"(?<![:\w]):(id|area|name)\b", lambda found: str(values[found[1]]), sql)
 
 
@@ -492,14 +515,15 @@ def memory(options):
     )
 
 
-def report(results, used, options):
+def report(results, used, options, other=f"PostgreSQL {POSTGRES.split(':')[1]}", how=HOW):
+    """`results` has visaldb first. `other` is the second database with its version, and `how`
+    says how both ran. `used` is empty where there is no server."""
     many = options.terminals
     lines = [
-        f"### Statements: visaldb `{commit()}` and PostgreSQL {POSTGRES.split(':')[1]}",
+        f"### Statements: visaldb `{commit()}` and {other}",
         "",
-        f"{cpu()}. The median of {options.rounds} x {options.seconds} s for each number. Both "
-        f"wait for the disk at each commit, and have {CACHE} for pages. PostgreSQL has its default "
-        f"isolation level. The last column is the speed of visaldb next to PostgreSQL: `2.00x` is "
+        f"{cpu()}. The median of {options.rounds} x {options.seconds} s for each number. {how} "
+        f"The last column is the speed of visaldb next to {list(results)[1]}: `2.00x` is "
         f"twice as fast, `0.50x` half as fast.",
     ]
     for clients, show, title in [
@@ -525,6 +549,10 @@ def report(results, used, options):
         "",
         f"The statements of {small} run {REPEAT} times in each transaction, so only a small part "
         f"of BEGIN and COMMIT is in their time. That part is larger for those that write.",
+    ]
+    if not used:
+        return "\n".join(lines) + "\n"
+    lines += [
         "",
         "**Memory of the server, without what Linux keeps of its files**",
         "",
@@ -538,13 +566,17 @@ def report(results, used, options):
 
 
 def cells(rates, show):
-    """The rate of each database, and then how that of visaldb is next to PostgreSQL."""
+    """The rate of each database, and then how that of visaldb, the first, is next to the other."""
     for rate in rates.values():
-        yield "failed" if isinstance(rate, Failed) else show(rate)
+        if isinstance(rate, Missing):
+            yield str(rate)
+        else:
+            yield "failed" if isinstance(rate, Failed) else show(rate)
     if any(isinstance(rate, Failed) for rate in rates.values()):
         yield ""
     else:
-        yield speed(rates[Visaldb.name] / rates[Postgres.name])
+        ours, other = rates.values()
+        yield speed(ours / other)
 
 
 def speed(ratio):
@@ -563,6 +595,7 @@ def per_second(rate):
 
 
 def main():
+    import others
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--terminals", type=int, default=8, help="clients at once")
     parser.add_argument("--seconds", type=int, default=1, help="for each measurement")
@@ -572,6 +605,8 @@ def main():
     parser.add_argument("--memory", action="store_true",
                         help="instead, show the memory and the rows read for each, only visaldb")
     parser.add_argument("--plans", action="store_true", help="with --memory: also the plans")
+    parser.add_argument("--against", default="postgresql", choices=["postgresql", *others.AGAINST],
+                        help="the database next to visaldb")
     options = parser.parse_args()
     if options.terminals < 2:
         parser.error("--terminals must be at least 2, as 1 is always measured")
@@ -581,6 +616,8 @@ def main():
         memory(options)
         return 0
 
+    if options.against != "postgresql":
+        return others.main(options)
     if not options.no_build:
         subprocess.run(benchbase.BUILD, cwd=ROOT / "cli", check=True)
     shutil.rmtree(WORK, ignore_errors=True)
@@ -596,4 +633,6 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # As the module that others.py imports, so that there is only one of it.
+    import statements
+    sys.exit(statements.main())

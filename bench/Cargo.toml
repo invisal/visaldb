@@ -12,5 +12,21 @@ default-run = "bench"
 [dependencies]
 visaldb = { path = ".." }
 
+# Only for `compare`, which runs the statements of statements.py on other databases. They are
+# optional, so that the other programs build without them.
+postgres = { version = "0.19", optional = true }
+mysql = { version = "28", optional = true, default-features = false, features = ["minimal-rust"] }
+rusqlite = { version = "0.44", optional = true, features = ["bundled"] }
+turso = { version = "0.9.0-pre.13", optional = true }
+
+[features]
+compare = ["dep:postgres", "dep:mysql", "dep:rusqlite"]
+# Its own feature, as Turso changes the allocator of the whole program.
+turso = ["compare", "dep:turso"]
+
+[[bin]]
+name = "compare"
+required-features = ["compare"]
+
 [profile.release]
 debug = true

@@ -18,6 +18,9 @@ all day, on the tables of a help desk with 100,000 tickets:
   team, those without a comment.
 - **Changes of an app**: `INSERT ... RETURNING`, `INSERT` of 10 rows, `UPDATE ... RETURNING`.
 
+Since January 2027 the groups are by how a statement gets its rows: lookup, scan with the key,
+scan with an index, full scan, sort, group by, join and write. The statements are the same.
+
 And there is a new way to run it, which needs no Docker and takes a few seconds:
 
 ```sh
