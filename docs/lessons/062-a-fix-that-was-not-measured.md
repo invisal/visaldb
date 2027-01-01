@@ -8,7 +8,7 @@ read fewer rows in a second with 8 clients than with 1.
 `bench/src/bin/compare.rs` is the client for SQLite, Turso and MySQL, as pgbench is for
 PostgreSQL. Nothing is written by these statements, so 8 clients must not be slower than 1:
 
-| 10 rows by part of the key, SQLite | 1 client | 8 clients |
+| `WHERE first column of the key = a value, 10 rows`, SQLite | 1 client | 8 clients |
 |---|--:|--:|
 | At first | 222,000/s | 154,000/s |
 | After my first fix | 232,000/s | 159,000/s |
