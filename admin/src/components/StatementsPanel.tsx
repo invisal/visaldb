@@ -89,9 +89,10 @@ export function StatementsPanel() {
       )}
       {data && (
         <div className="overflow-x-auto">
-          <Table className="min-w-3xl">
+          <Table className="min-w-4xl">
             <thead>
               <tr>
+                <TableHead>Database</TableHead>
                 <TableHead>Statement</TableHead>
                 {COLUMNS.map((column) => (
                   <TableHead
@@ -124,7 +125,7 @@ export function StatementsPanel() {
               ))}
               {data.statements.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={7} className="whitespace-normal text-text-muted">
+                  <TableCell colSpan={8} className="whitespace-normal text-text-muted">
                     No statements ran in this time. Those of PostgreSQL clients and agents are
                     counted, and what someone runs in the SQL editor.
                   </TableCell>
@@ -181,46 +182,46 @@ function Row({
   const wasted = rows_read >= 1000 * calls && rows_read >= 100 * Math.max(rows_returned, calls);
   return (
     <TableRow>
+      <TableCell className="max-w-48 truncate text-text-muted" title={statement.database}>
+        {statement.database}
+      </TableCell>
       {/* Takes the room that is left, and no more. */}
-      <TableCell className="w-full max-w-0 py-2 align-top">
+      <TableCell className="w-full max-w-0">
         <div className="truncate font-mono text-[13px]" title={statement.statement}>
           {statement.statement}
         </div>
-        <div className="text-text-muted text-xs">
-          {statement.database}
-          {failures > 0 && (
-            <span className="text-danger-text"> · {compact.format(failures)} failed</span>
-          )}
-        </div>
       </TableCell>
-      <TableCell numeric className="py-2 align-top">
+      <TableCell numeric className="whitespace-nowrap">
+        {failures > 0 && (
+          <span className="mr-2 text-danger-text text-xs">{compact.format(failures)} failed</span>
+        )}
         {compact.format(calls)}
       </TableCell>
-      <TableCell numeric className="py-2 align-top">
-        <div>{formatTime(seconds)}</div>
-        <div className="text-text-muted text-xs">
-          {share > 0 && share < 1 ? "<1" : Math.round(share)}% of all
-        </div>
+      <TableCell numeric className="whitespace-nowrap">
+        <span className="mr-2 text-text-muted text-xs" title="Of the time of all statements">
+          {share > 0 && share < 1 ? "<1" : Math.round(share)}%
+        </span>
+        {formatTime(seconds)}
       </TableCell>
-      <TableCell numeric className="py-2 align-top">
+      <TableCell numeric className="whitespace-nowrap">
         {formatTime(seconds / calls)}
       </TableCell>
-      <TableCell numeric className="py-2 align-top">
+      <TableCell numeric className="whitespace-nowrap">
         {formatTime(longest_seconds)}
       </TableCell>
-      <TableCell numeric className="py-2 align-top">
-        <div>{compact.format(Math.round(read))}</div>
+      <TableCell numeric className="whitespace-nowrap">
         {wasted && (
-          <div
-            className="text-text-muted text-xs"
+          <span
+            className="mr-2 text-text-muted text-xs"
             title="It reads many rows for the few that it returns. An index may help: EXPLAIN shows how it finds its rows."
           >
-            for {compact.format(Math.round(rows_returned / calls))} returned
-          </div>
+            returns {compact.format(Math.round(rows_returned / calls))}
+          </span>
         )}
+        {compact.format(Math.round(read))}
       </TableCell>
       {charted && (
-        <TableCell className="py-2 align-top">
+        <TableCell>
           <Hours hours={insights.hours} byHour={statement.by_hour} />
         </TableCell>
       )}
@@ -235,7 +236,7 @@ function Hours({ hours, byHour }: { hours: number[]; byHour: Statement["by_hour"
     <div
       role="img"
       aria-label={`Time in each of the last ${hours.length} hours, at most ${formatTime(most)}`}
-      className="flex h-8 w-max items-end gap-px"
+      className="flex h-5 w-max items-end gap-px"
     >
       {byHour.map(([calls, seconds], index) => (
         <div

@@ -1,4 +1,3 @@
-import { Eye20Filled, Eye20Regular, Table20Filled, Table20Regular } from "@fluentui/react-icons";
 import { useQuery } from "@tanstack/react-query";
 import {
   SearchInput,
@@ -11,7 +10,8 @@ import { useState } from "react";
 import { useParams } from "react-router";
 import { select } from "../api";
 import { useBranch } from "../branch";
-import { formatBytes, getTables } from "../catalog";
+import { formatBytes, getTables, KIND_NAMES, type TableKind } from "../catalog";
+import { TableIcon } from "../components/TableIcon";
 import { useWorkspace } from "../workspace";
 
 export const tablesKey = (database: string, branch: string) => ["tables", database, branch];
@@ -78,9 +78,13 @@ export function TablesPanel({ active }: { active: string | null }) {
                 key={table.name}
                 render={<button type="button" />}
                 className="w-full text-left"
-                title={table.name}
-                icon={table.kind === "view" ? <Eye20Regular /> : <Table20Regular />}
-                activeIcon={table.kind === "view" ? <Eye20Filled /> : <Table20Filled />}
+                title={
+                  table.kind === "table"
+                    ? table.name
+                    : `${table.name} (${KIND_NAMES[table.kind][0]})`
+                }
+                icon={<TableIcon kind={table.kind} look="regular" />}
+                activeIcon={<TableIcon kind={table.kind} look="filled" />}
                 label={table.name}
                 trailing={formatBytes(table.size)}
                 active={table.name === active}
@@ -95,7 +99,7 @@ export function TablesPanel({ active }: { active: string | null }) {
   );
 }
 
-/** How many tables and views, and how large the branch is. */
+/** How many there are of each kind, and how large the branch is. */
 function Summary() {
   const { name = "" } = useParams();
   const branch = useBranch();
@@ -107,12 +111,12 @@ function Summary() {
       return Number(result.rows[0]?.[0] ?? 0);
     },
   });
-  const count = (kind: string) => list.filter((table) => table.kind === kind).length;
-  const tables = count("table");
-  const views = count("view");
+  const kinds = Object.entries(KIND_NAMES) as [TableKind, [string, string]][];
   const parts = [
-    `${tables} ${tables === 1 ? "table" : "tables"}`,
-    ...(views > 0 ? [`${views} ${views === 1 ? "view" : "views"}`] : []),
+    ...kinds.flatMap(([kind, [one, many]]) => {
+      const count = list.filter((table) => table.kind === kind).length;
+      return count > 0 ? [`${count} ${count === 1 ? one : many}`] : [];
+    }),
     ...(size.data === undefined ? [] : [formatBytes(size.data)]),
   ];
   return <p className="mt-auto px-2 text-text-muted text-xs">{parts.join(" · ")}</p>;

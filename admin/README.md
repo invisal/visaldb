@@ -22,7 +22,8 @@ Every request to `/api` must carry the header `X-VisalDB`, which `src/api.ts` ad
 
 Components, colors and sizes come from `@visaldb/design`, which has its own repository; its example
 at `/database` is what these pages follow. Icons are from `@fluentui/react-icons`: 20px in
-navigation, 16px in buttons. `src/components` has only what the design system does not, such as
+navigation, 16px in buttons. Those of tables, time series and queues are our own, in
+`src/components/TableIcon.tsx`. `src/components` has only what the design system does not, such as
 `Notice`, `Status` and `Segmented`, made with its colors.
 
 pnpm refuses versions that are very new, so `pnpm-workspace.yaml` names the version of the design

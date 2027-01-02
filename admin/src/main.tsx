@@ -14,6 +14,7 @@ import { Layout } from "./Layout";
 import { Connections } from "./pages/Connections";
 import { Database } from "./pages/Database";
 import { Databases } from "./pages/Databases";
+import { Insights } from "./pages/Insights";
 import { Login } from "./pages/Login";
 import { Overview } from "./pages/Overview";
 import { Users } from "./pages/Users";
@@ -52,6 +53,7 @@ const router = createBrowserRouter([
     hydrateFallbackElement: <Loading className="grid h-dvh place-items-center" />,
     children: [
       { index: true, element: <Overview /> },
+      { path: "insights", element: <Insights /> },
       { path: "databases", element: <Databases /> },
       { path: "connections", element: <Connections /> },
       { path: "users", element: <Users /> },

@@ -7,7 +7,7 @@ import { Loading } from "./Loading";
 import { MiddleTruncate } from "./MiddleTruncate";
 
 /** What the config of the server says: where the databases are, and how they are kept. It has
- * no frame of its own: the page puts it beside the list, with a line between. On a narrow
+ * no frame of its own: the page puts it in a card beside the list. On a narrow
  * screen it is above the list instead, closed to one line until it is opened. */
 // The config does not change while the server runs, but for the sizes of the caches, which the
 // card of the settings has.

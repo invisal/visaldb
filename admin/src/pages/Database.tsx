@@ -1,10 +1,4 @@
-import {
-  Add16Regular,
-  Branch16Regular,
-  Code16Regular,
-  Eye16Regular,
-  Table16Regular,
-} from "@fluentui/react-icons";
+import { Add16Regular, Branch16Regular, Code16Regular } from "@fluentui/react-icons";
 import {
   Breadcrumb,
   BreadcrumbItem,
@@ -22,6 +16,7 @@ import { Link, useParams } from "react-router";
 import { useBranch } from "../branch";
 import { Loading } from "../components/Loading";
 import { Segmented } from "../components/Segmented";
+import { TableIcon } from "../components/TableIcon";
 import { PageHeader } from "../Layout";
 import { useWorkspace, useWorkspaceState, WorkspaceContext } from "../workspace";
 import { BranchesPanel } from "./Branches";
@@ -53,12 +48,9 @@ function Workspace({ database }: { database: string }) {
   const kinds = useTables().data;
   const active = state.tabs.find((tab) => tab.id === state.active);
 
-  const iconOf = (table: string) =>
-    kinds?.find((each) => each.name === table)?.kind === "view" ? (
-      <Eye16Regular />
-    ) : (
-      <Table16Regular />
-    );
+  const iconOf = (table: string) => (
+    <TableIcon kind={kinds?.find((each) => each.name === table)?.kind ?? "table"} look="small" />
+  );
 
   return (
     <WorkspaceContext.Provider value={dispatch}>

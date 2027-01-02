@@ -31,7 +31,7 @@ import {
 import { useParams } from "react-router";
 import { type Cell, messageOf, runQuery } from "../api";
 import { useBranch } from "../branch";
-import { type ColumnInfo, getRows, PAGE_SIZE, type TableDetails } from "../catalog";
+import { type ColumnInfo, getRows, PAGE_SIZE, type TableDetails, type TableKind } from "../catalog";
 import { Loading } from "../components/Loading";
 import { Notice } from "../components/Notice";
 import {
@@ -107,7 +107,7 @@ export function TableData({
   setStaged,
 }: {
   table: string;
-  kind: "table" | "view";
+  kind: TableKind;
   details: TableDetails;
   /** The header of the tab, with these actions in it. */
   header: (actions: ReactNode) => ReactNode;
@@ -138,7 +138,7 @@ export function TableData({
   });
   // A row is found again by its primary key, so without one nothing can be changed.
   const editable =
-    kind === "table" && keys.length > 0 && rows.data?.columns.length === details.columns.length;
+    kind !== "view" && keys.length > 0 && rows.data?.columns.length === details.columns.length;
 
   const columns = useMemo(
     () =>
@@ -358,7 +358,9 @@ export function TableData({
           <span className="ml-auto truncate text-text-muted">
             {kind === "view"
               ? "Read only: a view"
-              : "Read only: without a primary key, a row cannot be found again"}
+              : kind === "timeseries"
+                ? "Read only: a time series"
+                : "Read only: without a primary key, a row cannot be found again"}
           </span>
         )}
         {count > 0 && (

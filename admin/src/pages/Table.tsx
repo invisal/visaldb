@@ -13,7 +13,7 @@ import {
 import { type ReactNode, useState } from "react";
 import { useParams } from "react-router";
 import { useBranch } from "../branch";
-import { formatBytes, getTable, ident, type TableDetails } from "../catalog";
+import { formatBytes, getTable, ident, KIND_NAMES, type TableDetails } from "../catalog";
 import { Loading } from "../components/Loading";
 import { Notice } from "../components/Notice";
 import { Segmented } from "../components/Segmented";
@@ -49,7 +49,7 @@ export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
         value={view}
         onChange={(value) => dispatch({ type: "setView", id: tab.id, view: value })}
       />
-      {kind === "view" && <Tag>view</Tag>}
+      {kind !== "table" && <Tag>{KIND_NAMES[kind][0]}</Tag>}
       {details.data && (
         <span className="truncate text-text-muted text-xs">
           {details.data.rows.toLocaleString()} rows

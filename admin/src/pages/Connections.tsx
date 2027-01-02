@@ -65,86 +65,90 @@ export function Connections() {
             </span>
           )}
         </PageHeader>
-        <LayoutBody className="flex flex-col gap-3 p-6">
-          {/* The list from before stays while the server does not answer, so this says so. */}
-          {connections.isError && <Notice>{connections.error.message}</Notice>}
-          {connections.isPending && <Loading />}
-          {shown && (
-            <TableFrame className="shrink-0">
-              {/* Not min-w-max, with which the statements would push the buttons out of view. */}
-              <Table className="min-w-4xl">
-                <thead>
-                  <tr>
-                    <TableHead>PID</TableHead>
-                    <TableHead>Client</TableHead>
-                    <TableHead>Database</TableHead>
-                    <TableHead>State</TableHead>
-                    <TableHead>Statement</TableHead>
-                    <TableHead>Connected</TableHead>
-                    <TableHead>
-                      <span className="sr-only">Actions</span>
-                    </TableHead>
-                  </tr>
-                </thead>
-                <tbody>
-                  {shown.map((each) => (
-                    <TableRow key={each.pid}>
-                      <TableCell className={`${CELL} tabular-nums`}>{each.pid}</TableCell>
-                      <TableCell className={CELL}>
-                        <div>{[each.user, each.application].filter(Boolean).join(" · ")}</div>
-                        <div className="text-text-muted text-xs">{each.address}</div>
-                      </TableCell>
-                      <TableCell className={CELL}>{each.database}</TableCell>
-                      <TableCell className={CELL}>
-                        <State connection={each} />
-                      </TableCell>
-                      {/* Takes the room that is left, and no more. */}
-                      <TableCell className={`${CELL} w-full max-w-0`}>
-                        <div
-                          className={`truncate font-mono text-[13px] ${each.state === "active" ? "" : "text-text-muted"}`}
-                          title={each.statement}
-                        >
-                          {each.statement}
-                        </div>
-                      </TableCell>
-                      <TableCell className={`${CELL} tabular-nums`}>
-                        {formatAge(each.connected_seconds)}
-                      </TableCell>
-                      <TableCell className="py-1 align-top">
-                        <div className="flex justify-end gap-2">
-                          {each.state === "active" && !each.ending && (
+        <LayoutBody>
+          <div className="mx-auto flex max-w-7xl flex-col gap-3 p-6">
+            {/* The list from before stays while the server does not answer, so this says so. */}
+            {connections.isError && <Notice>{connections.error.message}</Notice>}
+            {connections.isPending && <Loading />}
+            {shown && (
+              <TableFrame>
+                {/* Not min-w-max, with which the statements would push the buttons out of view. */}
+                <Table className="min-w-4xl">
+                  <thead>
+                    <tr>
+                      <TableHead>PID</TableHead>
+                      <TableHead>Client</TableHead>
+                      <TableHead>Database</TableHead>
+                      <TableHead>State</TableHead>
+                      <TableHead>Statement</TableHead>
+                      <TableHead>Connected</TableHead>
+                      <TableHead>
+                        <span className="sr-only">Actions</span>
+                      </TableHead>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {shown.map((each) => (
+                      <TableRow key={each.pid}>
+                        <TableCell className={`${CELL} tabular-nums`}>{each.pid}</TableCell>
+                        <TableCell className={CELL}>
+                          <div>{[each.user, each.application].filter(Boolean).join(" · ")}</div>
+                          <div className="text-text-muted text-xs">{each.address}</div>
+                        </TableCell>
+                        <TableCell className={CELL}>{each.database}</TableCell>
+                        <TableCell className={CELL}>
+                          <State connection={each} />
+                        </TableCell>
+                        {/* Takes the room that is left, and no more. */}
+                        <TableCell className={`${CELL} w-full max-w-0`}>
+                          <div
+                            className={`truncate font-mono text-[13px] ${each.state === "active" ? "" : "text-text-muted"}`}
+                            title={each.statement}
+                          >
+                            {each.statement}
+                          </div>
+                        </TableCell>
+                        <TableCell className={`${CELL} tabular-nums`}>
+                          {formatAge(each.connected_seconds)}
+                        </TableCell>
+                        <TableCell className="py-1 align-top">
+                          <div className="flex justify-end gap-2">
+                            {each.state === "active" && !each.ending && (
+                              <Button
+                                size="sm"
+                                title="Stop the statement and keep the connection"
+                                disabled={cancel.isPending && cancel.variables === each.pid}
+                                onClick={() => cancel.mutate(each.pid)}
+                              >
+                                Cancel
+                              </Button>
+                            )}
                             <Button
                               size="sm"
-                              title="Stop the statement and keep the connection"
-                              disabled={cancel.isPending && cancel.variables === each.pid}
-                              onClick={() => cancel.mutate(each.pid)}
+                              disabled={
+                                each.ending || (end.isPending && end.variables === each.pid)
+                              }
+                              onClick={() => askToEnd(each)}
                             >
-                              Cancel
+                              {each.ending ? "Ending" : "End"}
                             </Button>
-                          )}
-                          <Button
-                            size="sm"
-                            disabled={each.ending || (end.isPending && end.variables === each.pid)}
-                            onClick={() => askToEnd(each)}
-                          >
-                            {each.ending ? "Ending" : "End"}
-                          </Button>
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                  {shown.length === 0 && (
-                    <TableRow>
-                      <TableCell colSpan={7} className="whitespace-normal text-text-muted">
-                        No connections. PostgreSQL clients show here while they are connected. These
-                        pages do not.
-                      </TableCell>
-                    </TableRow>
-                  )}
-                </tbody>
-              </Table>
-            </TableFrame>
-          )}
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                    {shown.length === 0 && (
+                      <TableRow>
+                        <TableCell colSpan={7} className="whitespace-normal text-text-muted">
+                          No connections. PostgreSQL clients show here while they are connected.
+                          These pages do not.
+                        </TableCell>
+                      </TableRow>
+                    )}
+                  </tbody>
+                </Table>
+              </TableFrame>
+            )}
+          </div>
         </LayoutBody>
       </LayoutContent>
     </>

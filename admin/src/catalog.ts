@@ -11,9 +11,19 @@ export const literal = (text: string) => `'${text.replaceAll("'", "''")}'`;
 /** The size functions need the name in the statement: they cannot take it from a row. */
 const regclass = (name: string) => `${literal(ident(name))}::regclass`;
 
+export type TableKind = "table" | "timeseries" | "queue" | "view";
+
+/** One and several of each kind, as the pages say it. */
+export const KIND_NAMES: Record<TableKind, [one: string, many: string]> = {
+  table: ["table", "tables"],
+  timeseries: ["time series", "time series"],
+  queue: ["queue", "queues"],
+  view: ["view", "views"],
+};
+
 export type TableSummary = {
   name: string;
-  kind: "table" | "view";
+  kind: TableKind;
   /** With its indexes. `null` for a view. */
   size: number | null;
 };
@@ -21,18 +31,19 @@ export type TableSummary = {
 export async function getTables(database: string, branch: string): Promise<TableSummary[]> {
   const list = await select(
     database,
-    `SELECT c.relname, c.relkind
+    `SELECT c.relname, c.relkind, a.amname
        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+       LEFT JOIN pg_am a ON a.oid = c.relam
       WHERE n.nspname = 'public' AND c.relkind IN ('r', 'v')
       ORDER BY c.relname`,
     branch,
   );
-  const tables: TableSummary[] = list.rows.map(([name, kind]) => ({
+  const tables: TableSummary[] = list.rows.map(([name, kind, method]) => ({
     name: String(name),
-    kind: kind === "v" ? "view" : "table",
+    kind: kind === "v" ? "view" : method === "timeseries" || method === "queue" ? method : "table",
     size: null,
   }));
-  const real = tables.filter((table) => table.kind === "table");
+  const real = tables.filter((table) => table.kind !== "view");
   if (real.length > 0) {
     const sizes = real.map((table) => `pg_total_relation_size(${regclass(table.name)})`);
     const result = await select(database, `SELECT ${sizes.join(", ")}`, branch);
@@ -77,7 +88,7 @@ const CONSTRAINT_KINDS: Record<string, string> = {
 export async function getTable(
   database: string,
   table: string,
-  kind: "table" | "view",
+  kind: TableKind,
   branch: string,
 ): Promise<TableDetails> {
   const name = regclass(table);
@@ -97,7 +108,7 @@ export async function getTable(
       ORDER BY contype, conname`,
     `SELECT count(*) FROM ${ident(table)}`,
   ];
-  if (kind === "table") {
+  if (kind !== "view") {
     statements.push(
       `SELECT pg_total_relation_size(${name}), pg_table_size(${name}), pg_indexes_size(${name})`,
     );

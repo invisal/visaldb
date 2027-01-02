@@ -4,6 +4,8 @@ import {
   Home20Filled,
   Home20Regular,
   Key20Regular,
+  Lightbulb20Filled,
+  Lightbulb20Regular,
   People20Filled,
   People20Regular,
   PlugConnected20Filled,
@@ -58,6 +60,7 @@ export function Layout() {
 /** The sidebar of the pages about the whole server. A database has its own. */
 export function MainSidebar() {
   const overview = useMatch("/") !== null;
+  const insights = useMatch("/insights") !== null;
   const databases = useMatch("/databases") !== null;
   const connections = useMatch("/connections") !== null;
   const users = useMatch("/users") !== null;
@@ -76,6 +79,15 @@ export function MainSidebar() {
             activeIcon={<Home20Filled />}
             label="Overview"
             active={overview}
+          />
+        )}
+        {isAdmin && (
+          <SidebarItem
+            render={<Link to="/insights" />}
+            icon={<Lightbulb20Regular />}
+            activeIcon={<Lightbulb20Filled />}
+            label="Insights"
+            active={insights}
           />
         )}
         <SidebarItem

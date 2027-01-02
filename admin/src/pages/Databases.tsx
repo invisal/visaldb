@@ -56,7 +56,7 @@ export function Databases() {
           <h1 className="font-medium">Databases</h1>
         </PageHeader>
         <LayoutBody>
-          <div className="flex flex-col gap-3 p-6">
+          <div className="mx-auto flex max-w-7xl flex-col gap-3 p-6">
             {isAdmin && (
               <Button
                 variant="primary"

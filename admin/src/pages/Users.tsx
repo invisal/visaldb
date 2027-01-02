@@ -104,7 +104,7 @@ export function Users() {
           <h1 className="font-medium">Users</h1>
         </PageHeader>
         <LayoutBody>
-          <div className="flex flex-col gap-3 p-6">
+          <div className="mx-auto flex max-w-7xl flex-col gap-3 p-6">
             <div className="flex gap-2 self-end">
               {/* An agent's user cannot be the first one, which has to be an admin. */}
               <Button
