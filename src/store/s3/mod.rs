@@ -971,6 +971,11 @@ impl Moment {
     /// The longer of the two, so that neither can make it look shorter than it was.
     pub fn elapsed(&self) -> Duration {
         let system = Duration::from_millis(now().saturating_sub(self.system));
+        // In a simulation only its own clock counts, or a slow computer makes other requests.
+        #[cfg(test)]
+        if CLOCK.get().is_some() {
+            return system;
+        }
         self.instant.elapsed().max(system)
     }
 }

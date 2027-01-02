@@ -8,7 +8,7 @@ use std::{
 };
 
 use super::{
-    CHECKPOINT_EVERY, CLOCK, Durability, LocalLog, MIN_RETENTION, S3Options, S3Store,
+    CHECKPOINT_EVERY, CLOCK, Durability, LocalLog, MIN_RETENTION, Moment, S3Options, S3Store,
     checkpoint_of,
     disk::fake::{DiskFailure, FakeDisk},
     disk_cache::{DiskCache, PIECE},
@@ -42,6 +42,17 @@ fn put<O: ObjectStore>(
 fn get<O: ObjectStore>(store: &S3Store<O>, branch: &str, key: &[u8]) -> Option<Vec<u8>> {
     let snapshot = run(Snapshot::open(store, branch)).unwrap();
     run(read_all(&snapshot)).unwrap().remove(key)
+}
+
+#[test]
+fn real_time_does_not_pass_in_a_simulation() {
+    CLOCK.set(Some(1_000));
+    let moment = Moment::now();
+    std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(moment.elapsed(), Duration::ZERO);
+    CLOCK.set(Some(1_002));
+    assert_eq!(moment.elapsed(), Duration::from_millis(2));
+    CLOCK.set(None);
 }
 
 #[test]

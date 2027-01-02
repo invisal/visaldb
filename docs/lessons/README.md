@@ -77,6 +77,7 @@ still hold.
 | 064 | 2027-01-01 | [A segment that is not there yet](064-a-segment-that-is-not-there-yet.md) | "Not there" has two meanings: gone, and not yet |
 | 065 | 2027-01-01 | [Two runs that said 20%](065-two-runs-that-said-twenty-percent.md) | Two runs of one program differ by 25%: run both in turns, several times, and count what the change is about |
 | 066 | 2027-01-02 | [Where a page is does not say who has it](066-where-a-page-is-does-not-say-who-has-it.md) | What an older copy has is known by the ID of a page, not by its place: compaction moves pages, and a restore puts them back |
+| 067 | 2027-01-02 | [The longer of two clocks](067-the-longer-of-two-clocks.md) | To look for a clock, look for `elapsed` too, and test a seed while its process is frozen now and then |
 
 ## Adding a note
 
