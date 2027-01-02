@@ -1,7 +1,6 @@
 import { Part } from "../src/guide";
 import { DatabasePage } from "../src/illustrations/database-page";
 import { RowEncoding } from "../src/illustrations/row-encoding";
-import { Tradeoff } from "../src/tradeoff";
 
 {/* Not to scale. The header and the prefix are gray, as the Page chapter is about them. The records are blue, as an internal node is in every drawing. */}
 export const header = [
@@ -33,21 +32,36 @@ is the ID of a page below, and a key.
   <figcaption>The page of an internal node with three records, one for each page below. Not to scale.</figcaption>
 </figure>
 
-Every record has the same four fields:
+Let's take the node with 65 and 80 of our tree. It has three records.
+
+| Key   | Page below             |
+| ----- | ---------------------- |
+| Empty | The leaf with 50 and 55 |
+| 65    | The leaf with 65 and 70 |
+| 80    | The leaf with 80 and 90 |
+
+To find 70, we take the last record whose key is not larger than 70. This is 65, so we go to its
+page. The first key is empty, as every key lower than 65 goes there.
+
+---
+
+## Record
+
+Every record has the same four fields.
 
 <figure>
   <RowEncoding groups={record} />
   <figcaption>One record, from its first byte. The key has no fixed size.</figcaption>
 </figure>
 
-| Field                                      | Bytes      | What it has                                                    |
+| Field                                      | Size       | What it has                                                    |
 | ------------------------------------------ | ---------- | -------------------------------------------------------------- |
-| Page ID                                    | 8          | The ID of the page below                                       |
-| Summary                                    | 12         | What there is from that page down, in three parts              |
-| <Part>[Record count](#record-count)</Part> |            | The records in all leaves from that page down                  |
-| <Part>[Page count](#page-count)</Part>     |            | The pages from that page down, itself included                 |
-| <Part>[A flag](#a-flag)</Part>             |            | That no value from that page down is too large for its leaf    |
-| Key length                                 | 2          | How many bytes the key takes                                   |
+| Page ID                                    | 8 bytes    | The ID of the page below                                       |
+| Summary                                    | 12 bytes   | What there is from that page down, in three parts              |
+| <Part>[Record count](#record-count)</Part> | 51 bits    | The records in all leaves from that page down                  |
+| <Part>[Page count](#page-count)</Part>     | 41 bits    | The pages from that page down, itself included                 |
+| <Part>[Flags](#flags)</Part>               | 4 bits     | What is true for everything from that page down                |
+| Key length                                 | 2 bytes    | How many bytes the key takes                                   |
 | Key                                        | Key length | The lowest key that can be under that page, without [the prefix](page.mdx#prefix) |
 
 Page ID and Key are what every B-tree has. The summary is what we add. With it, some questions
@@ -59,81 +73,45 @@ are answered without reading the pages below.
 
 The number of records in all leaves from that page down.
 
-Take the tree of the chapters before. Its root has two records:
+This is useful for three things.
 
-| Key   | Page below              | Record count |
-| ----- | ----------------------- | ------------ |
-| Empty | The node with 20 and 35 | 6            |
-| 50    | The node with 65 and 80 | 6            |
-
-How many keys are below 50? They are all under the first record, and it says 6. We read none of
-its pages.
-
-In general, we go down the tree to each end of a range, and add up the counts of the pages in
-between. So counting reads one path down for each end, whatever the size of the range.
-
-| What we want                   | Without the record count      | With it                                      |
-| ------------------------------ | ----------------------------- | -------------------------------------------- |
-| The number of keys in a range  | Read every leaf of the range  | Read one path down for each end              |
-| Skip the first keys of a range | Read every leaf that has them | Pass each page whose records are all skipped |
+- **Counting is fast.** `SELECT COUNT(*)` is very common, and without the record count it has to
+  read every leaf. With it, we read one path down for each end of the range, and add up the
+  counts in between.
+- **`OFFSET` is fast.** When all rows of a page below are skipped, we pass the whole page and never
+  go down to its leaves.
+- **The optimizer knows how many rows a range has.** It uses this to choose an
+  index and the order of a join.
 
 ---
 
 ## Page count
 
-The number of pages from that page down: the page itself, every page under it, and the pages of
-values that are too large for a leaf.
+The number of pages from that page down, with the page itself and the pages of large values.
 
-In the tree above, each record of the root has a page count of 4: the node below and its three
-leaves. So the whole tree has 4 + 4 + 1 pages, and the root alone tells us.
+It may look redundant next to the record count, but it has a different purpose.
 
-It does for sizes what the record count does for the number of keys. A range of keys takes about
-its number of pages times 4096 bytes. We find that number the same way: one path down for each
-end of the range.
-
----
-
-## A flag
-
-The flag says that no value from that page down is too large for its leaf.
-
-A [large value](leaf-page.mdx#large-values) is stored in overflow pages, and the leaf only points
-to them.
-
-To use the space of old pages again, we first have to find every page that is still in use. That
-is a walk over the whole tree. A leaf would be read only to see whether it points to such pages.
-If the flag says that it does not, we do not read the leaf. Leaves are most of the pages of a
-tree, so most of the tree is not read.
+- **We know how big the data is.** Every page has 4096 bytes, so a database of 1,000 pages has
+  about 4 MB of data. On the disk it can be less, as pages are compressed there. The same works
+  for one table or one index, as each of them is a range of keys.
+- **We know what the records are like.** Together with the record count, it tells us about how much
+  space a record takes. Many records in few pages are small, and few records in many pages are
+  large.
+- **We know how much a scan may have to read.** We read pages and not records, so 50 large records
+  in 150 pages can be more work than 2,000 small ones in 60 pages.
 
 ---
 
-## Cost
+## Flags
 
-The summary takes 12 bytes in every record of an internal node. And a write has to bring it up to
-date in every page up to the root. In visaldb, a write already writes each of those pages again,
-so the summary adds no page to a write.
+There are 4 bits for flags. We only use one of them, and the others are for later.
 
-<Tradeoff
-  effects={[
-    {
-      on: "Read",
-      change: "A few pages",
-      kind: "better",
-      note: "To count, skip or measure a range of any size",
-    },
-    {
-      on: "Write",
-      change: "No extra pages",
-      kind: "same",
-      note: "Each page up to the root is written again anyway",
-    },
-    {
-      on: "Size",
-      change: "12 bytes a record",
-      kind: "worse",
-      note: "Fewer records fit in an internal node",
-    },
-  ]}
-/>
+| Bit | Flag            | What it means                                             |
+| --- | --------------- | --------------------------------------------------------- |
+| 1   | No large values | 1 if no value from that page down is too large for its leaf |
+| 2   | Reserved        | Always 0                                                  |
+| 3   | Reserved        | Always 0                                                  |
+| 4   | Reserved        | Always 0                                                  |
 
-Next, we change the tree, with [copy on write](copy-on-write.mdx).
+The first flag tells us whether any leaf below uses overflow pages. This will be very useful later
+on, when we do garbage collection.

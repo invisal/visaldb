@@ -90,7 +90,7 @@ We start at these roots and follow the page IDs down. A page that two trees shar
 once.
 
 Most pages of a tree are leaves, and a leaf has no page IDs, unless it has
-[large values](leaf-page.mdx#large-values). The [flag](internal-page.mdx#a-flag) in the node
+[large values](leaf-page.mdx#large-values). The flag in the node
 above says when it has none. Then the leaf is live, and we do not read it.
 
 Reads and writes go on meanwhile. A page that is written after the start is kept.
