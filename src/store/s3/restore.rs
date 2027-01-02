@@ -90,6 +90,7 @@ impl State {
         let segment = segment.expect("a page is in a known segment");
         segment.live += 1;
         segment.info.died_at = None;
+        self.since.bring_back(id);
         if let Some(old) = self.pages.insert(id, location) {
             self.lose(old.segment, at);
         }
@@ -137,6 +138,7 @@ impl<O: ObjectStore> S3Store<O> {
         {
             return Err(Error::CorruptObject("an old root is in no segment"));
         }
+        self.check_old_segments(&past.pages).await?;
         // Until the end, as the branch is what keeps the pages after that.
         let logged_ids = logged.iter().map(|(id, _)| *id);
         let (_protected, mut missing) = self.bring_back(logged_ids, past.pages)?;
@@ -187,10 +189,10 @@ impl<O: ObjectStore> S3Store<O> {
             changed: 0,
         };
         if base > 0 {
-            let Some(bytes) = self.objects.get(&checkpoint_key(base)).await? else {
+            let on = self.state().bases.get(&base).copied();
+            let Some((checkpoint, _)) = read_checkpoint(&self.objects, base, on).await? else {
                 return Err(self.missing_history().await);
             };
-            let checkpoint = Checkpoint::decode(&bytes)?;
             let info = checkpoint.segments.iter().rev();
             let written = info.clone().find(|info| info.sequence == base);
             if written.map_or(checkpoint.time, |info| info.time) > time {
@@ -321,6 +323,32 @@ impl<O: ObjectStore> S3Store<O> {
             Error::CorruptObject(_) => deleted(),
             error => error,
         }
+    }
+
+    /// Fails if a page that is not in use now is in a segment that reclaim has deleted.
+    ///
+    /// Reclaim only deletes what no restore within the retention needs. But the retention can
+    /// have been shorter before, and the full checkpoint that a newer one is read on top of is
+    /// kept for that one, with pages of segments that are gone. After opening, a segment that
+    /// was deleted since the newest checkpoint still seems to be there, so only asking for it
+    /// tells. A segment with pages in use is never deleted, so only the dead ones are asked for.
+    async fn check_old_segments(&self, pages: &HashMap<PageId, Location>) -> Result<()> {
+        let dead: BTreeSet<u64> = {
+            let state = self.state();
+            let unused = pages.iter().filter(|(id, _)| !state.has_page(**id));
+            let is_dead = |segment: &u64| {
+                let known = state.segments.get(segment);
+                known.is_none_or(|segment| segment.info.died_at.is_some())
+            };
+            unused.map(|(_, at)| at.segment).filter(is_dead).collect()
+        };
+        for segment in dead {
+            let first = self.objects.get_range(&segment_key(segment), 0, 1).await?;
+            if first.is_none() {
+                return Err(deleted());
+            }
+        }
+        Ok(())
     }
 
     /// Adds the pages that GC has forgotten since to the page map, and returns them. No GC

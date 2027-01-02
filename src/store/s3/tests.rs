@@ -9,6 +9,7 @@ use std::{
 
 use super::{
     CHECKPOINT_EVERY, CLOCK, Durability, LocalLog, MIN_RETENTION, S3Options, S3Store,
+    checkpoint_of,
     disk::fake::{DiskFailure, FakeDisk},
     disk_cache::{DiskCache, PIECE},
     headers::AT_ONCE,
@@ -597,6 +598,116 @@ fn reclaim_only_deletes_what_a_checkpoint_covers() {
     }
 }
 
+/// Most checkpoints only have what changed since a full one, and are much smaller.
+#[test]
+fn a_checkpoint_only_has_what_changed_since_a_full_one() {
+    let objects = MemoryObjects::new();
+    let options = || S3Options {
+        checkpoint_every: 5,
+        ..without_compaction()
+    };
+    let store = run(S3Store::open_with(objects.clone(), options())).unwrap();
+    let key = |i: u32| format!("key {i:05}").into_bytes();
+    let mut txn = run(WriteTxn::begin(&store, MAIN_BRANCH)).unwrap();
+    for i in 0..20_000 {
+        run(txn.put(&key(i), &[7; 100])).unwrap();
+    }
+    run(txn.commit()).unwrap();
+    for i in 0..23u32 {
+        put(&store, MAIN_BRANCH, &key(i * 800), b"changed").unwrap();
+        if i % 7 == 0 {
+            run(collect_garbage(&store)).unwrap();
+        }
+    }
+    store.check();
+    let sizes = run(objects.list_sizes("checkpoint/")).unwrap();
+    let (full, on_a_base): (Vec<_>, Vec<_>) = sizes.iter().partition(|(key, _)| !key.contains('-'));
+    assert!(full.len() == 1 && on_a_base.len() >= 3, "{sizes:?}");
+    let base = checkpoint_of(&full[0].0).unwrap().0;
+    for (key, size) in &on_a_base {
+        assert_eq!(checkpoint_of(key).unwrap().1, Some(base));
+        assert!(size * 5 < full[0].1, "{sizes:?}");
+    }
+    let pages = store.state().pages.clone();
+    let content = read_branches(&store);
+    drop(store);
+
+    // Opening reads the newest one and its base, and has the same page map, but for what was
+    // forgotten since, which it finds again.
+    let before = objects.requests();
+    let store = run(S3Store::open_with(objects.clone(), options())).unwrap();
+    assert!(objects.requests().gets - before.gets <= 2 + 5 + 1);
+    store.check();
+    assert!(read_branches(&store) == content);
+    let opened = store.state().pages.clone();
+    assert!(pages.iter().all(|(id, at)| opened.get(id) == Some(at)));
+    assert!(opened.len() > pages.len());
+    run(collect_garbage(&store)).unwrap();
+    // What waited to be forgotten before is gone too.
+    let left = store.state().pages.clone();
+    assert!(left.iter().all(|(id, at)| pages.get(id) == Some(at)));
+    assert!(read_branches(&store) == content);
+
+    // With a full one that is gone, it says so, and does not open with half of the pages.
+    drop(store);
+    run(objects.delete(std::slice::from_ref(&full[0].0))).unwrap();
+    let result = run(S3Store::open_with(objects, options()));
+    assert!(matches!(result, Err(Error::CorruptObject(_))));
+}
+
+/// Where a page is now does not say whether the base has it: compaction can have moved it to a
+/// segment after the base. Then its old place in the base was taken for where it is, and it
+/// came back in a segment that reclaim had deleted.
+#[test]
+fn a_page_that_was_moved_and_then_forgotten_does_not_come_back_from_the_base() {
+    let objects = MemoryObjects::new();
+    let options = || S3Options {
+        checkpoint_every: 1_000,
+        retention: Duration::ZERO,
+        ..without_compaction()
+    };
+    let store = run(S3Store::open_with(objects.clone(), options())).unwrap();
+    // Much that stays, so that what changes is little next to it.
+    let mut txn = run(WriteTxn::begin(&store, MAIN_BRANCH)).unwrap();
+    for i in 0..5_000u32 {
+        run(txn.put(format!("key {i:05}").as_bytes(), &[7; 100])).unwrap();
+    }
+    run(txn.commit()).unwrap();
+    let sparse = sparse_segment(&store);
+    run(collect_garbage(&store)).unwrap();
+    // A full one, with the pages where they are before compaction.
+    run(store.write_checkpoint()).unwrap();
+    let old: Vec<_> = store.state().pages.keys().copied().collect();
+    let chosen = store.pages_to_compact(&S3Options::default());
+    assert!(run(store.move_pages(chosen)).unwrap() > 0);
+    // The large value that was moved is deleted, so its pages are forgotten.
+    let mut txn = run(WriteTxn::begin(&store, MAIN_BRANCH)).unwrap();
+    assert!(run(txn.delete(b"y")).unwrap());
+    run(txn.commit()).unwrap();
+    run(collect_garbage(&store)).unwrap();
+    let is_gone = |store: &S3Store<MemoryObjects>| {
+        let state = store.state();
+        old.iter()
+            .filter(|id| !state.pages.contains_key(id))
+            .count()
+            >= 30
+    };
+    assert!(is_gone(&store));
+    // Reclaim, which the GC runs, has written a checkpoint on top of the full one, and deleted
+    // the segment that the pages were moved from.
+    run(store.reclaim()).unwrap();
+    assert!(!exists(&objects, &segment_key(sparse)));
+    let checkpoints = run(objects.list("checkpoint/", None)).unwrap();
+    assert!(checkpoints.last().unwrap().contains('-'), "{checkpoints:?}");
+    drop(store);
+    let store = run(S3Store::open_with(objects, options())).unwrap();
+    assert!(is_gone(&store));
+    store.check();
+    put(&store, MAIN_BRANCH, b"new", b"value").unwrap();
+    assert_eq!(run(store.compact()).unwrap(), 0);
+    assert_eq!(get(&store, MAIN_BRANCH, b"new"), Some(b"value".to_vec()));
+}
+
 #[test]
 fn only_the_checkpoints_that_a_restore_can_need_are_kept() {
     let options = |retention| S3Options {
@@ -604,7 +715,8 @@ fn only_the_checkpoints_that_a_restore_can_need_are_kept() {
         checkpoint_every: 3,
         ..S3Options::default()
     };
-    for (retention, kept) in [(Duration::ZERO, 1), (Duration::from_secs(3600), 7)] {
+    // Without a retention, the newest one and the full one that it is read on top of.
+    for (retention, kept) in [(Duration::ZERO, 2), (Duration::from_secs(3600), 7)] {
         let objects = MemoryObjects::new();
         let store = run(S3Store::open_with(objects.clone(), options(retention))).unwrap();
         for i in 0..20u8 {

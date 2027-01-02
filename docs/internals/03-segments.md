@@ -17,7 +17,7 @@ back in time too, see [In a directory](#in-a-directory). The code is in `src/sto
 | **Local log** | A file on a local disk with the commits that are not in a segment yet |
 | **Flush** | Uploading everything in the local log as the next segment |
 | **Page map** | In memory: where each live page is, as a segment, where it starts there, and its length |
-| **Checkpoint** | An object with the whole page map at one segment, so that opening is fast |
+| **Checkpoint** | An object with the page map at one segment, so that opening is fast. A **full** one has every page. Most only have what changed since a full one, their **base** |
 | **Page GC** | Finds the pages that nothing needs any more, and removes them from the page map. Only memory changes |
 | **Retired page** | A page that a commit replaced, which is forgotten without a GC once nothing can read the root before that commit |
 | **Compaction** | Copies the live pages of sparse or small segments into a new one |
@@ -106,7 +106,7 @@ encoding](02-pages-and-rows.md#row-encoding).
 | Field | Size | Description |
 |---|---|---|
 | Magic | 8 | `vdbchkp` and a zero byte |
-| Format version | 4 | Always 3 |
+| Format version | 4 | 3 for a full one |
 | Database ID | 16 | |
 | Sequence | 8 | The last segment that it covers |
 | Log | 8 | As in that segment |
@@ -126,6 +126,37 @@ encoding](02-pages-and-rows.md#row-encoding).
 - A checkpoint has nothing that the segments do not have. It only saves reading them all. One is
   written every 100 segments.
 
+#### On top of a full one
+
+A full checkpoint of 100 GB of pages is 100 to 200 MB, which is too much to write every 100
+segments. So most checkpoints are read on top of a full one, their **base**, and only have what
+changed since. Their name has both sequences: `checkpoint/<sequence>-<base>`.
+
+| Differs from a full one | |
+|---|---|
+| Format version | 4 |
+| Base | 8 bytes after the next page ID: the sequence of the full one |
+| Page map | Only the pages that are somewhere else than the base says: those in a segment after the base, and those that a restore brought back |
+| Forgotten | After the page map: the IDs of pages that the base can have and that are not in use any more |
+
+Its segments and branches are complete. Reading it (`Checkpoint::on`): the pages of the base
+without those that are forgotten, then its own pages over them.
+
+- **Each has everything since the base,** not since the checkpoint before it. So any of them
+  needs two objects and no other checkpoint of its kind, and those in between can be deleted.
+- **A full one is written** when there is none yet, and when the pages that changed and the
+  forgotten ones are more than 1 part in 8 of the page map (`FULL_CHECKPOINT_PART`). It is the
+  base from then on. So a full one costs little next to the pages that were written for it.
+- **What it says is kept in memory** (`Since`): the base, the first page ID that the base cannot
+  have, the forgotten pages with a lower ID, and the pages that were brought back. Opening
+  takes it from the newest checkpoint.
+- **A forgotten page is named by its ID, not by where it is.** Compaction can have moved a page
+  of the base to a segment after the base. If it is forgotten then, the base still has it at
+  its old place (see `docs/lessons/066-where-a-page-is-does-not-say-who-has-it.md`).
+- **A full one is what it always was,** format version 3. A version of visaldb from before this
+  refuses to open a database whose newest checkpoint is on top of another, and says that it
+  was made by a newer version.
+
 ## Page IDs are never used again
 
 The memory store uses the ID of a freed page again. Here, IDs only grow. Space comes back by
@@ -138,7 +169,7 @@ moved it, and then both copies are the same.
 
 ## Opening
 
-1. List the checkpoints, and read the newest.
+1. List the checkpoints, and read the newest. If it is on top of a full one, read that too.
 2. List the segments after it, which shows if one is missing, and read their headers, 16 at a
    time. Then read on, in order, until one does not exist, as another server can still write.
 3. Apply each header to the page map.
@@ -410,6 +441,13 @@ Reclaim also deletes checkpoints, except the newest one written at or before the
 all after it, so that a restore within the retention finds one before its time. It never deletes
 the newest checkpoint. If a dead segment is old enough but no checkpoint covers it, reclaim writes
 one first.
+
+It also keeps the full checkpoint that the oldest of those is on top of. That one is older, and
+has pages of segments that reclaim deleted: alone, it is not a state that a restore can go back
+to. Nothing asks for it alone within the retention. But the retention can be made longer, and
+after opening, a segment that was deleted since the newest checkpoint still seems to be there.
+So a restore asks whether each dead segment that it brings pages back from still exists
+(`check_old_segments`), and says that the history is deleted if one does not.
 
 It deletes the logs whose segment is older than the retention: a restore needs the first log
 *after* its time. They are listed once after opening, together with the checkpoints.

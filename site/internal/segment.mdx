@@ -93,6 +93,7 @@ data/
     00000000000000000042    The log file with the commits between segment 41 and 42
   checkpoint/
     00000000000000000040    The page map at segment 40
+    00000000000000000140-00000000000000000040    What changed from segment 40 to 140
 ```
 
 In object storage, these are the names of the objects.
@@ -212,11 +213,39 @@ opened, the page map is built from the headers of its segments, in order. The ne
 a page ID wins.
 
 Reading every header since the first segment would take longer and longer. So after every 100
-segments, a **checkpoint** is written: a file with the whole page map at that segment. For 1 GB
-of pages, it takes about 1 to 2 MB.
+segments, a **checkpoint** is written: a file with the page map at that segment.
 
-Opening reads the newest checkpoint, then the headers of the segments after it, and then what
-[the log](log.mdx#after-a-crash) has that no segment has yet.
+A **full** checkpoint has the whole page map. For 1 GB of pages, it takes about 1 to 2 MB, so
+for 100 GB it would be 100 to 200 MB after every 100 segments. Most checkpoints are therefore
+written **on top of** a full one, and only have what changed since:
+
+| Part                | What it has                                                        |
+| ------------------- | ------------------------------------------------------------------ |
+| Pages               | Those that are somewhere else than the full one says               |
+| Forgotten           | The IDs of pages of the full one that are no longer in use         |
+| Segments, branches  | All of them, as in a full one                                      |
+
+```text
+full, at segment 40          on top of it, at segment 140      the page map at 140
+
+page 40 -> segment 7         page 41 -> segment 120            page 40 -> segment 7
+page 41 -> segment 7         page 90 -> segment 133            page 41 -> segment 120
+page 52 -> segment 7         forgotten: 52                     page 57 -> segment 9
+page 57 -> segment 9                                           page 90 -> segment 133
+```
+
+Each of them has everything since the full one, not since the checkpoint before it. So two
+files are enough for any of them. Once the changes are more than 1 part in 8 of the page map, a
+new full one is written, and the next ones are on top of that.
+
+Opening reads the newest checkpoint, with its full one if it has one, then the headers of the
+segments after it, and then what [the log](log.mdx#after-a-crash) has that no segment has yet.
+
+<Tradeoff>
+  A checkpoint is small as long as little of the database changed, however large the database
+  is. The price is a second file to read, and that a full one has to stay for as long as one
+  on top of it is needed.
+</Tradeoff>
 
 ---
 

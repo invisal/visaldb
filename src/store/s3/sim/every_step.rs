@@ -195,7 +195,7 @@ struct Story {
 const STORIES: [Story; 3] = [
     Story {
         steps: EVERYTHING,
-        checkpoint_every: 4,
+        checkpoint_every: 3,
     },
     Story {
         steps: GC_AFTER_A_RESTORE,
@@ -923,6 +923,18 @@ fn fail_at_every_request<P: Place>(has_log: bool) {
     for (name, prefix) in needed {
         let is_there = |request: &&Request| request.name == name && request.key.starts_with(prefix);
         assert!(all.iter().any(is_there), "no {name} of {prefix}");
+    }
+    // Both kinds: a full one, and one that is read on top of it.
+    for (name, on_a_base) in [("PUT", false), ("PUT", true), ("DELETE", true)] {
+        let is_there = all.iter().any(|request| {
+            let is_kind =
+                request.key.starts_with("checkpoint/") && request.key.contains('-') == on_a_base;
+            request.name == name && is_kind
+        });
+        assert!(
+            is_there,
+            "no {name} of a checkpoint, on a base: {on_a_base}"
+        );
     }
 }
 

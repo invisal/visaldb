@@ -16,6 +16,21 @@
 //!
 //! Both lists are sorted, and their numbers are close to each other, so most take one or two
 //! bytes. A page map of 1 GB of pages takes about 1–2 MB.
+//!
+//! That is too much to write after every 100 segments of a large database. So most checkpoints
+//! only have what changed since a **full** one, their `base`, and are read on top of it:
+//!
+//! ```text
+//! ... next page ID, the sequence of the base, branches
+//! segments: all of them, as above
+//! page map: only the pages that are somewhere else than the base says
+//! forgotten: count, then for each page of the base that is no longer in use, the difference
+//!            to the page ID before
+//! CRC-32 of all of the above
+//! ```
+//!
+//! Each of them has everything since the base, and not since the checkpoint before it. So two
+//! objects are enough for any of them, and no checkpoint needs another one of its kind.
 
 use std::collections::BTreeMap;
 
@@ -23,7 +38,10 @@ use super::encoding::{DatabaseId, Reader, Writer, check_kind, checked};
 use crate::store::{Error, PAGE_SIZE, PageId, Result, Root};
 
 const MAGIC: &[u8; 8] = b"vdbchkp\0";
+/// Of a full one, which has every page.
 const FORMAT_VERSION: u32 = 3;
+/// Of one that is read on top of a full one.
+const ON_A_BASE: u32 = 4;
 
 /// Where a page is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,19 +93,36 @@ pub struct Checkpoint {
     pub segments: Vec<SegmentInfo>,
     /// In increasing order of page ID. Each is in one of `segments`.
     pub pages: Vec<(PageId, Location)>,
+    /// The full checkpoint that this one is read on top of, or 0 if it is full itself. Then
+    /// `pages` only has those that the base does not have at the same place.
+    pub base: u64,
+    /// The pages of the base that are no longer in use, in increasing order. None if full.
+    pub forgotten: Vec<PageId>,
 }
 
 impl Checkpoint {
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut writer = Writer::default();
         writer.bytes(MAGIC);
-        writer.u32(FORMAT_VERSION);
+        let is_after = self.base != 0 && self.base >= self.sequence;
+        if is_after || self.base == 0 && !self.forgotten.is_empty() {
+            return Err(Error::InvalidCommit("a checkpoint has a wrong base"));
+        }
+        // A full one is what it always was, so that older versions can read it.
+        writer.u32(if self.base == 0 {
+            FORMAT_VERSION
+        } else {
+            ON_A_BASE
+        });
         writer.bytes(&self.database.0);
         writer.u64(self.sequence);
         writer.u64(self.log);
         writer.u64(self.time);
         writer.u64(self.changed);
         writer.u64(self.next_page_id);
+        if self.base != 0 {
+            writer.u64(self.base);
+        }
         writer.branches(&self.branches)?;
 
         writer.varint(self.segments.len() as u64);
@@ -121,13 +156,25 @@ impl Checkpoint {
         }
 
         write_places(&mut writer, &self.pages)?;
+        if self.base != 0 {
+            writer.varint(self.forgotten.len() as u64);
+            let mut before = None;
+            for page in &self.forgotten {
+                if before.is_some_and(|before| page.0 <= before) {
+                    return Err(Error::InvalidCommit("pages must be in increasing order"));
+                }
+                writer.varint(page.0 - before.unwrap_or(0));
+                before = Some(page.0);
+            }
+        }
         writer.checksum();
         Ok(writer.0)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut reader = Reader(bytes);
-        check_kind(&mut reader, MAGIC, FORMAT_VERSION)?;
+        let is_full = bytes.get(8..12) == Some(FORMAT_VERSION.to_le_bytes().as_slice());
+        let version = if is_full { FORMAT_VERSION } else { ON_A_BASE };
+        check_kind(&mut Reader(bytes), MAGIC, version)?;
         let mut reader = Reader(&checked(bytes)?[12..]);
         let database = DatabaseId(reader.array()?);
         let sequence = reader.u64()?;
@@ -135,8 +182,12 @@ impl Checkpoint {
         let time = reader.u64()?;
         let changed = reader.u64()?;
         let next_page_id = reader.u64()?;
-        let branches = reader.branches()?;
         let malformed = Error::CorruptObject("malformed, although its checksum is right");
+        let base = if is_full { 0 } else { reader.u64()? };
+        if !is_full && (base == 0 || base >= sequence) {
+            return Err(malformed);
+        }
+        let branches = reader.branches()?;
 
         let count = reader.count()?;
         let mut segments: Vec<SegmentInfo> = Vec::with_capacity(count);
@@ -197,6 +248,22 @@ impl Checkpoint {
                 ));
             }
         }
+        let mut forgotten: Vec<PageId> = Vec::new();
+        if !is_full {
+            let count = reader.count()?;
+            forgotten.reserve(count);
+            for _ in 0..count {
+                let step = reader.varint()?;
+                let before = forgotten.last().map(|page| page.0);
+                if step == 0 && before.is_some() {
+                    return Err(Error::CorruptObject("its pages are not in order"));
+                }
+                let id = before.unwrap_or(0).checked_add(step);
+                forgotten.push(PageId(
+                    id.ok_or(Error::CorruptObject("a page ID is too large"))?,
+                ));
+            }
+        }
         reader.end()?;
         Ok(Self {
             database,
@@ -208,7 +275,44 @@ impl Checkpoint {
             branches,
             segments,
             pages,
+            base,
+            forgotten,
         })
+    }
+
+    /// Puts this one on top of its base, which gives the page map of this one. `base` and
+    /// `forgotten` stay as they are, for whoever writes the next one on the same base.
+    pub fn on(mut self, base: Checkpoint) -> Result<Self> {
+        if self.base != base.sequence || base.base != 0 || self.database != base.database {
+            return Err(Error::CorruptObject(
+                "a checkpoint is not on top of the one that it names",
+            ));
+        }
+        let is_known = |location: &Location| {
+            let by_sequence = |info: &SegmentInfo| info.sequence;
+            (self.segments)
+                .binary_search_by_key(&location.segment, by_sequence)
+                .is_ok()
+        };
+        let mut pages = Vec::with_capacity(base.pages.len() + self.pages.len());
+        let mut changed = std::mem::take(&mut self.pages).into_iter().peekable();
+        let mut forgotten = self.forgotten.iter().peekable();
+        for (id, location) in base.pages {
+            while let Some(page) = changed.next_if(|(changed, _)| *changed < id) {
+                pages.push(page);
+            }
+            while forgotten.next_if(|forgotten| **forgotten < id).is_some() {}
+            if let Some(page) = changed.next_if(|(changed, _)| *changed == id) {
+                pages.push(page);
+            // A segment that is gone had no page in use: what the base has of it is garbage
+            // that nobody said, as after a crash.
+            } else if forgotten.peek() != Some(&&id) && is_known(&location) {
+                pages.push((id, location));
+            }
+        }
+        pages.extend(changed);
+        self.pages = pages;
+        Ok(self)
     }
 }
 
@@ -285,6 +389,8 @@ mod tests {
             )]),
             segments,
             pages,
+            base: 0,
+            forgotten: Vec::new(),
         }
     }
 
@@ -336,6 +442,72 @@ mod tests {
         let checkpoint = checkpoint(segments, pages);
         let bytes = checkpoint.encode().unwrap();
         assert_eq!(Checkpoint::decode(&bytes).unwrap(), checkpoint);
+    }
+
+    #[test]
+    fn one_on_a_base_comes_back_and_gives_the_page_map_with_it() {
+        let list = |count| (1..=count).map(|sequence| segment(sequence, sequence, 9, None));
+        let base = checkpoint(
+            list(3).collect(),
+            vec![
+                (PageId(1), at(1, 0)),
+                (PageId(2), at(1, 1)),
+                (PageId(4), at(2, 0)),
+                (PageId(5), at(3, 0)),
+                (PageId(6), at(3, 1)),
+            ],
+        );
+        // Without segment 2, which reclaim has deleted: page 4 was garbage that nobody said.
+        let segments: Vec<_> = list(5).filter(|info| info.sequence != 2).collect();
+        let mut changed = checkpoint(
+            segments,
+            // Page 2 was moved, page 3 was brought back, and 7 and 9 are new.
+            vec![
+                (PageId(2), at(4, 0)),
+                (PageId(3), at(1, 2)),
+                (PageId(7), at(4, 1)),
+                (PageId(9), at(5, 0)),
+            ],
+        );
+        changed.base = 3;
+        changed.forgotten = vec![PageId(5), PageId(8)];
+        let bytes = changed.encode().unwrap();
+        assert_eq!(Checkpoint::decode(&bytes).unwrap(), changed);
+        // A full one is what it always was.
+        assert_eq!(base.encode().unwrap()[8..12], FORMAT_VERSION.to_le_bytes());
+        assert_eq!(bytes[8..12], ON_A_BASE.to_le_bytes());
+
+        let whole = changed.clone().on(base.clone()).unwrap();
+        assert_eq!(
+            whole.pages,
+            vec![
+                (PageId(1), at(1, 0)),
+                (PageId(2), at(4, 0)),
+                (PageId(3), at(1, 2)),
+                (PageId(6), at(3, 1)),
+                (PageId(7), at(4, 1)),
+                (PageId(9), at(5, 0)),
+            ]
+        );
+        assert_eq!((whole.sequence, whole.base), (5, 3));
+        assert_eq!(whole.segments, changed.segments);
+
+        // Only on the one that it names, and never on one that is not full.
+        let mut other = base.clone();
+        other.segments.pop();
+        other.pages.truncate(3);
+        other.sequence = 2;
+        assert!(changed.clone().on(other).is_err());
+        assert!(changed.clone().on(changed.clone()).is_err());
+        // The base is before it, and a full one has nothing that was forgotten.
+        let mut wrong = changed.clone();
+        wrong.base = 5;
+        assert!(wrong.encode().is_err());
+        let mut wrong = base;
+        wrong.forgotten = vec![PageId(1)];
+        assert!(wrong.encode().is_err());
+        changed.forgotten = vec![PageId(8), PageId(5)];
+        assert!(changed.encode().is_err());
     }
 
     #[test]
@@ -438,9 +610,6 @@ mod tests {
         for older in 0..FORMAT_VERSION {
             assert_eq!(reason(older), "in a format that is no longer known");
         }
-        assert_eq!(
-            reason(FORMAT_VERSION + 1),
-            "made by a newer version of visaldb"
-        );
+        assert_eq!(reason(ON_A_BASE + 1), "made by a newer version of visaldb");
     }
 }

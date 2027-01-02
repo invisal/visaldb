@@ -101,6 +101,32 @@ fn checkpoint_key(sequence: u64) -> String {
     format!("checkpoint/{sequence:020}")
 }
 
+/// Of a checkpoint that is read on top of the full one of segment `base`. The name says the
+/// base, so that a list shows which full ones are still needed.
+fn checkpoint_on_key(sequence: u64, base: u64) -> String {
+    format!("checkpoint/{sequence:020}-{base:020}")
+}
+
+/// The sequence of a checkpoint, and that of its base if it is not full.
+fn checkpoint_of(key: &str) -> Option<(u64, Option<u64>)> {
+    let name = key.strip_prefix("checkpoint/")?;
+    match name.split_once('-') {
+        Some((sequence, base)) => Some((sequence.parse().ok()?, Some(base.parse().ok()?))),
+        None => Some((name.parse().ok()?, None)),
+    }
+}
+
+/// A checkpoint only has what changed since a full one, unless that is more than one part in
+/// this many of the page map. Then a full one is written, which is the base from then on.
+/// So a checkpoint of a large database is small as long as little of it changed, and what
+/// the full ones cost is little next to the pages that were written for them.
+#[cfg(not(test))]
+const FULL_CHECKPOINT_PART: usize = 8;
+
+/// So that the tests and simulations, whose databases are small, write both kinds.
+#[cfg(test)]
+const FULL_CHECKPOINT_PART: usize = 1;
+
 /// Milliseconds since 1970.
 fn now() -> u64 {
     #[cfg(test)]
@@ -257,6 +283,8 @@ pub struct S3Store<O> {
     /// Taken by reclaim, so that only one runs, and by a restore, so that none does. Before
     /// `turns`.
     reclaim_turns: Turns,
+    /// One checkpoint is written at a time.
+    checkpoint_turns: Turns,
     space: Space,
     /// Never locked while waiting for a request.
     state: RwLock<State>,
@@ -305,6 +333,10 @@ struct State {
     checkpoint: u64,
     /// The sequences of all checkpoints in the objects.
     checkpoints: BTreeSet<u64>,
+    /// For each of `checkpoints` that is not full, the full one that it is read on top of.
+    bases: BTreeMap<u64, u64>,
+    /// What the next checkpoint leaves to its base, see `Since`.
+    since: Since,
     /// When a request that proved this writer to be the newest was sent: one that created a
     /// segment where the next one belongs. Until half of the retention after it, no segment
     /// after this writer's newest one can have been deleted.
@@ -396,6 +428,46 @@ impl Retired {
 }
 
 /// A segment that is still in the objects.
+/// What a checkpoint has to say on top of the full one that is its base.
+///
+/// A page that was written since the base is in a later segment than the base, so the page map
+/// shows it. These two are what it does not show. They are of all the time since the base, as
+/// each checkpoint has everything since then. Opening takes them from the newest checkpoint.
+#[derive(Default)]
+struct Since {
+    /// The sequence of the newest full checkpoint, or 0 if there is none.
+    base: u64,
+    /// The first page ID that the base cannot have, as it was not made yet. While a full
+    /// checkpoint is written, already that of the new one: it can have what is forgotten
+    /// meanwhile.
+    next: u64,
+    /// Pages that the base can have and that are not in use any more. Where such a page is
+    /// now does not say it: compaction can have moved it to a segment after the base.
+    forgotten: BTreeSet<PageId>,
+    /// Pages that a restore brought back. They are where they always were, which is in a
+    /// segment from before the base, and the base need not have them.
+    back: BTreeSet<PageId>,
+}
+
+impl Since {
+    fn forget(&mut self, id: PageId) {
+        self.back.remove(&id);
+        if id.0 < self.next {
+            self.forgotten.insert(id);
+        }
+    }
+
+    fn bring_back(&mut self, id: PageId) {
+        self.forgotten.remove(&id);
+        self.back.insert(id);
+    }
+
+    /// Whether a checkpoint on top of the base has to say where this page is.
+    fn has_moved(&self, id: PageId, location: Location) -> bool {
+        location.segment > self.base || self.back.contains(&id)
+    }
+}
+
 struct Segment {
     info: SegmentInfo,
     /// How many of its pages the page map has. Not saved, as the page map says it.
@@ -738,6 +810,7 @@ impl State {
         let at = self.sequence + 1;
         for id in ids {
             if let Some(location) = self.pages.remove(id) {
+                self.since.forget(*id);
                 self.lose(location.segment, at);
             } else if let Some(local) = &mut self.local {
                 local.pages.remove(id);
@@ -780,7 +853,11 @@ impl State {
             .rev()
             .find(|sequence| is_old(sequence));
         let needed = needed.map_or(0, |sequence| (*sequence).min(self.checkpoint));
-        let checkpoints = self.checkpoints.range(..needed).copied().collect();
+        // But the full one that it is read on top of. Nothing else is: every checkpoint has
+        // everything since its base.
+        let base = self.bases.get(&needed);
+        let earlier = self.checkpoints.range(..needed).copied();
+        let checkpoints = earlier.filter(|sequence| Some(sequence) != base).collect();
         let segments = self.segments.iter().filter(|(_, segment)| {
             let died_at = segment.info.died_at;
             died_at.is_some_and(|died_at| died_at <= needed) && self.died_before(segment, before)
@@ -989,6 +1066,7 @@ impl<O: ObjectStore> S3Store<O> {
                 options: options.clone(),
                 writer,
                 reclaim_turns: Turns::default(),
+                checkpoint_turns: Turns::default(),
                 space: Space::without_reuse(loaded.next_page_id),
                 state: RwLock::new(loaded.state),
                 turns: Turns::default(),
@@ -1675,10 +1753,9 @@ impl<O: ObjectStore> S3Store<O> {
     /// Whether another writer has a checkpoint newer than the newest segment of this one.
     async fn is_replaced(&self) -> Result<bool> {
         let newest = self.state().sequence;
-        let newer = self
-            .objects
-            .list("checkpoint/", Some(&checkpoint_key(newest)))
-            .await?;
+        // After both names that a checkpoint of the newest segment can have.
+        let after = format!("{}/", checkpoint_key(newest));
+        let newer = self.objects.list("checkpoint/", Some(&after)).await?;
         Ok(!newer.is_empty())
     }
 
@@ -1707,8 +1784,12 @@ impl<O: ObjectStore> S3Store<O> {
         }
     }
 
-    /// Saves the page map of the newest segment, unless there is a checkpoint of it already.
+    /// Saves the page map of the newest segment, unless there is a checkpoint of it already,
+    /// or another one is being written.
     async fn write_checkpoint(&self) -> Result<()> {
+        let Some(_turn) = self.checkpoint_turns.try_take() else {
+            return Ok(());
+        };
         let mut checkpoint = {
             let state = self.state();
             if state.sequence == state.checkpoint {
@@ -1728,36 +1809,101 @@ impl<O: ObjectStore> S3Store<O> {
                     .map(|segment| segment.info)
                     .collect(),
                 pages: Vec::new(),
+                base: state.since.base,
+                forgotten: Vec::new(),
             }
         };
-        // In parts, so the map can change meanwhile. A page that is forgotten or brought back
-        // can be in it or not: forgotten, it is garbage that opening finds again, and a page
-        // that is brought back is also in the segment of its restore, which is a later one.
-        // But a new segment can move pages to where this checkpoint knows no segment.
-        let mut is_same = true;
-        self.scan_pages(|state, found| {
-            is_same = state.sequence == checkpoint.sequence;
-            checkpoint.pages.extend_from_slice(found);
-            is_same
-        });
-        if !is_same {
-            // The next segment is due for one too.
+        // First what changed since the base. If that is much, everything.
+        let mut count = 0;
+        let mut is_same = checkpoint.base != 0;
+        if checkpoint.base != 0 {
+            self.scan_pages(|state, found| {
+                is_same = state.sequence == checkpoint.sequence;
+                count += found.len();
+                let moved = found
+                    .iter()
+                    .filter(|(id, at)| state.since.has_moved(*id, *at));
+                checkpoint.pages.extend(moved);
+                is_same
+            });
+            let state = self.state();
+            if !is_same || state.sequence != checkpoint.sequence {
+                // A new segment can move pages to where this checkpoint knows no segment. The
+                // next segment is due for one too.
+                return Ok(());
+            }
+            checkpoint.forgotten = state.since.forgotten.iter().copied().collect();
+        }
+        let changes = checkpoint.pages.len() + checkpoint.forgotten.len();
+        let is_full = checkpoint.base == 0 || changes > count / FULL_CHECKPOINT_PART;
+        // What was said since the old base. A full one has it, and what comes while it is
+        // made stays for the next.
+        let mut said = Since::default();
+        if is_full {
+            checkpoint.base = 0;
+            checkpoint.pages.clear();
+            checkpoint.forgotten.clear();
+            {
+                let mut state = self.state_mut();
+                is_same = state.sequence == checkpoint.sequence;
+                said.forgotten = std::mem::take(&mut state.since.forgotten);
+                said.back = std::mem::take(&mut state.since.back);
+                // From here on, also what only the new one can have. If it is not written
+                // after all, that names pages that the old base does not have, which is
+                // harmless.
+                state.since.next = state.since.next.max(checkpoint.next_page_id);
+            }
+            // In parts, so the map can change meanwhile. A page that is forgotten or brought
+            // back can be in it or not: forgotten, it is garbage that opening finds again,
+            // and a page that is brought back is also in the segment of its restore, which
+            // is a later one.
+            self.scan_pages(|state, found| {
+                is_same &= state.sequence == checkpoint.sequence;
+                checkpoint.pages.extend_from_slice(found);
+                is_same
+            });
+        }
+        let result = match is_same {
+            true => self.put_checkpoint(&checkpoint).await,
+            false => Ok(false),
+        };
+        let mut state = self.state_mut();
+        if !matches!(result, Ok(true)) {
+            // The base is what it was, so this is still to be said.
+            state.since.forgotten.append(&mut said.forgotten);
+            state.since.back.append(&mut said.back);
+        }
+        if !result? {
             return Ok(());
         }
+        if is_full {
+            // What was forgotten meanwhile can be in this one, or not.
+            state.since.base = checkpoint.sequence;
+        } else {
+            state.bases.insert(checkpoint.sequence, checkpoint.base);
+        }
+        state.checkpoints.insert(checkpoint.sequence);
+        state.checkpoint = state.checkpoint.max(checkpoint.sequence);
+        Ok(())
+    }
+
+    /// Returns whether it is there now.
+    async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<bool> {
+        let sequence = checkpoint.sequence;
+        let key = match checkpoint.base {
+            0 => checkpoint_key(sequence),
+            base => checkpoint_on_key(sequence, base),
+        };
         let bytes = checkpoint.encode()?;
         let size = bytes.len() as u64;
-        let key = checkpoint_key(checkpoint.sequence);
-        // Without the turn, so another can be writing the same. Both are right.
+        // Another writer can be writing the same. Both are right.
         if self.objects.put_new(&key, bytes).await? == Put::Exists
             && self.objects.get(&key).await?.is_none()
         {
             return Err(Error::CorruptObject("a checkpoint went missing"));
         }
-        self.checkpoint_sizes().insert(checkpoint.sequence, size);
-        let mut state = self.state_mut();
-        state.checkpoints.insert(checkpoint.sequence);
-        state.checkpoint = state.checkpoint.max(checkpoint.sequence);
-        Ok(())
+        self.checkpoint_sizes().insert(sequence, size);
+        Ok(true)
     }
 
     /// Deletes the segments that died longer ago than the retention, and the checkpoints that
@@ -1803,18 +1949,27 @@ impl<O: ObjectStore> S3Store<O> {
         if needs_checkpoint {
             self.write_checkpoint().await?;
         }
-        let (segments, checkpoints) = self.state().to_reclaim(before);
-        let keys = |sequences: &[u64], key: fn(u64) -> String| -> Vec<_> {
-            sequences.iter().map(|sequence| key(*sequence)).collect()
+        let (segments, checkpoints, keys) = {
+            let state = self.state();
+            let (segments, checkpoints) = state.to_reclaim(before);
+            let key = |sequence: &u64| match state.bases.get(sequence) {
+                Some(base) => checkpoint_on_key(*sequence, *base),
+                None => checkpoint_key(*sequence),
+            };
+            let keys: Vec<_> = checkpoints.iter().map(key).collect();
+            (segments, checkpoints, keys)
         };
         // First these, and all of them: a restore must never start from a checkpoint with pages
         // in a segment that is deleted.
-        if !checkpoints.is_empty() {
-            let keys = keys(&checkpoints, checkpoint_key);
+        if !keys.is_empty() {
             self.objects.delete(&keys).await?;
         }
         if !segments.is_empty() {
-            self.objects.delete(&keys(&segments, segment_key)).await?;
+            let keys: Vec<_> = segments
+                .iter()
+                .map(|segment| segment_key(*segment))
+                .collect();
+            self.objects.delete(&keys).await?;
         }
         {
             let mut state = self.state_mut();
@@ -1826,6 +1981,7 @@ impl<O: ObjectStore> S3Store<O> {
             }
             for sequence in &checkpoints {
                 state.checkpoints.remove(sequence);
+                state.bases.remove(sequence);
             }
         }
         self.checkpoint_sizes()
@@ -1848,10 +2004,9 @@ impl<O: ObjectStore> S3Store<O> {
         };
         let is_waiting = self.log.is_some() && self.log().has_history_before(through);
         let checkpoints = self.objects.list_sizes("checkpoint/").await?;
-        let sizes = checkpoints.iter().filter_map(|(key, size)| {
-            let sequence = key.strip_prefix("checkpoint/")?.parse().ok()?;
-            Some((sequence, *size))
-        });
+        let sizes = checkpoints
+            .iter()
+            .filter_map(|(key, size)| Some((checkpoint_of(key)?.0, *size)));
         self.checkpoint_sizes().extend(sizes);
         let logs = self.objects.list_sizes("log/").await?;
         let listed = logs
@@ -2142,16 +2297,66 @@ struct Loaded {
     next_page_id: u64,
 }
 
+/// Reads the checkpoint of a segment, on top of its base if it is not a full one. Also returns
+/// what the next one on the same base has to say again. `None` if an object is not there.
+async fn read_checkpoint(
+    objects: &impl ObjectStore,
+    sequence: u64,
+    base: Option<u64>,
+) -> Result<Option<(Checkpoint, Since)>> {
+    let wrong_name = Error::CorruptObject("a checkpoint has the wrong name");
+    let key = match base {
+        Some(base) => checkpoint_on_key(sequence, base),
+        None => checkpoint_key(sequence),
+    };
+    let Some(bytes) = objects.get(&key).await? else {
+        return Ok(None);
+    };
+    let checkpoint = Checkpoint::decode(&bytes)?;
+    if checkpoint.sequence != sequence || checkpoint.base != base.unwrap_or(0) {
+        return Err(wrong_name);
+    }
+    let Some(base) = base else {
+        let since = Since {
+            base: sequence,
+            next: checkpoint.next_page_id,
+            ..Since::default()
+        };
+        return Ok(Some((checkpoint, since)));
+    };
+    let Some(bytes) = objects.get(&checkpoint_key(base)).await? else {
+        return Ok(None);
+    };
+    let full = Checkpoint::decode(&bytes)?;
+    if full.sequence != base {
+        return Err(wrong_name);
+    }
+    // Written since the base, a page is in a later segment.
+    let back = checkpoint.pages.iter().filter(|(_, at)| at.segment <= base);
+    let since = Since {
+        base,
+        next: full.next_page_id,
+        forgotten: checkpoint.forgotten.iter().copied().collect(),
+        back: back.map(|(id, _)| *id).collect(),
+    };
+    Ok(Some((checkpoint.on(full)?, since)))
+}
+
 /// Reads the newest checkpoint and the segments after it. Returns `None` if there is nothing.
 async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
     let checkpoints = objects.list("checkpoint/", None).await?;
-    let (mut state, mut next_page_id, mut database) = match checkpoints.last() {
-        Some(key) => {
+    // Only ours are here. If two writers made one of each kind for a segment, the full one.
+    let mut bases: BTreeMap<u64, Option<u64>> = BTreeMap::new();
+    for (sequence, base) in checkpoints.iter().filter_map(|key| checkpoint_of(key)) {
+        let known = bases.entry(sequence).or_insert(base);
+        *known = known.and(base);
+    }
+    let (mut state, mut next_page_id, mut database) = match bases.last_key_value() {
+        Some((sequence, base)) => {
             let missing = Error::CorruptObject("the newest checkpoint went missing");
-            let checkpoint = Checkpoint::decode(&objects.get(key).await?.ok_or(missing)?)?;
-            if *key != checkpoint_key(checkpoint.sequence) {
-                return Err(Error::CorruptObject("a checkpoint has the wrong name"));
-            }
+            let (checkpoint, since) = read_checkpoint(objects, *sequence, *base)
+                .await?
+                .ok_or(missing)?;
             let pages: BTreeMap<_, _> = checkpoint.pages.into_iter().collect();
             let mut live: HashMap<u64, u32> = HashMap::new();
             for location in pages.values() {
@@ -2175,7 +2380,11 @@ async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
                 pages,
                 segments: checkpoint.segments.into_iter().map(segment).collect(),
                 checkpoint: checkpoint.sequence,
-                checkpoints: BTreeSet::new(),
+                checkpoints: bases.keys().copied().collect(),
+                bases: (bases.iter())
+                    .filter_map(|(sequence, base)| Some((*sequence, (*base)?)))
+                    .collect(),
+                since,
                 contact: Moment::now(),
                 unsure: None,
                 taken_over: false,
@@ -2187,14 +2396,6 @@ async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
                 #[cfg(test)]
                 moved: 0,
             };
-            let mut state = state;
-            for key in &checkpoints {
-                // Only ours are here, and `list` gives them sorted.
-                if let Some(sequence) = key.strip_prefix("checkpoint/").and_then(|s| s.parse().ok())
-                {
-                    state.checkpoints.insert(sequence);
-                }
-            }
             (state, checkpoint.next_page_id, Some(checkpoint.database))
         }
         None => {
@@ -2208,6 +2409,8 @@ async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
                 segments: BTreeMap::new(),
                 checkpoint: 0,
                 checkpoints: BTreeSet::new(),
+                bases: BTreeMap::new(),
+                since: Since::default(),
                 contact: Moment::now(),
                 unsure: None,
                 taken_over: false,
@@ -2294,6 +2497,8 @@ async fn create(objects: &impl ObjectStore, writer: u64, log: u64) -> Result<Opt
         segments: BTreeMap::new(),
         checkpoint: 0,
         checkpoints: BTreeSet::new(),
+        bases: BTreeMap::new(),
+        since: Since::default(),
         contact: Moment::now(),
         unsure: None,
         taken_over: false,
@@ -2345,6 +2550,7 @@ fn recover(options: &LocalLog, loaded: &mut Loaded) -> Result<Log> {
                 let at = state.sequence + 1;
                 for id in local.pages.keys() {
                     if let Some(location) = state.pages.remove(id) {
+                        state.since.forget(*id);
                         state.lose(location.segment, at);
                     }
                 }
