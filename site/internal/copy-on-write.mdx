@@ -1,66 +1,93 @@
-import { Call, tree, write } from "../src/guide";
+import { Call, tree, write, writeInPlace } from "../src/guide";
 import { BTree } from "../src/illustrations/b-tree";
+import { Note } from "../src/note";
 
 # Copy on write
 
-So far, we only read the tree. A write has to change a page, and there are two ways to do it:
+Now we know how the tree and its pages are structured. Next, we have to decide what happens when
+we write. There are two ways.
 
-| Way           | What a write does                                                   |
-| ------------- | ------------------------------------------------------------------- |
-| In place      | Changes the bytes of the page where it is                           |
-| Copy on write | Writes a copy of the page with the change. The old page stays as it is |
+- **In place** changes the page where it is.
+- **Copy on write** leaves the page as it is, and writes a copy with the change.
 
-We copy on write. A page that is written never changes.
+Let's explore them one by one, with <Call>Put(95, value)</Call>. The key 95 belongs in the last
+leaf.
 
 ---
 
-## One write
+## In place
 
-Let's take an example: <Call>Put(95, value)</Call>. The key 95 belongs in the last leaf.
+This looks like the obvious way. Only one page changes, so we write only that page.
 
-We write a copy of that leaf with 95 in it. The copy is a new page with a new ID. The node above
-has the ID of the old leaf, so it needs a copy as well, with the new ID. And so does the root.
+<figure>
+  <BTree label="The tree with 95 in its last leaf, the only page that changed" root={writeInPlace(tree, 95)} />
+  <figcaption>In color, the only page that is written.</figcaption>
+</figure>
+
+It is efficient. However, the old page is gone, and this raises some questions.
+
+- What do other transactions see? They may still be reading that page, and should not see a change
+  that is not committed.
+- What if we have to roll back? The old values were overwritten, so we need them from somewhere
+  else.
+- What if there is a crash in the middle of the write? The page can be half old and half new, and
+  then it is corrupt.
+
+Each of these can be solved, but each needs something more.
+
+<Note>
+  PostgreSQL does not overwrite a row. An update adds a new version of the row and [leaves the old
+  one](https://www.postgresql.org/docs/current/routine-vacuuming.html), which other transactions
+  can still read, and which is still there after a rollback. For a crash, it writes the [whole
+  page](https://www.postgresql.org/docs/current/runtime-config-wal.html#GUC-FULL-PAGE-WRITES) to
+  its log the first time that the page changes after a checkpoint.
+
+  MySQL overwrites the row, and keeps what it was before in an [undo
+  log](https://dev.mysql.com/doc/refman/8.4/en/innodb-multi-versioning.html). From there, it rolls
+  back, and builds the old version for other transactions. For a crash, it writes each page to a
+  [second place](https://dev.mysql.com/doc/refman/8.4/en/innodb-doublewrite-buffer.html) first.
+</Note>
+
+---
+
+## Copy on write
+
+Another idea is that a page is **immutable**. Once it is written, it can never be changed. We can
+only write new pages.
+
+So <Call>Put(95, value)</Call> does not touch the leaf. It writes a new page, which is a copy of
+the leaf with 95 in it. The parent has to link to this new page, but the parent cannot be changed
+either. So it gets a new page as well, and so does its own parent, all the way up to the root.
 
 <figure>
   <BTree label="The old root and the new one, which share four nodes" root={write(tree, 95)} />
   <figcaption>In color, the three new pages. In gray, the three pages that they are copies of.</figcaption>
 </figure>
 
-A write writes one page for each level of the tree: here, three. The new tree points to the old
-pages for everything else.
+We write one page for each level of the tree, which is three here. The new tree shares all other
+pages with the old one.
 
----
+Now we have two roots. The old root still reads the tree as it was before the write, and the new
+root reads the tree with 95. This gives us many things for free.
 
-## The root
+- We get **isolation**. Each transaction keeps the root that it started with, and no write changes
+  a page under it. Having several versions at the same time is called **MVCC**, multiversion
+  concurrency control.
+- A **rollback** only drops the new pages. The old ones were never touched.
+- **Crash safety** is simple. A commit stores the new pages and switches to the new root as one
+  step. So after a crash, we have either the old root or the new one, and both are complete.
+- A new **branch** is instant. A branch is only a name for a root, such as `main`, so no page is
+  copied.
+- We can **go back in time**. An old root is the database as it was, as long as its pages are kept.
 
-To read a tree, we only need the ID of its root. The old root still reads the tree as it was
-before the write. The new root reads the tree with 95.
+But there is a cost.
 
-We keep the ID of the newest root under a name, such as `main`. This name is a **branch**. A
-commit stores the new pages and moves the branch to the new root, as one step. Until then, nobody
-else sees the change.
+- A small change writes more. One record writes every page from its leaf to the root.
+- Old pages take space even when they are no longer needed. So we need
+  [garbage collection](garbage-collection.mdx).
+- Only one transaction can commit to a branch at a time, as every commit changes the root. We
+  handle this in [concurrent writes](concurrent-writes.mdx).
+- A leaf cannot link to the next one, as a new copy of a leaf would then need a new copy of the
+  leaf before it, and so on. So a scan goes back to the parent to find the next leaf.
 
----
-
-## What we get
-
-| What                     | Why                                                                              |
-| ------------------------ | -------------------------------------------------------------------------------- |
-| Branches                 | A new branch is another name for the same root. No page is copied                |
-| Going back in time       | An old root is the database as it was. We can use it again, as long as its pages are kept |
-| Crash safety             | After a crash in the middle of a commit, the old root and all its pages are as they were |
-| Reads that do not wait   | A reader keeps the root that it started with. No write changes a page under it   |
-| Storage that only adds   | A commit only adds pages. So they can go to object storage, where a part of an object cannot be changed |
-
----
-
-## What it costs
-
-| Cost                               | Why                                                                     |
-| ---------------------------------- | ----------------------------------------------------------------------- |
-| A small change writes whole pages  | One record writes every page from its leaf to the root                  |
-| Old pages take space               | Every commit leaves the pages that it replaced. They have to be [found](internal-page.mdx#a-flag) and freed later |
-| One commit at a time               | Every commit moves the branch to a new root, so the commits to a branch take turns |
-| A leaf has no link to the next one | A new copy of a leaf would need a new copy of the leaf that links to it, and so on through all leaves. So a scan goes back to the node above to get the next leaf |
-
-Next, a page gets full: [the split](split.mdx).
+Next, a page gets full, and has to [split](split.mdx).

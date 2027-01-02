@@ -101,6 +101,16 @@ export const write = (node: TreeNode, key: number, color?: TreeColor): [TreeNode
   ];
 };
 
+/** A write of a key that is not in the tree, in place: only the leaf changes, and it has the color. */
+export const writeInPlace = (node: TreeNode, key: number): TreeNode => {
+  const at = node.keys.filter((other) => Number(other) <= key).length;
+  if (!node.children) return write(node, key)[1];
+  return {
+    ...node,
+    children: node.children.map((child, i) => (i === at ? writeInPlace(child, key) : child)),
+  };
+};
+
 /**
  * Two transactions that began at the same root, and each wrote one key: the root that they began
  * with, and the root of each. Every page that one of them made a copy of is gray. The copies of
