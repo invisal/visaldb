@@ -112,6 +112,16 @@ export const twoWrites = (node: TreeNode, first: number, second: number): TreeNo
   return [began, write(began, first, "amber")[1], write(began, second, "purple")[1]];
 };
 
+/**
+ * Two commits, one after the other, whose transactions began at the same root: that root, the root
+ * after the first commit, and the root after the second made its write again in that one. Each
+ * commit has the colors of `twoWrites`, and the last root reaches the pages of both.
+ */
+export const twoCommits = (node: TreeNode, first: number, second: number): TreeNode[] => {
+  const [began, after] = twoWrites(node, first, second);
+  return [began, after, write(after, second, "purple")[1]];
+};
+
 /** In the drawings of a split, a leaf has room for three keys, and its empty cells are drawn. */
 const cells = (...keys: number[]): TreeNode => ({ keys, room: 3, color: "green" });
 

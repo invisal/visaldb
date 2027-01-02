@@ -55,7 +55,7 @@ reads any index. And the entries of one term are in the order of the primary key
 <Tradeoff>
   PostgreSQL has one list of rows for each term. With us, such a list would be one value, and
   adding a row would mean reading it and writing it again. Two transactions that add texts with
-  the word `order` would always [conflict](multiple-writers.mdx#conflict). PostgreSQL avoids
+  the word `order` would always [conflict](concurrent-writes.mdx#conflict). PostgreSQL avoids
   this with a [list of pending entries](https://www.postgresql.org/docs/current/gin.html#GIN-FAST-UPDATE)
   that is merged later. We have no jobs that run in the background.
 

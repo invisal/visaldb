@@ -9,7 +9,7 @@ export const pseudoCode = {
   patterns: [
     { match: "\"[^\"]*\"|'[^']*'", name: "string.quoted.double.pseudo" },
     {
-      match: "\\b(class|fn|for each|in|while|if|break|return|and|or|not)\\b",
+      match: "\\b(class|fn|for each|in|do|while|if|break|return|and|or|not)\\b",
       name: "keyword.control.pseudo",
     },
     { match: "\\b(true|false|none)\\b", name: "constant.language.pseudo" },

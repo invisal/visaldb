@@ -52,8 +52,8 @@ of the old size are still read.
 | It runs after a commit that added rows                  | There is no timer, and a table without new rows needs no seal |
 | One seal at a time for a table                          | Two would read the same rows, and one would be thrown away    |
 | It deletes the keys that it read, and not a range       | A row can get its number early and arrive late. A range would delete a row that was never read |
-| It does not read to the end of the table                | Else every row that is added meanwhile would be a [conflict](multiple-writers.mdx#conflict) |
-| 128,000 rows, and not more                              | A transaction that writes more than [4 MB of keys](multiple-writers.mdx#conflict) gives every open transaction a conflict |
+| It does not read to the end of the table                | Else every row that is added meanwhile would be a [conflict](concurrent-writes.mdx#conflict) |
+| 128,000 rows, and not more                              | A transaction that writes more than [4 MB of keys](concurrent-writes.mdx#conflict) gives every open transaction a conflict |
 
 ---
 

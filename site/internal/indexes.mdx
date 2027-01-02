@@ -83,7 +83,7 @@ a key with the same indexed values. If there is one, the write fails. A row with
 indexed column is not checked.
 
 This check is a read of a range. So when two transactions insert the same email at the same
-time, the one that commits second gets a [conflict](multiple-writers.mdx#conflict).
+time, the one that commits second gets a [conflict](concurrent-writes.mdx#conflict).
 
 <Tradeoff>
   MySQL does the same: an index has the

@@ -47,7 +47,7 @@ The catalog is in the tree, so everything that we built for the tree holds for i
 | What we get               | Why                                                                              |
 | ------------------------- | -------------------------------------------------------------------------------- |
 | `CREATE TABLE` in a transaction | It is a write like any other, and can be rolled back                       |
-| Conflicts are found       | A transaction reads the definition of each table that it uses. If someone changes that table meanwhile, its commit [fails](multiple-writers.mdx#conflict) |
+| Conflicts are found       | A transaction reads the definition of each table that it uses. If someone changes that table meanwhile, its commit [fails](concurrent-writes.mdx#conflict) |
 | A catalog for each branch | A branch is a root, and the catalog is under it                                  |
 | Going back in time        | The root of an earlier time has the tables of that time                          |
 

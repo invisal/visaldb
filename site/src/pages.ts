@@ -57,7 +57,7 @@ const contents = [
           ["copy-on-write.mdx", "Copy on write"],
           ["split.mdx", "Page split"],
           ["transaction.mdx", "Transaction"],
-          ["multiple-writers.mdx", "Multiple writers"],
+          ["concurrent-writes.mdx", "Concurrent writes"],
         ],
       },
       {

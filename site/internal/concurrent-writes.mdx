@@ -1,0 +1,137 @@
+import { Call, Swatch, tree, twoCommits } from "../src/guide";
+import { BTree } from "../src/illustrations/b-tree";
+import { TransactionRecord } from "../src/transaction-record";
+import { TwoTransactions } from "../src/two-transactions";
+
+# Concurrent writes
+
+Any number of transactions can be open at the same time, but only one can commit at a time. This
+**single writer** is a disadvantage of copy on write, as every commit has to change the root.
+
+It can still be fast, because transactions do their work side by side and only take turns to
+commit. But others may have committed since a transaction began, so there are two cases to handle.
+
+- Another transaction changed something that this one read.
+- The others changed only things that this one did not read.
+
+---
+
+## Conflict
+
+Let's take two transactions that begin at the same root.
+
+<TwoTransactions
+  steps={[
+    { by: "A", call: "Begin()" },
+    { by: "B", call: "Begin()" },
+    { by: "A", call: 'balance = Get("balance")', gives: "10" },
+    { by: "B", call: 'balance = Get("balance")', gives: "10" },
+    { by: "A", call: 'Put("balance", balance + 10)', gives: "20" },
+    { by: "B", call: 'Put("balance", balance + 10)', gives: "20" },
+    { by: "A", call: "Commit()", gives: "balance is now 20" },
+    { by: "B", call: "Commit()", gives: "Conflict", fails: true },
+  ]}
+/>
+
+Both transactions read 10, so both put 20. If B could commit as well, the balance would be 20 and
+not 30, and the write of A would be lost. So the commit of B fails with a **conflict**, and none
+of its writes are stored.
+
+The balance that B read is old, so it does not help to only call <Call>Commit()</Call> again. B
+has to run again from <Call>Begin()</Call>.
+
+```pseudo
+do:
+  Begin()
+  balance = Get("balance")
+  Put("balance", balance + 10)
+while Commit() == Conflict
+```
+
+The second time, B begins at the root that A made. It reads 20, and puts 30.
+
+---
+
+## No conflict
+
+Now the two transactions use different keys.
+
+<TwoTransactions
+  steps={[
+    { by: "A", call: "Begin()" },
+    { by: "B", call: "Begin()" },
+    { by: "A", call: 'balance = Get("user:a")', gives: "15" },
+    { by: "B", call: 'balance = Get("user:b")', gives: "20" },
+    { by: "A", call: 'Put("user:a", balance + 10)', gives: "25" },
+    { by: "B", call: 'Put("user:b", balance + 20)', gives: "40" },
+    { by: "A", call: "Commit()", gives: "user:a is now 25" },
+    { by: "B", call: "Commit()", gives: "user:b is now 40" },
+  ]}
+/>
+
+These two transactions read and change different keys, so both go through without any error.
+
+---
+
+## Optimistic concurrency
+
+A transaction takes no locks. It runs as if there will be no conflict, and only its commit checks
+whether that was right. This is **optimistic concurrency control**.
+
+For this check, a transaction keeps a small record in memory of the keys that it has read and
+changed. Click **Next step** to see how the record grows.
+
+<TransactionRecord />
+
+When two transactions commit one after the other, the second one checks its record first. If the
+first one changed a key that the second one has read, it is a conflict.
+
+The record also has the keys that were looked up but not there, and every range that was scanned.
+So it is also a conflict if the first one added a key in a range that the second one has scanned.
+
+If there is no conflict, the second one takes the newest root, which is the one that the first one made. Then it
+**replays** its record. It makes every change in the record again, and so builds its tree on that
+root. This is a part of <Call>Commit()</Call>, so the user does not notice it and does not have
+to retry.
+
+<figure>
+  <BTree
+    label="The root that both began with, the root of the first commit, and the root of the second, which has both writes"
+    root={twoCommits(tree, 15, 95)}
+  />
+  <figcaption>
+    Both began at the gray root. <Swatch color="amber" />The first one put 15.
+    <Swatch color="purple" />The second one replayed its 95 on the root of the first.
+  </figcaption>
+</figure>
+
+A replay copies only the pages on the way to the changed keys. The rest of the tree is shared with
+the first one, so the last root has both 15 and 95.
+
+---
+
+## When the record gets too big
+
+A transaction that reads a million keys would need a big record, and its check would be slow. So
+the record has a limit of 10,000 keys and ranges for each table or index.
+
+After that, the record drops them and keeps one big range in their place, which is the whole table
+or index. Now every change that someone else makes there is a conflict, also a change of a key
+that the transaction never read.
+
+So a big record can give a conflict that was not needed, but it never misses one.
+
+---
+
+## Group commit
+
+Each commit has to be written to the disk, and this is slow. While one commit is written, others
+get ready and wait in a queue.
+
+The first one in the queue does not commit alone. It checks the records of those that wait behind
+it, replays them in its own tree, and saves all of them as one commit. This is **group commit**.
+So many transactions need only one write to the disk.
+
+If one of them has a conflict, only that one fails.
+
+Next, where the pages of a commit go. This is [the log](log.mdx).
