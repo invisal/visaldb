@@ -172,6 +172,13 @@ pub enum Error {
     NotAllowed(String),
     /// A setting that the store cannot work with.
     InvalidSetting(String),
+    /// So many bytes of changes are only in the local log, which is the most that
+    /// `flush_limit` allows, and the storage did not take them, for this reason. Nothing was
+    /// saved.
+    FlushLimit {
+        waiting: u64,
+        reason: String,
+    },
 }
 
 /// What RAISE says in a function.
@@ -390,6 +397,12 @@ impl fmt::Display for Error {
             }
             Error::NotAllowed(reason) => f.write_str(reason),
             Error::InvalidSetting(reason) => write!(f, "invalid setting: {reason}"),
+            Error::FlushLimit { waiting, reason } => write!(
+                f,
+                "{} MB of changes wait for the storage, which is the most that \"flush_limit\" \
+                 allows, and it does not take them: {reason}",
+                waiting >> 20
+            ),
         }
     }
 }

@@ -316,6 +316,7 @@ impl Server {
                 // Not as the config said it when the server started: it can change.
                 "interval_seconds": self.home.flush_interval().as_secs_f64(),
                 "size_bytes": flush.size,
+                "limit_bytes": flush.limit,
             })
         };
         // As the config says it, it may be relative to where the server started.
@@ -1089,6 +1090,7 @@ impl Home {
                     directory: directory.join(folder(name, &id)).join(crate::LOG),
                     flush_interval: self.flush_interval(),
                     flush_size: flush.size,
+                    flush_limit: flush.limit,
                 }),
                 ..S3Options::default()
             },
@@ -1099,6 +1101,7 @@ impl Home {
                     directory: config.local_path.join("log"),
                     flush_interval: self.flush_interval(),
                     flush_size: config.flush.size,
+                    flush_limit: config.flush.limit,
                 }),
                 ..S3Options::default()
             },

@@ -98,7 +98,7 @@ export type Databases = {
 export const getDatabases = () => api<Databases>("/databases");
 
 /** When the log of a database is written out: after this long, or once it is this large. */
-export type Flush = { interval_seconds: number; size_bytes: number };
+export type Flush = { interval_seconds: number; size_bytes: number; limit_bytes: number };
 
 /** How the server keeps its databases, as its config says. */
 export type ServerInfo = {

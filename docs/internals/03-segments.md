@@ -188,6 +188,11 @@ is uploaded as a segment every `flush_interval` (10 s), or once `flush_size` (16
 
 - A crash loses nothing: on start, what is in the local log is uploaded. Only losing the disk
   loses up to `flush_interval`.
+- **At most `flush_limit` (256 MB) of pages wait in the log.** A commit that finds more first
+  flushes, or waits for the flush that is on its way. If that flush fails, the commit fails
+  with `Error::FlushLimit` (SQLSTATE 53100), and nothing of it is saved. So if S3 is only slower
+  than the commits, they become as slow as S3, and if S3 is away, changes stop after 256 MB and
+  reads go on. See [Without S3, changes stop at the limit](#without-s3-changes-stop-at-the-limit).
 - `S3Store` can also wait for S3 on every commit, with `Durability::S3`, and then losing the disk
   loses nothing. The server does not offer it, as one PUT for each commit costs far too much for a
   busy database (see [Costs](#costs)). Tests and the simulation use both.
@@ -595,7 +600,8 @@ restore.
   Measured with `bench` on ext4 and NVMe, single-row commits per second: about 4,000 with the
   old store of one file, 4,300 with the log, 1,000 with a segment for each commit. Reads are
   about as fast as before.
-- `"files"` can have the same `retention`, `flush_interval` and `flush_size` as `"s3"`:
+- `"files"` can have the same `retention`, `flush_interval`, `flush_size` and `flush_limit` as
+  `"s3"`:
   `"files": { "path": "/var/lib/visaldb", "retention": "7d" }`. There is no disk cache, as the
   system keeps what was read in memory already.
 
@@ -614,6 +620,7 @@ restore.
     "local_disk_cache": "10GB",
     "flush_interval": "10s",
     "flush_size": "16MB",
+    "flush_limit": "256MB",
     "retention": "7d"
   },
   "users": [{ "user": "app", "password": "SCRAM-SHA-256$..." }]
@@ -746,6 +753,30 @@ lost, up to `flush_interval` of commits is lost with it.
 
 **Mitigation:** a shorter `flush_interval` loses less, and costs more requests. A server that ends
 normally flushes first, so then nothing is lost.
+
+### Without S3, changes stop at the limit
+
+Once `flush_limit` of pages wait in the local log and a flush fails, commits fail until one
+works. Before there was a limit, they went on until the disk was full.
+
+| | Without a limit | With `flush_limit` |
+|---|---|---|
+| Lost with the disk while S3 is away | Everything since S3 went away | At most `flush_limit` |
+| The first flush when S3 is back | Everything at once, read into memory as a whole | At most about `flush_limit` |
+| Changes while S3 is away | Until the disk is full | Until `flush_limit` waits |
+
+- **A commit that is refused asks S3 again at most every 5 s** (`ASK_AGAIN`). In between, and
+  while someone else asks, it fails at once with the reason of the last flush that failed, so
+  no client waits as long as a request may take.
+- **The server needs nobody to start again.** Its flush every second or so, or the next commit
+  after 5 s, finds that S3 works, and then commits do too.
+- **Without `flush_limit`, it is 16 times `flush_size`.** It cannot be below `flush_size`, or
+  every commit would wait for a flush.
+- **A higher limit is not safe above what fits in memory.** A flush reads its pages into
+  memory, and its log is one object, so both are as large as what waited.
+
+**Mitigation:** a higher `flush_limit` takes changes for longer without S3, up to what the
+memory and one request can carry.
 
 ### Only one server can use a database
 

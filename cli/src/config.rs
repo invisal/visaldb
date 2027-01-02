@@ -116,7 +116,24 @@ pub struct S3 {
 pub struct Flush {
     pub interval: Duration,
     pub size: u64,
+    /// See `LocalLog::flush_limit`.
+    pub limit: u64,
 }
+
+impl Flush {
+    fn of(interval: Duration, size: u64) -> Self {
+        let limit = size.saturating_mul(FLUSH_LIMIT);
+        Self {
+            interval,
+            size,
+            limit,
+        }
+    }
+}
+
+/// Without `flush_limit`, it is this many times `flush_size`: 256 MB for 16 MB. So one flush
+/// is never much more than that, and a flush of the usual size is far below it.
+const FLUSH_LIMIT: u64 = 16;
 
 /// Whether a database can have this name. It is part of a path, or of the keys in S3.
 pub fn is_name(name: &str) -> bool {
@@ -168,10 +185,7 @@ pub fn of_directory(path: &Path, options: Options) -> Result<Config, Failure> {
         statement_memory: visaldb::STATEMENT_MEMORY,
         place: Place::Files(Files {
             path: path.to_owned(),
-            flush: Flush {
-                interval: defaults.flush_interval,
-                size: defaults.flush_size,
-            },
+            flush: Flush::of(defaults.flush_interval, defaults.flush_size),
             retention: S3Options::default().retention,
         }),
         users: None,
@@ -639,10 +653,7 @@ fn read_tls(object: &Object, directory: &Path) -> Option<TlsFiles> {
 /// A path, or `{ "path": ..., "retention": "7d", "flush_interval": "10s", ... }`.
 fn read_files(object: &Object, directory: &Path) -> Option<Files> {
     let defaults = LocalLog::new("");
-    let mut flush = Flush {
-        interval: defaults.flush_interval,
-        size: defaults.flush_size,
-    };
+    let mut flush = Flush::of(defaults.flush_interval, defaults.flush_size);
     let (path, retention) = match object.get("files") {
         Some(Value::Object(_)) => {
             let files = object.object("files")?;
@@ -665,10 +676,19 @@ fn read_flush(object: &Object) -> Flush {
     let defaults = LocalLog::new("");
     let interval = object.parsed("flush_interval", "\"10s\"", duration);
     let size = object.parsed("flush_size", "\"16MB\"", size);
-    Flush {
-        interval: interval.unwrap_or(defaults.flush_interval),
-        size: size.unwrap_or(defaults.flush_size),
+    let limit = object.parsed("flush_limit", "\"256MB\"", self::size);
+    let mut flush = Flush::of(
+        interval.unwrap_or(defaults.flush_interval),
+        size.unwrap_or(defaults.flush_size),
+    );
+    if let Some(limit) = limit {
+        if limit < flush.size {
+            // Or every commit would wait for a flush.
+            object.fail("\"flush_limit\" must be at least \"flush_size\"");
+        }
+        flush.limit = limit;
     }
+    flush
 }
 
 /// How long the history of a database is kept, or `None` after a mistake.
@@ -833,10 +853,7 @@ mod tests {
         assert_eq!(s3.options.prefix, "p/");
         assert_eq!(s3.local_path, Path::new("/etc/data"));
         assert_eq!(s3.disk_cache, Some(512 << 20));
-        let flush = Flush {
-            interval: Duration::from_secs(60),
-            size: 16 << 20,
-        };
+        let flush = Flush::of(Duration::from_secs(60), 16 << 20);
         assert_eq!(s3.flush, flush);
         assert_eq!(s3.retention, Duration::from_secs(7 * 24 * 3600));
         assert!(config.users.unwrap().contains_key("app"));
@@ -845,12 +862,40 @@ mod tests {
         let Place::S3(s3) = parse(text, Path::new("")).unwrap().place else {
             panic!("not in S3");
         };
-        let flush = Flush {
-            interval: Duration::from_secs(10),
-            size: 16 << 20,
-        };
+        let flush = Flush::of(Duration::from_secs(10), 16 << 20);
         assert_eq!((s3.flush, s3.retention), (flush, Duration::from_secs(3600)));
         assert!(s3.options.keys.is_none());
+    }
+
+    #[test]
+    fn the_flush_limit_is_16_times_the_flush_size_unless_it_is_set() {
+        let flush = |s3: &str| {
+            let text = format!(r#"{{"s3": {{"bucket": "b", "local_path": "d", {s3}}}}}"#);
+            parse(&text, Path::new("")).map(|config| match config.place {
+                Place::S3(s3) => (s3.flush.size, s3.flush.limit),
+                place => panic!("{place:?}"),
+            })
+        };
+        assert_eq!(
+            flush(r#""retention": "7d""#).unwrap(),
+            (16 << 20, 256 << 20)
+        );
+        assert_eq!(
+            flush(r#""flush_size": "1MB""#).unwrap(),
+            (1 << 20, 16 << 20)
+        );
+        let both = r#""flush_size": "32MB", "flush_limit": "1GB""#;
+        assert_eq!(flush(both).unwrap(), (32 << 20, 1 << 30));
+        // Or every commit would wait for a flush.
+        let errors = flush(r#""flush_limit": "8MB""#).unwrap_err();
+        let is_about_it = |error: &String| error.contains("at least \"flush_size\"");
+        assert!(errors.iter().any(is_about_it), "{errors:?}");
+        // The same for a directory.
+        let text = r#"{"files": {"path": "a", "flush_limit": "64MB"}}"#;
+        let Place::Files(files) = parse(text, Path::new("")).unwrap().place else {
+            panic!("not in files");
+        };
+        assert_eq!(files.flush.limit, 64 << 20);
     }
 
     #[test]

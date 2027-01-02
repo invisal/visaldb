@@ -118,6 +118,7 @@ function Details({ server }: { server: ServerInfo }) {
       <Section title="History">
         <Row label="Retention">{formatDuration(server.retention_seconds)}</Row>
         <Row label="Flush size">{formatBytes(storage.flush.size_bytes)}</Row>
+        <Row label="Flush limit">{formatBytes(storage.flush.limit_bytes)}</Row>
       </Section>
       <Section title="Connections">
         <Row label="PostgreSQL" mono>

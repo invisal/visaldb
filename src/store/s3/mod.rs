@@ -216,6 +216,10 @@ pub struct LocalLog {
     pub flush_interval: Duration,
     /// or once this many bytes of pages wait.
     pub flush_size: u64,
+    /// Once this many bytes of pages wait, a commit first waits for a flush, and fails with
+    /// [`Error::FlushLimit`] if that fails. So what only the local disk has, and what one
+    /// flush has to send, is never much more than this, however long the storage is away.
+    pub flush_limit: u64,
     /// Tests can use a disk that fails.
     #[cfg(test)]
     pub fake_disk: Option<disk::fake::FakeDisk>,
@@ -227,6 +231,7 @@ impl LocalLog {
             directory: directory.into(),
             flush_interval: Duration::from_secs(10),
             flush_size: 16 << 20,
+            flush_limit: 256 << 20,
             #[cfg(test)]
             fake_disk: None,
         }
@@ -239,6 +244,10 @@ impl LocalLog {
         }
     }
 }
+
+/// While a flush has failed less than this long ago, a commit that finds the log full fails
+/// at once, and does not ask the storage again.
+const ASK_AGAIN: Duration = Duration::from_secs(5);
 
 /// A read that takes longer is very unlikely.
 pub const MIN_RETENTION: Duration = Duration::from_secs(5 * 60);
@@ -255,6 +264,13 @@ impl S3Options {
         }
         if self.checkpoint_every == 0 {
             let reason = "a checkpoint must be written after at least one segment";
+            return Err(Error::InvalidSetting(reason.to_owned()));
+        }
+        if let Durability::Local(log) = &self.durability
+            && log.flush_limit < log.flush_size
+        {
+            let reason = "the flush limit must be at least the flush size, as a commit waits \
+                          for a flush once that much waits";
             return Err(Error::InvalidSetting(reason.to_owned()));
         }
         Ok(())
@@ -351,6 +367,8 @@ struct State {
     flushed_at: u64,
     /// The time of the last flush since the store opened, in milliseconds since 1970.
     last_flush: Option<u64>,
+    /// When the last flush failed, and why, unless one worked since.
+    flush_failed: Option<(Moment, String)>,
     /// What the local log has that no segment has yet.
     local: Option<Local>,
     retired: Retired,
@@ -1209,6 +1227,11 @@ impl<O: ObjectStore> S3Store<O> {
     /// after it. So a commit only has the turn while it uses the processor, and one sync
     /// saves all commits that were written before it began.
     async fn write_to_log(&self, branch: &str, commit: Commit) -> Result<(Root, u64)> {
+        // Before the turn, which a flush needs to begin.
+        if let Err(error) = self.make_room().await {
+            self.space.release(commit.pages.iter().map(|(id, _)| *id));
+            return Err(error);
+        }
         let _turn = self.log_turns.take().await;
         self.check_log()?;
         let (mut change, root) = self.decide_commit(&self.state(), branch, commit)?;
@@ -1390,12 +1413,75 @@ impl<O: ObjectStore> S3Store<O> {
             return Ok(false);
         }
         let _turn = self.turns.take().await;
-        self.settle().await?;
-        let Some(taken) = self.take_for_flush().await? else {
-            return Ok(false);
+        self.flush_now().await
+    }
+
+    /// The caller has the turn. Remembers whether it failed, for the commits that find the
+    /// log full.
+    async fn flush_now(&self) -> Result<bool> {
+        let flushed = async {
+            self.settle().await?;
+            let Some(taken) = self.take_for_flush().await? else {
+                return Ok(false);
+            };
+            self.send_flush(taken).await?;
+            Ok(true)
         };
-        self.send_flush(taken).await?;
-        Ok(true)
+        let flushed: Result<bool> = flushed.await;
+        let failed = flushed.as_ref().err();
+        self.state_mut().flush_failed = failed.map(|error| (Moment::now(), error.to_string()));
+        flushed
+    }
+
+    /// Before a commit is written to the local log: if `flush_limit` bytes of pages wait there,
+    /// waits for a flush, and fails if the storage does not take it.
+    ///
+    /// Without this, a storage that is away for hours leaves hours of commits on one disk, and
+    /// then one flush with all of them, which is read into memory as a whole (see
+    /// docs/lessons/068-a-size-that-only-a-comment-limited.md). Storage that is only slower
+    /// than the commits makes them wait here, so they are as fast as it is.
+    async fn make_room(&self) -> Result<()> {
+        let Durability::Local(options) = &self.options.durability else {
+            return Ok(());
+        };
+        let limit = options.flush_limit;
+        // Whether the log is full, and if the last flush failed, how long ago and why.
+        let look = || {
+            let state = self.state();
+            let waiting = state.local.as_ref().map_or(0, Local::bytes);
+            // Then the commit fails anyway, and says that.
+            let is_full = waiting >= limit && !state.taken_over;
+            let failed = state.flush_failed.as_ref();
+            let failed = failed.map(|(at, reason)| (at.elapsed(), reason.clone()));
+            (is_full, waiting, failed)
+        };
+        let refused = |waiting, reason| Error::FlushLimit { waiting, reason };
+        let (is_full, waiting, failed) = look();
+        if !is_full {
+            return Ok(());
+        }
+        let _turn = match (self.turns.try_take(), failed) {
+            (Some(turn), _) => turn,
+            // Someone asks the storage now, which can take as long as a request may. Nobody
+            // else should wait for that.
+            (None, Some((_, reason))) => return Err(refused(waiting, reason)),
+            // A flush is on its way.
+            (None, None) => self.turns.take().await,
+        };
+        let (is_full, waiting, failed) = look();
+        if !is_full {
+            return Ok(());
+        }
+        if let Some((ago, reason)) = failed
+            && ago < ASK_AGAIN
+        {
+            return Err(refused(waiting, reason));
+        }
+        match self.flush_now().await {
+            Ok(_) => Ok(()),
+            Err(Error::TakenOver) => Err(Error::TakenOver),
+            Err(error) => Err(refused(waiting, error.to_string())),
+        }
     }
 
     /// Returns `None` if there is nothing to flush. The caller has the turn.
@@ -2396,6 +2482,7 @@ async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
                 flushed_through: 0,
                 flushed_at: 0,
                 last_flush: None,
+                flush_failed: None,
                 local: None,
                 retired: Retired::new(),
                 #[cfg(test)]
@@ -2422,6 +2509,7 @@ async fn load(objects: &impl ObjectStore) -> Result<Option<Loaded>> {
                 flushed_through: 0,
                 flushed_at: 0,
                 last_flush: None,
+                flush_failed: None,
                 local: None,
                 retired: Retired::new(),
                 #[cfg(test)]
@@ -2510,6 +2598,7 @@ async fn create(objects: &impl ObjectStore, writer: u64, log: u64) -> Result<Opt
         flushed_through: 0,
         flushed_at: 0,
         last_flush: None,
+        flush_failed: None,
         local: None,
         retired: Retired::new(),
         #[cfg(test)]

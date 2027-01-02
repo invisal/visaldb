@@ -33,8 +33,19 @@ use visaldb::{
 const DELETE_BATCH: usize = 1000;
 
 /// Longest that one attempt of a request may take, so that a lost connection does not make a
-/// commit wait forever. A segment is at most a few tens of MB.
+/// commit wait forever. A request that creates an object gets more time for a large one, see
+/// [`attempt_timeout`].
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A line that is slow still carries this many bytes in a second, which is 2 Mbit.
+const SLOWEST_LINE: u64 = 256 << 10;
+
+/// How long one attempt to create an object of this many bytes may take. A flush after a time
+/// without S3 can have up to `flush_limit`, 256 MB: with 60 s for any size, a line that is
+/// slower than 35 Mbit a second could never send it, and no commit would work again.
+fn attempt_timeout(length: usize) -> Duration {
+    ATTEMPT_TIMEOUT + Duration::from_secs(length as u64 / SLOWEST_LINE)
+}
 
 /// Where the objects are.
 #[derive(Clone, Debug, Default)]
@@ -234,13 +245,19 @@ impl S3Objects {
 
 impl ObjectStore for S3Objects {
     fn put_new(&self, key: &str, bytes: Vec<u8>) -> impl Future<Output = Result<Put>> + Send {
+        // Only this one: the others of the config stay, as timeouts are merged.
+        let timeout = TimeoutConfig::builder()
+            .operation_attempt_timeout(attempt_timeout(bytes.len()))
+            .build();
         let request = self
             .client
             .put_object()
             .bucket(&self.bucket)
             .key(self.key(key))
             .if_none_match("*")
-            .body(bytes.into());
+            .body(bytes.into())
+            .customize()
+            .config_override(aws_sdk_s3::Config::builder().timeout_config(timeout));
         run(&self.handle, async move {
             match request.send().await {
                 Ok(_) => Ok(Put::Created),
@@ -337,5 +354,19 @@ impl ObjectStore for S3Objects {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_large_object_gets_more_time() {
+        assert_eq!(attempt_timeout(0), Duration::from_secs(60));
+        // An ordinary flush.
+        assert_eq!(attempt_timeout(16 << 20), Duration::from_secs(60 + 64));
+        // The most that waits.
+        assert_eq!(attempt_timeout(256 << 20), Duration::from_secs(60 + 1024));
     }
 }

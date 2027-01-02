@@ -1253,6 +1253,146 @@ fn a_flush_is_due_after_its_interval_or_its_size() {
     assert_eq!(get(&store, MAIN_BRANCH, b"d"), Some(b"small".to_vec()));
 }
 
+/// A log that is full once three large values wait, and that nothing flushes by itself.
+fn small_limit(directory: &TemporaryDirectory) -> S3Options {
+    let mut log = LocalLog::new(directory.path());
+    log.flush_interval = Duration::from_secs(3600);
+    log.flush_size = 8 * PAGE_SIZE as u64;
+    log.flush_limit = 30 * PAGE_SIZE as u64;
+    S3Options {
+        durability: Durability::Local(log),
+        ..S3Options::default()
+    }
+}
+
+/// Puts large values until the log is full. Returns how many.
+fn fill<O: ObjectStore>(store: &S3Store<O>) -> u8 {
+    let limit = 30 * PAGE_SIZE as u64;
+    let mut count = 0;
+    while store.waiting() < limit {
+        put(store, MAIN_BRANCH, &[count], &vec![count; 10 * PAGE_SIZE]).unwrap();
+        count += 1;
+    }
+    count
+}
+
+#[test]
+fn a_commit_flushes_first_when_the_log_is_full() {
+    let directory = TemporaryDirectory::new("log-limit");
+    let objects = SimObjects::default();
+    let store = run(S3Store::open_with(objects.clone(), small_limit(&directory))).unwrap();
+    let before = store.sequence();
+    let count = fill(&store);
+    // Nothing flushed it, as the commit that filled it found room.
+    assert_eq!(store.sequence(), before);
+    put(&store, MAIN_BRANCH, b"next", b"small").unwrap();
+    assert_eq!(store.sequence(), before + 1);
+    // Only the commit that waited is left.
+    assert!(store.waiting() < 8 * PAGE_SIZE as u64);
+    for key in 0..count {
+        let value = vec![key; 10 * PAGE_SIZE];
+        assert_eq!(get(&store, MAIN_BRANCH, &[key]), Some(value));
+    }
+    assert_eq!(get(&store, MAIN_BRANCH, b"next"), Some(b"small".to_vec()));
+    store.check();
+}
+
+#[test]
+fn a_full_log_takes_no_commit_while_the_storage_fails() {
+    let directory = TemporaryDirectory::new("log-limit-fails");
+    let objects = SimObjects::default();
+    set_minute(0);
+    let store = run(S3Store::open_with(objects.clone(), small_limit(&directory))).unwrap();
+    objects.fail_puts_of("segment/", Hold::BeforeArriving, 3);
+    // Below the limit, a storage that fails stops nothing.
+    let count = fill(&store);
+    let refused = |key: &[u8]| {
+        let error = put(&store, MAIN_BRANCH, key, b"small").unwrap_err();
+        let Error::FlushLimit { waiting, reason } = &error else {
+            panic!("{error}");
+        };
+        // What waited before it asked. The flush that failed has set aside what it leaves out.
+        assert!(*waiting >= store.waiting() && store.waiting() >= 30 * PAGE_SIZE as u64);
+        assert!(reason.contains("simulated network failure"), "{reason}");
+        assert!(error.to_string().contains("\"flush_limit\""), "{error}");
+    };
+    refused(b"first");
+    // The next one does not ask again so soon.
+    let requests = objects.requests().len();
+    refused(b"second");
+    assert_eq!(objects.requests().len(), requests);
+    // Reads work, and nothing of the refused commits is there.
+    assert_eq!(
+        get(&store, MAIN_BRANCH, &[0]),
+        Some(vec![0; 10 * PAGE_SIZE])
+    );
+    assert_eq!(get(&store, MAIN_BRANCH, b"first"), None);
+    // Later it asks again, and that fails twice more.
+    CLOCK.set(Some(at_minute(0) + 6_000));
+    refused(b"third");
+    assert!(objects.requests().len() > requests);
+    CLOCK.set(Some(at_minute(0) + 12_000));
+    refused(b"fourth");
+    // Once the storage works, so do commits, without anyone else flushing.
+    CLOCK.set(Some(at_minute(0) + 18_000));
+    put(&store, MAIN_BRANCH, b"fifth", b"small").unwrap();
+    assert!(store.waiting() < 8 * PAGE_SIZE as u64);
+    store.check();
+    drop(store);
+    // Another machine has everything that was confirmed before the last commit.
+    let elsewhere = TemporaryDirectory::new("log-limit-elsewhere");
+    let store = run(S3Store::open_with(objects, small_limit(&elsewhere))).unwrap();
+    for key in 0..count {
+        let value = vec![key; 10 * PAGE_SIZE];
+        assert_eq!(get(&store, MAIN_BRANCH, &[key]), Some(value));
+    }
+    assert_eq!(get(&store, MAIN_BRANCH, b"third"), None);
+    CLOCK.set(None);
+}
+
+#[test]
+fn a_commit_waits_for_the_flush_that_is_on_its_way_when_the_log_is_full() {
+    let directory = TemporaryDirectory::new("log-limit-slow");
+    let objects = SimObjects::default();
+    let store = run(S3Store::open_with(objects.clone(), small_limit(&directory))).unwrap();
+    fill(&store);
+    objects.hold_next_put(Hold::BeforeArriving);
+    let mut flushing = pin!(store.flush());
+    assert!(poll_once(flushing.as_mut()).is_pending());
+    let mut committing = pin!(async {
+        let mut txn = WriteTxn::begin(&store, MAIN_BRANCH).await?;
+        txn.put(b"next", b"small").await?;
+        txn.commit().await
+    });
+    // It is slow, but nothing has failed.
+    assert!(poll_once(committing.as_mut()).is_pending());
+    assert!(run(flushing).unwrap());
+    let sequence = store.sequence();
+    run(committing).unwrap();
+    // That flush made room, so the commit did not flush again.
+    assert_eq!(store.sequence(), sequence);
+    assert_eq!(get(&store, MAIN_BRANCH, b"next"), Some(b"small".to_vec()));
+    store.check();
+}
+
+fn log_of(options: &mut S3Options) -> &mut LocalLog {
+    match &mut options.durability {
+        Durability::Local(log) => log,
+        Durability::S3 => panic!("no local log"),
+    }
+}
+
+#[test]
+fn the_flush_limit_cannot_be_below_the_flush_size() {
+    let directory = TemporaryDirectory::new("log-limit-setting");
+    let mut options = small_limit(&directory);
+    options.check().unwrap();
+    log_of(&mut options).flush_limit = 8 * PAGE_SIZE as u64 - 1;
+    // Opening only checks outside of tests.
+    let error = options.check().unwrap_err();
+    assert!(matches!(error, Error::InvalidSetting(_)), "{error}");
+}
+
 #[test]
 fn two_stores_cannot_share_a_log() {
     let directory = TemporaryDirectory::new("log-lock");

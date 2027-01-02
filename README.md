@@ -76,6 +76,9 @@ local disk. It reaches S3 a little later, at the next flush.
 A flush happens every 10 seconds, or sooner once 16 MB of writes are waiting. Both are yours to
 set, with `flush_interval` and `flush_size`.
 
+If S3 cannot be reached, writes go on until 256 MB are waiting (`flush_limit`). After that they
+fail until S3 works again, so that the disk alone never holds more than that.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or

@@ -1519,6 +1519,9 @@ fn error_code(error: &Error) -> &str {
         Error::TooManyRows | Error::ChangedTwice => "21000",
         Error::NoUniqueIndex(_) => "42P10",
         Error::Io(_) => "58030",
+        // As when the disk is full: nothing is wrong with the statement, and it works again
+        // once the storage does.
+        Error::FlushLimit { .. } => "53100",
         Error::BranchNotFound(_) => "42704",
         Error::BranchExists(_) => "42710",
         Error::DeleteMainBranch => "2BP01",
