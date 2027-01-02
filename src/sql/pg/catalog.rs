@@ -34,6 +34,10 @@ const FIRST_OTHER_ROLE: i32 = 14_000;
 /// The language of functions.
 const PLPGSQL: i32 = 13_500;
 const HEAP: i32 = 2;
+/// The access methods of our own tables, which PostgreSQL does not have. No release of it
+/// uses OIDs from 8000 to 9999, which are for patches in development.
+const TIMESERIES: i32 = 8001;
+const QUEUE: i32 = 8002;
 const BTREE: i32 = 403;
 const GIN: i32 = 2742;
 /// The collation of texts, as `pg_collation` has it.
@@ -978,6 +982,16 @@ impl Snapshot {
                     ("amtype", text("t")),
                 ]);
                 rows.add(&[
+                    ("oid", int(TIMESERIES)),
+                    ("amname", text("timeseries")),
+                    ("amtype", text("t")),
+                ]);
+                rows.add(&[
+                    ("oid", int(QUEUE)),
+                    ("amname", text("queue")),
+                    ("amtype", text("t")),
+                ]);
+                rows.add(&[
                     ("oid", int(BTREE)),
                     ("amname", text("btree")),
                     ("amtype", text("i")),
@@ -1256,7 +1270,11 @@ impl Snapshot {
                 table_oid(table),
                 &table.name,
                 "r",
-                HEAP,
+                match (&table.series, &table.queue) {
+                    (Some(_), _) => TIMESERIES,
+                    (_, Some(_)) => QUEUE,
+                    _ => HEAP,
+                },
                 &[
                     ("relnatts", int(table.visible_columns().len() as i32)),
                     ("relhasindex", yes(has_index)),

@@ -33,6 +33,8 @@ PostgreSQL about itself. visaldb answers those questions from its own definition
   and rules, have no rows.
 - Tables and indexes have the OID 16384 plus their ID. Views, sequences, constraints,
   triggers and functions have an OID made from their name.
+- The access method of a table (`relam`, with its name in `pg_am`) says what kind it is: `heap`
+  for a normal table, `timeseries` or `queue`. `relkind` is `r` for all three.
 - Arrays are texts, as PostgreSQL writes them: `{1,2}`, or `1 2` for vectors like `indkey`.
   `array_to_string`, `array_length`, `array_upper`, `= ANY (...)`, `indkey[0]`, `unnest` and
   `array(SELECT ...)` read and write them like that.

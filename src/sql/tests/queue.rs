@@ -994,3 +994,21 @@ fn a_take_that_waits_is_a_statement_of_its_own() {
         "3"
     );
 }
+
+#[test]
+fn the_catalog_says_what_kind_a_table_is() {
+    let db = jobs();
+    all(
+        &db,
+        &[
+            "CREATE TABLE plain (id INTEGER PRIMARY KEY)",
+            "CREATE TIMESERIES TABLE readings (time TIMESTAMPTZ, temp REAL, SERIES (time))",
+        ],
+    );
+    let sql = "SELECT c.relname, c.relkind, a.amname FROM pg_class c
+               JOIN pg_am a ON a.oid = c.relam WHERE c.relkind = 'r' ORDER BY c.relname";
+    assert_eq!(
+        rows(&db, sql),
+        "jobs|r|queue, plain|r|heap, readings|r|timeseries"
+    );
+}
